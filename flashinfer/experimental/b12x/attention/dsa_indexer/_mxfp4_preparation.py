@@ -811,7 +811,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     values, runtime.scratch, width, config.mxfp4.ordered_output
                 ),
                 compile_spec=KernelCompileSpec.from_key(
-                    "attention.indexer.fused_indexer", 11, (facts.to_dict(),)
+                    "attention.indexer.fused_indexer", 12, (facts.to_dict(),)
                 ),
             )
             if kernel.merge_in_kernel:

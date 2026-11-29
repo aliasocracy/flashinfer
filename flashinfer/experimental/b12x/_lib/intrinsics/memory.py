@@ -244,6 +244,28 @@ def ld_global_cg_f32(base_ptr: Int64, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def ld_global_cg_i32(base_ptr: Int64, *, loc=None, ip=None) -> Int32:
+    """Load an int32 from global memory at L2 (.cg), bypassing L1.
+
+    Reads data produced by other CTAs in the same launch without stale SM L1
+    lines shadowing writes published to L2.
+    """
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cg.s32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def ld_global_b16(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
     """Load one 16-bit global-memory payload into a 32-bit register.
 

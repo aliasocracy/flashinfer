@@ -36,7 +36,11 @@ from b12x._lib.intrinsics.atomics import (
     red_add_shared_i32,
     st_shared_i32,
 )
-from b12x._lib.intrinsics.memory import shared_ptr_to_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_cg_f32,
+    shared_ptr_to_u32,
+)
 from b12x._lib.utils.device import current_cuda_stream
 
 _THREADS_PER_CTA = 1024
@@ -292,6 +296,7 @@ def _fallback_load_value(
     block_k: cutlass.Constexpr[int],
     is_tiled: cutlass.Constexpr[bool],
     is_first: cutlass.Constexpr[bool],
+    global_cg: cutlass.Constexpr[bool] = False,
 ) -> Float32:
     """Load a candidate value for the exact overflow fallback.
 
@@ -303,7 +308,10 @@ def _fallback_load_value(
     """
     value = Float32(0.0)
     if cutlass.const_expr(flat):
-        value = Float32(flat_values[idx])
+        if cutlass.const_expr(global_cg):
+            value = ld_global_cg_f32(get_ptr_as_int64(flat_values, idx))
+        else:
+            value = Float32(flat_values[idx])
     else:
         value = _load_value_virtual(
             input_tensor,
@@ -348,6 +356,7 @@ def _exact_overflow_fallback(
     is_tiled: cutlass.Constexpr[bool],
     is_first: cutlass.Constexpr[bool],
     threads: cutlass.Constexpr[int] = 1024,
+    global_cg: cutlass.Constexpr[bool] = False,
 ):
     """Exact overflow fallback shared by the tiled and fused radix kernels.
 
@@ -390,12 +399,13 @@ def _exact_overflow_fallback(
                     block_k,
                     is_tiled,
                     is_first,
+                    global_cg,
                 )
             )
             if cutlass.const_expr(ex_round == 0):
                 _smem_red_add(h0, Int32((ex_key >> ex_shift) & Uint32(0xFF)), Int32(1))
             else:
-                ex_mask = Uint32(0xFFFFFFFF) << Uint32(32 - ex_round * 8)
+                ex_mask = Uint32((0xFFFFFFFF << (32 - ex_round * 8)) & 0xFFFFFFFF)
                 if (ex_key & ex_mask) == ex_prefix:
                     _smem_red_add(
                         h0, Int32((ex_key >> ex_shift) & Uint32(0xFF)), Int32(1)
@@ -455,6 +465,7 @@ def _exact_overflow_fallback(
                 block_k,
                 is_tiled,
                 is_first,
+                global_cg,
             )
         )
         if ex_key > ex_pivot:
@@ -480,6 +491,7 @@ def _exact_overflow_fallback(
                 block_k,
                 is_tiled,
                 is_first,
+                global_cg,
             )
         )
         if ex_key == ex_pivot:
