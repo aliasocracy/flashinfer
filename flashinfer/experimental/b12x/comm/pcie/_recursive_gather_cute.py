@@ -9,12 +9,15 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v4_u32,
     st_global_v4_u32,
 )
-from ._cute_intrinsics import ld_relaxed_gpu_u32
+from ._cute_intrinsics import (
+    graph_epoch_arrive_serialized,
+    ld_relaxed_gpu_u32,
+    sync_threads_after_u32,
+)
 from ._dcp_a2a_cute import (
     _GRAPH_ARRIVED_INDEX,
     _GRAPH_EPOCH_INDEX,
     _MAX_BLOCKS,
-    _a2a_graph_epoch_arrive,
     _copy_16b,
 )
 from ._dcp_cute_common import (
@@ -59,6 +62,7 @@ def _run_lane_ring4_sw4_tp16(
     generation = ld_relaxed_gpu_u32(
         (signals[op._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
     )
+    generation = sync_threads_after_u32(generation)
     slot = generation % Uint32(2)
     tag = generation + Uint32(1)
     bank = Int64(slot) * stride
@@ -180,8 +184,9 @@ def _run_lane_ring4_sw4_tp16(
                 st_global_v4_u32((output + out_p * Int64(4)).toint(), *words)
                 idx += step
 
+    cute.arch.sync_threads()
     if Int32(tid) == Int32(0):
-        _a2a_graph_epoch_arrive(
+        graph_epoch_arrive_serialized(
             (signals[op._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
             (signals[op._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
             Uint32(op.blocks),
@@ -325,6 +330,7 @@ class RecursiveGather(SelectedGather):
                 generation = ld_relaxed_gpu_u32(
                     (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
                 )
+                generation = sync_threads_after_u32(generation)
                 bank = Int64(generation % Uint32(2)) * stride
                 local = self._staging_words(stages[self._rank] + bank)
                 packs = Int32(self.row_words // 4)
@@ -354,9 +360,9 @@ class RecursiveGather(SelectedGather):
                     pack = idx - row * packs
                     off = Int64(idx) * Int64(4)
                     words = ld_global_v4_u32((source + off).toint())
-                    out_p = (
-                        Int64(row) * Int64(8) + Int64(self._rank)
-                    ) * Int64(packs) + Int64(pack)
+                    out_p = (Int64(row) * Int64(8) + Int64(self._rank)) * Int64(
+                        packs
+                    ) + Int64(pack)
                     st_global_v4_u32((output + out_p * Int64(4)).toint(), *words)
                     st_global_v4_u32((p4_base + off).toint(), *words)
                     st_global_v4_u32((sw0_base + off).toint(), *words)
@@ -379,9 +385,9 @@ class RecursiveGather(SelectedGather):
                     pack = idx - row * packs
                     off = Int64(idx) * Int64(4)
                     w_rem = ld_global_cg_v4_u32((in_p4 + off).toint())
-                    out_p = (
-                        Int64(row) * Int64(8) + Int64(partner)
-                    ) * Int64(packs) + Int64(pack)
+                    out_p = (Int64(row) * Int64(8) + Int64(partner)) * Int64(
+                        packs
+                    ) + Int64(pack)
                     st_global_v4_u32((output + out_p * Int64(4)).toint(), *w_rem)
                     st_global_v4_u32((p4_sw0 + off).toint(), *w_rem)
                     st_global_v4_u32((p4_sw1 + off).toint(), *w_rem)
@@ -389,9 +395,7 @@ class RecursiveGather(SelectedGather):
                     idx += step
                 self._switch4_barrier(signals, block, tid)
 
-                others = tuple(
-                    r for r in range(8) if r != self._rank and r != partner
-                )
+                others = tuple(r for r in range(8) if r != self._rank and r != partner)
                 for oi in cutlass.range_constexpr(6):
                     src_r = others[oi]
                     slot_r = src_r if src_r < self._rank else src_r - 1
@@ -402,13 +406,14 @@ class RecursiveGather(SelectedGather):
                         pack = idx - row * packs
                         off = Int64(idx) * Int64(4)
                         words = ld_global_cg_v4_u32((in_base + off).toint())
-                        out_p = (
-                            Int64(row) * Int64(8) + Int64(src_r)
-                        ) * Int64(packs) + Int64(pack)
+                        out_p = (Int64(row) * Int64(8) + Int64(src_r)) * Int64(
+                            packs
+                        ) + Int64(pack)
                         st_global_v4_u32((output + out_p * Int64(4)).toint(), *words)
                         idx += step
+                cute.arch.sync_threads()
                 if Int32(tid) == Int32(0):
-                    _a2a_graph_epoch_arrive(
+                    graph_epoch_arrive_serialized(
                         (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                         (signals[self._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                         Uint32(active),
@@ -422,6 +427,7 @@ class RecursiveGather(SelectedGather):
             generation = ld_relaxed_gpu_u32(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
             )
+            generation = sync_threads_after_u32(generation)
             bank = Int64(generation % Uint32(2)) * stride
             local = self._staging_words(stages[self._rank] + bank)
             lane = Int32(tid) % Int32(32)
@@ -433,131 +439,132 @@ class RecursiveGather(SelectedGather):
             row_tiles = (packs + Int32(31)) // Int32(32)
             tiles = rows * row_tiles
             for phase in cutlass.range_constexpr(self._world_size.bit_length() - 1):
-                    if cutlass.const_expr(self.pix_last):
-                        # Cross EPYC root-port hops first; keep the largest final doubling
-                        # (50% of all bytes) strictly on the intra-switch PIX link (r^1).
-                        if cutlass.const_expr(self._world_size == 16):
-                            distance = (4, 8, 2, 1)[phase]
-                        elif cutlass.const_expr(self._world_size == 8):
-                            distance = (4, 2, 1)[phase]
-                        else:
-                            distance = (2, 1)[phase]
-                        group = 1 << phase
+                if cutlass.const_expr(self.pix_last):
+                    # Cross EPYC root-port hops first; keep the largest final doubling
+                    # (50% of all bytes) strictly on the intra-switch PIX link (r^1).
+                    if cutlass.const_expr(self._world_size == 16):
+                        distance = (4, 8, 2, 1)[phase]
                     elif cutlass.const_expr(self._world_size == 8):
-                        # Cross the two four-GPU switches first. Later exchanges
-                        # stay within each switch while forwarding both sets of shards.
-                        distance = (4, 1, 2)[phase]
-                        group = (1, 2, 4)[phase]
-                    elif cutlass.const_expr(self.outer_first):
-                        # For four GPUs per switch, the first two rounds cross switches.
-                        distance = (4, 8, 1, 2)[phase]
-                        group = 1 << phase
+                        distance = (4, 2, 1)[phase]
                     else:
-                        distance = 1 << phase
-                        group = distance
-                    peer = self._rank ^ distance
-                    remote = self._staging_words(stages[peer] + bank)
-                    # A CTA owns the same row/column tiles in every rank segment.
-                    # It only forwards bytes that it completed in an earlier phase.
-                    for segment in cutlass.range_constexpr(group):
-                        if cutlass.const_expr(self.pix_last):
-                            if cutlass.const_expr(self._world_size == 16):
-                                mask = ((segment & 3) << 2) ^ ((segment & 4) >> 1)
-                            elif cutlass.const_expr(self._world_size == 8):
-                                mask = ((segment & 1) << 2) ^ (segment & 2)
-                            else:
-                                mask = (segment & 1) << 1
-                            sending = self._rank ^ mask
+                        distance = (2, 1)[phase]
+                    group = 1 << phase
+                elif cutlass.const_expr(self._world_size == 8):
+                    # Cross the two four-GPU switches first. Later exchanges
+                    # stay within each switch while forwarding both sets of shards.
+                    distance = (4, 1, 2)[phase]
+                    group = (1, 2, 4)[phase]
+                elif cutlass.const_expr(self.outer_first):
+                    # For four GPUs per switch, the first two rounds cross switches.
+                    distance = (4, 8, 1, 2)[phase]
+                    group = 1 << phase
+                else:
+                    distance = 1 << phase
+                    group = distance
+                peer = self._rank ^ distance
+                remote = self._staging_words(stages[peer] + bank)
+                # A CTA owns the same row/column tiles in every rank segment.
+                # It only forwards bytes that it completed in an earlier phase.
+                for segment in cutlass.range_constexpr(group):
+                    if cutlass.const_expr(self.pix_last):
+                        if cutlass.const_expr(self._world_size == 16):
+                            mask = ((segment & 3) << 2) ^ ((segment & 4) >> 1)
                         elif cutlass.const_expr(self._world_size == 8):
-                            if cutlass.const_expr(phase == 0):
-                                sending = self._rank
-                            elif cutlass.const_expr(phase == 1):
-                                sending = self._rank if segment == 0 else self._rank ^ 4
-                            else:
-                                sending = self._rank ^ (segment & 1) ^ ((segment & 2) * 2)
-                        elif cutlass.const_expr(self.outer_first):
-                            sending = self._rank ^ ((segment & 3) << 2) ^ (segment >> 2)
+                            mask = ((segment & 1) << 2) ^ (segment & 2)
                         else:
-                            sending = (self._rank & ~(distance - 1)) + segment
-                        destination = sending if sending < peer else sending - 1
-                        tile = first
-                        while tile < tiles:
-                            row = tile // row_tiles
-                            pack = (tile - row * row_tiles) * Int32(32) + lane
-                            if pack < packs:
-                                out_pack = (
-                                    Int64(row) * Int64(self._world_size) + Int64(sending)
-                                ) * Int64(packs) + Int64(pack)
-                                if cutlass.const_expr(phase == 0):
-                                    source_pack = Int64(row) * Int64(packs) + Int64(pack)
-                                    words = ld_global_v4_u32(
-                                        (source + source_pack * Int64(4)).toint()
-                                    )
-                                    st_global_v4_u32(
-                                        (output + out_pack * Int64(4)).toint(), *words
-                                    )
-                                else:
-                                    words = ld_global_v4_u32(
-                                        (output + out_pack * Int64(4)).toint()
-                                    )
-                                destination_pack = (
-                                    Int64(row) * Int64(self._world_size - 1)
-                                    + Int64(destination)
-                                ) * Int64(packs) + Int64(pack)
-                                st_global_v4_u32(
-                                    (remote + destination_pack * Int64(4)).toint(), *words
-                                )
-                            tile += step
-                    self._pair_barrier(signals, peer, block, tid)
-                    for segment in cutlass.range_constexpr(group):
-                        if cutlass.const_expr(self.pix_last):
-                            if cutlass.const_expr(self._world_size == 16):
-                                mask = ((segment & 3) << 2) ^ ((segment & 4) >> 1)
-                            elif cutlass.const_expr(self._world_size == 8):
-                                mask = ((segment & 1) << 2) ^ (segment & 2)
-                            else:
-                                mask = (segment & 1) << 1
-                            receiving = peer ^ mask
-                        elif cutlass.const_expr(self._world_size == 8):
-                            if cutlass.const_expr(phase == 0):
-                                receiving = peer
-                            elif cutlass.const_expr(phase == 1):
-                                receiving = peer if segment == 0 else peer ^ 4
-                            else:
-                                receiving = peer ^ (segment & 1) ^ ((segment & 2) * 2)
-                        elif cutlass.const_expr(self.outer_first):
-                            receiving = peer ^ ((segment & 3) << 2) ^ (segment >> 2)
+                            mask = (segment & 1) << 1
+                        sending = self._rank ^ mask
+                    elif cutlass.const_expr(self._world_size == 8):
+                        if cutlass.const_expr(phase == 0):
+                            sending = self._rank
+                        elif cutlass.const_expr(phase == 1):
+                            sending = self._rank if segment == 0 else self._rank ^ 4
                         else:
-                            receiving = (peer & ~(distance - 1)) + segment
-                        origin = receiving if receiving < self._rank else receiving - 1
-                        tile = first
-                        while tile < tiles:
-                            row = tile // row_tiles
-                            pack = (tile - row * row_tiles) * Int32(32) + lane
-                            if pack < packs:
-                                incoming_pack = (
-                                    Int64(row) * Int64(self._world_size - 1) + Int64(origin)
-                                ) * Int64(packs) + Int64(pack)
-                                out_pack = (
-                                    Int64(row) * Int64(self._world_size) + Int64(receiving)
-                                ) * Int64(packs) + Int64(pack)
-                                words = ld_global_cg_v4_u32(
-                                    (local + incoming_pack * Int64(4)).toint()
+                            sending = self._rank ^ (segment & 1) ^ ((segment & 2) * 2)
+                    elif cutlass.const_expr(self.outer_first):
+                        sending = self._rank ^ ((segment & 3) << 2) ^ (segment >> 2)
+                    else:
+                        sending = (self._rank & ~(distance - 1)) + segment
+                    destination = sending if sending < peer else sending - 1
+                    tile = first
+                    while tile < tiles:
+                        row = tile // row_tiles
+                        pack = (tile - row * row_tiles) * Int32(32) + lane
+                        if pack < packs:
+                            out_pack = (
+                                Int64(row) * Int64(self._world_size) + Int64(sending)
+                            ) * Int64(packs) + Int64(pack)
+                            if cutlass.const_expr(phase == 0):
+                                source_pack = Int64(row) * Int64(packs) + Int64(pack)
+                                words = ld_global_v4_u32(
+                                    (source + source_pack * Int64(4)).toint()
                                 )
                                 st_global_v4_u32(
                                     (output + out_pack * Int64(4)).toint(), *words
                                 )
-                            tile += step
-                    # With consumption acknowledgements, READY and ACK use separate
-                    # paired generations. Otherwise the two receive banks protect
-                    # staging: completing the intervening collective requires every
-                    # rank to enter it, hence finish this kernel before bank reuse.
-                    if cutlass.const_expr(self.acknowledge_consumption):
-                        self._pair_barrier(signals, peer, block, tid)
+                            else:
+                                words = ld_global_v4_u32(
+                                    (output + out_pack * Int64(4)).toint()
+                                )
+                            destination_pack = (
+                                Int64(row) * Int64(self._world_size - 1)
+                                + Int64(destination)
+                            ) * Int64(packs) + Int64(pack)
+                            st_global_v4_u32(
+                                (remote + destination_pack * Int64(4)).toint(), *words
+                            )
+                        tile += step
+                self._pair_barrier(signals, peer, block, tid)
+                for segment in cutlass.range_constexpr(group):
+                    if cutlass.const_expr(self.pix_last):
+                        if cutlass.const_expr(self._world_size == 16):
+                            mask = ((segment & 3) << 2) ^ ((segment & 4) >> 1)
+                        elif cutlass.const_expr(self._world_size == 8):
+                            mask = ((segment & 1) << 2) ^ (segment & 2)
+                        else:
+                            mask = (segment & 1) << 1
+                        receiving = peer ^ mask
+                    elif cutlass.const_expr(self._world_size == 8):
+                        if cutlass.const_expr(phase == 0):
+                            receiving = peer
+                        elif cutlass.const_expr(phase == 1):
+                            receiving = peer if segment == 0 else peer ^ 4
+                        else:
+                            receiving = peer ^ (segment & 1) ^ ((segment & 2) * 2)
+                    elif cutlass.const_expr(self.outer_first):
+                        receiving = peer ^ ((segment & 3) << 2) ^ (segment >> 2)
                     else:
-                        cute.arch.sync_threads()
+                        receiving = (peer & ~(distance - 1)) + segment
+                    origin = receiving if receiving < self._rank else receiving - 1
+                    tile = first
+                    while tile < tiles:
+                        row = tile // row_tiles
+                        pack = (tile - row * row_tiles) * Int32(32) + lane
+                        if pack < packs:
+                            incoming_pack = (
+                                Int64(row) * Int64(self._world_size - 1) + Int64(origin)
+                            ) * Int64(packs) + Int64(pack)
+                            out_pack = (
+                                Int64(row) * Int64(self._world_size) + Int64(receiving)
+                            ) * Int64(packs) + Int64(pack)
+                            words = ld_global_cg_v4_u32(
+                                (local + incoming_pack * Int64(4)).toint()
+                            )
+                            st_global_v4_u32(
+                                (output + out_pack * Int64(4)).toint(), *words
+                            )
+                        tile += step
+                # With consumption acknowledgements, READY and ACK use separate
+                # paired generations. Otherwise the two receive banks protect
+                # staging: completing the intervening collective requires every
+                # rank to enter it, hence finish this kernel before bank reuse.
+                if cutlass.const_expr(self.acknowledge_consumption):
+                    self._pair_barrier(signals, peer, block, tid)
+                else:
+                    cute.arch.sync_threads()
+            cute.arch.sync_threads()
             if Int32(tid) == Int32(0):
-                _a2a_graph_epoch_arrive(
+                graph_epoch_arrive_serialized(
                     (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                     (signals[self._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                     Uint32(self.blocks),

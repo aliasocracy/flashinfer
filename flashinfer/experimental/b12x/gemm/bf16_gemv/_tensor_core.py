@@ -32,7 +32,8 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+from b12x._lib.utils.device import current_cuda_stream, zero_u32_async
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
     dsmem_partials_smem_bytes,
@@ -49,18 +50,22 @@ TC_K_MULTIPLE = 32
 TC_SPLIT_K_VALUES = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 28, 56)
 _LANES = 32
 
-_TC_SPLITK_BUFFERS: dict[
-    tuple[int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
-] = {}
-
 
 def tc_chunk_k(k: int) -> int:
     """Return K-elements per warp chunk (64 when K >= 256 and K % 64 == 0, else 32)."""
     return 64 if (int(k) >= 256 and int(k) % 64 == 0) else 32
 
 
+def tc_splitk_partials_bytes(max_rows: int, n: int, split_k: int) -> int:
+    if int(split_k) <= 1:
+        return 0
+    n_blocks = (int(n) + 15) // 16
+    m_tiles = (int(max_rows) + 7) // 8
+    return align_up(n_blocks * int(split_k) * m_tiles * 128 * 4, SCRATCH_ALIGN_BYTES)
+
+
 def tc_splitk_scratch_bytes(max_rows: int, n: int, split_k: int) -> int:
-    if split_k <= 1:
+    if int(split_k) <= 1:
         return 0
     n_blocks = (int(n) + 15) // 16
     m_tiles = (int(max_rows) + 7) // 8
@@ -68,27 +73,18 @@ def tc_splitk_scratch_bytes(max_rows: int, n: int, split_k: int) -> int:
 
 
 def tc_splitk_flags_bytes(n: int, split_k: int) -> int:
-    if split_k <= 1:
+    if int(split_k) <= 1:
         return 0
     return ((int(n) + 15) // 16) * 4
 
 
-def tc_splitk_buffers(
-    device: torch.device, max_rows: int, n: int, k: int, split_k: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return reusable per-(device, shape, split_k) scratch and zero-initialized flags."""
-    m_tiles = (int(max_rows) + 7) // 8
-    key = (int(device.index or 0), int(n), int(k), m_tiles, int(split_k))
-    cached = _TC_SPLITK_BUFFERS.get(key)
-    if cached is not None:
-        return cached
-    n_blocks = (int(n) + 15) // 16
-    scratch = torch.empty(
-        (n_blocks * int(split_k) * m_tiles * 128,), dtype=torch.float32, device=device
+def tc_splitk_workspace_bytes(max_rows: int, n: int, split_k: int) -> int:
+    """Return total caller-owned scratch bytes (256B-aligned partials + flags)."""
+    if int(split_k) <= 1:
+        return 0
+    return tc_splitk_partials_bytes(max_rows, n, split_k) + align_up(
+        tc_splitk_flags_bytes(n, split_k), SCRATCH_ALIGN_BYTES
     )
-    flags = torch.zeros((n_blocks,), dtype=torch.uint32, device=device)
-    _TC_SPLITK_BUFFERS[key] = (scratch, flags)
-    return scratch, flags
 
 
 @dsl_user_op
@@ -643,27 +639,52 @@ def _compile_tc_projection_cached(
             ),
         )
 
+    partials_bytes = tc_splitk_partials_bytes(max_m_tiles * 8, n, split_k)
+    flags_bytes = tc_splitk_flags_bytes(n, split_k)
+    required_workspace = tc_splitk_workspace_bytes(max_m_tiles * 8, n, split_k)
+
     def run(x, weight, out, bias=None, *, scratch=None, flags=None):
         del bias
-        if split_k > 1 and not use_dsmem and (scratch is None or flags is None):
-            raise ValueError(
-                "split_k > 1 without DSMEM requires scratch and flags buffers"
-            )
-        sc_ptr = (
-            make_ptr(
-                Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-            )
-            if scratch is not None
-            else make_ptr(
-                Float32, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            )
-        )
-        fl_ptr = (
-            make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-            if flags is not None
-            else make_ptr(Uint32, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-        )
         with torch.cuda.device(ordinal):
+            cu_stream = current_cuda_stream()
+            if split_k > 1 and not use_dsmem:
+                if scratch is None:
+                    raise ValueError(
+                        "split_k > 1 without DSMEM requires scratch and flags buffers "
+                        "(or a combined workspace)"
+                    )
+                if flags is None:
+                    scratch_u8 = scratch.view(-1).view(torch.uint8)
+                    if scratch_u8.numel() < required_workspace:
+                        raise ValueError(
+                            "split_k > 1 without DSMEM requires scratch and flags buffers "
+                            f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
+                        )
+                    flags = scratch_u8[
+                        partials_bytes : partials_bytes + flags_bytes
+                    ].view(torch.uint32)
+                    zero_u32_async(flags, cu_stream)
+            sc_ptr = (
+                make_ptr(
+                    Float32,
+                    scratch.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                if scratch is not None
+                else make_ptr(
+                    Float32, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+            )
+            fl_ptr = (
+                make_ptr(
+                    Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+                if flags is not None
+                else make_ptr(
+                    Uint32, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+            )
             run_compiled(
                 raw,
                 (
@@ -688,7 +709,7 @@ def _compile_tc_projection_cached(
                     Int64(x.stride(0)),
                     Int64(weight.stride(0)),
                     Int64(out.stride(0)),
-                    current_cuda_stream(),
+                    cu_stream,
                 ),
             )
 

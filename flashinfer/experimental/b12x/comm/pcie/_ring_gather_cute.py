@@ -17,12 +17,15 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v4_u32,
     st_global_v4_u32,
 )
-from ._cute_intrinsics import ld_relaxed_gpu_u32
+from ._cute_intrinsics import (
+    graph_epoch_arrive_serialized,
+    ld_relaxed_gpu_u32,
+    sync_threads_after_u32,
+)
 from ._dcp_a2a_cute import (
     _GRAPH_ARRIVED_INDEX,
     _GRAPH_EPOCH_INDEX,
     _MAX_BLOCKS,
-    _a2a_graph_epoch_arrive,
     _copy_16b,
 )
 from ._dcp_cute_common import (
@@ -55,7 +58,11 @@ class RingGather(SelectedGather):
     def __init__(self, world, rank, row_words, threads, blocks, chunks):
         super().__init__(world, rank, row_words, threads, blocks, chunks, "barrier")
         valid_blocks = (8, 16) if world == 16 else (8,)
-        if world not in (2, 4, 8, 16) or threads not in (128, 512) or blocks not in valid_blocks:
+        if (
+            world not in (2, 4, 8, 16)
+            or threads not in (128, 512)
+            or blocks not in valid_blocks
+        ):
             raise ValueError(
                 "ring gather requires DCP2/4/8/16 with 8 (or 16 on DCP16) 128- or 512-thread CTAs"
             )
@@ -81,6 +88,7 @@ class RingGather(SelectedGather):
         generation = ld_relaxed_gpu_u32(
             (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
         )
+        generation = sync_threads_after_u32(generation)
         bank = Int64(generation % Uint32(2)) * stride
         local = self._staging_words(stages[self._rank] + bank)
         remote = self._staging_words(stages[self.next] + bank)
@@ -136,9 +144,7 @@ class RingGather(SelectedGather):
                     self._flag(signals[self.next], self._rank, block, outgoing),
                     outgoing,
                 )
-                ready = self._flag(
-                    signals[self._rank], self.previous, block, incoming
-                )
+                ready = self._flag(signals[self._rank], self.previous, block, incoming)
                 observed = _load_acquire_sys_u32(ready)
                 while observed != incoming:
                     observed = _load_acquire_sys_u32(ready)
@@ -156,12 +162,9 @@ class RingGather(SelectedGather):
                 words = ld_global_cg_v4_u32((local + received_pack * Int64(4)).toint())
                 st_global_v4_u32((output + out_pack * Int64(4)).toint(), *words)
                 if cutlass.const_expr(phase < self._world_size - 2):
-                    destination = (
-                        receiving if receiving < self.next else receiving - 1
-                    )
+                    destination = receiving if receiving < self.next else receiving - 1
                     destination_pack = (
-                        Int64(row) * Int64(self._world_size - 1)
-                        + Int64(destination)
+                        Int64(row) * Int64(self._world_size - 1) + Int64(destination)
                     ) * Int64(packs) + Int64(pack)
                     st_global_v4_u32(
                         (remote + destination_pack * Int64(4)).toint(), *words
@@ -179,13 +182,11 @@ class RingGather(SelectedGather):
             cute.arch.sync_threads()
         if Int32(tid) == Int32(0):
             # Ordered receives make the final ACK drain every notification.
-            acknowledged = self._flag(
-                signals[self._rank], self.next, block, outgoing
-            )
+            acknowledged = self._flag(signals[self._rank], self.next, block, outgoing)
             observed = _load_acquire_sys_u32(acknowledged)
             while observed != outgoing:
                 observed = _load_acquire_sys_u32(acknowledged)
-            _a2a_graph_epoch_arrive(
+            graph_epoch_arrive_serialized(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                 (signals[self._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                 Uint32(self.blocks),
@@ -303,6 +304,7 @@ class VarlenRingGather(RingGather):
         generation = ld_relaxed_gpu_u32(
             (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
         )
+        generation = sync_threads_after_u32(generation)
         bank = Int64(generation % Uint32(2)) * stride
         local = self._staging_words(stages[self._rank] + bank)
         remote = self._staging_words(stages[self.next] + bank)
@@ -327,8 +329,9 @@ class VarlenRingGather(RingGather):
                     _copy_16b(local + pack * Int64(4), output + destination)
                     pack += Int64(1024)
                 self._acknowledge(signals, block, tid, incoming, outgoing)
+        cute.arch.sync_threads()
         if Int32(tid) == Int32(0):
-            _a2a_graph_epoch_arrive(
+            graph_epoch_arrive_serialized(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                 (signals[self._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                 Uint32(8),
@@ -353,7 +356,7 @@ def compile_varlen_ring(world, rank, capacity, bank_bytes):
         Int64(256),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.varlen_ring", 1, (world, rank, capacity, bank_bytes)
+            "comm.pcie.varlen_ring", 2, (world, rank, capacity, bank_bytes)
         ),
     )
 

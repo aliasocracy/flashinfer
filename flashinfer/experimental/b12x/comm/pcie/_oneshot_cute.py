@@ -41,7 +41,7 @@ from ._cute_intrinsics import (
     add_f16x2,
     atomic_add_global_u32,
     f32_as_u32,
-    graph_epoch_arrive,
+    graph_epoch_arrive_serialized,
     plain_graph_epoch_arrive,
     ld_global_f32,
     ld_relaxed_gpu_u32,
@@ -562,6 +562,7 @@ class _OneshotLaunch(_PackedMath):
                 generation = ld_relaxed_gpu_u32(
                     self_signal + Int64(_GRAPH_EPOCH_OFFSET)
                 )
+                generation = sync_threads_after_u32(generation)
                 slot = (generation + Uint32(self._slot_bias)) % Uint32(2)
                 peer_ptrs = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
             else:
@@ -628,8 +629,9 @@ class _OneshotLaunch(_PackedMath):
                 index += stride
 
             if cutlass.const_expr(self._device_slot_selection):
+                cute.arch.sync_threads()
                 if Int32(tidx) == Int32(0):
-                    graph_epoch_arrive(
+                    graph_epoch_arrive_serialized(
                         self_signal + Int64(_GRAPH_EPOCH_OFFSET),
                         self_signal + Int64(_GRAPH_ARRIVED_OFFSET),
                         Uint32(gdim),
@@ -2025,6 +2027,7 @@ class _FusedOneshotLaunch(_PackedMath):
                 generation = ld_relaxed_gpu_u32(
                     self_signal + Int64(_GRAPH_EPOCH_OFFSET)
                 )
+                generation = sync_threads_after_u32(generation)
                 slot = (generation + Uint32(self._slot_bias)) % Uint32(2)
                 peer_ptrs = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
 
@@ -2365,8 +2368,9 @@ class _FusedOneshotLaunch(_PackedMath):
         if cutlass.const_expr(
             self._device_slot_selection and self._mode != "stage_bf16_sentinel"
         ):
+            cute.arch.sync_threads()
             if Int32(tidx) == Int32(0):
-                graph_epoch_arrive(
+                graph_epoch_arrive_serialized(
                     self_signal + Int64(_GRAPH_EPOCH_OFFSET),
                     self_signal + Int64(_GRAPH_ARRIVED_OFFSET),
                     Uint32(gdim),
@@ -2511,7 +2515,7 @@ def get_oneshot_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 8, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 9, cache_key),
     )
 
     def run(
@@ -2803,7 +2807,7 @@ def get_fused_oneshot_launcher(
         _dummy(cutlass.Uint32, 4),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.oneshot_fused_rmsnorm", 11, cache_key
+            "comm.pcie.oneshot_fused_rmsnorm", 12, cache_key
         ),
     )
 

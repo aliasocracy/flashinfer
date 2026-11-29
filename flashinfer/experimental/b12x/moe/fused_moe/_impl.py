@@ -951,9 +951,7 @@ class TPMoEScratchCaps:
                 exl3_roofline_prefill_mode,
             )
 
-            object.__setattr__(
-                self, "exl3_prefill_mode", exl3_roofline_prefill_mode()
-            )
+            object.__setattr__(self, "exl3_prefill_mode", exl3_roofline_prefill_mode())
         else:
             mode = str(self.exl3_prefill_mode).strip().lower()
             if mode not in ("w2a16", "mxfp8"):
@@ -3960,18 +3958,16 @@ def _plan_core_workspace(
                     _TensorAllocSpec(
                         "a_scales", (token_capacity, int(k) // 32), torch.uint8
                     ),
+                    _TensorAllocSpec("intermediate_u32", (inter_words,), torch.uint32),
                     _TensorAllocSpec(
-                        "intermediate_u32", (inter_words,), torch.uint32
-                    ),
-                    _TensorAllocSpec(
-                        "fc1_accum_f32", (max(topk * 2 * int(n), int(k)),), torch.float32
+                        "fc1_accum_f32",
+                        (max(topk * 2 * int(n), int(k)),),
+                        torch.float32,
                     ),
                     _TensorAllocSpec(
                         "y_rot_bf16", (token_capacity, int(k)), torch.bfloat16
                     ),
-                    _TensorAllocSpec(
-                        "packed_route_indices", (max_slots,), torch.int32
-                    ),
+                    _TensorAllocSpec("packed_route_indices", (max_slots,), torch.int32),
                     _TensorAllocSpec("block_expert_ids", (max_blks,), torch.int32),
                     _TensorAllocSpec("packed_route_count", (1,), torch.int32),
                     _TensorAllocSpec("expert_offsets", (route_E + 1,), torch.int32),
@@ -9537,9 +9533,13 @@ def _bind_exl3_roofline_from_views(
 
     prepared = experts.representation_for("w4a16")
     if prepared.trellis is None or not prepared.trellis.intermediate_hadamard:
-        raise TypeError("EXL3 roofline requires prepared intermediate-Hadamard Trellis weights")
+        raise TypeError(
+            "EXL3 roofline requires prepared intermediate-Hadamard Trellis weights"
+        )
     if prepared.w13.device != a.device:
-        raise ValueError(f"prepared weights must be on {a.device}, got {prepared.w13.device}")
+        raise ValueError(
+            f"prepared weights must be on {a.device}, got {prepared.w13.device}"
+        )
     if (
         prepared.gate_suh is None
         or prepared.up_suh is None
@@ -9548,7 +9548,9 @@ def _bind_exl3_roofline_from_views(
         or prepared.intermediate_sign_table is None
         or prepared.intermediate_sign_patterns is None
     ):
-        raise ValueError("EXL3 roofline requires full-rotation Trellis scale and compact sign tables")
+        raise ValueError(
+            "EXL3 roofline requires full-rotation Trellis scale and compact sign tables"
+        )
     if route_expert_map is not None:
         raise ValueError("EXL3 roofline does not support route_expert_map")
     if (
@@ -9571,7 +9573,8 @@ def _bind_exl3_roofline_from_views(
             output.device != a.device
             or output.ndim != 2
             or output.dtype not in (torch.bfloat16, torch.float32)
-            or tuple(output.shape) not in {(m, core_plan.k), (capacity_tokens, core_plan.k)}
+            or tuple(output.shape)
+            not in {(m, core_plan.k), (capacity_tokens, core_plan.k)}
             or not output.is_contiguous()
             or int(output.data_ptr()) % 16
         ):
@@ -11140,6 +11143,29 @@ def _get_kernel_cache(impl: str) -> Dict[Tuple, Tuple]:
     if impl == "dynamic":
         return _DYNAMIC_KERNEL_CACHE
     raise ValueError(f"unsupported implementation {impl!r}")
+
+
+def _apply_dynamic_reserve_sms(
+    effective_mac: int,
+    *,
+    num_sm: int,
+    blocks_per_sm: int,
+    reserve_sms: int,
+) -> int:
+    """Cap resident CTA count ``effective_mac`` to leave ``reserve_sms`` SMs free.
+
+    ``effective_mac`` is measured in resident CTAs (``num_sm * blocks_per_sm``
+    at full occupancy), whereas ``reserve_sms`` is measured in SMs.
+    """
+    reserve_sms = int(reserve_sms)
+    num_sm = int(num_sm)
+    blocks_per_sm = max(1, int(blocks_per_sm))
+    if reserve_sms == 0:
+        return int(effective_mac)
+    if reserve_sms < 0 or reserve_sms >= num_sm:
+        raise ValueError(f"reserve_sms must be in [0, {num_sm}), got {reserve_sms}")
+    available_ctas = (num_sm - reserve_sms) * blocks_per_sm
+    return max(1, min(int(effective_mac), available_ctas))
 
 
 def _get_impl_mac(impl: str, *, routed_rows: int | None = None) -> int:
@@ -12722,13 +12748,15 @@ def _launch_dynamic_flat(
                 f"{physical_tiles_capacity}, selected_tile_m={selected_tile_m}, "
                 f"n={n}, routed_rows={routed_rows}, m={m}, num_topk={num_topk}"
             )
+    num_sm = get_num_sm(a.device)
+    blocks_per_sm = 1
     if not multicta_enabled:
         effective_mac = 1
     elif w4a8_n64_repacked and selected_tile_m == 16:
         # The compact split-M16 front-end retains one cooperative participant
         # per SM. Its standalone phase kernels launch their own two-wave grids,
         # but those CTAs do not join the front-end's grid-wide barrier.
-        effective_mac = min(effective_mac, get_num_sm(torch.device("cuda")))
+        effective_mac = min(effective_mac, num_sm)
     elif w4a8_repacked and selected_tile_m <= 32:
         # The compact repacked-W4A8 storage specialization is deliberately
         # sized for two resident CTAs/SM (49.15 KiB and a two-block register
@@ -12737,9 +12765,10 @@ def _launch_dynamic_flat(
         # resident second wave, so expose it to the same materialized work
         # queue.  Preserve routed-row MAC tuning proportionally and cap at the
         # physical two-wave grid.
+        blocks_per_sm = 2
         effective_mac = min(
             effective_mac * 2,
-            get_num_sm(torch.device("cuda")) * 2,
+            num_sm * 2,
         )
         if (
             _current_compute_capability() == (12, 1)
@@ -12780,8 +12809,13 @@ def _launch_dynamic_flat(
             effective_mac,
             policy_max_active_clusters,
         )
-    if reserve_sms > 0 and effective_mac > reserve_sms:
-        effective_mac = max(1, effective_mac - reserve_sms)
+    if reserve_sms > 0:
+        effective_mac = _apply_dynamic_reserve_sms(
+            effective_mac,
+            num_sm=num_sm,
+            blocks_per_sm=blocks_per_sm,
+            reserve_sms=reserve_sms,
+        )
     # Do not enlarge this grid beyond the measured resident count: the fused
     # kernel has a resident-grid barrier, so over-launching would deadlock.
     # Native gate scales are E4M3 views; absent storage uses int32 routing scratch.
@@ -13220,7 +13254,9 @@ def _tp_moe_dynamic_launch_op(
     ) = _decode_dynamic_launch_policy(launch_policy)
     swiglu_clamp_after_silu = bool(launch_policy & 256)
     prequantized_input = bool(launch_policy & _DYNAMIC_PREQUANTIZED_INPUT_BIT)
-    reserve_sms = (launch_policy & _DYNAMIC_RESERVE_SMS_MASK) >> _DYNAMIC_RESERVE_SMS_SHIFT
+    reserve_sms = (
+        launch_policy & _DYNAMIC_RESERVE_SMS_MASK
+    ) >> _DYNAMIC_RESERVE_SMS_SHIFT
     _launch_dynamic_flat(
         packed_a_view=packed_a_view,
         packed_a_flat=packed_a_flat,

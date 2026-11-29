@@ -17,7 +17,11 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
 )
 from b12x._lib.utils.device import current_cuda_stream
-from ._cute_intrinsics import ld_relaxed_gpu_u32
+from ._cute_intrinsics import (
+    graph_epoch_arrive_serialized,
+    ld_relaxed_gpu_u32,
+    sync_threads_after_u32,
+)
 from ._island_rs_cute import (
     _fence_sc_sys,
     _load_acquire_sys_u32,
@@ -28,7 +32,6 @@ from ._dcp_a2a_cute import (
     _GRAPH_EPOCH_INDEX,
     _MAX_BLOCKS,
     _SLOT_ALIGNMENT,
-    _a2a_graph_epoch_arrive,
     _copy_16b,
     _u32_ptr,
     _u8_ptr,
@@ -71,17 +74,13 @@ class GatherRouterTopK(_DCPA2ABase):
         self._lane = rank % 4
 
     @cute.jit
-    def _pair_barrier(
-        self, signals, peer: cutlass.Constexpr[int], bidx, tid
-    ) -> None:
+    def _pair_barrier(self, signals, peer: cutlass.Constexpr[int], bidx, tid) -> None:
         """Strict 1-to-1 single-peer barrier using single-leader fence and ld.acquire.sys."""
         cute.arch.sync_threads()
         if Int32(tid) == Int32(0):
             _fence_sc_sys()
             self_signal = signals[self._rank]
-            self_ptr = (
-                self_signal + Int64(bidx) * Int64(_MAX_RANKS) + Int64(peer)
-            )
+            self_ptr = self_signal + Int64(bidx) * Int64(_MAX_RANKS) + Int64(peer)
             value = Uint32(cute.arch.load(self_ptr, Uint32)) + Uint32(1)
             cute.arch.store(self_ptr, value)
 
@@ -237,6 +236,7 @@ class GatherRouterTopK(_DCPA2ABase):
             epoch = ld_relaxed_gpu_u32(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
             )
+            epoch = sync_threads_after_u32(epoch)
             slot_offset = (
                 Int64(epoch % Uint32(2)) * Int64(stride) * Int64(_SLOT_ALIGNMENT)
             )
@@ -332,9 +332,7 @@ class GatherRouterTopK(_DCPA2ABase):
         # while warps 9..11 unpack those 3 shards in parallel.
         for pi in cutlass.range_constexpr(3):
             peer = sw_peers[pi]
-            rem_sw = (
-                self._staging_words(staging[peer] + slot_offset) + row_stage_words
-            )
+            rem_sw = self._staging_words(staging[peer] + slot_offset) + row_stage_words
             for si in cutlass.range_constexpr(3):
                 if warp == Int32(pi * 3 + si):
                     sr = xs_peers[si]
@@ -344,9 +342,7 @@ class GatherRouterTopK(_DCPA2ABase):
                         vals = ld_global_cg_v4_u32(
                             (src_base + Int64(wlane) * 4).toint()
                         )
-                        st_global_v4_u32(
-                            (dst_base + Int64(wlane) * 4).toint(), *vals
-                        )
+                        st_global_v4_u32((dst_base + Int64(wlane) * 4).toint(), *vals)
                     if wlane < second_packs:
                         vals = ld_global_cg_v4_u32(
                             (src_base + Int64(first_packs + wlane) * 4).toint()
@@ -382,7 +378,9 @@ class GatherRouterTopK(_DCPA2ABase):
 
         # Unpack remaining 12 received shards from local L2-coherent staging.
         rem_peers = tuple(
-            p for p in range(16) if p not in (self._rank, xs_peers[0], xs_peers[1], xs_peers[2])
+            p
+            for p in range(16)
+            if p not in (self._rank, xs_peers[0], xs_peers[1], xs_peers[2])
         )
         for idx in cutlass.range_constexpr(12):
             if warp == Int32(idx):
@@ -412,7 +410,7 @@ class GatherRouterTopK(_DCPA2ABase):
         if cutlass.const_expr(self._device_slot_selection):
             if tid == 0:
                 flags = signals[self._rank]
-                _a2a_graph_epoch_arrive(
+                graph_epoch_arrive_serialized(
                     (flags + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                     (flags + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                     Uint32(self._rows),
@@ -586,12 +584,31 @@ class GatherRouterTopKTP8(_DCPA2ABase):
         stream: cuda.CUstream,
     ):
         self.kernel(
-            first, second, out_first, out_second, bias, weights, ids, stages, signals, stride
+            first,
+            second,
+            out_first,
+            out_second,
+            bias,
+            weights,
+            ids,
+            stages,
+            signals,
+            stride,
         ).launch(grid=(self._rows, 1, 1), block=(512, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
-        self, first, second, out_first, out_second, bias, weights, ids, staging, signals, stride
+        self,
+        first,
+        second,
+        out_first,
+        out_second,
+        bias,
+        weights,
+        ids,
+        staging,
+        signals,
+        stride,
     ):
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
@@ -601,6 +618,7 @@ class GatherRouterTopKTP8(_DCPA2ABase):
             epoch = ld_relaxed_gpu_u32(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
             )
+            epoch = sync_threads_after_u32(epoch)
             slot_offset = (
                 Int64(epoch % Uint32(2)) * Int64(stride) * Int64(_SLOT_ALIGNMENT)
             )
@@ -619,7 +637,9 @@ class GatherRouterTopKTP8(_DCPA2ABase):
             warp_keys: cute.struct.Align[cute.struct.MemRange[Uint64, 128], 16]
 
         storage = smem_alloc.allocate(SharedStorage)
-        logits_smem = storage.logits_smem.get_tensor(cute.make_layout((896,), stride=(1,)))
+        logits_smem = storage.logits_smem.get_tensor(
+            cute.make_layout((896,), stride=(1,))
+        )
         unbiased_scores = storage.unbiased_scores.get_tensor(
             cute.make_layout((896,), stride=(1,))
         )
@@ -711,16 +731,12 @@ class GatherRouterTopKTP8(_DCPA2ABase):
                 dst_base = rem4 + Int64(self._rank * 84 * 4)
                 out_row = Int64(row) * Int64(8) + Int64(self._rank)
                 v0 = ld_global_v4_u32((first + Int64(row * 56 + wlane) * 4).toint())
-                st_global_v4_u32(
-                    (out_first + (out_row * 56 + wlane) * 4).toint(), *v0
-                )
+                st_global_v4_u32((out_first + (out_row * 56 + wlane) * 4).toint(), *v0)
                 st_global_v4_u32((dst_base + Int64(wlane) * 4).toint(), *v0)
                 if wlane < Int32(24):
                     p2 = wlane + Int32(32)
                     v1 = ld_global_v4_u32((first + Int64(row * 56 + p2) * 4).toint())
-                    st_global_v4_u32(
-                        (out_first + (out_row * 56 + p2) * 4).toint(), *v1
-                    )
+                    st_global_v4_u32((out_first + (out_row * 56 + p2) * 4).toint(), *v1)
                     st_global_v4_u32((dst_base + Int64(p2) * 4).toint(), *v1)
                 if wlane < second_packs:
                     vals = ld_global_v4_u32(
@@ -775,7 +791,9 @@ class GatherRouterTopKTP8(_DCPA2ABase):
                                 v1 = ld_global_cg_v4_u32(
                                     (src_base + Int64(p2) * 4).toint()
                                 )
-                                st_global_v4_u32((dst_base + Int64(p2) * 4).toint(), *v1)
+                                st_global_v4_u32(
+                                    (dst_base + Int64(p2) * 4).toint(), *v1
+                                )
                             if wlane < second_packs:
                                 vals = ld_global_cg_v4_u32(
                                     (src_base + Int64(56 + wlane) * 4).toint()
@@ -787,15 +805,11 @@ class GatherRouterTopKTP8(_DCPA2ABase):
                 src_base = self_stage + Int64(p4 * 84 * 4)
                 out_row = Int64(row) * Int64(8) + Int64(p4)
                 v0 = ld_global_cg_v4_u32((src_base + Int64(wlane) * 4).toint())
-                st_global_v4_u32(
-                    (out_first + (out_row * 56 + wlane) * 4).toint(), *v0
-                )
+                st_global_v4_u32((out_first + (out_row * 56 + wlane) * 4).toint(), *v0)
                 if wlane < Int32(24):
                     p2 = wlane + Int32(32)
                     v1 = ld_global_cg_v4_u32((src_base + Int64(p2) * 4).toint())
-                    st_global_v4_u32(
-                        (out_first + (out_row * 56 + p2) * 4).toint(), *v1
-                    )
+                    st_global_v4_u32((out_first + (out_row * 56 + p2) * 4).toint(), *v1)
                 if wlane < second_packs:
                     vals = ld_global_cg_v4_u32(
                         (src_base + Int64(56 + wlane) * 4).toint()
@@ -843,7 +857,7 @@ class GatherRouterTopKTP8(_DCPA2ABase):
         if cutlass.const_expr(self._device_slot_selection):
             if tid == 0:
                 flags = signals[self._rank]
-                _a2a_graph_epoch_arrive(
+                graph_epoch_arrive_serialized(
                     (flags + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                     (flags + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                     Uint32(self._rows),
@@ -874,7 +888,7 @@ def compile_row_route_tp8(rank, device_slot_selection, rows=4):
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.row_gather_kimi_topk_tp8",
-            1,
+            2,
             (rank, device_slot_selection, rows, launch._mode),
             labels=("rank", "device_slot_selection", "rows", "mode"),
         ),
@@ -918,7 +932,7 @@ def compile_row_route(rank, device_slot_selection, rows=4):
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.row_gather_kimi_topk",
-            10,
+            11,
             (rank, device_slot_selection, rows),
             labels=("rank", "device_slot_selection", "rows"),
         ),

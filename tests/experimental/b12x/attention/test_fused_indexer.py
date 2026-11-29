@@ -1264,3 +1264,108 @@ def test_fused_radix_select_coarse_bin_overflow_exactness(ctas_pg: int) -> None:
 
     golden = _golden_varlen_scores(q_fp8, weights, k_fp8, k_scales, page_table, seqlens)
     _assert_varlen_topk_matches_golden(idx, val, golden, topk, atol=1e-2)
+
+
+def test_fused_indexer_page_splits1_barrier_and_acquire_merge_state():
+    """Verify unconditional split-reduce barrier and acquire load on merge_state."""
+    import inspect
+
+    ksrc = inspect.getsource(DSAFusedIndexerKernel.kernel)
+    assert "if cutlass.const_expr(self.page_splits > 1):" not in ksrc
+    assert "total = Int32(merge_state[output_offset])" not in ksrc
+    assert "ld_global_acquire_i32(" in ksrc
+    assert "get_ptr_as_int64(merge_state, output_offset)" in ksrc
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    dev = torch.device("cuda")
+    torch.manual_seed(20261129)
+
+    # 1. CONTIGUOUS_MLA with page_splits == 1 across many pages (exercises s_scale
+    # reuse between consecutive pages without trims).
+    rows, heads, seqlen, topk = 4, 32, 2048, 512
+    q_fp8 = (torch.randn((rows, heads, 128), device=dev) * 0.5).to(torch.float8_e4m3fn)
+    weights = torch.randn((rows, heads), dtype=torch.float32, device=dev)
+    k_fp8 = (torch.randn((seqlen, 128), device=dev) * 0.5).to(torch.float8_e4m3fn)
+    k_scales = torch.rand((seqlen,), dtype=torch.float32, device=dev) + 0.1
+    ks_starts = torch.zeros((rows,), dtype=torch.int32, device=dev)
+    ks_ends = torch.tensor(
+        [seqlen, seqlen - 7, seqlen - 65, seqlen - 131], dtype=torch.int32, device=dev
+    )
+
+    idx_c, val_c = run_fused_indexer_mla(
+        q_bytes=q_fp8.view(torch.uint8),
+        weights=weights,
+        k_quant_bytes=k_fp8.view(torch.uint8),
+        k_scales=k_scales,
+        k_start=ks_starts,
+        k_end=ks_ends,
+        num_heads=heads,
+        topk=topk,
+    )
+    torch.cuda.synchronize(dev)
+    q_f = q_fp8.float()
+    k_f = k_fp8.float()
+    for r in range(rows):
+        end = int(ks_ends[r].item())
+        dots = torch.einsum("hd,td->ht", q_f[r], k_f[:end])
+        scores = (torch.relu(dots) * weights[r, :, None]).sum(dim=0) * k_scales[:end]
+        ref_vals, _ = torch.topk(scores, topk)
+        got_vals = torch.sort(val_c[r], descending=True).values
+        torch.testing.assert_close(got_vals, ref_vals, atol=2e-2, rtol=2e-2)
+
+    # 2. Multi-CTA serial-merge path under CUDA graph capture + replay (exercises
+    # threadfence() + ld_global_acquire_i32(merge_state[output_offset]) across replays).
+    npages = 128
+    seqlen_p = npages * _PS
+    q_p = (torch.randn((2, 32, 128), device=dev) * 0.5).to(torch.float8_e4m3fn)
+    w_p = torch.randn((2, 32), dtype=torch.float32, device=dev)
+    k_p = (torch.randn((npages, _PS, 128), device=dev) * 0.5).to(torch.float8_e4m3fn)
+    ks_p = torch.rand((npages, _PS), dtype=torch.float32, device=dev) + 0.1
+    pt_p = (
+        torch.arange(npages, dtype=torch.int32, device=dev)
+        .unsqueeze(0)
+        .expand(2, -1)
+        .contiguous()
+    )
+    sl_p = torch.tensor([seqlen_p, seqlen_p - 19], dtype=torch.int32, device=dev)
+    out_i = torch.empty((2, topk), dtype=torch.int32, device=dev)
+    out_v = torch.empty((2, topk), dtype=torch.float32, device=dev)
+    ctas_pg = 8
+    pack_capacity, state_words = fused_indexer_scratch_capacity(2, topk, ctas_pg * 2)
+    pack_values = torch.empty(pack_capacity, dtype=torch.float32, device=dev)
+    pack_indices = torch.empty(pack_capacity, dtype=torch.int32, device=dev)
+    merge_state = torch.zeros(state_words, dtype=torch.int32, device=dev)
+
+    def _run_serial():
+        run_fused_paged_indexer(
+            q_bytes=q_p.view(torch.uint8),
+            weights=w_p,
+            k_quant_bytes=k_p.view(torch.uint8),
+            k_scales=ks_p,
+            real_page_table=pt_p,
+            seqlens=sl_p,
+            num_heads=32,
+            topk=topk,
+            ctas_per_group=ctas_pg,
+            merge_threshold=1 << 30,
+            out_indices=out_i,
+            out_values=out_v,
+            pack_values=pack_values,
+            pack_indices=pack_indices,
+            merge_state=merge_state,
+            merge_state_preinitialized=True,
+        )
+
+    _run_serial()
+    torch.cuda.synchronize(dev)
+    golden_p = _golden_varlen_scores(q_p, w_p, k_p, ks_p, pt_p, sl_p)
+    _assert_varlen_topk_matches_golden(out_i, out_v, golden_p, topk, atol=2e-2)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        _run_serial()
+    for _ in range(25):
+        g.replay()
+    torch.cuda.synchronize(dev)
+    _assert_varlen_topk_matches_golden(out_i, out_v, golden_p, topk, atol=2e-2)
