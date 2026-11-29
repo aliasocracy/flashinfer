@@ -85,6 +85,7 @@ from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_cg_f32,
     ld_global_cg_v4_u32,
     ld_global_nc_f32,
     ld_global_nc_u32,
@@ -1425,8 +1426,11 @@ def _mxfp4_private_radix_select(
     _mxfp4_selection_barrier(selection_threads, barrier_id)
     prefix |= Uint32(pivot) << Uint32(8)
     prefix_mask |= Uint32(255) << Uint32(8)
-    if tx < Int32(257):
+    if tx < Int32(256):
         s_hist0[tx] = Int32(0)
+    if tx == Int32(0):
+        s_hist0[Int32(256)] = Int32(0)
+        s_hist0[Int32(257)] = Int32(0)
     _mxfp4_selection_barrier(selection_threads, barrier_id)
     i = Int32(tx)
     while i < n_total:
@@ -1460,9 +1464,13 @@ def _mxfp4_private_radix_select(
         if suffix >= remaining and suffix_next < remaining:
             _smem_st(thr, Int32(0), tx)
             _smem_st(lr, Int32(0), remaining - suffix_next)
+            s_hist0[Int32(256)] = suffix - suffix_next
     _mxfp4_selection_barrier(selection_threads, barrier_id)
     pivot = _smem_ld(thr, Int32(0))
     remaining = _smem_ld(lr, Int32(0))
+    tie_count = Int32(s_hist0[Int32(256)])
+    no_tie_overflow = tie_count <= remaining
+    small_tie_buf = (tie_count > remaining) & (tie_count <= Int32(128))
     i = Int32(tx)
     while i < n_total:
         key = _convert_to_uint32(Float32(vin_v[i])) >> Uint32(16)
@@ -1473,13 +1481,102 @@ def _mxfp4_private_radix_select(
                 if pos < topk_static:
                     s_out[pos] = i
             if digit == pivot:
-                old_rem = _smem_xadd(lr, Int32(0), Int32(-1))
-                if old_rem > Int32(0):
-                    s_out[topk_static - old_rem] = i
+                if no_tie_overflow:
+                    old_rem = _smem_xadd(lr, Int32(0), Int32(-1))
+                    if old_rem > Int32(0):
+                        s_out[topk_static - old_rem] = i
+                elif small_tie_buf:
+                    tpos = _smem_xadd(h0, Int32(257), Int32(1))
+                    s_hist0[tpos] = i
+                    s_hist0[Int32(128) + tpos] = Int32(vin_g[i])
         i += Int32(selection_threads)
     _mxfp4_selection_barrier(selection_threads, barrier_id)
     prefix |= Uint32(pivot) << Uint32(0)
     prefix_mask |= Uint32(255) << Uint32(0)
+    if small_tie_buf:
+        if tx < tie_count:
+            my_slot = Int32(s_hist0[tx])
+            my_key = Uint32(Int32(s_hist0[Int32(128) + tx]))
+            rank = Int32(0)
+            j = Int32(0)
+            while j < tie_count:
+                other_key = Uint32(Int32(s_hist0[Int32(128) + j]))
+                if (other_key < my_key) | ((other_key == my_key) & (j < tx)):
+                    rank += Int32(1)
+                j += Int32(1)
+            if rank < remaining:
+                s_out[topk_static - remaining + rank] = my_slot
+        _mxfp4_selection_barrier(selection_threads, barrier_id)
+    elif tie_count > remaining:
+        # Large boundary tie (> 128): 4-round 8-bit MSD radix on ~vin_g.
+        # Only touches s_hist0[0:256] and s_hist1[0:8] to preserve the cached
+        # high-byte histogram in s_hist1[128:384].
+        tie_prefix = Uint32(0)
+        tie_mask = Uint32(0)
+        tie_rem = remaining
+        t_shift = Int32(24)
+        while t_shift >= Int32(0):
+            if tx < Int32(256):
+                s_hist0[tx] = Int32(0)
+            _mxfp4_selection_barrier(selection_threads, barrier_id)
+            i = Int32(tx)
+            while i < n_total:
+                key = _convert_to_uint32(Float32(vin_v[i])) >> Uint32(16)
+                if key == prefix:
+                    inv_id = Uint32(0xFFFFFFFF) ^ Uint32(Int32(vin_g[i]))
+                    if (inv_id & tie_mask) == tie_prefix:
+                        _smem_red_add(
+                            h0,
+                            Int32((inv_id >> Uint32(t_shift)) & Uint32(0xFF)),
+                            Int32(1),
+                        )
+                i += Int32(selection_threads)
+            _mxfp4_selection_barrier(selection_threads, barrier_id)
+            value = Int32(0)
+            if tx < Int32(256):
+                value = Int32(s_hist0[tx])
+            for stage in cutlass.range_constexpr(5):
+                other = cute.arch.shuffle_sync_down(value, 1 << stage)
+                if tx % Int32(32) + Int32(1 << stage) < Int32(32):
+                    value += other
+            if tx < Int32(256) and tx % Int32(32) == Int32(0):
+                s_hist1[tx // Int32(32)] = value
+            _mxfp4_selection_barrier(selection_threads, barrier_id)
+            if tx < Int32(256):
+                for w in cutlass.range_constexpr(8):
+                    if Int32(w) > tx // Int32(32):
+                        value += Int32(s_hist1[w])
+                s_hist0[tx] = value
+            _mxfp4_selection_barrier(selection_threads, barrier_id)
+            if tx < Int32(256):
+                suffix = Int32(s_hist0[tx])
+                suffix_next = Int32(0)
+                if tx + Int32(1) < Int32(256):
+                    suffix_next = Int32(s_hist0[tx + Int32(1)])
+                if suffix >= tie_rem and suffix_next < tie_rem:
+                    _smem_st(thr, Int32(0), tx)
+                    _smem_st(lr, Int32(0), tie_rem - suffix_next)
+            _mxfp4_selection_barrier(selection_threads, barrier_id)
+            t_piv = _smem_ld(thr, Int32(0))
+            tie_rem = _smem_ld(lr, Int32(0))
+            tie_prefix |= Uint32(t_piv) << Uint32(t_shift)
+            tie_mask |= Uint32(0xFF) << Uint32(t_shift)
+            t_shift -= Int32(8)
+        i = Int32(tx)
+        while i < n_total:
+            key = _convert_to_uint32(Float32(vin_v[i])) >> Uint32(16)
+            if key == prefix:
+                inv_id = Uint32(0xFFFFFFFF) ^ Uint32(Int32(vin_g[i]))
+                if inv_id > tie_prefix:
+                    pos = _smem_xadd(ctr, Int32(0), Int32(1))
+                    if pos < topk_static:
+                        s_out[pos] = i
+                elif inv_id == tie_prefix:
+                    old_rem = _smem_xadd(lr, Int32(0), Int32(-1))
+                    if old_rem > Int32(0):
+                        s_out[topk_static - old_rem] = i
+            i += Int32(selection_threads)
+        _mxfp4_selection_barrier(selection_threads, barrier_id)
     i = Int32(tx)
     while i < topk_static:
         sel = Int32(s_out[i])
@@ -1591,6 +1688,140 @@ def _mxfp4_mark_active(addr: Int64, bits: Uint32, *, loc=None, ip=None):
 
 
 @cute.jit
+def _resolve_packed_ties_to_out(
+    pack_indices: cute.Tensor,
+    slab_base: Int64,
+    total_ties: Int32,
+    rem_ties: Int32,
+    winners: Int32,
+    topk_static: Int32,
+    tie_val: Float32,
+    group_id: Int32,
+    out_values: cute.Tensor,
+    out_indices: cute.Tensor,
+    s_stage_ids: cute.Tensor,
+    s_hist0: cute.Tensor,
+    hist_addr: Int32,
+    s_scalars: cute.Tensor,
+    s_counters: cute.Tensor,
+    counter_addr: Int32,
+    tx: Int32,
+    threads: cutlass.Constexpr[int] = 1024,
+):
+    """Last-CTA deterministic tie resolution over packed global candidate IDs.
+
+    Selects the ``rem_ties`` smallest canonical IDs (unsigned uint32 order,
+    where -1 maps to 0xFFFFFFFF) from ``pack_indices[slab_base : +total_ties]``
+    using L2-coherent loads and writes them to ``[winners, topk_static)``.
+    Only uses ``s_scalars[0:2]``, ``s_counters[0:2]``, ``s_hist0[0:256]``, and
+    ``s_stage_ids[0:512]``.
+    """
+    if total_ties <= Int32(512):
+        if tx < total_ties:
+            s_stage_ids[tx] = ld_global_acquire_i32(
+                get_ptr_as_int64(pack_indices, slab_base + Int64(tx))
+            )
+        cute.arch.sync_threads()
+        if tx < total_ties:
+            my_id = Int32(s_stage_ids[tx])
+            my_key = Uint32(my_id)
+            rank = Int32(0)
+            j = Int32(0)
+            while j < total_ties:
+                other_key = Uint32(Int32(s_stage_ids[j]))
+                if (other_key < my_key) | ((other_key == my_key) & (j < tx)):
+                    rank += Int32(1)
+                j += Int32(1)
+            if rank < rem_ties:
+                out_values[group_id, winners + rank] = tie_val
+                out_indices[group_id, winners + rank] = my_id
+        cute.arch.sync_threads()
+    else:
+        tie_prefix = Uint32(0)
+        tie_mask = Uint32(0)
+        tie_rem = rem_ties
+        t_shift = Int32(24)
+        while t_shift >= Int32(0):
+            if tx < Int32(256):
+                s_hist0[tx] = Int32(0)
+            cute.arch.sync_threads()
+            i = Int32(tx)
+            while i < total_ties:
+                gidx = ld_global_acquire_i32(
+                    get_ptr_as_int64(pack_indices, slab_base + Int64(i))
+                )
+                inv_id = Uint32(0xFFFFFFFF) ^ Uint32(gidx)
+                if (inv_id & tie_mask) == tie_prefix:
+                    _smem_red_add(
+                        hist_addr,
+                        Int32((inv_id >> Uint32(t_shift)) & Uint32(0xFF)),
+                        Int32(1),
+                    )
+                i += Int32(threads)
+            cute.arch.sync_threads()
+            if tx < Int32(32):
+                base = hist_addr + tx * Int32(32)
+                c0, c1, c2, c3 = ld_shared_v4_u32(base)
+                c4, c5, c6, c7 = ld_shared_v4_u32(base + Int32(16))
+                s7 = Int32(c7)
+                s6 = s7 + Int32(c6)
+                s5 = s6 + Int32(c5)
+                s4 = s5 + Int32(c4)
+                s3 = s4 + Int32(c3)
+                s2 = s3 + Int32(c2)
+                s1 = s2 + Int32(c1)
+                s0 = s1 + Int32(c0)
+                above = s0
+                for distance in cutlass.range_constexpr(5):
+                    other = cute.arch.shuffle_sync_down(above, 1 << distance)
+                    if tx + Int32(1 << distance) < Int32(32):
+                        above += other
+                above -= s0
+                suffix = [
+                    s0 + above,
+                    s1 + above,
+                    s2 + above,
+                    s3 + above,
+                    s4 + above,
+                    s5 + above,
+                    s6 + above,
+                    s7 + above,
+                    above,
+                ]
+                for digit in cutlass.range_constexpr(8):
+                    if (suffix[digit] >= tie_rem) & (suffix[digit + 1] < tie_rem):
+                        s_scalars[0] = Uint32(tx * Int32(8) + Int32(digit))
+                        s_scalars[1] = Uint32(tie_rem - suffix[digit + 1])
+            cute.arch.sync_threads()
+            tie_prefix = tie_prefix | (Uint32(s_scalars[0]) << Uint32(t_shift))
+            tie_mask = tie_mask | (Uint32(0xFF) << Uint32(t_shift))
+            tie_rem = Int32(s_scalars[1])
+            t_shift -= Int32(8)
+        if tx == Int32(0):
+            s_counters[0] = Int32(0)
+            s_counters[1] = tie_rem
+        cute.arch.sync_threads()
+        i = Int32(tx)
+        while i < total_ties:
+            gidx = ld_global_acquire_i32(
+                get_ptr_as_int64(pack_indices, slab_base + Int64(i))
+            )
+            inv_id = Uint32(0xFFFFFFFF) ^ Uint32(gidx)
+            if inv_id > tie_prefix:
+                pos = winners + _smem_xadd(counter_addr, Int32(0), Int32(1))
+                if pos < topk_static:
+                    out_values[group_id, pos] = tie_val
+                    out_indices[group_id, pos] = gidx
+            elif inv_id == tie_prefix:
+                old_rem = _smem_xadd(counter_addr, Int32(1), Int32(-1))
+                if old_rem > Int32(0):
+                    out_values[group_id, topk_static - old_rem] = tie_val
+                    out_indices[group_id, topk_static - old_rem] = gidx
+            i += Int32(threads)
+        cute.arch.sync_threads()
+
+
+@cute.jit
 def _mxfp4_onepass_merge(
     state: cute.Tensor,
     group: Int32,
@@ -1604,6 +1835,8 @@ def _mxfp4_onepass_merge(
     count: Int32,
     out_values: cute.Tensor,
     out_indices: cute.Tensor,
+    pack_indices: cute.Tensor,
+    slab_base: Int64,
     hist: cute.Tensor,
     hist_addr: Int32,
     scalars: cute.Tensor,
@@ -1637,6 +1870,8 @@ def _mxfp4_onepass_merge(
     threshold = Uint32(0)
     key_mask = Uint32(0)
     greater = Int32(0)
+    bin_count = Int32(0)
+    need_tie_break = Int32(0)
     pos = Int32(0)
     packed = Int64(0)
     old = Int64(0)
@@ -1709,9 +1944,10 @@ def _mxfp4_onepass_merge(
         cute.arch.sync_threads()
         high = Uint32(scalars[0])
         greater = Int32(scalars[1])
+        bin_count = Int32(scalars[2])
         threshold = high << Uint32(8)
         key_mask = Uint32(0xFF00)
-        if Int32(scalars[2]) != Int32(512) - greater:
+        if bin_count != Int32(512) - greater:
             if warp == Int32(0):
                 if cutlass.const_expr(count_bits == 16):
                     _mxfp4_scan_packed_global8(
@@ -1730,7 +1966,10 @@ def _mxfp4_onepass_merge(
             cute.arch.sync_threads()
             threshold = threshold | Uint32(scalars[0])
             greater = greater + Int32(scalars[1])
+            bin_count = Int32(scalars[2])
             key_mask = Uint32(0xFFFF)
+            if bin_count > Int32(512) - greater:
+                need_tie_break = Int32(1)
         if tx < Int32(2):
             counters[tx] = Int32(0)
         cute.arch.sync_threads()
@@ -1762,18 +2001,26 @@ def _mxfp4_onepass_merge(
             key = (
                 _convert_to_uint32(Float32(carry_values[i])) >> Uint32(16)
             ) & key_mask
-            pos = Int32(-1)
             if key > threshold:
                 pos = Int32(scalars[4]) + _smem_xadd(counter_addr, Int32(0), Int32(1))
+                if pos < Int32(512):
+                    out_values[group, pos] = Float32(carry_values[i])
+                    out_indices[group, pos] = Int32(carry_indices[i])
             elif key == threshold:
-                pos = (
-                    greater
-                    + Int32(scalars[5])
-                    + _smem_xadd(counter_addr, Int32(1), Int32(1))
-                )
-            if (pos >= Int32(0)) & (pos < Int32(512)):
-                out_values[group, pos] = Float32(carry_values[i])
-                out_indices[group, pos] = Int32(carry_indices[i])
+                if need_tie_break == Int32(0):
+                    pos = (
+                        greater
+                        + Int32(scalars[5])
+                        + _smem_xadd(counter_addr, Int32(1), Int32(1))
+                    )
+                    if pos < Int32(512):
+                        out_values[group, pos] = Float32(carry_values[i])
+                        out_indices[group, pos] = Int32(carry_indices[i])
+                else:
+                    pos = Int32(scalars[5]) + _smem_xadd(
+                        counter_addr, Int32(1), Int32(1)
+                    )
+                    pack_indices[slab_base + Int64(pos)] = Int32(carry_indices[i])
             i += Int32(thread_count)
     cute.arch.sync_threads()
     if tx == Int32(0):
@@ -1784,6 +2031,33 @@ def _mxfp4_onepass_merge(
     cute.arch.sync_threads()
     if Int32(scalars[7]) == ctas - Int32(1):
         threadfence()
+        if (total > Int32(512)) & (need_tie_break != Int32(0)):
+            bf16_bits = (
+                (threshold ^ Uint32(0x8000))
+                if (threshold & Uint32(0x8000)) != Uint32(0)
+                else ((threshold ^ Uint32(0xFFFF)) & Uint32(0xFFFF))
+            )
+            tie_val = u32_as_f32(bf16_bits << Uint32(16))
+            _resolve_packed_ties_to_out(
+                pack_indices,
+                slab_base,
+                bin_count,
+                Int32(512) - greater,
+                greater,
+                Int32(512),
+                tie_val,
+                group,
+                out_values,
+                out_indices,
+                carry_indices,
+                hist,
+                hist_addr,
+                scalars,
+                counters,
+                counter_addr,
+                tx,
+                threads=thread_count,
+            )
         if cutlass.const_expr(use_bitmap):
             cute.arch.cp_async_wait_group(0)
             if tx == Int32(0):
@@ -1939,7 +2213,7 @@ def _mxfp4_radix_select(
     cute.arch.sync_threads()
     prefix |= Uint32(pivot) << Uint32(8)
     prefix_mask |= Uint32(255) << Uint32(8)
-    if tx < Int32(257):
+    if tx < Int32(258):
         s_hist0[tx] = Int32(0)
     cute.arch.sync_threads()
     for slot in cutlass.range_constexpr((max_items + threads - 1) // threads):
@@ -1984,9 +2258,13 @@ def _mxfp4_radix_select(
             if (suffix[digit] >= remaining) & (suffix[digit + 1] < remaining):
                 _smem_st(thr, Int32(0), tx * Int32(8) + Int32(digit))
                 _smem_st(lr, Int32(0), remaining - suffix[digit + 1])
+                s_hist0[Int32(256)] = suffix[digit] - suffix[digit + 1]
     cute.arch.sync_threads()
     pivot = _smem_ld(thr, Int32(0))
     remaining = _smem_ld(lr, Int32(0))
+    tie_count = Int32(s_hist0[Int32(256)])
+    no_tie_overflow = tie_count <= remaining
+    small_tie_buf = (tie_count > remaining) & (tie_count <= Int32(128))
     for slot in cutlass.range_constexpr((max_items + threads - 1) // threads):
         i = tx + Int32(slot * threads)
         if i < n_total:
@@ -1998,13 +2276,108 @@ def _mxfp4_radix_select(
                     if pos < topk_static:
                         s_out[pos] = i
                 if digit == pivot:
-                    old_rem = _smem_xadd(lr, Int32(0), Int32(-1))
-                    if old_rem > Int32(0):
-                        s_out[topk_static - old_rem] = i
+                    if no_tie_overflow:
+                        old_rem = _smem_xadd(lr, Int32(0), Int32(-1))
+                        if old_rem > Int32(0):
+                            s_out[topk_static - old_rem] = i
+                    elif small_tie_buf:
+                        tpos = _smem_xadd(h0, Int32(257), Int32(1))
+                        s_hist0[tpos] = i
+                        s_hist0[Int32(128) + tpos] = Int32(vin_g[i])
 
     cute.arch.sync_threads()
     prefix |= Uint32(pivot) << Uint32(0)
     prefix_mask |= Uint32(255) << Uint32(0)
+    if small_tie_buf:
+        if tx < tie_count:
+            my_slot = Int32(s_hist0[tx])
+            my_key = Uint32(Int32(s_hist0[Int32(128) + tx]))
+            rank = Int32(0)
+            j = Int32(0)
+            while j < tie_count:
+                other_key = Uint32(Int32(s_hist0[Int32(128) + j]))
+                if (other_key < my_key) | ((other_key == my_key) & (j < tx)):
+                    rank += Int32(1)
+                j += Int32(1)
+            if rank < remaining:
+                s_out[topk_static - remaining + rank] = my_slot
+        cute.arch.sync_threads()
+    elif tie_count > remaining:
+        # Large boundary tie (> 128): 4-round 8-bit MSD radix on ~vin_g over
+        # register-cached keys matching prefix (reuses s_hist0[0:256] only).
+        tie_prefix = Uint32(0)
+        tie_mask = Uint32(0)
+        tie_rem = remaining
+        t_shift = Int32(24)
+        while t_shift >= Int32(0):
+            if tx < Int32(256):
+                s_hist0[tx] = Int32(0)
+            cute.arch.sync_threads()
+            for slot in cutlass.range_constexpr((max_items + threads - 1) // threads):
+                i = tx + Int32(slot * threads)
+                if i < n_total:
+                    if Uint32(keys[slot]) == prefix:
+                        inv_id = Uint32(0xFFFFFFFF) ^ Uint32(Int32(vin_g[i]))
+                        if (inv_id & tie_mask) == tie_prefix:
+                            _smem_red_add(
+                                h0,
+                                Int32((inv_id >> Uint32(t_shift)) & Uint32(0xFF)),
+                                Int32(1),
+                            )
+            cute.arch.sync_threads()
+            if tx < Int32(32):
+                base = h0 + tx * Int32(32)
+                c0, c1, c2, c3 = ld_shared_v4_u32(base)
+                c4, c5, c6, c7 = ld_shared_v4_u32(base + Int32(16))
+                s7 = Int32(c7)
+                s6 = s7 + Int32(c6)
+                s5 = s6 + Int32(c5)
+                s4 = s5 + Int32(c4)
+                s3 = s4 + Int32(c3)
+                s2 = s3 + Int32(c2)
+                s1 = s2 + Int32(c1)
+                s0 = s1 + Int32(c0)
+                above = s0
+                for distance in cutlass.range_constexpr(5):
+                    other = cute.arch.shuffle_sync_down(above, 1 << distance)
+                    if tx + Int32(1 << distance) < Int32(32):
+                        above += other
+                above -= s0
+                suffix = [
+                    s0 + above,
+                    s1 + above,
+                    s2 + above,
+                    s3 + above,
+                    s4 + above,
+                    s5 + above,
+                    s6 + above,
+                    s7 + above,
+                    above,
+                ]
+                for digit in cutlass.range_constexpr(8):
+                    if (suffix[digit] >= tie_rem) & (suffix[digit + 1] < tie_rem):
+                        _smem_st(thr, Int32(0), tx * Int32(8) + Int32(digit))
+                        _smem_st(lr, Int32(0), tie_rem - suffix[digit + 1])
+            cute.arch.sync_threads()
+            t_piv = _smem_ld(thr, Int32(0))
+            tie_rem = _smem_ld(lr, Int32(0))
+            tie_prefix |= Uint32(t_piv) << Uint32(t_shift)
+            tie_mask |= Uint32(0xFF) << Uint32(t_shift)
+            t_shift -= Int32(8)
+        for slot in cutlass.range_constexpr((max_items + threads - 1) // threads):
+            i = tx + Int32(slot * threads)
+            if i < n_total:
+                if Uint32(keys[slot]) == prefix:
+                    inv_id = Uint32(0xFFFFFFFF) ^ Uint32(Int32(vin_g[i]))
+                    if inv_id > tie_prefix:
+                        pos = _smem_xadd(ctr, Int32(0), Int32(1))
+                        if pos < topk_static:
+                            s_out[pos] = i
+                    elif inv_id == tie_prefix:
+                        old_rem = _smem_xadd(lr, Int32(0), Int32(-1))
+                        if old_rem > Int32(0):
+                            s_out[topk_static - old_rem] = i
+        cute.arch.sync_threads()
     if cutlass.const_expr(not indices_only):
         i = Int32(tx)
         while i < topk_static:
@@ -2183,7 +2556,13 @@ def _fused_radix_select(
                             _smem_st(lr, Int32(0), topk - val_tx1)
                 cute.arch.sync_threads()
                 sub_threshold = _smem_ld(thr, Int32(0))
-                topk = topk - Int32(s_hist0[sub_threshold + Int32(1)])
+                sub_cgt = Int32(s_hist0[sub_threshold + Int32(1)])
+                topk = topk - sub_cgt
+                r3_tie_count = Int32(0)
+                r3_need = Int32(0)
+                if cutlass.const_expr(round_idx == 3):
+                    r3_tie_count = Int32(s_hist0[sub_threshold]) - sub_cgt
+                    r3_need = Int32(_smem_ld(lr, Int32(0)))
 
                 if topk == Int32(0):
                     i = Int32(tx)
@@ -2225,9 +2604,14 @@ def _fused_radix_select(
                         else:
                             if Int32(bin) == sub_threshold:
                                 if cutlass.const_expr(round_idx == 3):
-                                    old_rem = _smem_xadd(lr, Int32(0), Int32(-1))
-                                    if old_rem > Int32(0):
-                                        s_out[topk_static - old_rem] = c_idx
+                                    if r3_tie_count <= r3_need:
+                                        old_rem = _smem_xadd(lr, Int32(0), Int32(-1))
+                                        if old_rem > Int32(0):
+                                            s_out[topk_static - old_rem] = c_idx
+                                    else:
+                                        t_pos = _smem_xadd(ni0, Int32(0), Int32(1))
+                                        if t_pos < Int32(cands):
+                                            s_cand0[t_pos] = c_idx
                                 else:
                                     cand_pos = (
                                         _smem_xadd(ni0, Int32(0), Int32(1))
@@ -2245,6 +2629,134 @@ def _fused_radix_select(
                                         _smem_red_add(h0, Int32(sub_bin), Int32(1))
                         i += Int32(threads)
                     cute.arch.sync_threads()
+                    if cutlass.const_expr(round_idx == 3):
+                        if r3_tie_count > r3_need:
+                            n_ties = Int32(_smem_ld(ni0, Int32(0)))
+                            if n_ties > Int32(cands):
+                                n_ties = Int32(cands)
+                            if n_ties <= Int32(256):
+                                if tx < n_ties:
+                                    s_hist0[tx] = Int32(vin_g[Int32(s_cand0[tx])])
+                                cute.arch.sync_threads()
+                                if tx < n_ties:
+                                    my_key = Uint32(Int32(s_hist0[tx]))
+                                    rank = Int32(0)
+                                    j_tie = Int32(0)
+                                    while j_tie < n_ties:
+                                        other_key = Uint32(Int32(s_hist0[j_tie]))
+                                        if (other_key < my_key) | (
+                                            (other_key == my_key) & (j_tie < tx)
+                                        ):
+                                            rank += Int32(1)
+                                        j_tie += Int32(1)
+                                    if rank < r3_need:
+                                        s_out[topk_static - r3_need + rank] = Int32(
+                                            s_cand0[tx]
+                                        )
+                                cute.arch.sync_threads()
+                            else:
+                                tie_prefix = Uint32(0)
+                                tie_mask = Uint32(0)
+                                tie_rem = r3_need
+                                t_shift = Int32(24)
+                                while t_shift >= Int32(0):
+                                    if tx < Int32(256):
+                                        s_hist0[tx] = Int32(0)
+                                    cute.arch.sync_threads()
+                                    j_tie = Int32(tx)
+                                    while j_tie < n_ties:
+                                        tc_idx = Int32(s_cand0[j_tie])
+                                        inv_tie = Uint32(0xFFFFFFFF) ^ Uint32(
+                                            Int32(vin_g[tc_idx])
+                                        )
+                                        if (inv_tie & tie_mask) == tie_prefix:
+                                            _smem_red_add(
+                                                h0,
+                                                Int32(
+                                                    (inv_tie >> Uint32(t_shift))
+                                                    & Uint32(0xFF)
+                                                ),
+                                                Int32(1),
+                                            )
+                                        j_tie += Int32(threads)
+                                    cute.arch.sync_threads()
+                                    if tx < Int32(32):
+                                        base = h0 + tx * Int32(32)
+                                        c0, c1, c2, c3 = ld_shared_v4_u32(base)
+                                        c4, c5, c6, c7 = ld_shared_v4_u32(
+                                            base + Int32(16)
+                                        )
+                                        s7 = Int32(c7)
+                                        s6 = s7 + Int32(c6)
+                                        s5 = s6 + Int32(c5)
+                                        s4 = s5 + Int32(c4)
+                                        s3 = s4 + Int32(c3)
+                                        s2 = s3 + Int32(c2)
+                                        s1 = s2 + Int32(c1)
+                                        s0 = s1 + Int32(c0)
+                                        above = s0
+                                        for distance in cutlass.range_constexpr(5):
+                                            other = cute.arch.shuffle_sync_down(
+                                                above, 1 << distance
+                                            )
+                                            if tx + Int32(1 << distance) < Int32(32):
+                                                above += other
+                                        above -= s0
+                                        suffix = [
+                                            s0 + above,
+                                            s1 + above,
+                                            s2 + above,
+                                            s3 + above,
+                                            s4 + above,
+                                            s5 + above,
+                                            s6 + above,
+                                            s7 + above,
+                                            above,
+                                        ]
+                                        for digit in cutlass.range_constexpr(8):
+                                            if (suffix[digit] >= tie_rem) & (
+                                                suffix[digit + 1] < tie_rem
+                                            ):
+                                                _smem_st(
+                                                    ni1,
+                                                    Int32(0),
+                                                    tx * Int32(8) + Int32(digit),
+                                                )
+                                                _smem_st(
+                                                    thr,
+                                                    Int32(0),
+                                                    tie_rem - suffix[digit + 1],
+                                                )
+                                    cute.arch.sync_threads()
+                                    t_piv = _smem_ld(ni1, Int32(0))
+                                    tie_rem = _smem_ld(thr, Int32(0))
+                                    tie_prefix |= Uint32(t_piv) << Uint32(t_shift)
+                                    tie_mask |= Uint32(0xFF) << Uint32(t_shift)
+                                    t_shift -= Int32(8)
+                                j_tie = Int32(tx)
+                                while j_tie < n_ties:
+                                    tc_idx = Int32(s_cand0[j_tie])
+                                    inv_tie = Uint32(0xFFFFFFFF) ^ Uint32(
+                                        Int32(vin_g[tc_idx])
+                                    )
+                                    if inv_tie > tie_prefix:
+                                        old_rem = _smem_xadd(lr, Int32(0), Int32(-1))
+                                        if old_rem > Int32(0):
+                                            s_out[topk_static - old_rem] = tc_idx
+                                    j_tie += Int32(threads)
+                                cute.arch.sync_threads()
+                                j_tie = Int32(tx)
+                                while j_tie < n_ties:
+                                    tc_idx = Int32(s_cand0[j_tie])
+                                    inv_tie = Uint32(0xFFFFFFFF) ^ Uint32(
+                                        Int32(vin_g[tc_idx])
+                                    )
+                                    if inv_tie == tie_prefix:
+                                        old_rem = _smem_xadd(lr, Int32(0), Int32(-1))
+                                        if old_rem > Int32(0):
+                                            s_out[topk_static - old_rem] = tc_idx
+                                    j_tie += Int32(threads)
+                                cute.arch.sync_threads()
 
     # ---- exact overflow fallback ----
     # The buffered coarse+refine above drops winners when more than `cands`
@@ -2279,6 +2791,14 @@ def _fused_radix_select(
             is_tiled=False,
             is_first=True,
             threads=threads,
+            flat_gindex=vin_g,
+            carry_indices=vin_g,
+            output_page_table=vin_g,
+            output_page_table_row_stride=Int32(0),
+            output_index_offset=Int32(0),
+            row_idx=Int32(0),
+            page_size=Int32(1),
+            output_physical_slots=False,
         )
     cute.arch.sync_threads()
     i = Int32(tx)
@@ -5145,6 +5665,8 @@ class DSAFusedIndexerKernel:
                     carry_count,
                     out_values,
                     out_indices,
+                    pack_indices,
+                    slab_base,
                     s_hist0,
                     coop_hist_addr,
                     s_coop_scalars,
@@ -5261,6 +5783,10 @@ class DSAFusedIndexerKernel:
                         threads=self.radix_threads,
                     )
                 total = Int32(s_coop_scalars[3])
+                done = Int32(1)
+                bin_count = Int32(0)
+                remaining_k = Int32(0)
+                winners = Int32(0)
                 if total <= topk_static:
                     # Every candidate survives: pack at an atomic base; CTA 0 pads.
                     if tx == Int32(0):
@@ -5350,7 +5876,6 @@ class DSAFusedIndexerKernel:
                         if cutlass.const_expr(self.mxfp4):
                             prefix = prefix | (Uint32(pivot_bin) << Uint32(16))
                             mask = Uint32(0xFFFF0000)
-                            done = Int32(1)
                         else:
                             prefix = prefix | (Uint32(pivot_bin) << Uint32(8))
                             mask = Uint32(0xFFFFFF00)
@@ -5358,36 +5883,42 @@ class DSAFusedIndexerKernel:
                         remaining_k = remaining_k - count_gt
                         if bin_count == remaining_k:
                             done = Int32(1)
-                    if done == Int32(0):
-                        barrier_phase = _coop_narrow_round(
-                            merge_state,
-                            group_id,
-                            _FUSED_COARSE2,
-                            s_c0_values,
-                            carry_count,
-                            mask,
-                            prefix,
-                            coop_hist_addr,
-                            s_hist0,
-                            remaining_k,
-                            barrier_phase,
-                            ctas_pg,
-                            tx,
-                            lane,
-                            warp_idx,
-                            s_coop_scalars,
-                            threads=self.radix_threads,
-                        )
-                        pivot_bin = Int32(s_coop_scalars[0])
-                        count_gt = Int32(s_coop_scalars[1])
-                        bin_count = Int32(s_coop_scalars[2])
-                        prefix = prefix | Uint32(pivot_bin)
-                        mask = Uint32(0xFFFFFFFF)
-                        winners = winners + count_gt
-                        remaining_k = remaining_k - count_gt
+                    if cutlass.const_expr(not self.mxfp4):
+                        if done == Int32(0):
+                            barrier_phase = _coop_narrow_round(
+                                merge_state,
+                                group_id,
+                                _FUSED_COARSE2,
+                                s_c0_values,
+                                carry_count,
+                                mask,
+                                prefix,
+                                coop_hist_addr,
+                                s_hist0,
+                                remaining_k,
+                                barrier_phase,
+                                ctas_pg,
+                                tx,
+                                lane,
+                                warp_idx,
+                                s_coop_scalars,
+                                threads=self.radix_threads,
+                            )
+                            pivot_bin = Int32(s_coop_scalars[0])
+                            count_gt = Int32(s_coop_scalars[1])
+                            bin_count = Int32(s_coop_scalars[2])
+                            prefix = prefix | Uint32(pivot_bin)
+                            mask = Uint32(0xFFFFFFFF)
+                            winners = winners + count_gt
+                            remaining_k = remaining_k - count_gt
+                            if bin_count == remaining_k:
+                                done = Int32(1)
                     # Count this CTA's winners and pivot ties, then reserve
-                    # their group slots: winners fill [0, winners), ties fill
-                    # [winners, topk) in arrival order.
+                    # their group slots. When done == 1 (all cutoff ties fit),
+                    # winners fill [0, winners) and ties fill [winners, topk)
+                    # directly. When done == 0 (boundary tie overflow), ties
+                    # pack into pack_indices for last-CTA canonical selection
+                    # by smallest logical ID with zero extra grid barriers.
                     if tx == Int32(0):
                         s_coop_counters[0] = Int32(0)
                         s_coop_counters[1] = Int32(0)
@@ -5406,7 +5937,7 @@ class DSAFusedIndexerKernel:
                         local_gt = Int32(s_coop_counters[0])
                         local_eq = Int32(s_coop_counters[1])
                         # One 64-bit fetch-add reserves the winner slots (low
-                        # word) and the tie slots (high word).
+                        # word) and the tie slots / pack offset (high word).
                         reserved = atomic_add_global_u64(
                             _fused_state_ptr(
                                 merge_state, group_id, Int32(_FUSED_STATE_OUTPUT)
@@ -5416,9 +5947,7 @@ class DSAFusedIndexerKernel:
                         s_coop_scalars[0] = Uint32(
                             (reserved & Int64(0xFFFFFFFF)).to(Int32)
                         )
-                        s_coop_scalars[1] = Uint32(
-                            winners + (reserved >> Int64(32)).to(Int32)
-                        )
+                        s_coop_scalars[1] = Uint32((reserved >> Int64(32)).to(Int32))
                         s_coop_counters[0] = Int32(0)
                         s_coop_counters[1] = Int32(0)
                     cute.arch.sync_threads()
@@ -5435,20 +5964,36 @@ class DSAFusedIndexerKernel:
                             out_indices[group_id, pos] = Int32(s_c0_gindex[i])
                         else:
                             if key == prefix:
-                                pos = eq_base + _smem_xadd(
-                                    coop_ctr_addr, Int32(1), Int32(1)
-                                )
-                                if pos < topk_static:
-                                    out_values[group_id, pos] = Float32(s_c0_values[i])
-                                    out_indices[group_id, pos] = Int32(s_c0_gindex[i])
+                                if done != Int32(0):
+                                    pos = (
+                                        winners
+                                        + eq_base
+                                        + _smem_xadd(coop_ctr_addr, Int32(1), Int32(1))
+                                    )
+                                    if pos < topk_static:
+                                        out_values[group_id, pos] = Float32(
+                                            s_c0_values[i]
+                                        )
+                                        out_indices[group_id, pos] = Int32(
+                                            s_c0_gindex[i]
+                                        )
+                                else:
+                                    pos = eq_base + _smem_xadd(
+                                        coop_ctr_addr, Int32(1), Int32(1)
+                                    )
+                                    pack_indices[slab_base + Int64(pos)] = Int32(
+                                        s_c0_gindex[i]
+                                    )
+                                    if pos == Int32(0):
+                                        pack_values[slab_base] = Float32(s_c0_values[i])
                         i += Int32(self.radix_threads)
                 # Departure: once its output is placed, every CTA publishes
                 # that it is done with the group state, and the last one
-                # zeroes the whole block (round histograms and counters) so
-                # the next launch or graph replay starts clean. The fence
-                # orders this CTA's reservation and histogram traffic before
-                # its departure becomes visible, so the zeroing can never
-                # overtake a pending reservation.
+                # resolves any packed boundary ties and zeroes the whole block
+                # (round histograms and counters) so the next launch or graph
+                # replay starts clean. The fence orders this CTA's reservation,
+                # packed ties, and histogram traffic before its departure
+                # becomes visible, so cleanup can never overtake pending traffic.
                 cute.arch.sync_threads()
                 if tx == Int32(0):
                     threadfence()
@@ -5460,6 +6005,31 @@ class DSAFusedIndexerKernel:
                     )
                 cute.arch.sync_threads()
                 if Int32(s_relay[0]) == (ctas_pg - Int32(1)):
+                    if (total > topk_static) & (done == Int32(0)):
+                        threadfence()
+                        tie_val = ld_global_cg_f32(
+                            get_ptr_as_int64(pack_values, slab_base)
+                        )
+                        _resolve_packed_ties_to_out(
+                            pack_indices,
+                            slab_base,
+                            bin_count,
+                            remaining_k,
+                            winners,
+                            topk_static,
+                            tie_val,
+                            group_id,
+                            out_values,
+                            out_indices,
+                            s_c0_gindex,
+                            s_hist0,
+                            coop_hist_addr,
+                            s_coop_scalars,
+                            s_coop_counters,
+                            coop_ctr_addr,
+                            tx,
+                            threads=self.radix_threads,
+                        )
                     if cutlass.const_expr(self.mxfp4 and self.ordered_output):
                         threadfence()
                         _mxfp4_order_output(
@@ -5665,20 +6235,20 @@ def _launch_fused(kernel, cute_args, key_tensors, policy, *, launcher=None):
         # so this keeps its historical key. The suffix keeps the key honest (no trace
         # collision) if a <16-SM device ever oversubscribes a direct-K build.
         variant = (
-            "fused_indexer_v12_live_ctas_directk64"
+            "fused_indexer_v13_det_ties_directk64"
             if kernel.coop_co_resident
-            else "fused_indexer_v12_live_ctas_directk64_oversub_serial"
+            else "fused_indexer_v13_det_ties_directk64_oversub_serial"
         )
     elif kernel.coop_co_resident:
-        variant = "fused_indexer_v12_live_ctas_coop"
+        variant = "fused_indexer_v13_det_ties_coop"
     else:
-        variant = "fused_indexer_v12_live_ctas_oversub_serial"
+        variant = "fused_indexer_v13_det_ties_oversub_serial"
     cache_key = tuple(_fused_indexer_tensor_key(name, t) for name, t in key_tensors) + (
         (variant,) + tuple(policy),
     )
     labels = tuple(name for name, _ in key_tensors) + ("policy",)
     compile_spec = KernelCompileSpec.from_key(
-        "attention.indexer.fused_indexer", 1, cache_key, labels=labels
+        "attention.indexer.fused_indexer", 2, cache_key, labels=labels
     )
     if launcher is not None:
         from b12x._lib.compiler import run_compiled

@@ -1103,7 +1103,7 @@ def prepare_fused_mxfp4(
             kernel,
             *args,
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.fused_indexer", 11, key
+                "attention.indexer.fused_indexer", 12, key
             ),
         )
         _check_mxfp4_cooperative_residency(kernel, launcher, num_rows=rows, num_sms=sms)
@@ -1564,6 +1564,10 @@ def _warp_suffix_pivot_256(
             if (suffix[digit] >= target_k) & (suffix[digit + 1] < target_k):
                 _smem_st_i32(scalars_addr, Int32(1), tx * Int32(8) + Int32(digit))
                 _smem_st_i32(scalars_addr, Int32(2), target_k - suffix[digit + 1])
+                if cutlass.const_expr(not record_total):
+                    _smem_st_i32(
+                        scalars_addr, Int32(3), suffix[digit] - suffix[digit + 1]
+                    )
 
 
 @cute.jit
@@ -1580,11 +1584,16 @@ def _radix_select_u16_to_slots(
     priority_index: Int32 | None = None,
     ids_for_priority=None,
     ids_base: Int64 = Int64(0),
+    tie_ids=None,
+    tie_ids_base: Int64 = Int64(0),
 ):
     """Select exact top-k valid (> -inf) slots from BF16 raw uint16 values.
 
     Uses a 4-bank replicated 256-bin histogram (``hist`` needs 1025 int32s) and
-    warp-aggregated emits to eliminate SMEM atomic serialization.
+    warp-aggregated emits to eliminate SMEM atomic serialization. Exact score
+    ties at the cutoff are broken deterministically by smallest canonical ID
+    (``tie_ids[tie_ids_base + i]`` when provided, else ``i``), with zero extra
+    passes or barriers when all cutoff ties fit.
     Returns ``(selected_count, cutoff_ordered_u16)``.
     """
     hist_addr = shared_ptr_to_u32(hist.iterator)
@@ -1716,11 +1725,19 @@ def _radix_select_u16_to_slots(
         cute.arch.sync_threads()
 
         _warp_suffix_pivot_256(hist_addr, tx, rem_hi, scalars_addr, record_total=False)
+        if tx == Int32(0):
+            hist[Int32(1024)] = Int32(0)
         cute.arch.sync_threads()
 
         pivot_lo = _smem_ld_i32(scalars_addr, Int32(1))
+        rem_lo = _smem_ld_i32(scalars_addr, Int32(2))
+        tie_count = _smem_ld_i32(scalars_addr, Int32(3))
         cutoff_key = (Uint32(pivot_hi) << Uint32(8)) | Uint32(pivot_lo)
-        # Round 2 warp-aggregated emit (lo > pivot_lo and exact tie count).
+        small_tie_cap = 512 if threads >= 512 else threads
+        no_tie_overflow = tie_count <= rem_lo
+        small_tie_buf = (tie_count > rem_lo) & (tie_count <= Int32(small_tie_cap))
+        # Round 2 warp-aggregated emit (lo > pivot_lo, plus direct emit when all
+        # cutoff ties fit or warp-aggregated staging when <= small_tie_cap ties).
         base = Int32(0)
         while base < n_total:
             i = base + tx
@@ -1751,18 +1768,146 @@ def _radix_select_u16_to_slots(
                 pos = b_gt + Int32(cute.arch.popc(m_gt & lt_mask))
                 if pos < Int32(topk):
                     out_slots[pos] = i
-            m_eq = cute.arch.vote_ballot_sync(acc_eq)
-            n_eq = Int32(cute.arch.popc(m_eq))
-            old_rem = Int32(0)
-            if (lane == Int32(0)) & (n_eq > Int32(0)):
-                old_rem = _smem_xadd_i32(scalars_addr, Int32(2), -n_eq)
-            old_rem = cute.arch.shuffle_sync(old_rem, Int32(0))
-            if acc_eq:
-                rem_slot = old_rem - Int32(cute.arch.popc(m_eq & lt_mask))
-                if rem_slot > Int32(0):
-                    out_slots[Int32(topk) - rem_slot] = i
+            if no_tie_overflow | small_tie_buf:
+                m_eq = cute.arch.vote_ballot_sync(acc_eq)
+                n_eq = Int32(cute.arch.popc(m_eq))
+                if n_eq > Int32(0):
+                    if no_tie_overflow:
+                        old_rem = Int32(0)
+                        if lane == Int32(0):
+                            old_rem = _smem_xadd_i32(scalars_addr, Int32(2), -n_eq)
+                        old_rem = cute.arch.shuffle_sync(old_rem, Int32(0))
+                        if acc_eq:
+                            rem_slot = old_rem - Int32(cute.arch.popc(m_eq & lt_mask))
+                            if rem_slot > Int32(0):
+                                out_slots[Int32(topk) - rem_slot] = i
+                    else:
+                        tbase = Int32(0)
+                        if lane == Int32(0):
+                            tbase = _smem_xadd_i32(hist_addr, Int32(1024), n_eq)
+                        tbase = cute.arch.shuffle_sync(tbase, Int32(0))
+                        if acc_eq:
+                            tpos = tbase + Int32(cute.arch.popc(m_eq & lt_mask))
+                            cid = (
+                                Int32(tie_ids[tie_ids_base + Int64(i)])
+                                if cutlass.const_expr(tie_ids is not None)
+                                else i
+                            )
+                            hist[tpos] = i
+                            hist[Int32(512) + tpos] = cid
             base += Int32(threads)
         cute.arch.sync_threads()
+
+        if small_tie_buf:
+            if tx < tie_count:
+                my_slot = Int32(hist[tx])
+                my_key = Uint32(Int32(hist[Int32(512) + tx]))
+                rank = Int32(0)
+                j = Int32(0)
+                while j < tie_count:
+                    other_key = Uint32(Int32(hist[Int32(512) + j]))
+                    if (other_key < my_key) | ((other_key == my_key) & (j < tx)):
+                        rank += Int32(1)
+                    j += Int32(1)
+                if rank < rem_lo:
+                    out_slots[Int32(topk) - rem_lo + rank] = my_slot
+            cute.arch.sync_threads()
+        elif tie_count > Int32(small_tie_cap):
+            # Large boundary tie (> small_tie_cap): 4-round 8-bit MSD radix on inverted
+            # canonical ID (~cid) reusing the 4-bank histogram in SMEM.
+            tie_prefix = Uint32(0)
+            tie_mask = Uint32(0)
+            tie_rem = rem_lo
+            t_shift = Int32(24)
+            while t_shift >= Int32(0):
+                for z in cutlass.range_constexpr(1024 // threads):
+                    hist[tx + Int32(z * threads)] = Int32(0)
+                cute.arch.sync_threads()
+                base = Int32(0)
+                while base < n_total:
+                    i = base + tx
+                    if i < n_total:
+                        key = _bf16_bits_to_ordered(
+                            Uint32(vals_u16[base_offset + Int64(i)])
+                        )
+                        if cutlass.const_expr(priority_index is not None):
+                            if cutlass.const_expr(ids_for_priority is not None):
+                                if (
+                                    Int32(ids_for_priority[ids_base + Int64(i)])
+                                    == priority_index
+                                ):
+                                    key = Uint32(0xFFFF)
+                            elif i == priority_index:
+                                key = Uint32(0xFFFF)
+                        if key == cutoff_key:
+                            cid = (
+                                Int32(tie_ids[tie_ids_base + Int64(i)])
+                                if cutlass.const_expr(tie_ids is not None)
+                                else i
+                            )
+                            inv_id = Uint32(0xFFFFFFFF) ^ Uint32(cid)
+                            if (inv_id & tie_mask) == tie_prefix:
+                                _smem_red_i32(
+                                    bank_addr,
+                                    Int32((inv_id >> Uint32(t_shift)) & Uint32(0xFF)),
+                                    Int32(1),
+                                )
+                    base += Int32(threads)
+                cute.arch.sync_threads()
+                if tx < Int32(256):
+                    hist[tx] = (
+                        Int32(hist[tx])
+                        + Int32(hist[Int32(256) + tx])
+                        + Int32(hist[Int32(512) + tx])
+                        + Int32(hist[Int32(768) + tx])
+                    )
+                cute.arch.sync_threads()
+                _warp_suffix_pivot_256(
+                    hist_addr, tx, tie_rem, scalars_addr, record_total=False
+                )
+                cute.arch.sync_threads()
+                t_piv = _smem_ld_i32(scalars_addr, Int32(1))
+                tie_rem = _smem_ld_i32(scalars_addr, Int32(2))
+                tie_prefix = tie_prefix | (Uint32(t_piv) << Uint32(t_shift))
+                tie_mask = tie_mask | (Uint32(0xFF) << Uint32(t_shift))
+                t_shift -= Int32(8)
+            if tx == Int32(0):
+                _smem_st_i32(scalars_addr, Int32(0), Int32(topk) - rem_lo)
+                _smem_st_i32(scalars_addr, Int32(2), tie_rem)
+            cute.arch.sync_threads()
+            base = Int32(0)
+            while base < n_total:
+                i = base + tx
+                if i < n_total:
+                    key = _bf16_bits_to_ordered(
+                        Uint32(vals_u16[base_offset + Int64(i)])
+                    )
+                    if cutlass.const_expr(priority_index is not None):
+                        if cutlass.const_expr(ids_for_priority is not None):
+                            if (
+                                Int32(ids_for_priority[ids_base + Int64(i)])
+                                == priority_index
+                            ):
+                                key = Uint32(0xFFFF)
+                        elif i == priority_index:
+                            key = Uint32(0xFFFF)
+                    if key == cutoff_key:
+                        cid = (
+                            Int32(tie_ids[tie_ids_base + Int64(i)])
+                            if cutlass.const_expr(tie_ids is not None)
+                            else i
+                        )
+                        inv_id = Uint32(0xFFFFFFFF) ^ Uint32(cid)
+                        if inv_id > tie_prefix:
+                            pos = _smem_xadd_i32(scalars_addr, Int32(0), Int32(1))
+                            if pos < Int32(topk):
+                                out_slots[pos] = i
+                        elif inv_id == tie_prefix:
+                            old_rem = _smem_xadd_i32(scalars_addr, Int32(2), Int32(-1))
+                            if old_rem > Int32(0):
+                                out_slots[Int32(topk) - old_rem] = i
+                base += Int32(threads)
+            cute.arch.sync_threads()
     return out_count, cutoff_key
 
 
@@ -1789,6 +1934,8 @@ def _trim_smem_u16_512(
         out_slots,
         scalars,
         threads=threads,
+        tie_ids=carry_idx,
+        tie_ids_base=Int64(base),
     )
     rv = Uint16(0xFF80)
     ri = Int32(-1)
