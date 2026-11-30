@@ -18,6 +18,7 @@ from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_cs_v4_u32,
     ld_global_v2_u32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
@@ -170,7 +171,7 @@ class SmallNGemvKernel:
                 index = tid
                 while index < Int32(self.k // 8):
                     offset = Int64(index) * Int64(8)
-                    w0, w1, w2, w3 = ld_global_v4_u32(
+                    w0, w1, w2, w3 = ld_global_cs_v4_u32(
                         get_ptr_as_int64(weight, w_base + offset)
                     )
                     for r in cutlass.range_constexpr(self.rows_per_tile):
@@ -709,7 +710,7 @@ def _compile_projection_cached(
             Int32(0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.selected", 4, key
+                "gemm.bf16_projection.selected", 5, key
             ),
         )
 
