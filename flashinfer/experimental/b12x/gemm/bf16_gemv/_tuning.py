@@ -167,11 +167,16 @@ def default_config(query, device):
     return GemvConfig(backend="simt", rows_per_tile=rows_per_tile)
 
 
-def _tc_split_k_candidates(query):
+def _tc_split_k_candidates(query, device=None):
     from ._tensor_core import TC_SPLIT_K_VALUES, tc_chunk_k
 
     n_blocks = (query.out_features + 15) // 16
     chunks = query.in_features // tc_chunk_k(query.in_features)
+    max_ctas = (
+        max(96, 2 * int(device.sm_count))
+        if (device is not None and device.sm_count <= 64)
+        else 1024
+    )
     cands = []
     if n_blocks >= 32:
         cands.append(1)
@@ -180,7 +185,7 @@ def _tc_split_k_candidates(query):
         for sk in TC_SPLIT_K_VALUES:
             if sk == 1:
                 continue
-            if chunks % sk == 0 and min_ctas <= n_blocks * sk <= 1024:
+            if chunks % sk == 0 and min_ctas <= n_blocks * sk <= max_ctas:
                 cands.append(sk)
     if not cands:
         cands.append(1)
@@ -255,7 +260,7 @@ def _parameters(query, device):
     tc_splits = (1,)
     if _tc_eligible(query):
         backends.append("tc")
-        tc_splits = _tc_split_k_candidates(query)
+        tc_splits = _tc_split_k_candidates(query, device)
     if _prefill_eligible(query):
         backends.append("prefill")
     if _torch_eligible(query):
@@ -348,7 +353,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=18,
+    candidate_contract_version=19,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

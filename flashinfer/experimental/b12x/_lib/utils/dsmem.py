@@ -271,7 +271,10 @@ def sm120_dsmem_split_enabled(
     global_override = parse_pdl_env(os.environ.get("B12X_SM120_DSMEM_SPLIT"))
     if global_override is not None:
         return global_override
-    return bool(default) and get_sm_version(device) == 120
+    sm = get_sm_version(device)
+    if sm == 121:
+        return int(num_splits) in SM120_DSMEM_AUTO_CLUSTER_SIZES
+    return bool(default) and sm == 120
 
 
 def sm120_dsmem_occupancy_ok(
@@ -411,6 +414,8 @@ def sm120_dsmem_auto_enabled(
     )
     if ctas_per_sm < 1:
         return False
+    if get_sm_version(device) == 121:
+        return True
     active_sms = get_active_sm_count(device, stream=stream)
     effective_ctas_per_sm = min(ctas_per_sm, SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM)
     max_clusters_per_wave = (active_sms // split_k) * effective_ctas_per_sm
@@ -589,6 +594,7 @@ def validate_launcher_dsmem_cluster(
     if (
         require_single_wave
         and not _is_no_compile_phase()
+        and get_sm_version(ordinal) != 121
         and int(grid_x) > active_clusters
     ):
         return False
