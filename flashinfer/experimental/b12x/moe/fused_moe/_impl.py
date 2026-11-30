@@ -3209,13 +3209,38 @@ def _heuristic_moe_decode_config(
         )
     ):
         route_planner = "triton"
+    max_active_clusters = None
+    micro_fc1_tile_n = 128
+    capability = (
+        device.compute_capability
+        if device is not None
+        else _current_compute_capability()
+    )
+    if (
+        backend == "micro"
+        and capability == (12, 1)
+        and query.quant_mode == "w4a8_mx"
+        and query.source_format == "fp4_e8m0_k32"
+        and query.intermediate_size % 128 == 64
+    ):
+        max_active_clusters = (
+            12 if query.num_tokens < 12 else (16 if query.num_tokens <= 48 else 24)
+        )
+        if device is not None and device.sm_count > 0:
+            max_active_clusters = min(max_active_clusters, device.sm_count)
+        micro_fc1_tile_n = (
+            64
+            if (query.num_tokens >= 4 and query.intermediate_size % 128 == 64)
+            else 128
+        )
     return MoeDecodeConfig(
         backend=backend,
         route_planner=route_planner,
-        max_active_clusters=None,
+        max_active_clusters=max_active_clusters,
         dynamic_tile_m=dynamic_tile_m,
         dynamic_route_mode=dynamic_route_mode,
         w4a16_route_mode=None,
+        micro_fc1_tile_n=micro_fc1_tile_n,
     )
 
 

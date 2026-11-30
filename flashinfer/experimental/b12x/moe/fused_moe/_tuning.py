@@ -823,11 +823,11 @@ def validate_moe_decode_config(
 
 
 def _csf_default_config(query, config, device):
-    """Choose conservative SM120 scale and tile defaults from routing density."""
+    """Choose conservative SM120/SM121 scale and tile defaults from routing density."""
     if (
         not query.csf_inline_scales
         or device is None
-        or device.compute_capability != (12, 0)
+        or device.compute_capability not in {(12, 0), (12, 1)}
     ):
         return config
     if _compact_w4a8_query(query):
@@ -845,6 +845,8 @@ def _csf_default_config(query, config, device):
                 )
             ),
         )
+    if device.compute_capability != (12, 0):
+        return config
     nvfp4 = _nvfp4_query(query)
     if (
         nvfp4
@@ -1029,7 +1031,13 @@ def _launch_parameter_space(query, device):
         sms = device.sm_count
         ladder = sorted(
             {1 << exponent for exponent in range(sms.bit_length())}
-            | {max(1, sms // 2), max(1, 3 * sms // 4), max(1, 7 * sms // 8), sms}
+            | {
+                max(1, sms // 4),
+                max(1, sms // 2),
+                max(1, 3 * sms // 4),
+                max(1, 7 * sms // 8),
+                sms,
+            }
         )
         return ParameterSpace.create(
             tuple(
@@ -1320,7 +1328,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=74,
+    candidate_contract_version=75,
     knobs=(
         Knob(
             name="backend",
