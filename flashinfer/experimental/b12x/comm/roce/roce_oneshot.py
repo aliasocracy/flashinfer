@@ -76,7 +76,11 @@ DEFAULT_VARLEN_CHUNK_BYTES = 256 * 1024
 
 def default_pipe_threshold(world_size: int) -> int:
     """Smallest all-reduce that takes the two-shot path by default."""
-    return (2 if world_size == 2 else 1) << 20
+    if world_size == 2:
+        return 2 << 20
+    if world_size == 4:
+        return 256 << 10
+    return 1 << 20
 
 
 DEFAULT_GID_INDEX = 3
@@ -652,8 +656,13 @@ class RoceOneshotAllReduce:
 
     @property
     def supports_all_peer_auxiliary(self) -> bool:
-        """False: peer auxiliary inputs (fused residual paths) are not implemented."""
-        return False
+        """True: one-shot and two-shot all-reduce support fused addends."""
+        return True
+
+    @property
+    def supports_gated_all_gather(self) -> bool:
+        """True: direct all-gather supports device-side barrier-free gating."""
+        return True
 
     def should_allreduce(self, inp: torch.Tensor) -> bool:
         """Eligible: contiguous CUDA tensor of a supported dtype, 16-byte total size within ``max_size``.
@@ -890,8 +899,9 @@ class RoceOneshotAllReduce:
                     out = torch.empty_like(inp)
                 ring2_launcher = getattr(prepared, "ring2_launchers", {}).get(inp.dtype)
                 if self._uses_pipe(nbytes):
-                    src = inp if addend is None else inp + addend
-                    self._launch_twoshot(src, out, nbytes, prepared, capturing)
+                    self._launch_twoshot(
+                        inp, out, nbytes, prepared, capturing, addend=addend
+                    )
                 elif self._uses_ring2(inp.dtype, nbytes) and ring2_launcher is not None:
                     self._order_stream(capturing)
                     src = inp
@@ -942,11 +952,20 @@ class RoceOneshotAllReduce:
                         out.copy_(dst)
                 else:
                     self._order_stream(capturing)
-                    src = inp if addend is None else inp + addend
-                    if src.data_ptr() % PACK_BYTES != 0:
-                        aligned = self._aligned_scratch(0, src)
-                        aligned.copy_(src)
-                        src = aligned
+                    src = inp
+                    addend_address = 0
+                    if addend is not None:
+                        if (
+                            inp.data_ptr() % PACK_BYTES == 0
+                            and addend.data_ptr() % PACK_BYTES == 0
+                        ):
+                            addend_address = addend.data_ptr()
+                        else:
+                            src = self._aligned_scratch(0, inp)
+                            torch.add(inp, addend, out=src)
+                    elif inp.data_ptr() % PACK_BYTES != 0:
+                        src = self._aligned_scratch(0, inp)
+                        src.copy_(inp)
                     dst = (
                         out
                         if out.data_ptr() % PACK_BYTES == 0
@@ -972,6 +991,7 @@ class RoceOneshotAllReduce:
                         self._poison_address,
                         self.spin_limit,
                         grid_blocks,
+                        addend_address=addend_address,
                     )
                     if dst is not out:
                         out.copy_(dst)
@@ -987,13 +1007,15 @@ class RoceOneshotAllReduce:
         nbytes: int,
         prepared: object,
         capturing: bool,
+        *,
+        addend: Optional[torch.Tensor] = None,
     ) -> None:
         """Launch the pipelined two-shot all-reduce of ``inp`` into ``out``."""
         try:
             launcher = prepared.twoshot_launchers[inp.dtype]
         except KeyError as exc:
             raise ValueError("RoCE two-shot dtype differs from preparation") from exc
-        self._launch_pipelined(launcher, inp, out, nbytes, capturing)
+        self._launch_pipelined(launcher, inp, out, nbytes, capturing, addend=addend)
 
     def _launch_pipelined(
         self,
@@ -1004,9 +1026,14 @@ class RoceOneshotAllReduce:
         capturing: bool,
         *,
         col_row_packs: Optional[int] = None,
+        addend: Optional[torch.Tensor] = None,
     ) -> None:
         """Launch one pipelined kernel (two-shot, reduce-scatter or shard gather) over an ``nbytes`` message."""
-        if inp.data_ptr() % PACK_BYTES or out.data_ptr() % PACK_BYTES:
+        if (
+            inp.data_ptr() % PACK_BYTES
+            or out.data_ptr() % PACK_BYTES
+            or (addend is not None and addend.data_ptr() % PACK_BYTES)
+        ):
             # The alignment scratch is sized for one-shot messages only.
             raise ValueError("RoCE pipelined collectives need 16-byte aligned tensors")
         chunk_packs, chunks = self._pipe_geometry(nbytes)
@@ -1032,6 +1059,8 @@ class RoceOneshotAllReduce:
         )
         if col_row_packs is not None:
             launcher(*args, col_row_packs)
+        elif addend is not None:
+            launcher(*args, addend_address=addend.data_ptr())
         else:
             launcher(*args)
 
@@ -1462,11 +1491,12 @@ class RoceOneshotAllReduce:
         prepared: object,
         dim: int = -1,
         out: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
         stream: object = None,
     ) -> torch.Tensor:
         """Public priming entry point for a materialized RoCE all-gather state."""
         return self._run_prepared_all_gather(
-            inp, prepared=prepared, dim=dim, out=out, stream=stream
+            inp, prepared=prepared, dim=dim, out=out, gate=gate, stream=stream
         )
 
     def run_prepared_all_gather_varlen(
@@ -1511,13 +1541,15 @@ class RoceOneshotAllReduce:
                     "out must be a contiguous tensor on the input's device of the gathered shape"
                 )
             if gate is not None and (
-                gate.device != self.device
+                not gate.is_cuda
+                or gate.device != self.device
                 or gate.dtype != torch.int32
                 or gate.numel() != 1
                 or not gate.is_contiguous()
+                or gate.data_ptr() % 4 != 0
             ):
                 raise ValueError(
-                    "gate must be a contiguous single-element int32 tensor on the runtime's device"
+                    "gated RoCE all-gather requires a contiguous 4-byte aligned 1-element int32 CUDA gate"
                 )
             gate_address = 0 if gate is None else gate.data_ptr()
             context = (
@@ -1530,6 +1562,10 @@ class RoceOneshotAllReduce:
                 direct = self._direct_gather_layout(inp, dim) and (
                     out is None or out.data_ptr() % PACK_BYTES == 0
                 )
+                if gate is not None and not direct:
+                    raise ValueError(
+                        "gated RoCE all-gather requires a 16-byte aligned direct layout"
+                    )
                 if direct:
                     if out is None:
                         out = torch.empty(shape, dtype=inp.dtype, device=inp.device)

@@ -117,6 +117,11 @@ class _PreparedRoce:
     # dtype -> launcher of the 4-rank closed-ring two-step split-buffer all-reduce.
     ring2_launchers: dict[torch.dtype, object] = field(default_factory=dict)
 
+    @property
+    def supports_gated_all_gather(self) -> bool:
+        """True: direct all-gather supports device-side barrier-free gating."""
+        return True
+
     def all_reduce(
         self,
         inp: torch.Tensor,
