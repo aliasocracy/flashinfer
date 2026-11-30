@@ -36,14 +36,14 @@ GB10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
         (RTX, 33, 5128, False, False, None),
         (RTX, 33, 1024, False, False, None),
         (RTX, 64, 5128, False, False, None),
-        # SM121 (GB10) retains baseline M<=28 contiguous / M<=32 strided and tile_n=16.
+        # SM121 (GB10) retains M<=28 contiguous / M<=32 strided and uses tile_n=32 for M>=17, 512<=N<=2560.
         (GB10, 28, 5128, True, True, 16),
-        (GB10, 28, 2560, True, True, 16),
+        (GB10, 28, 2560, True, True, 32),
         (GB10, 29, 1024, True, False, None),
         (GB10, 29, 2560, True, False, None),
         (GB10, 32, 2560, True, False, None),
         (GB10, 48, 1024, True, False, None),
-        (GB10, 32, 2560, False, True, 16),
+        (GB10, 32, 2560, False, True, 32),
         (GB10, 33, 2560, False, False, None),
     ],
 )
@@ -90,12 +90,8 @@ def test_mxfp8_tc_gemv_choices_off_effort_and_sm121_unchanged(device, out_featur
             choices = TUNING.choices(query, device)
             assert choices
             assert any(cfg == default for _, cfg in choices)
-            if device == GB10:
-                if rows >= 29:
-                    assert default.mode == "quantized"
-                else:
-                    assert default.a16_backend == "tc_gemv"
-                    assert default.tile_n == 16
+            if device == GB10 and rows >= 29:
+                assert default.mode == "quantized"
             elif default.a16_backend == "tc_gemv":
                 want_n32 = (
                     rows >= 17 and in_features >= 2048 and 512 <= out_features <= 2560
@@ -561,3 +557,55 @@ def test_w4a8_compact_kernels_gate_negative_expert_ids_cleanly():
     assert phase2.direct_routes and phase2.fused_topk == 6 and phase2.fused_groups == 2
     phase2_src = inspect.getsource(W4A8MaterializedPhase2Kernel.kernel)
     assert "if valid0 or valid1:" in phase2_src
+
+
+def test_wo_quant_chunks_64():
+    from b12x.gemm._shared.wo_mxfp8 import _wo_quant_chunks_per_program
+
+    assert _wo_quant_chunks_per_program(4096, maximum=64) == 64
+    assert _wo_quant_chunks_per_program(5120, maximum=64) == 32
+    assert _wo_quant_chunks_per_program(512, maximum=64) == 16
+    with pytest.raises(ValueError, match="chunk limit"):
+        _wo_quant_chunks_per_program(5120, maximum=128)
+
+
+def test_sm121_mxfp8_mma_warps_8_and_compact_search_candidates():
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+
+    qkv_a_m6 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=6,
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=2112,
+        activation_mode="auto",
+    )
+    default_m6 = TUNING.default_config(qkv_a_m6, GB10)
+    assert default_m6.a16_backend == "tc_gemv"
+    assert default_m6.mma_warps == 8
+
+    cands_m6 = [cfg for _, cfg in TUNING.eligible_plan(qkv_a_m6, GB10).candidates]
+    assert any(
+        cfg.mode == "a16"
+        and cfg.a16_backend == "auto"
+        and cfg.tile_m == 16
+        and cfg.tile_n == 64
+        for cfg in cands_m6
+    )
+
+    engram_m16 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=16,
+        in_features=1536,
+        padded_in_features=1536,
+        out_features=25600,
+        activation_mode="auto",
+    )
+    cands_engram = [cfg for _, cfg in TUNING.eligible_plan(engram_m16, GB10).candidates]
+    assert any(
+        cfg.mode == "quantized"
+        and cfg.dense_config is not None
+        and cfg.dense_config["tile_m"] == 64
+        and cfg.dense_config["tile_n"] == 64
+        for cfg in cands_engram
+    )
