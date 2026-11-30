@@ -47,10 +47,12 @@ from .rates import (
     PER_EXPERT_SCHEMAS,
     RATE_CODE,
     RATE_TILE_U32,
+    csf_inline_geometry,
     decode_row_base_csf_plane,
     max_tile_u32,
     normalize_rate_set,
     pack_per_expert_streams_cpu,
+    pack_row_base_csf_to_block_payload,
 )
 from .p8_coupled_scales import (
     COUPLED_SCHEMA as P8_COUPLED_SCHEMA,
@@ -198,10 +200,44 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         # Keep high and residual carriers disjoint for every enabled row.
         kernel.p8_input_rowpack_stride = rp2_stride
         kernel.materialized_phase1_kernel.p8_input_rowpack_stride = rp2_stride
+    w13_csf_reader = None
+    w2_csf_reader = None
+    if spec.csf_inline_scales:
+        from b12x._lib.quant.csf_inline import CsfInlineReader
+
+        w13_csf_reader = CsfInlineReader(
+            csf_inline_geometry(
+                experts=spec.experts,
+                section_rows=spec.intermediate,
+                columns=spec.hidden // 32,
+                sections=2,
+            )
+        )
+        w2_csf_reader = CsfInlineReader(
+            csf_inline_geometry(
+                experts=spec.experts,
+                section_rows=spec.hidden,
+                columns=spec.intermediate // 32,
+                sections=1,
+            )
+        )
+    kernel.trellis_alphabet = spec.alphabet
+    for _sub, _reader in (
+        (kernel.materialized_phase1_kernel, w13_csf_reader),
+        (kernel.materialized_phase2_kernel, w2_csf_reader),
+        (getattr(kernel, "p8_m16_phase1_kernel", None), w13_csf_reader),
+        (getattr(kernel, "p8_m16_phase2_kernel", None), w2_csf_reader),
+    ):
+        if _sub is not None:
+            _sub.trellis_alphabet = spec.alphabet
+            _sub.num_topk = spec.topk
+            _sub.csf_inline = bool(spec.csf_inline_scales)
+            _sub.csf_reader = _reader
+            if spec.full_coupled:
+                _sub.p8_intermediate = spec.intermediate
+                _sub.p8_hidden = spec.hidden
+                _sub.p8_experts = spec.experts
     if spec.full_coupled:
-        # Both M1 and grouped owners share the scale/sign plane geometry.
-        kernel.materialized_phase1_kernel.p8_intermediate = spec.intermediate
-        kernel.materialized_phase2_kernel.p8_intermediate = spec.intermediate
         if small_m:
             kernel.materialized_phase1_kernel.p8_tile_major = spec.tile_major_tasks
             kernel.materialized_phase2_kernel.p8_tile_major = spec.tile_major_tasks
@@ -239,7 +275,9 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
     if strip_reduce or fp16_route:
         from b12x.moe._shared.p8.kernels.p8_coupled_topk import P8CoupledTopKSumKernel
 
-        reducer_inst = P8CoupledTopKSumKernel(topk=spec.topk, hidden=spec.hidden)
+        reducer_inst = P8CoupledTopKSumKernel(
+            topk=spec.topk, hidden=spec.hidden, experts=spec.experts
+        )
         if strip_reduce:
             launch._strip_reducer = reducer_inst
         if fp16_route:
@@ -350,6 +388,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             ("fc2_k5_funnel", int(small_m and spec.rate_set == ("k5",))),
             ("grouped_fc2_grid376", int(not small_m)),
             ("compact_input_storage", int(spec.compact_input_storage and not small_m)),
+            ("csf_inline_scales", int(spec.csf_inline_scales)),
             ("strip_reduce", int(strip_reduce)),
             ("fp16_route_output", int(fp16_route)),
             ("tile_major_tasks", int(spec.tile_major_tasks and small_m)),
@@ -371,6 +410,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             ("scale_sandwich", int(spec.scale_sandwich)),
             ("full_coupled", int(spec.full_coupled)),
             ("codebook", "procedural_npk"),
+            ("alphabet", spec.alphabet),
             ("deterministic_output", int(spec.deterministic_output)),
             ("down_remainder", int(spec.p8_down_remainder)),
             (
@@ -406,7 +446,9 @@ def _build_coupled_reducer(spec: P8ProgramSpec):
     from b12x.moe._shared.p8.kernels.p8_coupled_topk import P8CoupledTopKSumKernel
 
     compiled = b12x_compile(
-        P8CoupledTopKSumKernel(topk=spec.topk, hidden=spec.hidden),
+        P8CoupledTopKSumKernel(
+            topk=spec.topk, hidden=spec.hidden, experts=spec.experts
+        ),
         make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -419,6 +461,7 @@ def _build_coupled_reducer(spec: P8ProgramSpec):
             8,
             ("topk", spec.topk),
             ("hidden", spec.hidden),
+            ("experts", spec.experts),
             ("route_dtype", "fp32"),
         ),
     )
@@ -610,6 +653,7 @@ class P8NativeTPMoE:
             )
         self.compact_scale_storage = bool(compact_scale_storage)
         self.compact_input_storage = bool(compact_input_storage)
+        self.csf_inline_scales = bool(options.csf_inline_scales)
         self.tp_rank = int(tp_rank)
         self.world_size = int(world_size)
         if self.world_size not in (2, 4) or self.tp_rank not in range(self.world_size):
@@ -617,10 +661,8 @@ class P8NativeTPMoE:
                 f"P8 native supports TP2 and TP4 only; got world_size={self.world_size}, tp_rank={self.tp_rank}"
             )
         self.layer = int(layer)
-        if not 3 <= self.layer <= 45:
-            raise ValueError(
-                "P8 native layer must be in GLM routed layers 3..44 or MTP45"
-            )
+        if self.layer < 0:
+            raise ValueError(f"P8 native layer must be non-negative; got {self.layer}")
         self.topk = int(topk)
         self.hidden = int(hidden)
         self.intermediate = int(intermediate)
@@ -643,10 +685,15 @@ class P8NativeTPMoE:
         if self.small_m_scheduler and (
             not self.deterministic_output
             or force_materialized is not None
-            or (topk, hidden, intermediate) != (8, 4096, 2048 // self.world_size)
+            or topk <= 0
+            or hidden <= 0
+            or hidden % 512 != 0
+            or intermediate <= 0
+            or intermediate % 128 != 0
         ):
             raise ValueError(
-                "P8 small-M requires deterministic GLM TP4 and automatic fallback"
+                "P8 small-M requires deterministic output, automatic fallback, "
+                "512-aligned hidden, and 128-aligned intermediate"
             )
         if self.mac_override is not None and self.mac_override <= 0:
             raise ValueError("mac_override must be positive")
@@ -697,15 +744,21 @@ class P8NativeTPMoE:
                         self.world_size
                     ):
                         raise RuntimeError("per-expert v2 tp_size/world_size mismatch")
+                    alphabet = str(metadata.get("alphabet", "")).strip()
+                    if alphabet not in ("e4m3", "e2m1"):
+                        raise RuntimeError(
+                            f"unsupported per-expert v2 alphabet: {alphabet!r}"
+                        )
+                    self.alphabet = alphabet
                     base_required = {
                         "layer": str(self.layer),
                         "rank": str(self.tp_rank),
-                        "alphabet": "e4m3",
                         "scale": "ue8m0-k32",
                         "pair_mix_multiplier": str(PAIR_MIX_MULTIPLIER),
                         "pair_mix_increment": str(PAIR_MIX_INCREMENT),
                     }
                 else:
+                    self.alphabet = "e4m3"
                     base_required = {
                         "layer": str(self.layer),
                         "rank": str(self.tp_rank),
@@ -718,6 +771,7 @@ class P8NativeTPMoE:
                         "pair_mix_increment": str(PAIR_MIX_INCREMENT),
                     }
             else:
+                self.alphabet = "e4m3"
                 if bits_text not in {"2", "3", "4", "5"}:
                     raise RuntimeError(f"invalid P8 trellis rate: {bits_text!r}")
                 self.trellis_bits = int(bits_text)
@@ -812,7 +866,32 @@ class P8NativeTPMoE:
                 w2_banks = None
                 w13 = src.get_tensor("w13_trellis")
                 w2 = src.get_tensor("w2_trellis")
-            if "w13_scale_ue8m0" in src_keys:
+            w13_csf_raw = None
+            w2_csf_raw = None
+            if "w13_scale_csf_base" in src_keys and self.csf_inline_scales:
+                if metadata.get("csf_encoding") not in CSF_ROW_BASE_ACCEPTED:
+                    raise RuntimeError(
+                        f"unsupported row-base CSF encoding: {metadata.get('csf_encoding')!r}"
+                    )
+                w13_csf_raw = (
+                    src.get_tensor("w13_scale_csf_base"),
+                    src.get_tensor("w13_scale_csf_bitplane"),
+                    src.get_tensor("w13_scale_csf_exceptions"),
+                    src.get_tensor("w13_scale_csf_exc_index"),
+                )
+                w2_csf_raw = (
+                    src.get_tensor("w2_scale_csf_base"),
+                    src.get_tensor("w2_scale_csf_bitplane"),
+                    src.get_tensor("w2_scale_csf_exceptions"),
+                    src.get_tensor("w2_scale_csf_exc_index"),
+                )
+                w13_scale = None
+                w2_scale = None
+            elif "w13_scale_ue8m0" in src_keys:
+                if self.csf_inline_scales:
+                    raise RuntimeError(
+                        "csf_inline_scales requires row-base CSF weight scale tensors"
+                    )
                 w13_scale = src.get_tensor("w13_scale_ue8m0")
                 w2_scale = src.get_tensor("w2_scale_ue8m0")
             elif "w13_scale_csf_base" in src_keys:
@@ -880,7 +959,7 @@ class P8NativeTPMoE:
                 name: int(str(metadata.get(f"experts_{name}", "0")))
                 for name in RATE_CODE
             }
-            if experts != 288 or sum(counts.values()) != experts:
+            if experts <= 0 or sum(counts.values()) != experts:
                 raise RuntimeError(
                     f"invalid per-expert rate counts: {counts} for {experts} experts"
                 )
@@ -956,13 +1035,16 @@ class P8NativeTPMoE:
                 raise RuntimeError(f"unexpected W2 trellis shape {tuple(w2.shape)}")
             self.per_expert_rates = False
             self.rate_set = (f"k{self.trellis_bits}",)
-        if tuple(w13_scale.shape) != (experts, 2 * intermediate, hidden // 32):
-            raise RuntimeError(f"unexpected W13 scale shape {tuple(w13_scale.shape)}")
-        if tuple(w2_scale.shape) != (experts, hidden, intermediate // 32):
-            raise RuntimeError(f"unexpected W2 scale shape {tuple(w2_scale.shape)}")
+        if w13_scale is not None:
+            if tuple(w13_scale.shape) != (experts, 2 * intermediate, hidden // 32):
+                raise RuntimeError(f"unexpected W13 scale shape {tuple(w13_scale.shape)}")
+            if tuple(w2_scale.shape) != (experts, hidden, intermediate // 32):
+                raise RuntimeError(f"unexpected W2 scale shape {tuple(w2_scale.shape)}")
         self.experts = experts
         self.scale_component = None
         self.full_coupled = bool(full_coupled_schema)
+        if self.csf_inline_scales and not self.full_coupled:
+            raise ValueError("csf_inline_scales requires the full-coupled P8 owners")
         if self.compact_scale_storage and not self.full_coupled:
             raise ValueError("compact scales require the external full-coupled owners")
         if (
@@ -1103,35 +1185,60 @@ class P8NativeTPMoE:
             )
             if self.w13_stream.numel() != expected_words:
                 raise ValueError("exact staging FC1 stream extent mismatch")
-        w13_scale = w13_scale.to(device=self.device).contiguous()
-        w2_scale = w2_scale.to(device=self.device).contiguous()
-        # The monolithic kernel consumes the logical [E, N, K/32] UE8M0
-        # plane through the sfb_*_mx ABI slots.  The split materialized
-        # kernels consume a separately repacked copy through *_sfb_rp.
-        # Keep both representations: a one-byte sentinel in the logical slots
-        # is an out-of-bounds scale read, not an identity scale.
-        self.w13_scale_mx = w13_scale.reshape(-1)
-        self.w2_scale_mx = w2_scale.reshape(-1)
-        self.w13_sfb = _e8m0_scale_to_w4a8_sfb_inplace(
-            w13_scale.clone(),
-            weight_E=experts,
-            rows=2 * intermediate,
-            k_dim=hidden,
-            gated_half_rows=intermediate,
-        ).reshape(-1)
-        self.w2_sfb = _e8m0_scale_to_w4a8_sfb_inplace(
-            w2_scale.clone(),
-            weight_E=experts,
-            rows=hidden,
-            k_dim=intermediate,
-        ).reshape(-1)
-        if self.compact_scale_storage:
-            # Full coupling forces external materialized FC1/FC2 for every M.
-            # Logical-scale ABI arguments remain non-null aliases, but are
-            # not read by those owners. Never enable for a monolithic arm.
-            # This is opt-in pending device closure against separate storage.
+        if self.csf_inline_scales:
+            assert w13_csf_raw is not None and w2_csf_raw is not None
+            self.w13_csf_payload = pack_row_base_csf_to_block_payload(
+                *w13_csf_raw,
+                experts=experts,
+                rows=2 * intermediate,
+                columns=hidden // 32,
+                group_rows=intermediate,
+                device=self.device,
+            )
+            self.w2_csf_payload = pack_row_base_csf_to_block_payload(
+                *w2_csf_raw,
+                experts=experts,
+                rows=hidden,
+                columns=intermediate // 32,
+                group_rows=None,
+                device=self.device,
+            )
+            self.w13_sfb = self.w13_csf_payload.storage.view(torch.int32).reshape(-1)
+            self.w2_sfb = self.w2_csf_payload.storage.view(torch.int32).reshape(-1)
             self.w13_scale_mx = self.w13_sfb
             self.w2_scale_mx = self.w2_sfb
+        else:
+            self.w13_csf_payload = None
+            self.w2_csf_payload = None
+            w13_scale = w13_scale.to(device=self.device).contiguous()
+            w2_scale = w2_scale.to(device=self.device).contiguous()
+            # The monolithic kernel consumes the logical [E, N, K/32] UE8M0
+            # plane through the sfb_*_mx ABI slots.  The split materialized
+            # kernels consume a separately repacked copy through *_sfb_rp.
+            # Keep both representations: a one-byte sentinel in the logical slots
+            # is an out-of-bounds scale read, not an identity scale.
+            self.w13_scale_mx = w13_scale.reshape(-1)
+            self.w2_scale_mx = w2_scale.reshape(-1)
+            self.w13_sfb = _e8m0_scale_to_w4a8_sfb_inplace(
+                w13_scale.clone(),
+                weight_E=experts,
+                rows=2 * intermediate,
+                k_dim=hidden,
+                gated_half_rows=intermediate,
+            ).reshape(-1)
+            self.w2_sfb = _e8m0_scale_to_w4a8_sfb_inplace(
+                w2_scale.clone(),
+                weight_E=experts,
+                rows=hidden,
+                k_dim=intermediate,
+            ).reshape(-1)
+            if self.compact_scale_storage:
+                # Full coupling forces external materialized FC1/FC2 for every M.
+                # Logical-scale ABI arguments remain non-null aliases, but are
+                # not read by those owners. Never enable for a monolithic arm.
+                # This is opt-in pending device closure against separate storage.
+                self.w13_scale_mx = self.w13_sfb
+                self.w2_scale_mx = self.w2_sfb
         # These are descriptor carriers only; they alias the trellis storage
         # above and therefore add zero payload bytes.  Their trailing extent is
         # the PACKED row length, which is bits/8 bytes per weight: hidden // 2
@@ -1161,8 +1268,8 @@ class P8NativeTPMoE:
             else self.zero_rotation
         )
         self.ones = torch.ones(experts, dtype=torch.float32, device=self.device)
-        if self.small_m_scheduler and self.experts != 288:
-            raise ValueError("P8 small-M requires 288 experts")
+        if self.small_m_scheduler and self.experts <= 0:
+            raise ValueError("P8 small-M requires positive expert count")
         # Every stored rate compiles both owners: the small-M (M1) arm for the
         # row counts it serves and the fused grouped arm for the rest. The
         # grouped owner is the M32-or-M64/N128 arm the tile policy or a raced
@@ -1182,6 +1289,7 @@ class P8NativeTPMoE:
         # kernel receives it (see ``P8ProgramSpec``).
         self.program_spec = P8ProgramSpec(
             rate_set=self.rate_set,
+            alphabet=self.alphabet,
             experts=self.experts,
             hidden=self.hidden,
             intermediate=self.intermediate,
@@ -1197,6 +1305,7 @@ class P8NativeTPMoE:
             rp2_skip_input_clear=self.rp2_skip_input_clear,
             prefill_chunk_tokens=self.prefill_chunk_tokens,
             compact_input_storage=self.compact_input_storage,
+            csf_inline_scales=self.csf_inline_scales,
             p8_down_remainder=self.p8_down_remainder,
             dx2_phases=self._dx2_phases,
             p8_dx2_rowpack=self.p8_dx2_rowpack,

@@ -84,6 +84,7 @@ class P8RuntimeOptions:
     debug_capture: bool = False
     compact_scale_storage: bool = False
     compact_input_storage: bool = False
+    csf_inline_scales: bool = False
     tile_major_tasks: bool = False
     fc1_a_swizzle_rotate: bool = False
     fc1_exact_staging: bool = False

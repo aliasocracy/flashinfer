@@ -647,11 +647,29 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         )
 
         if cute.arch.warp_idx() == Int32(4):
-            sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
-            cp_async4_shared_global(
-                sfb_base + (lane << Int32(4)),
-                get_ptr_as_int64(down_sfb_rp, sfb_src_word),
-            )
+            if cutlass.const_expr(self.csf_inline):
+                csf_expert = (sfb_tile_base >> Int64(32)).to(Int32)
+                csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                    k64_slice >> Int32(1)
+                )
+                self.csf_reader.stage_compressed(
+                    down_sfb_rp.iterator,
+                    csf_expert,
+                    csf_group,
+                    cute.make_ptr(
+                        cutlass.Uint8,
+                        sfb_base,
+                        cute.AddressSpace.smem,
+                        assumed_align=16,
+                    ),
+                    lane,
+                )
+            else:
+                sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
+                cp_async4_shared_global(
+                    sfb_base + (lane << Int32(4)),
+                    get_ptr_as_int64(down_sfb_rp, sfb_src_word),
+                )
 
     @cute.jit
     def _stage_fc2_asfa_slice(
@@ -727,11 +745,29 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             )
 
         if ptid < Int32(32):
-            sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
-            cp_async4_shared_global(
-                sfb_base + (ptid << Int32(4)),
-                get_ptr_as_int64(down_sfb_rp, sfb_src_word),
-            )
+            if cutlass.const_expr(self.csf_inline):
+                csf_expert = (sfb_tile_base >> Int64(32)).to(Int32)
+                csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                    k64_slice >> Int32(1)
+                )
+                self.csf_reader.stage_compressed(
+                    down_sfb_rp.iterator,
+                    csf_expert,
+                    csf_group,
+                    cute.make_ptr(
+                        cutlass.Uint8,
+                        sfb_base,
+                        cute.AddressSpace.smem,
+                        assumed_align=16,
+                    ),
+                    ptid,
+                )
+            else:
+                sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
+                cp_async4_shared_global(
+                    sfb_base + (ptid << Int32(4)),
+                    get_ptr_as_int64(down_sfb_rp, sfb_src_word),
+                )
 
     @cute.jit
     def _producer_kloop_fc2_fixed_rate(
@@ -823,6 +859,29 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_fc2_bar_sync(5, 64)
+            if cutlass.const_expr(self.csf_inline):
+                if cute.arch.warp_idx() == Int32(4):
+                    cur_asfa = k64_slice % Int32(3)
+                    sfb_dst = (
+                        smem_u
+                        + Int32(self.coop_asfa_start)
+                        + cur_asfa * Int32(self.coop_asfa_bytes)
+                        + Int32(self.coop_sfb_offset)
+                    )
+                    csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                        k64_slice >> Int32(1)
+                    )
+                    self.csf_reader.expand_compressed(
+                        down_sfb_rp.iterator,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            sfb_dst,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        lane,
+                    )
 
             b_base = cute.arch.make_warp_uniform(
                 smem_u
@@ -857,13 +916,13 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                 )
                 d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                     da0, db0, dc0, dd0, lane, s2, s2_b, from_hi, rate_code_const
-                )
+                , alphabet=self.trellis_alphabet)
                 _p8_fc2_st_shared_v4_u32(
                     dec_slot_base + st_off0, d0_0, d0_1, d0_2, d0_3
                 )
                 d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                     da1, db1, dc1, dd1, lane, s2, s2_b, from_hi, rate_code_const
-                )
+                , alphabet=self.trellis_alphabet)
                 _p8_fc2_st_shared_v4_u32(
                     dec_slot_base + st_off1, d1_0, d1_1, d1_2, d1_3
                 )
@@ -875,13 +934,13 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                 )
                 d2_0, d2_1, d2_2, d2_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                     da2, db2, dc2, dd2, lane, s2, s2_b, from_hi, rate_code_const
-                )
+                , alphabet=self.trellis_alphabet)
                 _p8_fc2_st_shared_v4_u32(
                     dec_slot_base + st_off2, d2_0, d2_1, d2_2, d2_3
                 )
                 d3_0, d3_1, d3_2, d3_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                     da3, db3, dc3, dd3, lane, s2, s2_b, from_hi, rate_code_const
-                )
+                , alphabet=self.trellis_alphabet)
                 _p8_fc2_st_shared_v4_u32(
                     dec_slot_base + st_off3, d3_0, d3_1, d3_2, d3_3
                 )
@@ -972,6 +1031,29 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_fc2_bar_sync(5, 64)
+            if cutlass.const_expr(self.csf_inline):
+                if ptid < Int32(32):
+                    cur_asfa = k64_slice % Int32(3)
+                    sfb_dst = (
+                        smem_base
+                        + Int32(self.coop_asfa_start)
+                        + cur_asfa * Int32(self.coop_asfa_bytes)
+                        + Int32(self.coop_sfb_offset)
+                    )
+                    csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                        k64_slice >> Int32(1)
+                    )
+                    self.csf_reader.expand_compressed(
+                        down_sfb_rp.iterator,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            sfb_dst,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        ptid,
+                    )
             b_base = (
                 smem_base
                 + Int32(self.coop_raw_b_start)
@@ -990,6 +1072,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                     d0, d1, d2, d3 = w4a8_trellis_pair_words_rate_dispatch(
                         b_base, lane, bj, bj + Int32(8 * tile_u32),
                         ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                        alphabet=self.trellis_alphabet,
                     )
                     _p8_fc2_st_shared_v4_u32(
                         dec_slot_base + (pj << Int32(9)) + lane16, d0, d1, d2, d3
@@ -1081,15 +1164,21 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
 
         sfb_tile_base = Int64(0)
         if p_warp == Int32(0):
-            packed_tile = cute.arch.make_warp_uniform(output_tile >> Int32(1))
-            packed_half = cute.arch.make_warp_uniform(output_tile & Int32(1))
-            sfb_tile_base = Int64(
-                (expert_idx * packed_output_tiles + packed_tile)
-                * intermediate_tiles
-                * Int32(256)
-                + packed_half * Int32(128)
-                + (lane << Int32(2))
-            )
+            if cutlass.const_expr(self.csf_inline):
+                base_grp = output_tile * Int32(
+                    self.csf_reader.plane.storage.column_groups
+                )
+                sfb_tile_base = (Int64(expert_idx) << Int64(32)) | Int64(base_grp)
+            else:
+                packed_tile = cute.arch.make_warp_uniform(output_tile >> Int32(1))
+                packed_half = cute.arch.make_warp_uniform(output_tile & Int32(1))
+                sfb_tile_base = Int64(
+                    (expert_idx * packed_output_tiles + packed_tile)
+                    * intermediate_tiles
+                    * Int32(256)
+                    + packed_half * Int32(128)
+                    + (lane << Int32(2))
+                )
 
         # Dispatch rate_code ONCE outside the K-loop
         if cutlass.const_expr(self.per_expert_rates):
@@ -1315,11 +1404,29 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             )
 
         if p_warp == Int32(1):
-            sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
-            cp_async4_shared_global(
-                sfb_base + (lane << Int32(4)),
-                get_ptr_as_int64(down_sfb_rp, sfb_src_word),
-            )
+            if cutlass.const_expr(self.csf_inline):
+                csf_expert = (sfb_tile_base >> Int64(32)).to(Int32)
+                csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                    k64_slice >> Int32(1)
+                )
+                self.csf_reader.stage_compressed(
+                    down_sfb_rp.iterator,
+                    csf_expert,
+                    csf_group,
+                    cute.make_ptr(
+                        cutlass.Uint8,
+                        sfb_base,
+                        cute.AddressSpace.smem,
+                        assumed_align=16,
+                    ),
+                    lane,
+                )
+            else:
+                sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
+                cp_async4_shared_global(
+                    sfb_base + (lane << Int32(4)),
+                    get_ptr_as_int64(down_sfb_rp, sfb_src_word),
+                )
 
     @cute.jit
     def _producer_kloop_fc2_m64_fixed_rate(
@@ -1410,6 +1517,29 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_fc2_bar_sync(5, 128)
+            if cutlass.const_expr(self.csf_inline):
+                if p_warp_u == Int32(1):
+                    cur_asfa = k64_slice % Int32(3)
+                    sfb_dst = (
+                        smem_u
+                        + Int32(self.coop_asfa_start)
+                        + cur_asfa * Int32(self.coop_asfa_bytes)
+                        + Int32(self.coop_sfb_offset)
+                    )
+                    csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                        k64_slice >> Int32(1)
+                    )
+                    self.csf_reader.expand_compressed(
+                        down_sfb_rp.iterator,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            sfb_dst,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        lane,
+                    )
 
             b_base = cute.arch.make_warp_uniform(
                 smem_u
@@ -1438,13 +1568,13 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                 )
                 d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                     da0, db0, dc0, dd0, lane, s2, s2_b, from_hi, rate_code_const
-                )
+                , alphabet=self.trellis_alphabet)
                 _p8_fc2_st_shared_v4_u32(
                     dec_slot_base + st_off0, d0_0, d0_1, d0_2, d0_3
                 )
                 d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                     da1, db1, dc1, dd1, lane, s2, s2_b, from_hi, rate_code_const
-                )
+                , alphabet=self.trellis_alphabet)
                 _p8_fc2_st_shared_v4_u32(
                     dec_slot_base + st_off1, d1_0, d1_1, d1_2, d1_3
                 )
@@ -1537,6 +1667,29 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_fc2_bar_sync(5, 128)
+            if cutlass.const_expr(self.csf_inline):
+                if p_warp == Int32(1):
+                    cur_asfa = k64_slice % Int32(3)
+                    sfb_dst = (
+                        smem_base
+                        + Int32(self.coop_asfa_start)
+                        + cur_asfa * Int32(self.coop_asfa_bytes)
+                        + Int32(self.coop_sfb_offset)
+                    )
+                    csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                        k64_slice >> Int32(1)
+                    )
+                    self.csf_reader.expand_compressed(
+                        down_sfb_rp.iterator,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            sfb_dst,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        lane,
+                    )
             b_base = (
                 smem_base
                 + Int32(self.coop_raw_b_start)
@@ -1555,6 +1708,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                     d0, d1, d2, d3 = w4a8_trellis_pair_words_rate_dispatch(
                         b_base, lane, bj, bj + Int32(8 * tile_u32),
                         ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                        alphabet=self.trellis_alphabet,
                     )
                     _p8_fc2_st_shared_v4_u32(
                         dec_slot_base + (pj << Int32(9)) + lane16, d0, d1, d2, d3
@@ -1638,15 +1792,21 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
 
         sfb_tile_base = Int64(0)
         if p_warp == Int32(1):
-            packed_tile = cute.arch.make_warp_uniform(output_tile >> Int32(1))
-            packed_half = cute.arch.make_warp_uniform(output_tile & Int32(1))
-            sfb_tile_base = Int64(
-                (expert_idx * packed_output_tiles + packed_tile)
-                * intermediate_tiles
-                * Int32(256)
-                + packed_half * Int32(128)
-                + (lane << Int32(2))
-            )
+            if cutlass.const_expr(self.csf_inline):
+                base_grp = output_tile * Int32(
+                    self.csf_reader.plane.storage.column_groups
+                )
+                sfb_tile_base = (Int64(expert_idx) << Int64(32)) | Int64(base_grp)
+            else:
+                packed_tile = cute.arch.make_warp_uniform(output_tile >> Int32(1))
+                packed_half = cute.arch.make_warp_uniform(output_tile & Int32(1))
+                sfb_tile_base = Int64(
+                    (expert_idx * packed_output_tiles + packed_tile)
+                    * intermediate_tiles
+                    * Int32(256)
+                    + packed_half * Int32(128)
+                    + (lane << Int32(2))
+                )
 
         if cutlass.const_expr(self.per_expert_rates):
             rate_code = cute.arch.make_warp_uniform(expert_rate[expert_idx].to(Int32))
@@ -2666,11 +2826,11 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             )
             d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 da0, db0, dc0, dd0, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_fc2_st_shared_v4_u32(dec_b0 + st_off0, d0_0, d0_1, d0_2, d0_3)
             d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 da1, db1, dc1, dd1, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_fc2_st_shared_v4_u32(dec_b0 + st_off1, d1_0, d1_1, d1_2, d1_3)
             _p8_fc2_bar_arrive(1, 192)
 
@@ -2705,11 +2865,11 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             )
             d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 da0, db0, dc0, dd0, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_fc2_st_shared_v4_u32(dec_b1 + st_off0, d0_0, d0_1, d0_2, d0_3)
             d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 da1, db1, dc1, dd1, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_fc2_st_shared_v4_u32(dec_b1 + st_off1, d1_0, d1_1, d1_2, d1_3)
             _p8_fc2_bar_arrive(2, 192)
 
@@ -3300,7 +3460,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             hcol = lane << Int32(2)
             output_col = output_tile * Int32(128) + hcol
             scatter_col = scatter_col_tile * Int32(128) + hcol
-            down_svh_base = Int32(4096 + 288 * 3 * self.p8_intermediate) + output_col
+            down_svh_base = Int32(self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate) + output_col
             svh0 = scale_component[down_svh_base].to(cutlass.Float32)
             svh1 = scale_component[down_svh_base + Int32(1)].to(cutlass.Float32)
             svh2 = scale_component[down_svh_base + Int32(2)].to(cutlass.Float32)
@@ -3422,6 +3582,14 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         )
         if cutlass.const_expr(self.cold_m16_kernel is not None):
             self.cold_m16_kernel.p8_intermediate = int(self.p8_intermediate)
+            self.cold_m16_kernel.p8_hidden = int(getattr(self, "p8_hidden", 4096))
+            self.cold_m16_kernel.p8_experts = int(getattr(self, "p8_experts", 288))
+            self.cold_m16_kernel.num_topk = int(getattr(self, "num_topk", 8))
+            self.cold_m16_kernel.csf_inline = bool(getattr(self, "csf_inline", False))
+            self.cold_m16_kernel.csf_reader = getattr(self, "csf_reader", None)
+            self.cold_m16_kernel.trellis_alphabet = str(
+                getattr(self, "trellis_alphabet", "e4m3")
+            )
             self.cold_m16_kernel.fp16_route_output = bool(self.fp16_route_output)
             self.cold_m16_kernel(
                 intermediate_u32,
@@ -3584,6 +3752,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
 
         use_m256 = (
             self.fp16_route_output
+            and not bool(getattr(self, "csf_inline", False))
             and (
                 self.per_expert_rates
                 or (
