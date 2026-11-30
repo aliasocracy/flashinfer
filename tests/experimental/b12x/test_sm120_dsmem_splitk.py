@@ -23,6 +23,7 @@ from b12x._lib.utils.dsmem import (
     get_active_sm_count,
     query_cluster_occupancy,
     sm120_dsmem_auto_enabled,
+    sm120_dsmem_auto_requires_single_wave,
     sm120_dsmem_cluster_feasible,
     sm120_dsmem_context_key,
     sm120_dsmem_occupancy_ok,
@@ -193,17 +194,29 @@ def test_dsmem_helper_and_tc_gemv_auto_occupancy_gating(
     monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
     monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
 
-    # Default is False even on SM120; default=True strictly gated to SM120 (12, 0) not SM121
+    # Default is False on SM120 unless default=True; SM121 defaults on for auto cluster sizes (2, 4)
     assert (
         sm120_dsmem_split_enabled(0, num_splits=4, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
         is False
     )
     assert sm120_dsmem_split_enabled(0, num_splits=4, default=True) is True
     monkeypatch.setattr("b12x._lib.utils.dsmem.get_sm_version", lambda _dev: 121)
-    assert sm120_dsmem_split_enabled(0, num_splits=4, default=True) is False
-    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "1")
     assert (
         sm120_dsmem_split_enabled(0, num_splits=4, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
+        is True
+    )
+    assert (
+        sm120_dsmem_split_enabled(0, num_splits=8, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
+        is False
+    )
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
+    assert (
+        sm120_dsmem_split_enabled(0, num_splits=4, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
+        is False
+    )
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "1")
+    assert (
+        sm120_dsmem_split_enabled(0, num_splits=8, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
         is True
     )
     monkeypatch.setattr("b12x._lib.utils.dsmem.get_sm_version", lambda _dev: 120)
@@ -404,6 +417,49 @@ def test_dsmem_helper_and_tc_gemv_auto_occupancy_gating(
             threads_per_block=128,
             dynamic_smem_bytes=2064,
             require_single_wave=True,
+            ordinal=0,
+        )
+        is True
+    )
+
+
+def test_sm121_dsmem_auto_allows_multiwave_without_bypassing_validator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SM121 relaxes automatic single-wave gating while keeping explicit validation strict."""
+    from b12x._lib.utils import dsmem
+
+    stub_raw = object()
+    stub_launcher = SimpleNamespace(__b12x_dependencies__=(stub_raw,))
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(dsmem, "_CLUSTER_OCCUPANCY_CACHE", {})
+    monkeypatch.setattr(dsmem, "query_cluster_occupancy", lambda *_a, **_kw: (4, 12))
+
+    monkeypatch.setattr(dsmem, "get_sm_version", lambda _d=None: 120)
+    assert sm120_dsmem_auto_requires_single_wave(0) is True
+
+    monkeypatch.setattr(dsmem, "get_sm_version", lambda _d=None: 121)
+    assert sm120_dsmem_auto_requires_single_wave(0) is False
+    assert (
+        validate_launcher_dsmem_cluster(
+            stub_launcher,
+            grid_x=64,
+            cluster_size=4,
+            threads_per_block=128,
+            dynamic_smem_bytes=2064,
+            require_single_wave=True,
+            ordinal=0,
+        )
+        is False
+    )
+    assert (
+        validate_launcher_dsmem_cluster(
+            stub_launcher,
+            grid_x=64,
+            cluster_size=4,
+            threads_per_block=128,
+            dynamic_smem_bytes=2064,
+            require_single_wave=sm120_dsmem_auto_requires_single_wave(0),
             ordinal=0,
         )
         is True

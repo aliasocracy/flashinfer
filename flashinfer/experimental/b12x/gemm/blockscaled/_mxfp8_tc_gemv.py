@@ -44,6 +44,7 @@ from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
     dsmem_partials_smem_bytes,
     sm120_dsmem_auto_enabled,
+    sm120_dsmem_auto_requires_single_wave,
     sm120_dsmem_cluster_feasible,
     validate_launcher_dsmem_cluster,
 )
@@ -221,23 +222,20 @@ def _ld_global_nc_v4_u32_ro(addr: Int64, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _ld_global_nc_evict_v4_u32(addr: Int64, *, loc=None, ip=None):
+def _ld_global_evict_v8_u32(addr: Int64, *, loc=None, ip=None):
     res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        llvm.StructType.get_literal([T.i32()] * 8),
         [Int64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        has_side_effects=False,
+        "ld.global.L2::evict_first.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
     )
-    return (
-        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
     )
 
 
@@ -260,7 +258,9 @@ def _ld_global_nc_evict_v8_u32(addr: Int64, *, loc=None, ip=None):
 
 
 @cute.jit
-def _load_weight_v8_u32(w_base: Int64, addr: Int64):
+def _load_weight_v8_u32(
+    w_base: Int64, addr: Int64, coherent: cutlass.Constexpr[bool] = False
+):
     p0 = Uint32(0)
     p1 = Uint32(0)
     p2 = Uint32(0)
@@ -270,10 +270,13 @@ def _load_weight_v8_u32(w_base: Int64, addr: Int64):
     p6 = Uint32(0)
     p7 = Uint32(0)
     if (w_base & Int64(31)) == Int64(0):
-        p0, p1, p2, p3, p4, p5, p6, p7 = _ld_global_nc_evict_v8_u32(addr)
+        if cutlass.const_expr(coherent):
+            p0, p1, p2, p3, p4, p5, p6, p7 = _ld_global_evict_v8_u32(addr)
+        else:
+            p0, p1, p2, p3, p4, p5, p6, p7 = _ld_global_nc_evict_v8_u32(addr)
     else:
-        p0, p1, p2, p3 = _ld_global_nc_evict_v4_u32(addr)
-        p4, p5, p6, p7 = _ld_global_nc_evict_v4_u32(addr + Int64(16))
+        p0, p1, p2, p3 = _load_v4_u32(addr, coherent)
+        p4, p5, p6, p7 = _load_v4_u32(addr + Int64(16), coherent)
     return (p0, p1, p2, p3, p4, p5, p6, p7)
 
 
@@ -633,19 +636,21 @@ class MXFP8MultiRowTCGemvKernel:
                 w_off = Int64(k_col)
                 x_off = Int64(k_col) * Int64(2)
                 pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7 = _load_weight_v8_u32(
-                    w_base, w_base + Int64(row_a) * Int64(self.k) + w_off
+                    w_base, w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
                 )
                 pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7 = _load_weight_v8_u32(
-                    w_base, w_base + Int64(row_b) * Int64(self.k) + w_off
+                    w_base, w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
                 )
                 sa = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_a, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_a, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 sb = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_b, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_b, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 pa_words = (pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7)
@@ -704,20 +709,22 @@ class MXFP8MultiRowTCGemvKernel:
                 g = chunk * Int32(2) + (quad >> Int32(1))
                 w_off = Int64(k_col)
                 x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3 = _ld_global_nc_evict_v4_u32(
-                    w_base + Int64(row_a) * Int64(self.k) + w_off
+                pa0, pa1, pa2, pa3 = _load_v4_u32(
+                    w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
                 )
-                pb0, pb1, pb2, pb3 = _ld_global_nc_evict_v4_u32(
-                    w_base + Int64(row_b) * Int64(self.k) + w_off
+                pb0, pb1, pb2, pb3 = _load_v4_u32(
+                    w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
                 )
                 sa = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_a, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_a, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 sb = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_b, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_b, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 for half in cutlass.range_constexpr(2):
@@ -787,36 +794,40 @@ class MXFP8MultiRowTCGemvKernel:
                 g = chunk * Int32(2) + (quad >> Int32(1))
                 w_off = Int64(k_col)
                 x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3 = _ld_global_nc_evict_v4_u32(
-                    w_base + Int64(row_a0) * Int64(self.k) + w_off
+                pa0, pa1, pa2, pa3 = _load_v4_u32(
+                    w_base + Int64(row_a0) * Int64(self.k) + w_off, self.use_pdl
                 )
-                pb0, pb1, pb2, pb3 = _ld_global_nc_evict_v4_u32(
-                    w_base + Int64(row_b0) * Int64(self.k) + w_off
+                pb0, pb1, pb2, pb3 = _load_v4_u32(
+                    w_base + Int64(row_b0) * Int64(self.k) + w_off, self.use_pdl
                 )
-                pc0, pc1, pc2, pc3 = _ld_global_nc_evict_v4_u32(
-                    w_base + Int64(row_a1) * Int64(self.k) + w_off
+                pc0, pc1, pc2, pc3 = _load_v4_u32(
+                    w_base + Int64(row_a1) * Int64(self.k) + w_off, self.use_pdl
                 )
-                pd0, pd1, pd2, pd3 = _ld_global_nc_evict_v4_u32(
-                    w_base + Int64(row_b1) * Int64(self.k) + w_off
+                pd0, pd1, pd2, pd3 = _load_v4_u32(
+                    w_base + Int64(row_b1) * Int64(self.k) + w_off, self.use_pdl
                 )
                 sa0 = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_a0, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_a0, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 sb0 = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_b0, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_b0, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 sa1 = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_a1, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_a1, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 sb1 = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_b1, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_b1, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 for half in cutlass.range_constexpr(2):
@@ -1238,7 +1249,7 @@ def _compile_mxfp8_tc_gemv_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv", 12, key
+                "gemm.blockscaled.mxfp8_tc_gemv", 13, key
             ),
         )
 
@@ -1415,7 +1426,8 @@ def compile_mxfp8_tc_gemv(
             cluster_size=split_k,
             threads_per_block=eff_warps * _LANES,
             dynamic_smem_bytes=dsmem_partials_smem_bytes(eff_warps, max_rows, n_tiles),
-            require_single_wave=auto_dsmem,
+            require_single_wave=auto_dsmem
+            and sm120_dsmem_auto_requires_single_wave(ordinal),
             ordinal=ordinal,
         ):
             if auto_dsmem:
@@ -1661,7 +1673,8 @@ def compile_mxfp8_tc_gemv_rope(
             cluster_size=split_k,
             threads_per_block=eff_warps * _LANES,
             dynamic_smem_bytes=dsmem_partials_smem_bytes(eff_warps, max_rows, n_tiles),
-            require_single_wave=auto_dsmem,
+            require_single_wave=auto_dsmem
+            and sm120_dsmem_auto_requires_single_wave(ordinal),
             ordinal=ordinal,
         ):
             if auto_dsmem:

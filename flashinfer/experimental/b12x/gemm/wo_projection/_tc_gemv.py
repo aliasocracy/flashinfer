@@ -37,6 +37,7 @@ from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
     dsmem_partials_smem_bytes,
     sm120_dsmem_auto_enabled,
+    sm120_dsmem_auto_requires_single_wave,
     sm120_dsmem_cluster_feasible,
     validate_launcher_dsmem_cluster,
 )
@@ -47,8 +48,6 @@ from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _e4m3x4_scaled_to_bf16x2x2_sm120,
     _f8_128x4_offset,
     _ld_global_cg_v4_f32,
-    _ld_global_nc_evict_v4_u32,
-    _ld_global_nc_u8,
     _load_u8,
     _load_v4_u32,
     _load_weight_v8_u32,
@@ -319,16 +318,20 @@ class GroupedWoaTCGemvKernel:
             x_off = Int64(k_col) * Int64(2)
 
             pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7 = _load_weight_v8_u32(
-                w_base, w_base + Int64(row_a) * Int64(self.k) + w_off
+                w_base, w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
             )
             pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7 = _load_weight_v8_u32(
-                w_base, w_base + Int64(row_b) * Int64(self.k) + w_off
+                w_base, w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
             )
             sa = _ue8m0_to_bf16x2_sm120(
-                _ld_global_nc_u8(s_base + _f8_128x4_offset(row_a, sf_g, self.k_blocks4))
+                _load_u8(
+                    s_base + _f8_128x4_offset(row_a, sf_g, self.k_blocks4), self.use_pdl
+                )
             )
             sb = _ue8m0_to_bf16x2_sm120(
-                _ld_global_nc_u8(s_base + _f8_128x4_offset(row_b, sf_g, self.k_blocks4))
+                _load_u8(
+                    s_base + _f8_128x4_offset(row_b, sf_g, self.k_blocks4), self.use_pdl
+                )
             )
             pa_words = (pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7)
             pb_words = (pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7)
@@ -352,12 +355,20 @@ class GroupedWoaTCGemvKernel:
                             pair0 = (head_d - Int32(self.nope_dim)) >> Int32(1)
                             pos = Int64(positions[token])
                             row_cs = cs_base + pos * cos_sin_stride * Int64(4)
-                            c0, c1, c2, c3 = _ld_global_nc_v4_f32(
-                                row_cs + Int64(pair0) * Int64(4)
-                            )
-                            s0, s1, s2, s3 = _ld_global_nc_v4_f32(
-                                row_cs + Int64(self.half_rope + pair0) * Int64(4)
-                            )
+                            if cutlass.const_expr(self.use_pdl):
+                                c0, c1, c2, c3 = ld_global_v4_f32(
+                                    row_cs + Int64(pair0) * Int64(4)
+                                )
+                                s0, s1, s2, s3 = ld_global_v4_f32(
+                                    row_cs + Int64(self.half_rope + pair0) * Int64(4)
+                                )
+                            else:
+                                c0, c1, c2, c3 = _ld_global_nc_v4_f32(
+                                    row_cs + Int64(pair0) * Int64(4)
+                                )
+                                s0, s1, s2, s3 = _ld_global_nc_v4_f32(
+                                    row_cs + Int64(self.half_rope + pair0) * Int64(4)
+                                )
                             x0 = _inv_rotate_bf16x2(x0, c0, s0)
                             x1 = _inv_rotate_bf16x2(x1, c1, s1)
                             x2 = _inv_rotate_bf16x2(x2, c2, s2)
@@ -394,17 +405,21 @@ class GroupedWoaTCGemvKernel:
             w_off = Int64(k_col)
             x_off = Int64(k_col) * Int64(2)
 
-            pa0, pa1, pa2, pa3 = _ld_global_nc_evict_v4_u32(
-                w_base + Int64(row_a) * Int64(self.k) + w_off
+            pa0, pa1, pa2, pa3 = _load_v4_u32(
+                w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
             )
-            pb0, pb1, pb2, pb3 = _ld_global_nc_evict_v4_u32(
-                w_base + Int64(row_b) * Int64(self.k) + w_off
+            pb0, pb1, pb2, pb3 = _load_v4_u32(
+                w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
             )
             sa = _ue8m0_to_bf16x2_sm120(
-                _ld_global_nc_u8(s_base + _f8_128x4_offset(row_a, sf_g, self.k_blocks4))
+                _load_u8(
+                    s_base + _f8_128x4_offset(row_a, sf_g, self.k_blocks4), self.use_pdl
+                )
             )
             sb = _ue8m0_to_bf16x2_sm120(
-                _ld_global_nc_u8(s_base + _f8_128x4_offset(row_b, sf_g, self.k_blocks4))
+                _load_u8(
+                    s_base + _f8_128x4_offset(row_b, sf_g, self.k_blocks4), self.use_pdl
+                )
             )
 
             for half in cutlass.range_constexpr(2):
@@ -431,12 +446,20 @@ class GroupedWoaTCGemvKernel:
                             pair0 = (head_d - Int32(self.nope_dim)) >> Int32(1)
                             pos = Int64(positions[token])
                             row_cs = cs_base + pos * cos_sin_stride * Int64(4)
-                            c0, c1, c2, c3 = _ld_global_nc_v4_f32(
-                                row_cs + Int64(pair0) * Int64(4)
-                            )
-                            s0, s1, s2, s3 = _ld_global_nc_v4_f32(
-                                row_cs + Int64(self.half_rope + pair0) * Int64(4)
-                            )
+                            if cutlass.const_expr(self.use_pdl):
+                                c0, c1, c2, c3 = ld_global_v4_f32(
+                                    row_cs + Int64(pair0) * Int64(4)
+                                )
+                                s0, s1, s2, s3 = ld_global_v4_f32(
+                                    row_cs + Int64(self.half_rope + pair0) * Int64(4)
+                                )
+                            else:
+                                c0, c1, c2, c3 = _ld_global_nc_v4_f32(
+                                    row_cs + Int64(pair0) * Int64(4)
+                                )
+                                s0, s1, s2, s3 = _ld_global_nc_v4_f32(
+                                    row_cs + Int64(self.half_rope + pair0) * Int64(4)
+                                )
                             x0 = _inv_rotate_bf16x2(x0, c0, s0)
                             x1 = _inv_rotate_bf16x2(x1, c1, s1)
                             x2 = _inv_rotate_bf16x2(x2, c2, s2)
@@ -761,7 +784,7 @@ def _compile_grouped_woa_tc_gemv_cached(
             Int64(rope_dim),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.wo_projection.grouped_woa_tc_gemv", 8, key
+                "gemm.wo_projection.grouped_woa_tc_gemv", 9, key
             ),
         )
 
@@ -959,7 +982,8 @@ def compile_grouped_woa_tc_gemv(
             cluster_size=split_k,
             threads_per_block=eff_warps * _LANES,
             dynamic_smem_bytes=dsmem_partials_smem_bytes(eff_warps, max_rows, 1),
-            require_single_wave=auto_dsmem,
+            require_single_wave=auto_dsmem
+            and sm120_dsmem_auto_requires_single_wave(ordinal),
             ordinal=ordinal,
         ):
             if auto_dsmem:

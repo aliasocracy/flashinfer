@@ -252,15 +252,15 @@ def sm120_dsmem_split_enabled(
     default: bool = False,
     stream: object | None = None,
 ) -> bool:
-    """Return whether opt-in SM120 DSMEM cluster split-K should be enabled for ``device``.
+    """Return whether SM12x DSMEM cluster split-K should be enabled for ``device``.
 
     Requires ``num_splits in (2, 4, 8)``, SM120+ capability, driver support for
     ``CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH``, and an active SM partition (including
-    any active green context) with at least ``num_splits`` SMs.  Default-on
-    gating is strictly restricted to qualified SM120 ``(12, 0)`` devices (not
-    untested SM121 ``(12, 1)``).  Callers MUST fold the returned boolean into
-    both the kernel constructor and its ``KernelCompileSpec`` / ``@program_cache``
-    key.
+    any active green context) with at least ``num_splits`` SMs.  Without an
+    explicit environment override, SM120 ``(12, 0)`` follows ``default``, while
+    SM121 ``(12, 1)`` enables ``SM120_DSMEM_AUTO_CLUSTER_SIZES`` ``(2, 4)`` by
+    default.  Callers MUST fold the returned boolean into both the kernel
+    constructor and its ``KernelCompileSpec`` / ``@program_cache`` key.
     """
     if not sm120_dsmem_cluster_feasible(device, num_splits=num_splits, stream=stream):
         return False
@@ -349,6 +349,18 @@ def estimate_dsmem_ctas_per_sm(
     return max(0, min(max_by_smem, max_by_regs))
 
 
+def sm120_dsmem_auto_requires_single_wave(device: Any = None) -> bool:
+    """Return whether automatic DSMEM selection requires single-wave residency.
+
+    SM120 restricts automatic DSMEM to single-wave grids so multi-wave tail
+    scheduling does not offset the global-memory reduction savings. SM121
+    (GB10, 48 SMs) allows multi-wave automatic DSMEM because its small SM count
+    places most split-K decode projections above one cluster wave while DSMEM
+    still removes global scratch traffic and flag-zero memsets.
+    """
+    return get_sm_version(device) != 121
+
+
 def sm120_dsmem_auto_enabled(
     device: int | torch.device | str | None,
     *,
@@ -414,7 +426,7 @@ def sm120_dsmem_auto_enabled(
     )
     if ctas_per_sm < 1:
         return False
-    if get_sm_version(device) == 121:
+    if not sm120_dsmem_auto_requires_single_wave(device):
         return True
     active_sms = get_active_sm_count(device, stream=stream)
     effective_ctas_per_sm = min(ctas_per_sm, SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM)
@@ -594,7 +606,6 @@ def validate_launcher_dsmem_cluster(
     if (
         require_single_wave
         and not _is_no_compile_phase()
-        and get_sm_version(ordinal) != 121
         and int(grid_x) > active_clusters
     ):
         return False
@@ -612,6 +623,7 @@ __all__ = [
     "get_active_sm_count",
     "query_cluster_occupancy",
     "sm120_dsmem_auto_enabled",
+    "sm120_dsmem_auto_requires_single_wave",
     "sm120_dsmem_cluster_feasible",
     "sm120_dsmem_context_key",
     "sm120_dsmem_occupancy_ok",
