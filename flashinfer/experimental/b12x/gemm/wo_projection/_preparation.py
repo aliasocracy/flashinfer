@@ -695,6 +695,9 @@ class _PreparedWO:
     a16_wo_b: object = None
     a16_split_k: int = 1
 
+    def scratch_specs(self):
+        return self._scratch_state.scratch_specs()
+
     def bind(self, **kwargs):
         if self.query.operation != "plain":
             raise ValueError("inverse-RoPE declaration requires bind_inv_rope")

@@ -18,6 +18,8 @@ from ._impl import (
 from ._preparation import plan, invocation_from_tensors
 from ._tuning import GdnConfig, GdnQuery
 from ._commit import KdaCommitBinding, bind_kda_commit, run_kda_commit
+from ._fused_verify import KdaFusedVerifyQuery, plan_kda_fused_verify
+from ._kernels import _gdn_decode_op as gdn_decode_out
 
 
 def is_supported(device=None) -> bool:
@@ -26,7 +28,7 @@ def is_supported(device=None) -> bool:
     return has_cutlass_dsl() and has_triton()
 
 
-def prepare_kda_fused_verify(binding, conv, *, retain_examples=True):
+def prepare_kda_fused_verify(binding, conv, *, retain_examples=True, plan=None):
     """Explicitly opt into experimental fused KDA verification before capture.
 
     Requires recovery-mode KDA with equal heads, a four-tap dilation-one
@@ -35,12 +37,15 @@ def prepare_kda_fused_verify(binding, conv, *, retain_examples=True):
     convolution-output/recurrence-input allocation must be shared. The fused
     kernel does not materialize that intermediate output.
 
+    Pass a session-prepared ``plan`` from ``plan_kda_fused_verify`` to reuse its
+    compiled launcher without compiling outside ``PreparationSession``.
+
     With ``retain_examples=False``, later calls must supply ``binding``
     and ``conv`` operands with the prepared metadata and alias contract.
     """
     from ._fused_verify import prepare_kda_fused_verify as prepare_fused
 
-    return prepare_fused(binding, conv, retain_examples=retain_examples)
+    return prepare_fused(binding, conv, retain_examples=retain_examples, plan=plan)
 
 
 def run_kda_fused_verify(
@@ -72,12 +77,15 @@ __all__ = [
     "GdnQuery",
     "KdaBinding",
     "KdaCommitBinding",
+    "KdaFusedVerifyQuery",
     "Plan",
     "bind",
     "bind_kda",
     "bind_kda_commit",
+    "gdn_decode_out",
     "is_supported",
     "plan",
+    "plan_kda_fused_verify",
     "invocation_from_tensors",
     "reference",
     "run",

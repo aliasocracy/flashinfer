@@ -33,6 +33,7 @@ META = OpMeta(
         "invocation_from_tensors",
         "bind",
         "run",
+        "run_mtp_feedback",
         "reference",
         "is_supported",
     ),

@@ -1341,6 +1341,49 @@ class RoceOneshotAllReduce:
             inp, prepared=prepared, dim=dim, out=out, stream=stream
         )
 
+    @property
+    def group(self):
+        """Process group used for RoCE collective coordination."""
+        return self._group
+
+    @property
+    def region(self):
+        """RDMA-registered shared host/device staging region."""
+        return self._region
+
+    @property
+    def region_numel(self) -> int:
+        """Byte size of the RDMA-registered staging region."""
+        return int(self._region.numel()) if self._region is not None else 0
+
+    def run_prepared_all_gather(
+        self,
+        inp: torch.Tensor,
+        *,
+        prepared: object,
+        dim: int = -1,
+        out: Optional[torch.Tensor] = None,
+        stream: object = None,
+    ) -> torch.Tensor:
+        """Public priming entry point for a materialized RoCE all-gather state."""
+        return self._run_prepared_all_gather(
+            inp, prepared=prepared, dim=dim, out=out, stream=stream
+        )
+
+    def run_prepared_all_gather_varlen(
+        self,
+        source: torch.Tensor,
+        counts: torch.Tensor,
+        *,
+        prepared: object,
+        out: Optional[torch.Tensor] = None,
+        stream: object = None,
+    ) -> torch.Tensor:
+        """Public priming entry point for a materialized RoCE varlen all-gather state."""
+        return self._run_prepared_all_gather_varlen(
+            source, counts, prepared=prepared, out=out, stream=stream
+        )
+
     def _run_prepared_all_gather(
         self,
         inp: torch.Tensor,

@@ -119,6 +119,50 @@ def compile_in_process(plans: Iterable[CompilationPlan]) -> None:
 _WORKER_TRITON_COMPILES = 0
 _WORKER_RUNTIME_LIBRARIES = ()
 _SPAWN_ENVIRONMENT_LOCK = Lock()
+_WORKER_INITIALIZERS_LOCK = Lock()
+_WORKER_INITIALIZERS: list[str] = []
+
+
+def _initializer_ref(initializer: Any) -> str:
+    if isinstance(initializer, str):
+        module, sep, attr = initializer.partition(":")
+        if not sep or not module or not attr:
+            raise ValueError(
+                f"worker initializer reference must be 'module:qualname', got {initializer!r}"
+            )
+        return initializer
+    if not callable(initializer):
+        raise TypeError(
+            "worker initializer must be a callable or 'module:qualname' string"
+        )
+    module = getattr(initializer, "__module__", None)
+    qualname = getattr(initializer, "__qualname__", None)
+    if not module or not qualname or "<locals>" in qualname:
+        raise ValueError("worker initializer must be a top-level importable callable")
+    return f"{module}:{qualname}"
+
+
+def register_worker_initializer(initializer: Any) -> str:
+    """Register a top-level callable to run at startup in spawned compile workers."""
+    ref = _initializer_ref(initializer)
+    with _WORKER_INITIALIZERS_LOCK:
+        if ref not in _WORKER_INITIALIZERS:
+            _WORKER_INITIALIZERS.append(ref)
+    return ref
+
+
+def unregister_worker_initializer(initializer: Any) -> None:
+    """Remove a previously registered compile-worker initializer if present."""
+    ref = _initializer_ref(initializer)
+    with _WORKER_INITIALIZERS_LOCK:
+        if ref in _WORKER_INITIALIZERS:
+            _WORKER_INITIALIZERS.remove(ref)
+
+
+def worker_initializers() -> tuple[str, ...]:
+    """Return registered compile-worker initializer references in registration order."""
+    with _WORKER_INITIALIZERS_LOCK:
+        return tuple(_WORKER_INITIALIZERS)
 
 
 def _configure_offline_cutlass_device_attributes(
@@ -166,11 +210,14 @@ def _initialize_worker(
     max_shared_memory_per_block: int,
     max_shared_memory_per_multiprocessor: int,
     activity: Any,
+    extra_initializers: tuple[str, ...] = (),
 ):
     # Compiler children receive a complete target description from the parent.
     # Hiding devices before importing CUDA-aware libraries prevents an
     # accidental runtime or driver call from retaining a device context.
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    for ref in extra_initializers:
+        _factory(ref)()
     import torch
     from triton import knobs
     from . import compiler
@@ -549,6 +596,7 @@ class CompilePool:
         self._cute_count = self._triton_count = self._requested_jobs = self._jobs = 0
         context = multiprocessing.get_context("spawn")
         self._activity = context.Array("q", (0, 0))
+        initializers = worker_initializers()
         with _offline_compiler_spawn_environment():
             self._pool: Pool | None = context.Pool(
                 processes=workers,
@@ -562,6 +610,7 @@ class CompilePool:
                     max_shared_memory_per_block,
                     max_shared_memory_per_multiprocessor,
                     self._activity,
+                    initializers,
                 ),
             )
         self._workers = tuple(self._pool._pool)

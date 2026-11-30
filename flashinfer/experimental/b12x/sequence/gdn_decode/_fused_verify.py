@@ -24,6 +24,8 @@ launch, so a shared, un-zeroed workspace cannot leak state between layers or cal
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -316,8 +318,7 @@ class _FusedVerify:
                     token = Int64(start + tid)
                     bv = Float32(
                         beta[
-                            token * beta_row_stride
-                            + head.to(Int64) * beta_head_stride
+                            token * beta_row_stride + head.to(Int64) * beta_head_stride
                         ]
                     )
                     inv_beta[tid] = Float32(1.0) + cute.math.exp(-bv, fastmath=False)
@@ -493,7 +494,9 @@ class _FusedVerify:
                         )
                         for j in cutlass.range_constexpr(4):
                             k = lane + j * 32
-                            vectors[0, pos, k] = Float32(vectors[0, pos, k]) * qinv * scale
+                            vectors[0, pos, k] = (
+                                Float32(vectors[0, pos, k]) * qinv * scale
+                            )
                             vectors[1, pos, k] = Float32(vectors[1, pos, k]) * kinv
                 cute.arch.sync_threads()
                 for pos in cutlass.range_constexpr(self.window):
@@ -772,7 +775,243 @@ class FusedVerifyBinding:
             self._launch(*args, scale, lower_bound, eps, current_cuda_stream())
 
 
-def prepare(binding, conv, *, retain_examples=True):
+def _compile_fused_verify(
+    query_payload: dict[str, object],
+    cq_payload: dict[str, object],
+    block_v: int,
+    conv_strides: tuple[int, int],
+    weight_dtype_name: str,
+    norm_dtype_name: str,
+    device_ordinal: int,
+):
+    """Importable compile factory for ``plan_kda_fused_verify`` (runs in CompilePool)."""
+    from b12x._lib.compile_plan import attach_programs
+    from b12x.sequence.gdn_decode._tuning import GdnQuery
+    from b12x.sequence.short_conv._tuning import ShortConvQuery
+
+    query = GdnQuery(**dict(query_payload))
+    cq = ShortConvQuery(**dict(cq_payload))
+    weight_torch = getattr(torch, weight_dtype_name)
+    norm_torch = getattr(torch, norm_dtype_name)
+    weight_type = _numeric_type(weight_torch)
+    norm_type = _numeric_type(norm_torch)
+    a_type = _numeric_type(getattr(torch, query.a_log_dtype))
+    bias_type = _numeric_type(getattr(torch, query.dt_bias_dtype))
+    index_type = _numeric_type(getattr(torch, query.state_indices_dtype))
+    vtypes = (
+        BFloat16,
+        weight_type,
+        Int64,
+        Uint8,
+        Int32,
+        BFloat16,
+        BFloat16,
+        BFloat16,
+        a_type,
+        bias_type,
+        Float32,
+        Int32,
+        index_type,
+        Int32,
+        Int32,
+        BFloat16,
+        BFloat16,
+        norm_type,
+        Float32,
+        BFloat16,
+    )
+    strides = (*query.kda_strides[:6], 0, *query.kda_strides[7:])
+    key = (
+        query.value_heads,
+        query.state_index_columns,
+        int(block_v),
+        query.null_state_index,
+        cq.max_speculative_tokens,
+        cq.input_row_stride,
+        tuple(int(s) for s in conv_strides),
+        str(weight_torch),
+        str(norm_torch),
+        query.a_log_dtype,
+        query.dt_bias_dtype,
+        query.state_indices_dtype,
+        strides,
+    )
+    with torch.cuda.device(int(device_ordinal)):
+        kernel = _FusedVerify(
+            query,
+            cq,
+            int(block_v),
+            tuple(int(s) for s in conv_strides),
+            weight_type,
+            norm_type,
+        )
+        launch = b12x_compile(
+            kernel,
+            *(_fake_pointer(t) for t in vtypes),
+            *(Int64(1) for _ in range(9)),
+            Int32(1),
+            Int32(1),
+            Float32(1.0),
+            Float32(-5.0),
+            Float32(1e-6),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "sequence.gdn_decode.kda_fused_verify", 2, key
+            ),
+        )
+    return attach_programs(launch, launch)
+
+
+@dataclass(frozen=True)
+class KdaFusedVerifyQuery:
+    """Declarative geometry of a fused KDA speculative verify + short-conv plan."""
+
+    query_payload: tuple[tuple[str, object], ...]
+    cq_payload: tuple[tuple[str, object], ...]
+    block_v: int
+    conv_strides: tuple[int, int]
+    weight_dtype: str
+    norm_dtype: str
+
+
+@dataclass(frozen=True)
+class _PreparedKdaFusedVerifyState:
+    query: KdaFusedVerifyQuery
+    launch: object
+    device: torch.device
+
+
+_KDA_FUSED_VERIFY_CONTRACT = None
+
+
+def _kda_fused_verify_contract():
+    global _KDA_FUSED_VERIFY_CONTRACT
+    if _KDA_FUSED_VERIFY_CONTRACT is None:
+        from b12x.preparation import make_fixed_contract
+
+        _KDA_FUSED_VERIFY_CONTRACT = make_fixed_contract(
+            component_id="sequence.kda_fused_verify",
+            query_type=KdaFusedVerifyQuery,
+            backend="cutedsl",
+        )
+    return _KDA_FUSED_VERIFY_CONTRACT
+
+
+def plan_kda_fused_verify(
+    recurrence_plan,
+    conv_plan,
+    *,
+    conv_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    block_v: int = 32,
+    dependencies: tuple[str, ...] = (),
+):
+    """Declare a first-class PreparationSession Plan for fused KDA verification.
+
+    Compiling the fused CuTe kernel runs through ``PreparationSession`` and
+    ``CompilePool`` rather than eagerly in a finalizer. Pass the prepared plan
+    to ``prepare_kda_fused_verify(..., plan=fused_plan)``.
+    """
+    from b12x._lib.compile_plan import attach_programs, load_programs
+    from b12x._lib.compile_pool import CompileJob
+    from b12x.preparation import MemoryRequirements
+    from b12x.preparation.types import custom_plan
+
+    query = recurrence_plan.query
+    cq = conv_plan.query
+    block_v = int(block_v)
+    if not query.recover_speculative_state:
+        raise ValueError("fused KDA verify requires recover_speculative_state")
+    if block_v not in (16, 32) or query.value_heads != query.key_heads:
+        raise ValueError(
+            "fused KDA verify requires recurrent_block_v 16 or 32 and KDA heads"
+        )
+    if (
+        cq.mode != "decode"
+        or cq.max_speculative_tokens < 1
+        or cq.kernel_size != 4
+        or cq.dilation != 1
+    ):
+        raise ValueError(
+            "fused KDA verify requires speculative decode convolution, kernel 4, dilation 1"
+        )
+    if cq.channels != 3 * query.value_heads * 128 or not cq.round_before_silu:
+        raise ValueError(
+            "fused KDA verify requires 3 x heads x 128 channels and BF16 rounding"
+        )
+    if query.state_index_columns > 8:
+        raise ValueError(
+            "fused KDA verify requires a verify window of at most 8 tokens"
+        )
+    if cq.max_speculative_tokens + 1 < query.state_index_columns:
+        raise ValueError(
+            "fused KDA verify requires a conv window covering the verify window"
+        )
+    if conv_weight.stride() != (cq.kernel_size, 1) or norm_weight.stride() != (1,):
+        raise ValueError("fused KDA verify requires contiguous conv and norm weights")
+    conv_strides = (int(conv_state.stride(1)), int(conv_state.stride(2)))
+    weight_dtype_name = str(conv_weight.dtype).removeprefix("torch.")
+    norm_dtype_name = str(norm_weight.dtype).removeprefix("torch.")
+    _numeric_type(conv_weight.dtype)
+    _numeric_type(norm_weight.dtype)
+    query_dict = recurrence_plan.contract.encode_query(query)
+    cq_dict = conv_plan.contract.encode_query(cq)
+    fused_query = KdaFusedVerifyQuery(
+        query_payload=tuple(sorted(query_dict.items())),
+        cq_payload=tuple(sorted(cq_dict.items())),
+        block_v=block_v,
+        conv_strides=conv_strides,
+        weight_dtype=weight_dtype_name,
+        norm_dtype=norm_dtype_name,
+    )
+    contract = _kda_fused_verify_contract()
+    device = conv_state.device
+
+    def compile_jobs(_config, detected_device):
+        return (
+            CompileJob.create(
+                "b12x.sequence.gdn_decode._fused_verify:_compile_fused_verify",
+                query_dict,
+                cq_dict,
+                block_v,
+                conv_strides,
+                weight_dtype_name,
+                norm_dtype_name,
+                CompileJob.DEVICE_ORDINAL,
+            ),
+        )
+
+    def materialize(_selection, detected_device):
+        launch = _compile_fused_verify(
+            query_dict,
+            cq_dict,
+            block_v,
+            conv_strides,
+            weight_dtype_name,
+            norm_dtype_name,
+            detected_device.ordinal,
+        )
+        load_programs(launch)
+        state = _PreparedKdaFusedVerifyState(
+            query=fused_query,
+            launch=launch,
+            device=torch.device("cuda", detected_device.ordinal),
+        )
+        return attach_programs(state, launch)
+
+    return custom_plan(
+        contract=contract,
+        query=fused_query,
+        device=device,
+        dependencies=tuple(dependencies),
+        compile_jobs=compile_jobs,
+        memory_requirements=lambda _config, _device: MemoryRequirements(),
+        materialize=materialize,
+    )
+
+
+def prepare(binding, conv, *, retain_examples=True, plan=None):
     """Compile (cached by geometry) and pre-build the launch arguments of the fused verify."""
     from b12x.preparation.types import require_prepared
 
@@ -941,22 +1180,41 @@ def prepare(binding, conv, *, retain_examples=True):
         (name, getattr(cq, name)) for name in _CONVOLUTION_SEMANTICS
     )
 
-    with torch.cuda.device(binding.output.device):
-        kernel = _FusedVerify(query, cq, block_v, conv_strides, weight_type, norm_type)
-        launch = b12x_compile(
-            kernel,
-            *(_fake_pointer(t) for t in vtypes),
-            *(Int64(1) for _ in range(9)),
-            Int32(1),
-            Int32(1),
-            Float32(1.0),
-            Float32(-5.0),
-            Float32(1e-6),
-            current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdn_decode.kda_fused_verify", 2, key
-            ),
+    if plan is not None:
+        prepared_fused = require_prepared(
+            plan, "sequence.kda_fused_verify", binding.output.device
         )
+        expected_weight = str(conv.conv_weight.dtype).removeprefix("torch.")
+        expected_norm = str(binding.norm_weight.dtype).removeprefix("torch.")
+        if (
+            prepared_fused.query.block_v != block_v
+            or prepared_fused.query.conv_strides != conv_strides
+            or prepared_fused.query.weight_dtype != expected_weight
+            or prepared_fused.query.norm_dtype != expected_norm
+        ):
+            raise ValueError(
+                "prepared fused KDA verify plan differs from binding geometry or dtypes"
+            )
+        launch = prepared_fused.launch
+    else:
+        with torch.cuda.device(binding.output.device):
+            kernel = _FusedVerify(
+                query, cq, block_v, conv_strides, weight_type, norm_type
+            )
+            launch = b12x_compile(
+                kernel,
+                *(_fake_pointer(t) for t in vtypes),
+                *(Int64(1) for _ in range(9)),
+                Int32(1),
+                Int32(1),
+                Float32(1.0),
+                Float32(-5.0),
+                Float32(1e-6),
+                current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key(
+                    "sequence.gdn_decode.kda_fused_verify", 2, key
+                ),
+            )
 
     def build_args(binding, conv):
         if getattr(conv, "conv_bias", None) is not None:
@@ -992,7 +1250,7 @@ def prepare(binding, conv, *, retain_examples=True):
     )
 
 
-def prepare_kda_fused_verify(binding, conv, *, retain_examples=True):
+def prepare_kda_fused_verify(binding, conv, *, retain_examples=True, plan=None):
     """Prepare experimental fused KDA recovery verification and short convolution.
 
     Calling this experimental API explicitly opts in; no environment switch is
@@ -1003,11 +1261,15 @@ def prepare_kda_fused_verify(binding, conv, *, retain_examples=True):
     and the convolution-output/recurrence-input allocation. That intermediate
     output is not written by the fused kernel.
 
+    When ``plan`` (from ``plan_kda_fused_verify``) is prepared through
+    ``PreparationSession``, this function reuses its compiled launcher without
+    compiling outside the session.
+
     With ``retain_examples=False`` the binding keeps only compiled programs and
     tensor metadata. Supply ``binding`` and ``conv`` to ``run_kda_fused_verify``
     for each invocation; shapes, dtypes, devices and compiled strides must match.
     """
-    return prepare(binding, conv, retain_examples=retain_examples)
+    return prepare(binding, conv, retain_examples=retain_examples, plan=plan)
 
 
 def run_kda_fused_verify(
