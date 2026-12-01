@@ -167,7 +167,9 @@ def _control_snapshot(
     return FrozenMapping(
         {
             "exl3_roofline": roofline_on,
-            "exl3_prefill_mode": exl3_roofline_prefill_mode() if roofline_on else "w2a16",
+            "exl3_prefill_mode": exl3_roofline_prefill_mode()
+            if roofline_on
+            else "w2a16",
             "trellis_decode_table": trellis_decode_table(),
             "w4a16_small_m_occupancy": _w4a16_small_m_occupancy(),
             "w4a16_fp32_topk_weights": _FP32_TOPK_WEIGHTS,
@@ -242,6 +244,8 @@ def _query(
             )
             for mode in quant_modes
         )
+    has_nvfp4 = "nvfp4" in quant_modes
+    has_dynamic = any(mode != "w4a16" for mode in quant_modes)
     return MoeDecodeQuery(
         quant_mode=quant_mode,
         quant_modes=quant_modes,
@@ -262,7 +266,7 @@ def _query(
         collect_activation_amax=bool(routing.collect_activation_amax),
         deterministic_output=deterministic_output,
         output_layout=capacity.output_layout,
-        split_fc1_scales=experts._impl.w1_alphas.ndim == 2,
+        split_fc1_scales=has_dynamic and experts._impl.w1_alphas.ndim == 2,
         swiglu_limit=_codec_scalar(experts.plan.activation.swiglu_limit),
         swiglu_clamp_after_silu=experts.plan.activation.swiglu_clamp_after_silu,
         swiglu_alpha=_codec_scalar(experts.plan.activation.swiglu_alpha),
@@ -275,7 +279,9 @@ def _query(
         fast_math=bool(invocation.get("fast_math", True)),
         numerical_recipe=invocation.get("numerical_recipe"),
         controls=controls,
-        shared_input_scales=experts._impl.can_share_input(input_scales_static=True),
+        shared_input_scales=(
+            has_nvfp4 and experts._impl.can_share_input(input_scales_static=True)
+        ),
         csf_inline_scales=plan.csf_inline_scales,
         a4_prefill=invocation.get("a4_prefill"),
         autotune_effort=capture_autotune_effort().value,
