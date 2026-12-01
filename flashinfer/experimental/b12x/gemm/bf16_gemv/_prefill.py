@@ -10,7 +10,7 @@ from functools import cache
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.pipeline as pipeline
+from b12x._lib import pipeline
 import cutlass.utils as cutlass_utils
 import cutlass.utils.hopper_helpers as sm90_utils_basic
 import torch
@@ -587,7 +587,7 @@ def prefill_mm(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None
     )
     launch(
         _kernel(weight.shape[0], weight.shape[1]),
-        compile_spec=KernelCompileSpec.from_key("gemm.bf16_prefill", 4, key),
+        compile_spec=KernelCompileSpec.from_key("gemm.bf16_prefill", 5, key),
         compile_args=args,
         runtime_args=args,
     )
@@ -639,7 +639,7 @@ def compile_prefill(ordinal, max_rows, n, k, output_dtype, prefill_tile=None):
         raw = b12x_compile(
             _kernel(n, k, prefill_tile),
             *args,
-            compile_spec=KernelCompileSpec.from_key("gemm.bf16_prefill", 4, key),
+            compile_spec=KernelCompileSpec.from_key("gemm.bf16_prefill", 5, key),
         )
 
     def run(x, weight, out, bias=None):

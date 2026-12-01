@@ -8,7 +8,7 @@ from typing import Dict, Tuple
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.pipeline as pipeline
+from b12x._lib import pipeline
 import cutlass.utils as cutlass_utils
 import cutlass.utils.hopper_helpers as sm90_utils_basic
 import torch
@@ -343,9 +343,7 @@ class MTPPrefillBf16GemmKernel:
         storage = allocator.allocate(SharedStorage)
         shared_a = storage.a.get_tensor(layout_a.outer, swizzle=layout_a.inner)
         shared_b = storage.b.get_tensor(layout_b.outer, swizzle=layout_b.inner)
-        copy_bytes = (
-            (self.tile_m + self.tile_n) * _TILE_K * cutlass.BFloat16.width // 8
-        )
+        copy_bytes = (self.tile_m + self.tile_n) * _TILE_K * cutlass.BFloat16.width // 8
         load_pipeline = pipeline.PipelineTmaAsync.create(
             num_stages=self.stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
@@ -399,9 +397,7 @@ class MTPPrefillBf16GemmKernel:
             register_b = thread_mma.make_fragment_B(
                 thread_shared_b[None, None, None, 0]
             )
-            accumulator_shape = thread_mma.partition_shape_C(
-                (self.tile_m, self.tile_n)
-            )
+            accumulator_shape = thread_mma.partition_shape_C((self.tile_m, self.tile_n))
             accumulator = cute.make_rmem_tensor(accumulator_shape, Float32)
             accumulator.fill(0.0)
             copy_atom_a = cute.make_copy_atom(
@@ -429,7 +425,6 @@ class MTPPrefillBf16GemmKernel:
                     copy_a,
                     copy_b,
                 )
-                cute.arch.fence_view_async_shared()
                 load_pipeline.consumer_release(consumer_state)
                 consumer_state.advance()
 
@@ -616,7 +611,7 @@ def compile_mtp_prefill_bf16_gemm(
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "sequence.mtp_feedback.prefill_bf16_gemm",
-                    4,
+                    5,
                     cache_key[1:],
                 ),
             )
