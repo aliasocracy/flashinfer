@@ -989,7 +989,6 @@ def _tuning_parameters(query, device):
                         and dense["split_k_slices"] in (1, 2)
                         and not dense["large_m_unroll"]
                         and not dense["swap_ab"]
-                        and not dense["evict_first"]
                         and not dense["programmatic_serialization"]
                     )
             return False
@@ -1125,7 +1124,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=64,
+    candidate_contract_version=65,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

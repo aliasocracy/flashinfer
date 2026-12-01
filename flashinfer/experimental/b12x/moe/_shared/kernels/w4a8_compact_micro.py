@@ -245,11 +245,13 @@ class _DirectW4A8CompactLaunch:
             from b12x._lib.quant.csf_inline import CsfInlineReader
 
             self.projection.csf_reader = CsfInlineReader(
-                (2 * n, k // 32, 1, 9, n, k // 32, experts, 8, 1, 3, 2)
+                (2 * n, k // 32, 1, 9, n, k // 32, experts, 8, 1, 3, 2),
+                coherent=self.use_pdl,
             )
             self.phase2.csf_inline = True
             self.phase2.csf_reader = CsfInlineReader(
-                (k, n // 32, 1, 9, k, n // 32, experts, 8, 1, 3, 1)
+                (k, n // 32, 1, 9, k, n // 32, experts, 8, 1, 3, 1),
+                coherent=self.use_pdl,
             )
 
     @cute.jit
@@ -527,7 +529,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            41,
+            43,
             (
                 max_tokens,
                 num_topk,
