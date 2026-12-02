@@ -105,11 +105,17 @@ def plan_execution(
     if experts.plan.activation.outer_scale == "token":
         from ._token_outer import plan
     else:
-        if (
-            capacity.output_layout == "routes"
-            and experts.plan._impl.quant_modes != frozenset({"nvfp4"})
+        if capacity.output_layout == "routes" and not (
+            experts.plan._impl.quant_modes == frozenset({"nvfp4"})
+            or (
+                experts.plan._impl.quant_modes == frozenset({"w4a8_mx"})
+                and experts.plan._impl.source_format == "fp4_e8m0_k32"
+            )
+            or experts.plan._impl.quant_modes == frozenset({"w8a8_mx"})
         ):
-            raise ValueError("expert-scale route outputs require NVFP4 A4 preparation")
+            raise ValueError(
+                "expert-scale route outputs require NVFP4 A4, MXFP4 A8, or MXFP8 A8 preparation"
+            )
         if routing is not None and routing.has_valid_tokens:
             raise ValueError(
                 "valid-token integrated routing requires token outer scaling"

@@ -462,6 +462,7 @@ def _compact_w4a8_query(query):
         query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 64
+        and query.activation == "silu"
     )
 
 
@@ -652,6 +653,7 @@ def validate_moe_decode_config(
         query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 64
+        and query.activation == "silu"
         and config.backend == "dynamic"
         and (
             config.dynamic_tile_m not in {16, 64, 128}

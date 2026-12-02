@@ -167,7 +167,9 @@ def _control_snapshot(
     return FrozenMapping(
         {
             "exl3_roofline": roofline_on,
-            "exl3_prefill_mode": exl3_roofline_prefill_mode() if roofline_on else "w2a16",
+            "exl3_prefill_mode": exl3_roofline_prefill_mode()
+            if roofline_on
+            else "w2a16",
             "trellis_decode_table": trellis_decode_table(),
             "w4a16_small_m_occupancy": _w4a16_small_m_occupancy(),
             "w4a16_fp32_topk_weights": _FP32_TOPK_WEIGHTS,
@@ -867,6 +869,7 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         prepared_w4a8
         and caps.weight_plan.source_format == "fp4_e8m0_k32"
         and int(n) % 128 == 64
+        and _impl.is_gated_moe_activation(plan.activation)
     )
     if prepared_w4a8 and int(n) % 128 != 0 and not n64_repacked:
         n = _impl._dynamic_kernel_intermediate_size(n, quant_mode)

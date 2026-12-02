@@ -2872,6 +2872,8 @@ def _w4a8_mx_micro_preferred(
     query: MoeDecodeQuery,
     device: DeviceIdentity | None,
 ) -> bool:
+    if query.output_layout == "routes" or query.split_fc1_scales:
+        return False
     if not _w4a8_mx_micro_supported(
         num_tokens=query.num_tokens,
         k=query.hidden_size,
@@ -3140,6 +3142,7 @@ def _heuristic_moe_decode_config(
             query.quant_mode == "w4a8_mx"
             and query.source_format == "fp4_e8m0_k32"
             and query.intermediate_size % 128 == 64
+            and query.activation == "silu"
         )
         if compact_n64_pipeline:
             # Larger compact launches use the split-materialized M16 kernels
@@ -7194,10 +7197,12 @@ def _prepare_w8a8_from_mxfp8_source(
             f"got {source_format!r}"
         )
     activation = normalize_moe_activation(activation)
-    if activation != "silu":
-        raise ValueError(f"W8A8 MXFP8 preparation requires silu, got {activation!r}")
+    if activation not in {"silu", "relu2"}:
+        raise ValueError(
+            f"W8A8 MXFP8 preparation requires silu or relu2, got {activation!r}"
+        )
     w13_layout = _normalize_w13_layout_for_activation(activation, w13_layout)
-    if w13_layout == "w31":
+    if is_gated_moe_activation(activation) and w13_layout == "w31":
         _ensure_w13_kernel_order_inplace(
             w1_fp8,
             w1_blockscale,
@@ -7217,6 +7222,7 @@ def _prepare_w8a8_from_mxfp8_source(
         num_experts=num_experts,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
+        activation=activation,
     )
     # Geometry and pointer resolution happen here, once per prepared layer;
     # the launch path reads launch_views directly.
@@ -7598,7 +7604,10 @@ def prepare_b12x_fp4_moe_weights(
             params_dtype=params_dtype,
             source_format=plan.source_format,
             w13_layout=plan.w13_layout,
-            n64_repack=plan.intermediate_size % 128 == 64,
+            n64_repack=(
+                plan.intermediate_size % 128 == 64
+                and is_gated_moe_activation(plan.activation)
+            ),
             allocate=allocate,
             scale_allocate=scale_allocate,
         )
@@ -11962,17 +11971,18 @@ class _DynamicMoEW4A8Launch:
                 ),
             )
         elif cutlass.const_expr(self._kernel.w4a8_repacked):
+            w13_n_tiles = (self._w1_n + 255) // 256
             w13_rp = cute.make_tensor(
                 w13_rp_ptr,
                 layout=cute.make_layout(
-                    (num_experts * (self._w1_n // 256) * (self._k // 128) * 4096,),
+                    (num_experts * w13_n_tiles * (self._k // 128) * 4096,),
                     stride=(1,),
                 ),
             )
             w13_sfb_rp = cute.make_tensor(
                 w13_sfb_rp_ptr,
                 layout=cute.make_layout(
-                    (num_experts * (self._w1_n // 256) * (self._k // 128) * 256,),
+                    (num_experts * w13_n_tiles * (self._k // 128) * 256,),
                     stride=(1,),
                 ),
             )
@@ -12192,19 +12202,22 @@ def _get_dynamic_kernel(
     # A capacity plan must retain its FC1/FC2 representation when the live
     # count shrinks to one; otherwise replay asks for an unprepared kernel.
     specialization_tokens = m if planned_num_tokens is None else planned_num_tokens
-    materialize_intermediate = _w4a8_dynamic_materialized_enabled(
-        quant_mode=quant_mode,
-        activation=activation_spec.activation,
-        num_tokens=specialization_tokens,
-        routed_rows=specialization_tokens * num_topk,
-        num_experts=E,
-        k=k,
-        n=n,
-        w4a8_repacked=w4a8_repacked,
-        share_input_across_experts=share_input_across_experts,
-        deterministic_output=deterministic_output,
-        planned_tile_m=planned_tile_m,
-    ) or (quant_mode == "nvfp4" and nvfp4_materialize_intermediate)
+    materialize_intermediate = not raw_routes and (
+        _w4a8_dynamic_materialized_enabled(
+            quant_mode=quant_mode,
+            activation=activation_spec.activation,
+            num_tokens=specialization_tokens,
+            routed_rows=specialization_tokens * num_topk,
+            num_experts=E,
+            k=k,
+            n=n,
+            w4a8_repacked=w4a8_repacked,
+            share_input_across_experts=share_input_across_experts,
+            deterministic_output=deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        or (quant_mode == "nvfp4" and nvfp4_materialize_intermediate)
+    )
     if w4a8_n64_repacked and not w4a8_repacked:
         raise ValueError("w4a8_n64_repacked requires repacked W4A8 weights")
     if w4a8_n64_repacked and n % 64 != 0:
@@ -12802,19 +12815,22 @@ def _launch_dynamic_flat(
         activation=activation,
         planned_tile_m=planned_tile_m,
     )[0]
-    materialize_intermediate = _w4a8_dynamic_materialized_enabled(
-        quant_mode=quant_mode,
-        activation=activation,
-        num_tokens=planned_num_tokens,
-        routed_rows=planned_num_tokens * num_topk,
-        num_experts=E,
-        k=k,
-        n=n,
-        w4a8_repacked=w4a8_repacked,
-        share_input_across_experts=share_input_across_experts,
-        deterministic_output=deterministic_output,
-        planned_tile_m=planned_tile_m,
-    ) or (quant_mode == "nvfp4" and nvfp4_materialize_intermediate)
+    materialize_intermediate = not raw_routes and (
+        _w4a8_dynamic_materialized_enabled(
+            quant_mode=quant_mode,
+            activation=activation,
+            num_tokens=planned_num_tokens,
+            routed_rows=planned_num_tokens * num_topk,
+            num_experts=E,
+            k=k,
+            n=n,
+            w4a8_repacked=w4a8_repacked,
+            share_input_across_experts=share_input_across_experts,
+            deterministic_output=deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        or (quant_mode == "nvfp4" and nvfp4_materialize_intermediate)
+    )
     external_route_plan_supported = _dynamic_external_route_plan_supported(
         quant_mode=quant_mode,
         activation=activation,
@@ -13575,6 +13591,19 @@ def _launch_dynamic(
     )
     if raw_routes:
         launch_policy -= _DYNAMIC_RAW_ROUTES_BIT
+        raw_slices = (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
+        required_route_elems = raw_slices * routed_rows * k
+        if workspace.route_output.dtype != torch.float32:
+            raise RuntimeError(
+                "raw-route dynamic launch requires FP32 route_output storage, "
+                f"got {workspace.route_output.dtype}"
+            )
+        if workspace.route_output.numel() < required_route_elems:
+            raise RuntimeError(
+                "raw-route dynamic launch exceeds the planned route-output "
+                f"capacity: need {required_route_elems} elements, got "
+                f"{workspace.route_output.numel()}"
+            )
     if deterministic_output and workspace.route_output.numel() < routed_rows * k:
         raise RuntimeError(
             "deterministic dynamic launch exceeds the planned route-output "
