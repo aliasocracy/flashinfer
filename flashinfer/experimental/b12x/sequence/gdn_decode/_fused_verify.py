@@ -579,11 +579,611 @@ class _FusedVerify:
                 output[off] = BFloat16(_mul(weighted, _sigmoid_triton(gate_input)))
 
 
-def _scalars(scale, lower_bound, eps):
+class _ScalarGdnFusedVerify:
+    """One-launch scalar-GDN speculative verification: short conv + recovery + gated RMSNorm.
+
+    Each cluster owns one ``(request, key_head)`` and processes all ``value_heads // key_heads``
+    value heads sharing that key head sequentially, so Q/K convolution, Q/K history updates,
+    Q/K L2 normalization, and normalized-key recording execute once per key head with no
+    inter-cluster races and zero global scratch.
+    """
+
+    def __init__(
+        self,
+        query,
+        conv,
+        block_v,
+        conv_strides,
+        weight_type,
+        norm_type,
+        *,
+        round_normalized: bool = False,
+        record_width: int | None = None,
+    ):
+        self.key_heads = query.key_heads
+        self.value_heads = query.value_heads
+        self.group_size = self.value_heads // self.key_heads
+        self.window = query.state_index_columns
+        self.record_width = self.window if record_width is None else int(record_width)
+        self.block_v = block_v
+        self.tiles = 128 // block_v
+        self.null = query.null_state_index if query.null_state_index is not None else -1
+        self.spec = conv.max_speculative_tokens
+        self.history = conv.state_length
+        self.capacity_positions = conv.state_capacity
+        self.kernel_size = conv.kernel_size
+        self.x_stride = conv.input_row_stride
+        self.channel_stride, self.position_stride = conv_strides
+        self.weight_type = weight_type
+        self.norm_type = norm_type
+        self.nq = self.spec + 1
+        self.silu_gate = query.gate_activation == "silu"
+        self.round_normalized = bool(round_normalized)
+        self.bf16_norm_weight = norm_type is BFloat16
+        self.out_row_stride = self.value_heads * 128
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        conv_weight: cute.Pointer,
+        conv_slots: cute.Pointer,
+        fresh: cute.Pointer,
+        accepted: cute.Pointer,
+        conv_state: cute.Pointer,
+        a_in: cute.Pointer,
+        b_in: cute.Pointer,
+        a_log: cute.Pointer,
+        dt_bias: cute.Pointer,
+        state: cute.Pointer,
+        starts: cute.Pointer,
+        indices: cute.Pointer,
+        live_seqs: cute.Pointer,
+        live_tokens: cute.Pointer,
+        output: cute.Pointer,
+        z: cute.Pointer,
+        norm_weight: cute.Pointer,
+        delta_out: cute.Pointer,
+        keys_out: cute.Pointer,
+        decay_out: cute.Pointer,
+        conv_slot_stride: Int64,
+        index_stride: Int64,
+        state_stride: Int64,
+        delta_stride: Int64,
+        keys_stride: Int64,
+        decay_stride: Int64,
+        a_row_stride: Int64,
+        a_head_stride: Int64,
+        b_row_stride: Int64,
+        b_head_stride: Int64,
+        z_row_stride: Int64,
+        z_head_stride: Int64,
+        capacity: Int32,
+        token_capacity: Int32,
+        scale: Float32,
+        eps: Float32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            x,
+            conv_weight,
+            conv_slots,
+            fresh,
+            accepted,
+            conv_state,
+            a_in,
+            b_in,
+            a_log,
+            dt_bias,
+            state,
+            starts,
+            indices,
+            live_seqs,
+            live_tokens,
+            output,
+            z,
+            norm_weight,
+            delta_out,
+            keys_out,
+            decay_out,
+            conv_slot_stride,
+            index_stride,
+            state_stride,
+            delta_stride,
+            keys_stride,
+            decay_stride,
+            a_row_stride,
+            a_head_stride,
+            b_row_stride,
+            b_head_stride,
+            z_row_stride,
+            z_head_stride,
+            capacity,
+            token_capacity,
+            scale,
+            eps,
+        ).launch(
+            grid=(self.tiles, capacity * self.key_heads, 1),
+            block=(self.block_v * 8, 1, 1),
+            cluster=(self.tiles, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: cute.Pointer,
+        conv_weight: cute.Pointer,
+        conv_slots: cute.Pointer,
+        fresh: cute.Pointer,
+        accepted: cute.Pointer,
+        conv_state: cute.Pointer,
+        a_in: cute.Pointer,
+        b_in: cute.Pointer,
+        a_log: cute.Pointer,
+        dt_bias: cute.Pointer,
+        state: cute.Pointer,
+        starts: cute.Pointer,
+        indices: cute.Pointer,
+        live_seqs: cute.Pointer,
+        live_tokens: cute.Pointer,
+        output: cute.Pointer,
+        z: cute.Pointer,
+        norm_weight: cute.Pointer,
+        delta_out: cute.Pointer,
+        keys_out: cute.Pointer,
+        decay_out: cute.Pointer,
+        conv_slot_stride: Int64,
+        index_stride: Int64,
+        state_stride: Int64,
+        delta_stride: Int64,
+        keys_stride: Int64,
+        decay_stride: Int64,
+        a_row_stride: Int64,
+        a_head_stride: Int64,
+        b_row_stride: Int64,
+        b_head_stride: Int64,
+        z_row_stride: Int64,
+        z_head_stride: Int64,
+        capacity: Int32,
+        token_capacity: Int32,
+        scale: Float32,
+        eps: Float32,
+    ):
+        tile, request_key_head, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        tile = Int32(tile)
+        request = Int32(request_key_head) // self.key_heads
+        key_head = Int32(request_key_head) % self.key_heads
+        tid = Int32(tid)
+        lane = tid % 32
+        warp = tid // 32
+        warps = self.block_v * 8 // 32
+        threads = self.block_v * 8
+        key_lane = tid % 8
+        local_row = tid // 8
+        row = tile * self.block_v + local_row
+
+        smem = cutlass.utils.SmemAllocator()
+        conv_out = smem.allocate_tensor(
+            Float32,
+            cute.make_layout((self.block_v * self.nq,)),
+            byte_alignment=16,
+        )
+        # Normalized Q and K shared across all value heads of this key_head.
+        vectors = smem.allocate_tensor(
+            Float32,
+            cute.make_layout((2, self.window, 128), stride=(self.window * 128, 128, 1)),
+            byte_alignment=16,
+        )
+        decoded_all = smem.allocate_tensor(
+            Float32,
+            cute.make_layout((self.window, 128), stride=(128, 1)),
+            byte_alignment=16,
+        )
+        inverse_rms = smem.allocate_tensor(
+            Float32, cute.make_layout((self.window,)), byte_alignment=16
+        )
+        scalar_decay = smem.allocate_tensor(
+            Float32, cute.make_layout((self.window,)), byte_alignment=16
+        )
+        beta_val = smem.allocate_tensor(
+            Float32, cute.make_layout((self.window,)), byte_alignment=16
+        )
+
+        # Rows past the live tokens: zero fill done once by request 0's clusters.
+        bounded_tokens = cutlass.max(
+            Int32(0), cutlass.min(Int32(live_tokens[0]), token_capacity)
+        )
+        if request == 0:
+            for g in cutlass.range_constexpr(self.group_size):
+                zero_head = key_head * self.group_size + Int32(g)
+                token = bounded_tokens + tid // self.block_v
+                while token < token_capacity:
+                    off = (
+                        Int64(token) * Int64(self.out_row_stride)
+                        + zero_head.to(Int64) * Int64(128)
+                        + (tile * self.block_v + tid % self.block_v).to(Int64)
+                    )
+                    output[off] = BFloat16(0.0)
+                    token += threads // self.block_v
+
+        seqs = Int32(live_seqs[0])
+        if request < seqs and request < capacity:
+            start = Int32(starts[request])
+            end = Int32(starts[request + 1])
+            count = end - start
+            cute.arch.cluster_arrive_relaxed()
+            source = Int64(indices[request.to(Int64) * index_stride])
+            norm_value = Float32(norm_weight[row])
+            slot = Int64(conv_slots[request])
+            fresh_value = Int32(fresh[request])
+            rollback = cutlass.min(Int32(accepted[request]) - 1, Int32(self.spec))
+            cute.arch.cluster_wait()
+
+            # ---- 1a. Q and K short convolution (once per key_head) ----
+            if tid < 2 * self.block_v:
+                part = tid // self.block_v
+                column = tile * self.block_v + tid % self.block_v
+                channel = (part * self.key_heads + key_head) * 128 + column
+                state_base = (
+                    slot * conv_slot_stride + Int64(channel) * self.channel_stride
+                )
+                history = cute.make_rmem_tensor((self.history,), Float32)
+                for position in cutlass.range_constexpr(self.history):
+                    history[position] = Float32(0.0)
+                    source_position = Int32(position) + rollback
+                    if (
+                        slot >= 0
+                        and fresh_value == 0
+                        and source_position >= 0
+                        and source_position < self.capacity_positions
+                    ):
+                        history[position] = Float32(
+                            conv_state[
+                                state_base
+                                + Int64(source_position) * self.position_stride
+                            ]
+                        )
+                query = cute.make_rmem_tensor((self.nq,), Float32)
+                for relative in cutlass.range_constexpr(self.nq):
+                    query[relative] = Float32(0.0)
+                    if relative < count:
+                        query[relative] = Float32(
+                            x[Int64(start + relative) * self.x_stride + Int64(channel)]
+                        )
+                weights = cute.make_rmem_tensor((self.kernel_size,), Float32)
+                for tap in cutlass.range_constexpr(self.kernel_size):
+                    weights[tap] = Float32(
+                        conv_weight[Int64(channel) * self.kernel_size + tap]
+                    )
+                for relative in cutlass.range_constexpr(self.nq):
+                    if relative < count:
+                        accumulator = Float32(0.0)
+                        for tap in cutlass.range_constexpr(self.kernel_size):
+                            lag = self.kernel_size - 1 - tap
+                            if cutlass.const_expr(relative >= lag):
+                                accumulator = _fma(
+                                    query[relative - lag], weights[tap], accumulator
+                                )
+                            elif cutlass.const_expr(self.history + relative >= lag):
+                                accumulator = _fma(
+                                    history[self.history + relative - lag],
+                                    weights[tap],
+                                    accumulator,
+                                )
+                        convolved = Float32(BFloat16(accumulator))
+                        activated = Float32(
+                            BFloat16(_mul(_sigmoid_triton(convolved), convolved))
+                        )
+                        if slot < 0:
+                            activated = Float32(0.0)
+                        if cutlass.const_expr(relative < self.window):
+                            target = vectors.iterator + (
+                                (part * self.window + relative) * 128 + column
+                            )
+                            for peer in cutlass.range_constexpr(self.tiles):
+                                _st_cluster(target, Int32(peer), activated)
+                if slot >= 0 and count > 0:
+                    for position in cutlass.range_constexpr(self.history):
+                        value = Float32(0.0)
+                        if cutlass.const_expr(position + 1 < self.history):
+                            value = history[position + 1]
+                        else:
+                            value = query[position + 1 - self.history]
+                        conv_state[
+                            state_base + Int64(position) * self.position_stride
+                        ] = BFloat16(value)
+                    for candidate in cutlass.range_constexpr(self.spec):
+                        conv_state[
+                            state_base
+                            + Int64(self.history + candidate) * self.position_stride
+                        ] = BFloat16(query[candidate + 1])
+
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+
+            # ---- 1b. Q and K L2 normalization + normalized key recording (once per key_head) ----
+            if source != self.null:
+                for step in cutlass.range_constexpr((self.window + warps - 1) // warps):
+                    pos = warp + step * warps
+                    if pos < count:
+                        qsum = Float32(0.0)
+                        ksum = Float32(0.0)
+                        for j in cutlass.range_constexpr(4):
+                            k = lane + j * 32
+                            qv = Float32(vectors[0, pos, k])
+                            kv = Float32(vectors[1, pos, k])
+                            qsum += qv * qv
+                            ksum += kv * kv
+                        qinv = cute.math.rsqrt(
+                            warp_reduce(qsum, _add) + 1.0e-6, fastmath=False
+                        )
+                        kinv = cute.math.rsqrt(
+                            warp_reduce(ksum, _add) + 1.0e-6, fastmath=False
+                        )
+                        keys_base = (
+                            request.to(Int64) * keys_stride
+                            + (key_head.to(Int64) * self.record_width + Int64(pos))
+                            * 128
+                        )
+                        for j in cutlass.range_constexpr(4):
+                            k = lane + j * 32
+                            q_norm = Float32(vectors[0, pos, k]) * qinv * scale
+                            k_norm = Float32(vectors[1, pos, k]) * kinv
+                            vectors[0, pos, k] = q_norm
+                            vectors[1, pos, k] = k_norm
+                            if tile == 0:
+                                keys_out[keys_base + k.to(Int64)] = k_norm
+            cute.arch.sync_threads()
+
+            # ---- 2. Per-value-head V conv, scalar-GDN recurrence, and gated RMSNorm ----
+            for g in cutlass.range_constexpr(self.group_size):
+                head = key_head * self.group_size + Int32(g)
+                # 2a. V short convolution for this CTA's block_v channels of this value head.
+                if tid < self.block_v:
+                    column = tile * self.block_v + tid
+                    channel = (2 * self.key_heads + head) * 128 + column
+                    state_base = (
+                        slot * conv_slot_stride + Int64(channel) * self.channel_stride
+                    )
+                    history = cute.make_rmem_tensor((self.history,), Float32)
+                    for position in cutlass.range_constexpr(self.history):
+                        history[position] = Float32(0.0)
+                        source_position = Int32(position) + rollback
+                        if (
+                            slot >= 0
+                            and fresh_value == 0
+                            and source_position >= 0
+                            and source_position < self.capacity_positions
+                        ):
+                            history[position] = Float32(
+                                conv_state[
+                                    state_base
+                                    + Int64(source_position) * self.position_stride
+                                ]
+                            )
+                    query = cute.make_rmem_tensor((self.nq,), Float32)
+                    for relative in cutlass.range_constexpr(self.nq):
+                        query[relative] = Float32(0.0)
+                        if relative < count:
+                            query[relative] = Float32(
+                                x[
+                                    Int64(start + relative) * self.x_stride
+                                    + Int64(channel)
+                                ]
+                            )
+                    weights = cute.make_rmem_tensor((self.kernel_size,), Float32)
+                    for tap in cutlass.range_constexpr(self.kernel_size):
+                        weights[tap] = Float32(
+                            conv_weight[Int64(channel) * self.kernel_size + tap]
+                        )
+                    for relative in cutlass.range_constexpr(self.nq):
+                        if relative < count:
+                            accumulator = Float32(0.0)
+                            for tap in cutlass.range_constexpr(self.kernel_size):
+                                lag = self.kernel_size - 1 - tap
+                                if cutlass.const_expr(relative >= lag):
+                                    accumulator = _fma(
+                                        query[relative - lag], weights[tap], accumulator
+                                    )
+                                elif cutlass.const_expr(self.history + relative >= lag):
+                                    accumulator = _fma(
+                                        history[self.history + relative - lag],
+                                        weights[tap],
+                                        accumulator,
+                                    )
+                            convolved = Float32(BFloat16(accumulator))
+                            activated = Float32(
+                                BFloat16(_mul(_sigmoid_triton(convolved), convolved))
+                            )
+                            if slot < 0:
+                                activated = Float32(0.0)
+                            conv_out[tid * self.nq + relative] = activated
+                    if slot >= 0 and count > 0:
+                        for position in cutlass.range_constexpr(self.history):
+                            value = Float32(0.0)
+                            if cutlass.const_expr(position + 1 < self.history):
+                                value = history[position + 1]
+                            else:
+                                value = query[position + 1 - self.history]
+                            conv_state[
+                                state_base + Int64(position) * self.position_stride
+                            ] = BFloat16(value)
+                        for candidate in cutlass.range_constexpr(self.spec):
+                            conv_state[
+                                state_base
+                                + Int64(self.history + candidate) * self.position_stride
+                            ] = BFloat16(query[candidate + 1])
+
+                # 2b. Scalar decay & BF16-rounded beta for this value head + DRAM state load.
+                s = cute.make_rmem_tensor((16,), Float32)
+                if source != self.null:
+                    if tid < self.window and tid < count:
+                        token = Int64(start + tid)
+                        a_scale = cute.math.exp(Float32(a_log[head]), fastmath=False)
+                        a_val = Float32(
+                            a_in[token * a_row_stride + head.to(Int64) * a_head_stride]
+                        ) + Float32(dt_bias[head])
+                        softplus = a_val
+                        if a_val <= Float32(20.0):
+                            softplus = cute.math.log1p(
+                                cute.math.exp(a_val, fastmath=False), fastmath=False
+                            )
+                        dec = cute.math.exp(-a_scale * softplus, fastmath=False)
+                        scalar_decay[tid] = dec
+                        bv = Float32(
+                            b_in[token * b_row_stride + head.to(Int64) * b_head_stride]
+                        )
+                        beta_val[tid] = Float32(BFloat16(_sigmoid_triton(bv)))
+                        if tile == 0:
+                            decay_off = (
+                                request.to(Int64) * decay_stride
+                                + head.to(Int64) * self.record_width
+                                + Int64(tid)
+                            )
+                            decay_out[decay_off] = dec
+                    base = (
+                        source * state_stride
+                        + head.to(Int64) * Int64(128 * 128)
+                        + row.to(Int64) * Int64(128)
+                    )
+                    for j in cutlass.range_constexpr(16):
+                        s[j] = Float32(state[base + Int64(key_lane + j * 8)])
+
+                # For g > 0, wait for peers to finish reading decoded_all from g - 1.
+                if cutlass.const_expr(g > 0):
+                    cute.arch.cluster_wait()
+                cute.arch.sync_threads()
+
+                # 2c. Scalar-GDN recurrence for this value head.
+                if source == self.null:
+                    for pos in cutlass.range_constexpr(self.window):
+                        if pos < count and key_lane == 0:
+                            for peer in cutlass.range_constexpr(self.tiles):
+                                _st_cluster(
+                                    decoded_all.iterator + (pos * 128 + row),
+                                    Int32(peer),
+                                    Float32(0.0),
+                                )
+                else:
+                    values = cute.make_rmem_tensor((self.window,), Float32)
+                    for pos in cutlass.range_constexpr(self.window):
+                        values[pos] = Float32(0.0)
+                        if pos < count:
+                            values[pos] = Float32(conv_out[local_row * self.nq + pos])
+                    for pos in cutlass.range_constexpr(self.window):
+                        if pos < count:
+                            dec = Float32(scalar_decay[pos])
+                            b_pos = Float32(beta_val[pos])
+                            dot = Float32(0.0)
+                            for j in cutlass.range_constexpr(16):
+                                k = key_lane + j * 8
+                                s[j] = s[j] * dec
+                                dot += s[j] * Float32(vectors[1, pos, k])
+                            dot = warp_reduce(dot, _add, 8)
+                            delta = (values[pos] - dot) * b_pos
+                            decoded = Float32(0.0)
+                            for j in cutlass.range_constexpr(16):
+                                k = key_lane + j * 8
+                                s[j] = s[j] + delta * Float32(vectors[1, pos, k])
+                                decoded += s[j] * Float32(vectors[0, pos, k])
+                            decoded = warp_reduce(decoded, _add, 8)
+                            if key_lane == 0:
+                                rounded = Float32(BFloat16(decoded))
+                                for peer in cutlass.range_constexpr(self.tiles):
+                                    _st_cluster(
+                                        decoded_all.iterator + (pos * 128 + row),
+                                        Int32(peer),
+                                        rounded,
+                                    )
+                                record = (
+                                    request.to(Int64) * delta_stride
+                                    + (head.to(Int64) * self.record_width + Int64(pos))
+                                    * 128
+                                    + row.to(Int64)
+                                )
+                                delta_out[record] = delta
+
+                # Overlap z DRAM load with cluster_arrive -> cluster_wait.
+                cute.arch.cluster_arrive()
+                norm_pos = key_lane
+                gate_input = Float32(0.0)
+                if norm_pos < count:
+                    gate_input = Float32(
+                        z[
+                            Int64(start + norm_pos) * z_row_stride
+                            + head.to(Int64) * z_head_stride
+                            + row.to(Int64)
+                        ]
+                    )
+                cute.arch.cluster_wait()
+
+                # 2d. Gated RMSNorm for this value head.
+                for step in cutlass.range_constexpr((self.window + warps - 1) // warps):
+                    pos = warp + step * warps
+                    if pos < count:
+                        sums = cute.make_rmem_tensor((4,), Float32)
+                        for w in cutlass.range_constexpr(4):
+                            value = Float32(decoded_all[pos, w * 32 + lane])
+                            square = _mul(value, value)
+                            for level in cutlass.range_constexpr(5):
+                                square = _addrn(
+                                    square,
+                                    cute.arch.shuffle_sync_bfly(
+                                        square, offset=16 >> level
+                                    ),
+                                )
+                            sums[w] = square
+                        total = _addrn(
+                            _addrn(sums[0], sums[2]), _addrn(sums[1], sums[3])
+                        )
+                        if lane == 0:
+                            inverse_rms[pos] = _rsqrt_ftz(
+                                _addrn(eps, _div_full(total, Float32(128.0)))
+                            )
+                cute.arch.sync_threads()
+                if norm_pos < count:
+                    token = Int64(start + norm_pos)
+                    normalized = _mul(
+                        Float32(inverse_rms[norm_pos]),
+                        Float32(decoded_all[norm_pos, row]),
+                    )
+                    if cutlass.const_expr(self.round_normalized):
+                        normalized = Float32(BFloat16(normalized))
+                        if cutlass.const_expr(self.bf16_norm_weight):
+                            weighted = Float32(BFloat16(_mul(normalized, norm_value)))
+                        else:
+                            weighted = _mul(normalized, norm_value)
+                    else:
+                        weighted = _mul(normalized, norm_value)
+                    gate_act = _sigmoid_triton(gate_input)
+                    if cutlass.const_expr(self.silu_gate):
+                        gate_act = _mul(gate_input, gate_act)
+                    off = (
+                        token * Int64(self.out_row_stride)
+                        + head.to(Int64) * Int64(128)
+                        + row.to(Int64)
+                    )
+                    output[off] = BFloat16(_mul(weighted, gate_act))
+
+                if cutlass.const_expr(g + 1 < self.group_size):
+                    cute.arch.sync_threads()
+                    cute.arch.cluster_arrive()
+
+
+def _scalars(scale, lower_bound, eps, *, decay_mode="kda"):
     import math
 
     scale = float(128**-0.5 if scale is None else scale)
-    lower_bound, eps = float(lower_bound), float(eps)
+    eps = float(eps)
+    if decay_mode == "scalar_gdn":
+        if not (math.isfinite(scale) and scale > 0 and math.isfinite(eps) and eps > 0):
+            raise ValueError(
+                "fused scalar-GDN verify requires finite positive scale and eps"
+            )
+        return scale, None, eps
+    lower_bound = float(lower_bound)
     if not (
         math.isfinite(scale)
         and scale > 0
@@ -708,14 +1308,81 @@ _RUNTIME_STRIDES = {
 }
 
 
-def _check_operands(tensors, specifications):
+_SCALAR_GDN_OPERAND_NAMES = (
+    "x",
+    "conv_weight",
+    "state_slot_ids",
+    "state_is_fresh",
+    "num_accepted_tokens",
+    "conv_state",
+    "a",
+    "b",
+    "A_log",
+    "dt_bias",
+    "recurrent_state",
+    "query_start_loc",
+    "state_indices",
+    "num_seqs",
+    "num_tokens",
+    "output",
+    "z",
+    "norm_weight",
+    "delta_cache",
+    "keys_cache",
+    "decay_cache",
+)
+_SCALAR_GDN_RUNTIME_STRIDES = {
+    "conv_state": (0,),
+    "a": (0, 1),
+    "b": (0, 1),
+    "recurrent_state": (0,),
+    "state_indices": (0,),
+    "z": (0, 1),
+    "delta_cache": (0,),
+    "keys_cache": (0,),
+    "decay_cache": (0,),
+}
+
+
+def _scalar_gdn_operands(binding, conv):
+    return (
+        conv.x,
+        conv.conv_weight,
+        conv.state_slot_ids,
+        conv.state_is_fresh.view(torch.uint8),
+        conv.num_accepted_tokens,
+        conv.conv_state,
+        binding.a,
+        binding.b,
+        binding.A_log,
+        binding.dt_bias,
+        binding.recurrent_state,
+        binding.query_start_loc,
+        binding.state_indices,
+        binding.num_seqs,
+        binding.num_tokens,
+        binding.output,
+        binding.z,
+        binding.norm_weight,
+        binding.delta_cache,
+        binding.keys_cache,
+        binding.decay_cache,
+    )
+
+
+def _check_operands(
+    tensors, specifications, *, operand_names=_OPERAND_NAMES, mutable=None, paged=None
+):
     import math
 
     from ._impl import _overlaps, _paged_overlaps
 
-    paged = {"conv_state", "recurrent_state", "correction_cache", "kg_cache"}
+    if paged is None:
+        paged = {"conv_state", "recurrent_state", "correction_cache", "kg_cache"}
+    if mutable is None:
+        mutable = {"conv_state", "output", "correction_cache", "kg_cache"}
     for name, tensor, (shape, dtype, device, strides) in zip(
-        _OPERAND_NAMES, tensors, specifications, strict=True
+        operand_names, tensors, specifications, strict=True
     ):
         if tensor.dtype != dtype:
             raise TypeError(f"fused KDA {name} must have prepared dtype {dtype}")
@@ -730,12 +1397,9 @@ def _check_operands(tensors, specifications):
             raise ValueError(f"fused KDA {name} differs from its compiled strides")
         if name in paged and tensor.stride(0) < math.prod(tensor.shape[1:]):
             raise ValueError(f"fused KDA {name} state slots must not overlap")
-    mutable = {"conv_state", "output", "correction_cache", "kg_cache"}
-    for index, (left_name, left) in enumerate(
-        zip(_OPERAND_NAMES, tensors, strict=True)
-    ):
+    for index, (left_name, left) in enumerate(zip(operand_names, tensors, strict=True)):
         for right_name, right in zip(
-            _OPERAND_NAMES[index + 1 :], tensors[index + 1 :], strict=True
+            operand_names[index + 1 :], tensors[index + 1 :], strict=True
         ):
             if left_name not in mutable and right_name not in mutable:
                 continue
@@ -753,26 +1417,41 @@ def _check_operands(tensors, specifications):
 class FusedVerifyBinding:
     """A prepared one-launch verify with static or caller-owned dynamic operands."""
 
-    def __init__(self, binding, conv, launch, args, build_args, device):
+    def __init__(
+        self, binding, conv, launch, args, build_args, device, *, decay_mode="kda"
+    ):
         self.binding, self.conv, self._launch, self._args = binding, conv, launch, args
         self._build_args = build_args
         self.device = device
+        self.decay_mode = decay_mode
 
     def run(self, *, scale, lower_bound, eps):
-        scale, lower_bound, eps = _scalars(scale, lower_bound, eps)
+        scale, lower_bound, eps = _scalars(
+            scale, lower_bound, eps, decay_mode=self.decay_mode
+        )
         if self._args is None:
             raise ValueError(
                 "this fused verify retains no preparation examples; use run_dynamic"
             )
         with torch.cuda.device(self.device):
-            self._launch(*self._args, scale, lower_bound, eps, current_cuda_stream())
+            if self.decay_mode == "scalar_gdn":
+                self._launch(*self._args, scale, eps, current_cuda_stream())
+            else:
+                self._launch(
+                    *self._args, scale, lower_bound, eps, current_cuda_stream()
+                )
 
-    def run_dynamic(self, binding, conv, *, scale, lower_bound, eps):
+    def run_dynamic(self, binding, conv, *, scale, lower_bound=-5.0, eps=1e-6):
         """Launch with fresh caller-owned tensors; no preparation pointers are retained."""
-        scale, lower_bound, eps = _scalars(scale, lower_bound, eps)
+        scale, lower_bound, eps = _scalars(
+            scale, lower_bound, eps, decay_mode=self.decay_mode
+        )
         args = self._build_args(binding, conv)
         with torch.cuda.device(self.device):
-            self._launch(*args, scale, lower_bound, eps, current_cuda_stream())
+            if self.decay_mode == "scalar_gdn":
+                self._launch(*args, scale, eps, current_cuda_stream())
+            else:
+                self._launch(*args, scale, lower_bound, eps, current_cuda_stream())
 
 
 def _compile_fused_verify(
@@ -783,6 +1462,9 @@ def _compile_fused_verify(
     weight_dtype_name: str,
     norm_dtype_name: str,
     device_ordinal: int,
+    decay_mode: str = "kda",
+    round_normalized: bool = False,
+    record_width: int = 0,
 ):
     """Importable compile factory for ``plan_kda_fused_verify`` (runs in CompilePool)."""
     from b12x._lib.compile_plan import attach_programs
@@ -798,6 +1480,77 @@ def _compile_fused_verify(
     a_type = _numeric_type(getattr(torch, query.a_log_dtype))
     bias_type = _numeric_type(getattr(torch, query.dt_bias_dtype))
     index_type = _numeric_type(getattr(torch, query.state_indices_dtype))
+    if decay_mode == "scalar_gdn":
+        eff_record_width = (
+            query.state_index_columns if not record_width else int(record_width)
+        )
+        vtypes = (
+            BFloat16,
+            weight_type,
+            Int64,
+            Uint8,
+            Int32,
+            BFloat16,
+            BFloat16,
+            BFloat16,
+            a_type,
+            bias_type,
+            Float32,
+            Int32,
+            index_type,
+            Int32,
+            Int32,
+            BFloat16,
+            BFloat16,
+            norm_type,
+            Float32,
+            Float32,
+            Float32,
+        )
+        key = (
+            "scalar_gdn",
+            query.key_heads,
+            query.value_heads,
+            query.state_index_columns,
+            eff_record_width,
+            int(block_v),
+            query.null_state_index,
+            query.gate_activation,
+            bool(round_normalized),
+            cq.max_speculative_tokens,
+            cq.input_row_stride,
+            tuple(int(s) for s in conv_strides),
+            str(weight_torch),
+            str(norm_torch),
+            query.a_log_dtype,
+            query.dt_bias_dtype,
+            query.state_indices_dtype,
+        )
+        with torch.cuda.device(int(device_ordinal)):
+            kernel = _ScalarGdnFusedVerify(
+                query,
+                cq,
+                int(block_v),
+                tuple(int(s) for s in conv_strides),
+                weight_type,
+                norm_type,
+                round_normalized=bool(round_normalized),
+                record_width=eff_record_width,
+            )
+            launch = b12x_compile(
+                kernel,
+                *(_fake_pointer(t) for t in vtypes),
+                *(Int64(1) for _ in range(12)),
+                Int32(1),
+                Int32(1),
+                Float32(1.0),
+                Float32(1e-6),
+                current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key(
+                    "sequence.gdn_decode.scalar_gdn_fused_verify", 1, key
+                ),
+            )
+        return attach_programs(launch, launch)
     vtypes = (
         BFloat16,
         weight_type,
@@ -864,7 +1617,7 @@ def _compile_fused_verify(
 
 @dataclass(frozen=True)
 class KdaFusedVerifyQuery:
-    """Declarative geometry of a fused KDA speculative verify + short-conv plan."""
+    """Declarative geometry of a fused KDA or scalar-GDN speculative verify + short-conv plan."""
 
     query_payload: tuple[tuple[str, object], ...]
     cq_payload: tuple[tuple[str, object], ...]
@@ -872,6 +1625,9 @@ class KdaFusedVerifyQuery:
     conv_strides: tuple[int, int]
     weight_dtype: str
     norm_dtype: str
+    decay_mode: str = "kda"
+    round_normalized: bool = False
+    record_width: int = 0
 
 
 @dataclass(frozen=True)
@@ -906,8 +1662,11 @@ def plan_kda_fused_verify(
     conv_state: torch.Tensor,
     block_v: int = 32,
     dependencies: tuple[str, ...] = (),
+    decay_mode: str = "kda",
+    round_normalized: bool = False,
+    record_width: int | None = None,
 ):
-    """Declare a first-class PreparationSession Plan for fused KDA verification.
+    """Declare a first-class PreparationSession Plan for fused KDA or scalar-GDN verification.
 
     Compiling the fused CuTe kernel runs through ``PreparationSession`` and
     ``CompilePool`` rather than eagerly in a finalizer. Pass the prepared plan
@@ -917,16 +1676,46 @@ def plan_kda_fused_verify(
     from b12x._lib.compile_pool import CompileJob
     from b12x.preparation import MemoryRequirements
     from b12x.preparation.types import custom_plan
+    from ._tuning import GdnQuery, TUNING as GDN_TUNING
 
-    query = recurrence_plan.query
+    if decay_mode not in ("kda", "scalar_gdn"):
+        raise ValueError(f"unsupported fused verify decay_mode: {decay_mode!r}")
+    if isinstance(recurrence_plan, GdnQuery):
+        query = recurrence_plan
+        query_dict = GDN_TUNING.encode_query(query)
+    else:
+        query = recurrence_plan.query
+        query_dict = recurrence_plan.contract.encode_query(query)
     cq = conv_plan.query
     block_v = int(block_v)
-    if not query.recover_speculative_state:
-        raise ValueError("fused KDA verify requires recover_speculative_state")
-    if block_v not in (16, 32) or query.value_heads != query.key_heads:
-        raise ValueError(
-            "fused KDA verify requires recurrent_block_v 16 or 32 and KDA heads"
+    if decay_mode == "kda":
+        if not query.recover_speculative_state:
+            raise ValueError("fused KDA verify requires recover_speculative_state")
+        if block_v not in (16, 32) or query.value_heads != query.key_heads:
+            raise ValueError(
+                "fused KDA verify requires recurrent_block_v 16 or 32 and KDA heads"
+            )
+        expected_channels = 3 * query.value_heads * 128
+        eff_record_width = 0
+    else:
+        if (
+            block_v not in (16, 32)
+            or query.value_heads % query.key_heads != 0
+            or query.state_dtype != "float32"
+            or not query.qk_l2norm
+            or query.gate_activation not in ("sigmoid", "silu")
+        ):
+            raise ValueError(
+                "fused scalar-GDN verify requires block_v 16/32, divisible head counts, FP32 state, Q/K norm, and sigmoid/silu gate"
+            )
+        expected_channels = (2 * query.key_heads + query.value_heads) * 128
+        eff_record_width = (
+            query.state_index_columns if record_width is None else int(record_width)
         )
+        if not query.state_index_columns <= eff_record_width <= 16:
+            raise ValueError(
+                "fused scalar-GDN verify requires record_width in [window, 16]"
+            )
     if (
         cq.mode != "decode"
         or cq.max_speculative_tokens < 1
@@ -936,9 +1725,9 @@ def plan_kda_fused_verify(
         raise ValueError(
             "fused KDA verify requires speculative decode convolution, kernel 4, dilation 1"
         )
-    if cq.channels != 3 * query.value_heads * 128 or not cq.round_before_silu:
+    if cq.channels != expected_channels or not cq.round_before_silu:
         raise ValueError(
-            "fused KDA verify requires 3 x heads x 128 channels and BF16 rounding"
+            f"fused verify requires {expected_channels} channels and BF16 rounding"
         )
     if query.state_index_columns > 8:
         raise ValueError(
@@ -955,7 +1744,6 @@ def plan_kda_fused_verify(
     norm_dtype_name = str(norm_weight.dtype).removeprefix("torch.")
     _numeric_type(conv_weight.dtype)
     _numeric_type(norm_weight.dtype)
-    query_dict = recurrence_plan.contract.encode_query(query)
     cq_dict = conv_plan.contract.encode_query(cq)
     fused_query = KdaFusedVerifyQuery(
         query_payload=tuple(sorted(query_dict.items())),
@@ -964,6 +1752,9 @@ def plan_kda_fused_verify(
         conv_strides=conv_strides,
         weight_dtype=weight_dtype_name,
         norm_dtype=norm_dtype_name,
+        decay_mode=decay_mode,
+        round_normalized=bool(round_normalized),
+        record_width=eff_record_width,
     )
     contract = _kda_fused_verify_contract()
     device = conv_state.device
@@ -979,6 +1770,9 @@ def plan_kda_fused_verify(
                 weight_dtype_name,
                 norm_dtype_name,
                 CompileJob.DEVICE_ORDINAL,
+                decay_mode,
+                bool(round_normalized),
+                eff_record_width,
             ),
         )
 
@@ -991,6 +1785,9 @@ def plan_kda_fused_verify(
             weight_dtype_name,
             norm_dtype_name,
             detected_device.ordinal,
+            decay_mode,
+            bool(round_normalized),
+            eff_record_width,
         )
         load_programs(launch)
         state = _PreparedKdaFusedVerifyState(
@@ -1011,8 +1808,313 @@ def plan_kda_fused_verify(
     )
 
 
-def prepare(binding, conv, *, retain_examples=True, plan=None):
+def _prepare_scalar_gdn(
+    binding,
+    conv,
+    *,
+    retain_examples=True,
+    plan=None,
+    round_normalized=False,
+    block_v=32,
+):
+    from b12x.preparation.types import require_prepared
+    from ._tuning import GdnQuery
+    from b12x.sequence.short_conv._tuning import ShortConvQuery
+
+    if plan is not None:
+        prepared_fused = require_prepared(
+            plan, "sequence.kda_fused_verify", binding.output.device
+        )
+        if prepared_fused.query.decay_mode != "scalar_gdn":
+            raise ValueError("prepared fused verify plan is not scalar_gdn")
+        query = GdnQuery(**dict(prepared_fused.query.query_payload))
+        cq = ShortConvQuery(**dict(prepared_fused.query.cq_payload))
+        block_v = prepared_fused.query.block_v
+        round_normalized = prepared_fused.query.round_normalized
+        record_width = prepared_fused.query.record_width
+        launch = prepared_fused.launch
+    else:
+        query = getattr(binding, "query", None)
+        if query is None:
+            query = require_prepared(binding.plan, "attention.gdn").query
+        cq = getattr(conv, "query", None)
+        if cq is None:
+            cq = require_prepared(conv.plan, "sequence.short_conv").query
+        record_width = int(binding.delta_cache.shape[2])
+        launch = None
+
+    if (
+        block_v not in (16, 32)
+        or query.value_heads % query.key_heads != 0
+        or query.state_dtype != "float32"
+        or not query.qk_l2norm
+        or query.gate_activation not in ("sigmoid", "silu")
+    ):
+        raise ValueError(
+            "fused scalar-GDN verify requires block_v 16/32, divisible heads, FP32 state, Q/K norm, and sigmoid/silu gate"
+        )
+    if (
+        cq.mode != "decode"
+        or cq.max_speculative_tokens < 1
+        or cq.kernel_size != 4
+        or cq.dilation != 1
+    ):
+        raise ValueError(
+            "fused scalar-GDN verify requires speculative decode convolution, kernel 4, dilation 1"
+        )
+    expected_channels = (2 * query.key_heads + query.value_heads) * 128
+    if (
+        cq.channels != expected_channels
+        or not cq.round_before_silu
+        or getattr(conv, "conv_bias", None) is not None
+    ):
+        raise ValueError(
+            f"fused scalar-GDN verify requires {expected_channels} channels, BF16 rounding, no bias"
+        )
+    if (
+        query.state_index_columns > 8
+        or not query.state_index_columns <= record_width <= 16
+    ):
+        raise ValueError(
+            "fused scalar-GDN verify requires window <= 8 and record_width in [window, 16]"
+        )
+    if cq.max_speculative_tokens + 1 < query.state_index_columns:
+        raise ValueError(
+            "fused scalar-GDN verify requires a conv window covering the verify window"
+        )
+    _shared_metadata(binding, conv)
+    if conv.x.stride() != (cq.input_row_stride, 1):
+        raise ValueError(
+            "fused scalar-GDN preparation input strides differ from the convolution plan"
+        )
+    for name, dtype in (
+        ("A_log", query.a_log_dtype),
+        ("dt_bias", query.dt_bias_dtype),
+        ("state_indices", query.state_indices_dtype),
+    ):
+        if getattr(binding, name).dtype != getattr(torch, dtype):
+            raise ValueError(
+                f"fused scalar-GDN {name} dtype differs from the selected recurrence plan"
+            )
+    if (
+        binding.z.stride(2) != 1
+        or binding.output.stride() != (query.value_heads * 128, 128, 1)
+        or binding.recurrent_state.stride()[1:] != (128 * 128, 128, 1)
+        or binding.delta_cache.stride()[1:] != (record_width * 128, 128, 1)
+        or binding.keys_cache.stride()[1:] != (record_width * 128, 128, 1)
+        or binding.decay_cache.stride()[1:] != (record_width, 1)
+    ):
+        raise ValueError(
+            "fused scalar-GDN verify requires contiguous inner dimensions for output, state, and records"
+        )
+    if conv.conv_weight.stride() != (
+        cq.kernel_size,
+        1,
+    ) or binding.norm_weight.stride() != (1,):
+        raise ValueError(
+            "fused scalar-GDN verify requires contiguous conv and norm weights"
+        )
+    capacity = binding.state_indices.shape[0]
+    if (
+        cq.max_seqs != capacity
+        or binding.num_accepted_tokens.data_ptr() != conv.num_accepted_tokens.data_ptr()
+    ):
+        raise ValueError(
+            "fused scalar-GDN verify requires one request capacity and shared accepted counts"
+        )
+    conv_strides = (conv.conv_state.stride(1), conv.conv_state.stride(2))
+    weight_type = _numeric_type(conv.conv_weight.dtype)
+    norm_type = _numeric_type(binding.norm_weight.dtype)
+    a_type = _numeric_type(binding.A_log.dtype)
+    bias_type = _numeric_type(binding.dt_bias.dtype)
+    index_type = _numeric_type(binding.state_indices.dtype)
+    vtypes = (
+        BFloat16,
+        weight_type,
+        Int64,
+        Uint8,
+        Int32,
+        BFloat16,
+        BFloat16,
+        BFloat16,
+        a_type,
+        bias_type,
+        Float32,
+        Int32,
+        index_type,
+        Int32,
+        Int32,
+        BFloat16,
+        BFloat16,
+        norm_type,
+        Float32,
+        Float32,
+        Float32,
+    )
+    torch_types = {
+        BFloat16: torch.bfloat16,
+        Float32: torch.float32,
+        Int32: torch.int32,
+        Int64: torch.int64,
+        Uint8: torch.uint8,
+    }
+    examples = _scalar_gdn_operands(binding, conv)
+    specifications = tuple(
+        (
+            tuple(tensor.shape),
+            torch_types[kind],
+            conv.x.device,
+            tuple(
+                None if axis in _SCALAR_GDN_RUNTIME_STRIDES.get(name, ()) else stride
+                for axis, stride in enumerate(tensor.stride())
+            ),
+        )
+        for name, tensor, kind in zip(
+            _SCALAR_GDN_OPERAND_NAMES, examples, vtypes, strict=True
+        )
+    )
+    scalar_paged = {
+        "conv_state",
+        "recurrent_state",
+        "delta_cache",
+        "keys_cache",
+        "decay_cache",
+    }
+    scalar_mutable = {
+        "conv_state",
+        "output",
+        "delta_cache",
+        "keys_cache",
+        "decay_cache",
+    }
+    _check_operands(
+        examples,
+        specifications,
+        operand_names=_SCALAR_GDN_OPERAND_NAMES,
+        mutable=scalar_mutable,
+        paged=scalar_paged,
+    )
+    if plan is not None:
+        expected_weight = str(conv.conv_weight.dtype).removeprefix("torch.")
+        expected_norm = str(binding.norm_weight.dtype).removeprefix("torch.")
+        if (
+            prepared_fused.query.conv_strides != conv_strides
+            or prepared_fused.query.weight_dtype != expected_weight
+            or prepared_fused.query.norm_dtype != expected_norm
+            or prepared_fused.query.record_width != record_width
+        ):
+            raise ValueError(
+                "prepared fused scalar-GDN verify plan differs from binding geometry or dtypes"
+            )
+    else:
+        key = (
+            "scalar_gdn",
+            query.key_heads,
+            query.value_heads,
+            query.state_index_columns,
+            record_width,
+            int(block_v),
+            query.null_state_index,
+            query.gate_activation,
+            bool(round_normalized),
+            cq.max_speculative_tokens,
+            cq.input_row_stride,
+            tuple(int(s) for s in conv_strides),
+            str(conv.conv_weight.dtype),
+            str(binding.norm_weight.dtype),
+            query.a_log_dtype,
+            query.dt_bias_dtype,
+            query.state_indices_dtype,
+        )
+        with torch.cuda.device(binding.output.device):
+            kernel = _ScalarGdnFusedVerify(
+                query,
+                cq,
+                int(block_v),
+                tuple(int(s) for s in conv_strides),
+                weight_type,
+                norm_type,
+                round_normalized=bool(round_normalized),
+                record_width=record_width,
+            )
+            launch = b12x_compile(
+                kernel,
+                *(_fake_pointer(t) for t in vtypes),
+                *(Int64(1) for _ in range(12)),
+                Int32(1),
+                Int32(1),
+                Float32(1.0),
+                Float32(1e-6),
+                current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key(
+                    "sequence.gdn_decode.scalar_gdn_fused_verify", 1, key
+                ),
+            )
+
+    def build_args(binding, conv):
+        if getattr(conv, "conv_bias", None) is not None:
+            raise ValueError(
+                "fused scalar-GDN verify does not support convolution bias"
+            )
+        _shared_metadata(binding, conv)
+        tensors = _scalar_gdn_operands(binding, conv)
+        _check_operands(
+            tensors,
+            specifications,
+            operand_names=_SCALAR_GDN_OPERAND_NAMES,
+            mutable=scalar_mutable,
+            paged=scalar_paged,
+        )
+        return (
+            *(_pointer(t, ty) for t, ty in zip(tensors, vtypes, strict=True)),
+            conv.conv_state.stride(0),
+            binding.state_indices.stride(0),
+            binding.recurrent_state.stride(0),
+            binding.delta_cache.stride(0),
+            binding.keys_cache.stride(0),
+            binding.decay_cache.stride(0),
+            binding.a.stride(0),
+            binding.a.stride(1),
+            binding.b.stride(0),
+            binding.b.stride(1),
+            binding.z.stride(0),
+            binding.z.stride(1),
+            binding.state_indices.shape[0],
+            binding.output.shape[0],
+        )
+
+    args = build_args(binding, conv) if retain_examples else None
+    return FusedVerifyBinding(
+        binding if retain_examples else None,
+        conv if retain_examples else None,
+        launch,
+        args,
+        build_args,
+        binding.output.device,
+        decay_mode="scalar_gdn",
+    )
+
+
+def prepare(
+    binding,
+    conv,
+    *,
+    retain_examples=True,
+    plan=None,
+    decay_mode="kda",
+    round_normalized=False,
+):
     """Compile (cached by geometry) and pre-build the launch arguments of the fused verify."""
+    if decay_mode == "scalar_gdn":
+        return _prepare_scalar_gdn(
+            binding,
+            conv,
+            retain_examples=retain_examples,
+            plan=plan,
+            round_normalized=round_normalized,
+        )
+    if decay_mode != "kda":
+        raise ValueError(f"unsupported fused verify decay_mode: {decay_mode!r}")
     from b12x.preparation.types import require_prepared
 
     state = require_prepared(binding.plan, "attention.gdn")
@@ -1250,16 +2352,25 @@ def prepare(binding, conv, *, retain_examples=True, plan=None):
     )
 
 
-def prepare_kda_fused_verify(binding, conv, *, retain_examples=True, plan=None):
-    """Prepare experimental fused KDA recovery verification and short convolution.
+def prepare_kda_fused_verify(
+    binding,
+    conv,
+    *,
+    retain_examples=True,
+    plan=None,
+    decay_mode="kda",
+    round_normalized=False,
+):
+    """Prepare experimental fused KDA or scalar-GDN recovery verification and short convolution.
 
     Calling this experimental API explicitly opts in; no environment switch is
     required. Prepare before capture. The supported contract is kernel size 4,
-    dilation 1, no convolution bias, BF16 rounding, equal KDA key/value heads,
+    dilation 1, no convolution bias, BF16 rounding, equal KDA heads (or
+    divisible key/value heads for ``decay_mode='scalar_gdn'``),
     recurrent block size 16 or 32, and at most eight verification positions.
     Convolution and recurrence must share starts, accepted counts, live counts,
-    and the convolution-output/recurrence-input allocation. That intermediate
-    output is not written by the fused kernel.
+    and (for KDA) the convolution-output/recurrence-input allocation. That
+    intermediate output is not written by the fused kernel.
 
     When ``plan`` (from ``plan_kda_fused_verify``) is prepared through
     ``PreparationSession``, this function reuses its compiled launcher without
@@ -1269,13 +2380,20 @@ def prepare_kda_fused_verify(binding, conv, *, retain_examples=True, plan=None):
     tensor metadata. Supply ``binding`` and ``conv`` to ``run_kda_fused_verify``
     for each invocation; shapes, dtypes, devices and compiled strides must match.
     """
-    return prepare(binding, conv, retain_examples=retain_examples, plan=plan)
+    return prepare(
+        binding,
+        conv,
+        retain_examples=retain_examples,
+        plan=plan,
+        decay_mode=decay_mode,
+        round_normalized=round_normalized,
+    )
 
 
 def run_kda_fused_verify(
     fused, *, binding=None, conv=None, lower_bound=-5.0, eps=1e-6, scale=None
 ):
-    """Run the explicitly selected experimental fused KDA operation during capture.
+    """Run the explicitly selected experimental fused KDA or scalar-GDN operation during capture.
 
     The preparation limits documented by ``prepare_kda_fused_verify`` apply.
     Omit both operands to use retained examples, or supply both for a dynamic
@@ -1286,9 +2404,11 @@ def run_kda_fused_verify(
     any attached plans must agree with them without changing prepared capacities.
     Convolution bias remains unsupported. Mutable operands must not overlap each other or
     read-only operands. Scalars must be finite with scale/epsilon positive and
-    the gate lower bound negative. Returns the supplied or retained output.
+    (for KDA) the gate lower bound negative. Returns the supplied or retained output.
     """
-    scale, lower_bound, eps = _scalars(scale, lower_bound, eps)
+    scale, lower_bound, eps = _scalars(
+        scale, lower_bound, eps, decay_mode=getattr(fused, "decay_mode", "kda")
+    )
     if (binding is None) != (conv is None):
         raise ValueError("fused KDA dynamic invocation requires both binding and conv")
     if binding is None:

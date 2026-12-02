@@ -9,6 +9,9 @@ from cutlass.cutlass_dsl import Int64
 from b12x._lib.quant.csf_inline import Nvfp4CsfStageReader
 from b12x.moe._shared.kernels.nvfp4_phase1 import Nvfp4MaterializedPhase1Kernel
 from b12x.moe._shared.kernels.nvfp4_phase2 import Nvfp4MaterializedPhase2Kernel
+from b12x.moe._shared.kernels.activations import GEGLU
+from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
+from b12x.moe._shared.kernels.activations import GEGLU_SQRT_2_OVER_PI
 from b12x.moe._shared.kernels.activations import SITU
 from b12x.moe._shared.kernels.activations import SITU_DEFAULT_BETA
 from b12x.moe._shared.kernels.activations import SITU_DEFAULT_LINEAR_BETA
@@ -199,6 +202,7 @@ class MoEDynamicKernelBackend:
         self.activation = activation
         self.is_gated = is_gated_moe_activation(activation)
         self.is_situ = activation == SITU
+        self.is_geglu = activation == GEGLU
         self.is_swigluoai = activation == SWIGLUOAI_UNINTERLEAVE
         self.swiglu_clamp_after_silu = bool(swiglu_clamp_after_silu)
         self.has_swiglu_limit = swiglu_limit is not None
@@ -1260,6 +1264,19 @@ class MoEDynamicKernelBackend:
         if cutlass.const_expr(self.is_swigluoai):
             sigmoid_arg = cutlass.Float32(self.swiglu_alpha) * gate
             up_term = up + cutlass.Float32(self.swiglu_beta)
+        if cutlass.const_expr(self.is_geglu):
+            inner = cutlass.Float32(GEGLU_SQRT_2_OVER_PI) * (
+                gate + cutlass.Float32(GEGLU_CUBIC_COEFF) * gate * gate * gate
+            )
+            gelu = (
+                cutlass.Float32(0.5)
+                * gate
+                * (
+                    cutlass.Float32(1.0)
+                    + cute.math.tanh(inner, fastmath=self.fast_math)
+                )
+            )
+            return gelu * up_term
         sigmoid = cute.arch.rcp_approx(
             cutlass.Float32(1.0) + cute.math.exp(-sigmoid_arg, fastmath=self.fast_math)
         )

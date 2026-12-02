@@ -6,6 +6,9 @@ from cutlass import BFloat16
 from cutlass import Float32
 from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
+from b12x.moe._shared.kernels.activations import GEGLU
+from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
+from b12x.moe._shared.kernels.activations import GEGLU_SQRT_2_OVER_PI
 from b12x.moe._shared.kernels.activations import SITU
 from b12x.moe._shared.kernels.activations import SITU_DEFAULT_BETA
 from b12x.moe._shared.kernels.activations import SITU_DEFAULT_LINEAR_BETA
@@ -179,6 +182,7 @@ class MoEMicroKernelBackend:
         self.activation = activation
         self.is_gated = is_gated_moe_activation(activation)
         self.is_situ = activation == SITU
+        self.is_geglu = activation == GEGLU
         self.is_swigluoai = activation == SWIGLUOAI_UNINTERLEAVE
         self.share_input_across_experts = share_input_across_experts
         self.share_expert_scales = share_expert_scales
@@ -2215,6 +2219,11 @@ class MoEMicroKernelBackend:
 
     @cute.jit
     def _trellis_gated_value(self, gate: Float32, up: Float32) -> Float32:
+        if cutlass.const_expr(self.is_geglu):
+            inner = Float32(GEGLU_SQRT_2_OVER_PI) * (
+                gate + Float32(GEGLU_CUBIC_COEFF) * gate * gate * gate
+            )
+            return Float32(0.5) * gate * (Float32(1.0) + cute.math.tanh(inner)) * up
         sigmoid = cute.arch.rcp_approx(Float32(1.0) + cute.math.exp(-gate))
         if cutlass.const_expr(self.is_situ):
             beta = Float32(SITU_DEFAULT_BETA)
@@ -5104,7 +5113,24 @@ class MoEMicroKernelBackend:
                                     Float32(1.0)
                                     + cute.math.exp(-sigmoid_arg, fastmath=False)
                                 )
-                                if cutlass.const_expr(self.is_situ):
+                                if cutlass.const_expr(self.is_geglu):
+                                    inner = Float32(GEGLU_SQRT_2_OVER_PI) * (
+                                        gate_red
+                                        + Float32(GEGLU_CUBIC_COEFF)
+                                        * gate_red
+                                        * gate_red
+                                        * gate_red
+                                    )
+                                    activated = (
+                                        Float32(0.5)
+                                        * gate_red
+                                        * (
+                                            Float32(1.0)
+                                            + cute.math.tanh(inner, fastmath=False)
+                                        )
+                                        * up_term
+                                    )
+                                elif cutlass.const_expr(self.is_situ):
                                     beta = Float32(SITU_DEFAULT_BETA)
                                     linear_beta = Float32(SITU_DEFAULT_LINEAR_BETA)
                                     activated = (

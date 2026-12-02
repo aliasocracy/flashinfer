@@ -492,6 +492,7 @@ def prepared_routed_moe_out(
         topk_ids=topk_ids,
         output=output,
         scratch=scratch,
+        input_scales_static=True,
         correction_bias=correction_bias,
         image_correction_bias=image_correction_bias,
         image_mask=image_mask,

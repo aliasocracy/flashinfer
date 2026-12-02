@@ -345,6 +345,7 @@ def _route_query_from_moe(query: MoeDecodeQuery, routing: RoutingSpec):
         has_correction_bias=routing.has_correction_bias,
         has_image_correction_bias=routing.has_image_correction_bias,
         has_image_mask=routing.has_image_mask,
+        has_valid_tokens=routing.has_valid_tokens,
         routed_scaling_factor=routing.routed_scaling_factor,
         logits_row_stride=query.route_num_experts or query.num_experts,
         topk_row_stride=query.top_k,
@@ -1364,6 +1365,42 @@ class _FusedMoeState:
         weight_views_cache = kwargs.pop("_weight_views_cache", None)
         prequant_a_values = kwargs.pop("prequant_a_values", None)
         prequant_a_scales = kwargs.pop("prequant_a_scales", None)
+        router_logits = kwargs.pop("router_logits", None)
+        selected_logits = kwargs.pop("selected_logits", None)
+        correction_bias = kwargs.pop("correction_bias", None)
+        image_correction_bias = kwargs.pop("image_correction_bias", None)
+        image_mask = kwargs.pop("image_mask", None)
+        num_valid_tokens = kwargs.pop("num_valid_tokens", None)
+        route_state = None
+        if router_logits is not None:
+            if not self.scratch.caps.route_num_experts:
+                raise ValueError("expert plan was not prepared for integrated routing")
+            if selected_logits is None:
+                raise ValueError(
+                    "integrated routing requires selected_logits destination storage"
+                )
+            if (
+                (correction_bias is not None) != self.route_query.has_correction_bias
+                or (image_correction_bias is not None)
+                != self.route_query.has_image_correction_bias
+                or (image_mask is not None) != self.route_query.has_image_mask
+                or (num_valid_tokens is not None) != self.route_query.has_valid_tokens
+            ):
+                raise ValueError(
+                    "integrated routing controls differ from the prepared route invocation"
+                )
+            route_state = _RouteTopKState(self.route_query, self.route_launcher)
+        elif any(
+            value is not None
+            for value in (
+                selected_logits,
+                correction_bias,
+                image_correction_bias,
+                image_mask,
+                num_valid_tokens,
+            )
+        ):
+            raise ValueError("routing controls require router_logits")
         if experts is not self.experts:
             raise ValueError("prepared experts differ from the plan declaration")
         kwargs["a4_prefill"] = self._precision_choice(kwargs.get("a4_prefill"))
@@ -1400,6 +1437,13 @@ class _FusedMoeState:
             weight_views_cache=weight_views_cache,
             prequant_a_values=prequant_a_values,
             prequant_a_scales=prequant_a_scales,
+            router_logits=router_logits,
+            selected_logits=selected_logits,
+            correction_bias=correction_bias,
+            image_correction_bias=image_correction_bias,
+            image_mask=image_mask,
+            num_valid_tokens=num_valid_tokens,
+            route_state=route_state,
         )
         if (
             self.experts.plan.activation.a4_prefill is not None
@@ -1442,6 +1486,8 @@ class _FusedMoeState:
             or (route.image_correction_bias is not None)
             != self.route_query.has_image_correction_bias
             or (route.image_mask is not None) != self.route_query.has_image_mask
+            or (getattr(route, "num_valid_tokens", None) is not None)
+            != self.route_query.has_valid_tokens
         ):
             raise ValueError("route binding differs from prepared routing invocation")
 
@@ -1467,6 +1513,7 @@ class _FusedMoeState:
                     "correction_bias": binding.correction_bias,
                     "image_correction_bias": binding.image_correction_bias,
                     "image_mask": binding.image_mask,
+                    "num_valid_tokens": binding.num_valid_tokens,
                 },
             )()
             self._check_route(route)

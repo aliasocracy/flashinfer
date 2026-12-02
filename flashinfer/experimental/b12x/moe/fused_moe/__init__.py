@@ -132,6 +132,7 @@ META = OpMeta(
         "release_weight_views",
         "scale_buffers",
         "supports_prequant_mxfp8",
+        "supports_route_output",
         "token_outer_clear",
         "token_outer_pack",
         "token_outer_tasks",

@@ -53,7 +53,12 @@ from ._preparation import (
     plan_route_topk as _plan_route_topk,
     variant_for,
 )
-from .execution import ExecutionCapacity, RoutingSpec, plan_execution as _plan_execution
+from .execution import (
+    ExecutionCapacity,
+    RoutingSpec,
+    plan_execution as _plan_execution,
+    supports_route_output,
+)
 from .planning import (
     ActivationMode,
     ActivationSpec,
@@ -304,6 +309,18 @@ def run(*, binding: Binding):
 
     if isinstance(binding, TokenOuterBinding):
         return binding.run()
+    route_state = getattr(binding, "route_state", None)
+    if route_state is not None:
+        route_state.run(
+            binding.router_logits,
+            binding.selected_logits,
+            binding.topk_ids,
+            binding.topk_weights,
+            correction_bias=binding.correction_bias,
+            image_correction_bias=binding.image_correction_bias,
+            image_mask=binding.image_mask,
+            num_valid_tokens=binding.num_valid_tokens,
+        )
     return _run(binding=binding)
 
 
@@ -540,6 +557,7 @@ __all__ = [
     "release_weight_views",
     "scale_buffers",
     "supports_prequant_mxfp8",
+    "supports_route_output",
     "token_outer_clear",
     "token_outer_pack",
     "token_outer_tasks",

@@ -28,14 +28,22 @@ def is_supported(device=None) -> bool:
     return has_cutlass_dsl() and has_triton()
 
 
-def prepare_kda_fused_verify(binding, conv, *, retain_examples=True, plan=None):
-    """Explicitly opt into experimental fused KDA verification before capture.
+def prepare_kda_fused_verify(
+    binding,
+    conv,
+    *,
+    retain_examples=True,
+    plan=None,
+    decay_mode="kda",
+    round_normalized=False,
+):
+    """Explicitly opt into experimental fused KDA or scalar-GDN verification before capture.
 
-    Requires recovery-mode KDA with equal heads, a four-tap dilation-one
-    convolution without bias, BF16 rounding, recurrent tiles of 16 or 32,
-    and at most eight verification positions. Sequence metadata and the
-    convolution-output/recurrence-input allocation must be shared. The fused
-    kernel does not materialize that intermediate output.
+    Requires recovery-mode KDA with equal heads (or ``decay_mode='scalar_gdn'``
+    with divisible key/value heads), a four-tap dilation-one convolution without
+    bias, BF16 rounding, recurrent tiles of 16 or 32, and at most eight
+    verification positions. Sequence metadata must be shared. The fused kernel
+    does not materialize the intermediate convolved output.
 
     Pass a session-prepared ``plan`` from ``plan_kda_fused_verify`` to reuse its
     compiled launcher without compiling outside ``PreparationSession``.
@@ -45,7 +53,14 @@ def prepare_kda_fused_verify(binding, conv, *, retain_examples=True, plan=None):
     """
     from ._fused_verify import prepare_kda_fused_verify as prepare_fused
 
-    return prepare_fused(binding, conv, retain_examples=retain_examples, plan=plan)
+    return prepare_fused(
+        binding,
+        conv,
+        retain_examples=retain_examples,
+        plan=plan,
+        decay_mode=decay_mode,
+        round_normalized=round_normalized,
+    )
 
 
 def run_kda_fused_verify(

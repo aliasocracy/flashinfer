@@ -53,11 +53,16 @@ from b12x.moe._shared.kernels.silu import (
     MoEMicroKernelSilu,
     MoEMicroKernelSwiGLUOAI,
 )
+from b12x.moe._shared.kernels.geglu import (
+    MoEDynamicKernelGeglu,
+    MoEMicroKernelGeglu,
+)
 from b12x.moe._shared.kernels.situ import (
     MoEDynamicKernelSitu,
     MoEMicroKernelSitu,
 )
 from b12x.moe._shared.kernels.activations import (
+    GEGLU,
     SITU,
     SWIGLUOAI_UNINTERLEAVE,
     is_gated_moe_activation,
@@ -1394,6 +1399,13 @@ class TPMoEFP4Binding:
     exl3_roofline_buffers: object | None = None
     compiler_scratch: torch.Tensor | None = None
     compiler_a4_prefill: bool | None = None
+    router_logits: torch.Tensor | None = None
+    selected_logits: torch.Tensor | None = None
+    correction_bias: torch.Tensor | None = None
+    image_correction_bias: torch.Tensor | None = None
+    image_mask: torch.Tensor | None = None
+    num_valid_tokens: torch.Tensor | None = None
+    route_state: object | None = None
 
     def run(self) -> torch.Tensor:
         from .api import run
@@ -1414,6 +1426,7 @@ class TPMoERouteBinding:
     correction_bias: torch.Tensor | None = None
     image_correction_bias: torch.Tensor | None = None
     image_mask: torch.Tensor | None = None
+    num_valid_tokens: torch.Tensor | None = None
     routed_scaling_factor: float = 1.0
     plan: object | None = None
 
@@ -1436,6 +1449,7 @@ class TPMoESparseFP4Binding:
     correction_bias: torch.Tensor | None = None
     image_correction_bias: torch.Tensor | None = None
     image_mask: torch.Tensor | None = None
+    num_valid_tokens: torch.Tensor | None = None
     routed_scaling_factor: float = 1.0
     output: torch.Tensor | None = None
     return_routing: bool = False
@@ -1563,6 +1577,12 @@ _ACTIVATION_KERNEL_SPECS = {
         is_gated=True,
         micro_kernel_cls=MoEMicroKernelSitu,
         dynamic_kernel_cls=MoEDynamicKernelSitu,
+    ),
+    GEGLU: _ActivationKernelSpec(
+        activation=GEGLU,
+        is_gated=True,
+        micro_kernel_cls=MoEMicroKernelGeglu,
+        dynamic_kernel_cls=MoEDynamicKernelGeglu,
     ),
     SWIGLUOAI_UNINTERLEAVE: _ActivationKernelSpec(
         activation=SWIGLUOAI_UNINTERLEAVE,
@@ -11131,6 +11151,7 @@ def build_tp_moe_route_binding(
     correction_bias: torch.Tensor | None = None,
     image_correction_bias: torch.Tensor | None = None,
     image_mask: torch.Tensor | None = None,
+    num_valid_tokens: torch.Tensor | None = None,
     routed_scaling_factor: float = 1.0,
 ) -> TPMoERouteBinding:
     """Bind prepared routing; score controls match :func:`route_topk`."""
@@ -11161,6 +11182,7 @@ def build_tp_moe_route_binding(
         correction_bias=correction_bias,
         image_correction_bias=image_correction_bias,
         image_mask=image_mask,
+        num_valid_tokens=num_valid_tokens,
         routed_scaling_factor=float(routed_scaling_factor),
     )
 
@@ -11180,6 +11202,7 @@ def build_tp_moe_sparse_fp4_binding(
     correction_bias: torch.Tensor | None = None,
     image_correction_bias: torch.Tensor | None = None,
     image_mask: torch.Tensor | None = None,
+    num_valid_tokens: torch.Tensor | None = None,
     routed_scaling_factor: float = 1.0,
     output: torch.Tensor | None = None,
     return_routing: bool = False,
@@ -11219,6 +11242,7 @@ def build_tp_moe_sparse_fp4_binding(
             or correction_bias is not None
             or image_correction_bias is not None
             or image_mask is not None
+            or num_valid_tokens is not None
         ):
             raise ValueError(
                 "routing is mutually exclusive with gate, top-k, and score-selection arguments"
@@ -11239,6 +11263,7 @@ def build_tp_moe_sparse_fp4_binding(
         correction_bias=correction_bias,
         image_correction_bias=image_correction_bias,
         image_mask=image_mask,
+        num_valid_tokens=num_valid_tokens,
         routed_scaling_factor=float(routed_scaling_factor),
         output=output,
         return_routing=bool(return_routing),
@@ -15737,6 +15762,7 @@ def b12x_route_experts_fast(
     correction_bias = binding.correction_bias
     image_correction_bias = binding.image_correction_bias
     image_mask = binding.image_mask
+    num_valid_tokens = binding.num_valid_tokens
     routed_scaling_factor = binding.routed_scaling_factor
     scratch = binding.scratch
     if hidden_states.ndim != 2:
@@ -15835,6 +15861,7 @@ def b12x_route_experts_fast(
         correction_bias=correction_bias,
         image_correction_bias=image_correction_bias,
         image_mask=image_mask,
+        num_valid_tokens=num_valid_tokens,
         routed_scaling_factor=routed_scaling_factor,
         _launcher=route_topk_launcher,
     )
@@ -15869,6 +15896,7 @@ def b12x_sparse_moe_fp4(
     correction_bias = binding.correction_bias
     image_correction_bias = binding.image_correction_bias
     image_mask = binding.image_mask
+    num_valid_tokens = binding.num_valid_tokens
     routed_scaling_factor = binding.routed_scaling_factor
     output = binding.output
     return_routing = binding.return_routing
@@ -15897,6 +15925,7 @@ def b12x_sparse_moe_fp4(
             or correction_bias is not None
             or image_correction_bias is not None
             or image_mask is not None
+            or num_valid_tokens is not None
         ):
             raise ValueError(
                 "routing is mutually exclusive with gate, top-k, and score-selection arguments"
@@ -15917,6 +15946,7 @@ def b12x_sparse_moe_fp4(
             correction_bias=correction_bias,
             image_correction_bias=image_correction_bias,
             image_mask=image_mask,
+            num_valid_tokens=num_valid_tokens,
             routed_scaling_factor=routed_scaling_factor,
         )
         selected = b12x_route_experts_fast(
