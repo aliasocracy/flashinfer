@@ -43,7 +43,7 @@ One-shot reductions, two-shot reductions, fixed gathers, and variable-length
 gathers share the same native write path. Non-neighbor transfers use the
 shorter direction around the ring; equal distances choose increasing ranks.
 Relays split each rail into at most 64 KiB packets. Each original sender owns
-eight mailbox slots per rail at every rank, so up to eight packets per sender
+sixteen mailbox slots per rail at every rank, so up to sixteen packets per sender
 and rail are in flight, and it reuses a slot only after the end-to-end
 acknowledgment of the packet that last used it. Acknowledgments propagate back
 only after the downstream transfer has finished reading its source, preserving
@@ -51,8 +51,8 @@ staging lifetimes without circular credit dependencies between senders. The
 sender's payload is read only by its first-hop write, so its lifetime follows
 the same completion rules as a direct write.
 
-The proxy owns about 1 MiB of extra registered host memory per rank in the
-world (8.0 MiB at eight ranks, 16.1 MiB at sixteen), allocated before connection
+The proxy owns about 2 MiB of extra registered host memory per rank in the
+world (16.1 MiB at eight ranks, 32.1 MiB at sixteen), allocated before connection
 exchange. No relay allocation or Python callback occurs during replay. Existing
 captured buffers and kernel layouts are retained. Proxy ABI 10 extends the
 connection blob and sizes the mailbox region; native consumers must use the

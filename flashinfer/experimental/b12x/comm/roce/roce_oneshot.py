@@ -283,8 +283,8 @@ class RoceOneshotAllReduce:
         rank order: rank 0 and the last rank have one neighbor each and share
         no link, and every write to a non-neighbor is forwarded toward it along
         the line. Every rank must select the same mode. The proxy owns
-        about 1 MiB of additional registered host memory per rank in the world
-        (8.0 MiB at eight ranks), allocated at setup.
+        about 2 MiB of additional registered host memory per rank in the world
+        (16.1 MiB at eight ranks), allocated at setup.
         This is a software relay, not ConnectX hardware hairpin forwarding.
 
         ``pipe_bytes`` (default 0: none) sizes the pipelined two-shot path, which

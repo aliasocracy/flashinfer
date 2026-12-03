@@ -259,7 +259,16 @@ static void check_unknown_kind(uint32_t kind) {
 
 int main(void) {
   assert(ROCE_ABI_VERSION == 14);
-  assert(RING_WINDOW == 8);
+  assert(RING_WINDOW == 16);
+  assert(sizeof(roce_blob_t) == 1176);
+  assert(ROCE_RESERVE_OPS < ROCE_RELAY_OPS);
+  assert(ROCE_RELAY_OPS * 3u + ROCE_MAX_PEERS * RING_WINDOW <= ROCE_SEND_DEPTH);
+  assert(RING2_MAX_OUTSTANDING * RING2_SIGNAL_STRIDE * 2u + (RING2_SIGNAL_STRIDE - 1u) * 2u +
+             ROCE_RELAY_OPS * 3u + 4u * RING_WINDOW <=
+         ROCE_SEND_DEPTH);
+  // 1-hop ring ops distribute at most ROCE_MAX_CHUNKS ops across ROCE_MAX_LANES per phase
+  // (up to 32 ops/lane for fused RS+AG), well under ROCE_RESERVE_OPS on default 4-lane QPs.
+  assert(2u * (ROCE_MAX_CHUNKS / ROCE_MAX_LANES) < ROCE_RESERVE_OPS);
   assert(KIND_ONESHOT == 0);
   assert(KIND_TWOSHOT == 1);
   assert(KIND_VARLEN == 2);
@@ -476,3 +485,71 @@ int main(void) {
     assert proc.returncode == 0, proc.stderr
     run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
     assert run.stdout.strip() == "OK"
+
+
+def test_ring_blob_handshake_rejects_window_and_size_mismatch():
+    """Ring connect rejects mismatched RING_WINDOW or ring region sizes while keeping ABI 14."""
+    import ctypes
+    import mmap
+    import struct
+    from pathlib import Path
+
+    from b12x.comm.roce._proxy import ABI_VERSION, BLOB_STRUCT_ERR, Layout, Proxy, load
+
+    try:
+        lib = load()
+    except RuntimeError as exc:  # no C compiler or libibverbs headers
+        pytest.skip(str(exc))
+
+    assert lib.roce_abi_version() == ABI_VERSION == 14
+    blob_bytes = int(lib.roce_blob_bytes())
+    assert blob_bytes == 1176
+
+    ib_root = Path("/sys/class/infiniband")
+    active_hca = None
+    if ib_root.is_dir():
+        for dev in sorted(ib_root.iterdir()):
+            state = dev / "ports" / "1" / "state"
+            try:
+                if "ACTIVE" in state.read_text():
+                    active_hca = dev.name
+                    break
+            except OSError:
+                continue
+    if active_hca is None:
+        return
+
+    layout = Layout(2, 4096)
+    memory = mmap.mmap(-1, layout.total_bytes)
+    buf = (ctypes.c_char * layout.total_bytes).from_buffer(memory)
+    proxy = Proxy(
+        world_size=2,
+        rank=0,
+        hca_names=(active_hca,),
+        gid_index=0,
+        region_ptr=ctypes.addressof(buf),
+        region_bytes=layout.total_bytes,
+        slot_bytes=4096,
+        ring=True,
+    )
+    try:
+        local = proxy.local_blob()
+        assert len(local) == blob_bytes
+        ring_window, ring_bytes = struct.unpack_from("<IQ", local, blob_bytes - 12)
+        assert ring_window == 16
+        assert ring_bytes == 2 * 2 * 16 * (128 + 65536 + 8 + 128)
+
+        with pytest.raises(RuntimeError, match=BLOB_STRUCT_ERR):
+            proxy.connect([local, local[:-8]], [[], [(0, 0)]])
+
+        bad_window = local[:-12] + struct.pack("<IQ", 8, ring_bytes)
+        with pytest.raises(RuntimeError, match="uses ring window 8"):
+            proxy.connect([local, bad_window], [[], [(0, 0)]])
+
+        bad_bytes = local[:-12] + struct.pack("<IQ", ring_window, ring_bytes // 2)
+        with pytest.raises(RuntimeError, match="uses ring window 16"):
+            proxy.connect([local, bad_bytes], [[], [(0, 0)]])
+    finally:
+        proxy.close()
+        del buf
+        memory.close()
