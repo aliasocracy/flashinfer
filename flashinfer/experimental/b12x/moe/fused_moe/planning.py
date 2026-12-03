@@ -307,7 +307,14 @@ def plan_weights(
                 and activation.mode in (ActivationMode.A4, ActivationMode.A16)
             )
         )
-        and (not activation.a16_max_tokens or activation.mode is ActivationMode.A16)
+        and (
+            not activation.a16_max_tokens
+            or activation.mode is ActivationMode.A16
+            or (
+                source.format.value == "modelopt_nvfp4"
+                and activation.mode is ActivationMode.A4
+            )
+        )
     ):
         raise ValueError(
             "CSF scale compression requires gated native MXFP4 A8/A16 or NVFP4 A4/A16"
