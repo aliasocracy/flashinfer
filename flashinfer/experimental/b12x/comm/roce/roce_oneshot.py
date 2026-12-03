@@ -43,6 +43,7 @@ from torch.distributed import ProcessGroup
 from . import (
     _allgather_cute,
     _ring2_cute,
+    _ring_scatter_gather_cute,
     _scatter_gather_cute,
     _twoshot_cute,
     _varlen_cute,
@@ -62,6 +63,13 @@ DEFAULT_MAX_SIZE = 2 * 1024 * 1024
 DEFAULT_MAX_GATHER_BYTES = 16 * 1024 * 1024
 DEFAULT_THREADS = 512
 DEFAULT_BLOCKS = 8
+# Closed-ring 1-hop dual-direction reduce-scatter / shard-gather (KIND_RING_RS / KIND_RING_AG).
+# Measured on 4x DGX Spark GB10 2x200GbE closed ring:
+# - KIND_RING_AG (zero-copy proxy forwarding) beats 2-hop gather_shards from 256 KiB up (+12%..+33%);
+# - KIND_RING_RS (3 GPU reduction hops) crosses over between 2 MiB and 4 MiB (+16%..+32% at >= 4 MiB).
+DEFAULT_RING_RS_MIN_BYTES = 4 * 1024 * 1024
+DEFAULT_RING_AG_MIN_BYTES = 256 * 1024
+DEFAULT_RING_CHUNK_BYTES = 256 * 1024
 # Two-shot (pipelined reduce-scatter + all-gather) defaults, measured on DGX
 # Sparks behind one 200 GbE switch: 4 blocks and 128 KiB shard chunks reach
 # about 96% of the wire from 16 MiB up at 2, 3 and 4 ranks (more blocks or
@@ -255,6 +263,7 @@ class RoceOneshotAllReduce:
         varlen_chunk_bytes: int = DEFAULT_VARLEN_CHUNK_BYTES,
         ring: bool = False,
         ring_open: bool = False,
+        ring_rsag_allreduce: bool = False,
         lanes: Optional[int] = None,
         relay: Optional[bool] = None,
     ) -> None:
@@ -298,6 +307,8 @@ class RoceOneshotAllReduce:
         """
         if type(ring) is not bool or type(ring_open) is not bool:
             raise TypeError("ring and ring_open must be booleans")
+        if type(ring_rsag_allreduce) is not bool:
+            raise TypeError("ring_rsag_allreduce must be a boolean")
         if ring and ring_open:
             raise ValueError("ring and ring_open exclude each other")
         self.ring = ring
@@ -357,6 +368,16 @@ class RoceOneshotAllReduce:
         self._threads = int(threads)
         self._blocks = int(blocks)
         self._counter_classes = self._blocks.bit_length()
+        self.ring_rs_ag = bool(
+            self.ring
+            and not self.ring_open
+            and self.world_size >= 3
+            and self.pipe_bytes > 0
+        )
+        self._ring_rs_min_bytes = DEFAULT_RING_RS_MIN_BYTES
+        self._ring_ag_min_bytes = DEFAULT_RING_AG_MIN_BYTES
+        self._ring_chunk_packs = DEFAULT_RING_CHUNK_BYTES // PACK_BYTES
+        self.ring_rsag_allreduce = bool(ring_rsag_allreduce and self.ring_rs_ag)
         self.gid_index = default_gid_index() if gid_index is None else int(gid_index)
         self.spin_limit = _env_int("B12X_ROCE_SPIN_LIMIT", default=DEFAULT_SPIN_LIMIT)
         self.lanes = (
@@ -728,6 +749,39 @@ class RoceOneshotAllReduce:
         chunk_packs = max(self._pipe_chunk_packs, -(-shard // self._layout.max_chunks))
         return chunk_packs, -(-shard // chunk_packs)
 
+    def _uses_ring_rs_ag(self, nbytes: int, operation: str = "ring_rs") -> bool:
+        """True when a closed ring can dispatch 1-hop KIND_RING_RS / KIND_RING_AG / KIND_RING_RSAG."""
+        if not getattr(self, "ring_rs_ag", False):
+            return False
+        min_bytes = (
+            self._ring_ag_min_bytes
+            if operation in ("ring_ag", "gather_shards")
+            else self._ring_rs_min_bytes
+        )
+        return nbytes >= min_bytes and nbytes % (2 * self.world_size * PACK_BYTES) == 0
+
+    def _ring_pipe_geometry(self, nbytes: int) -> tuple[int, int]:
+        """(chunk_packs, chunks) for 1-hop dual-direction ring ops with ``(W-1)*chunks <= max_chunks``."""
+        half_shard = (nbytes // PACK_BYTES) // (2 * self.world_size)
+        raw_max = self._layout.max_chunks // (self.world_size - 1)
+        # Prefer a multiple of self.lanes (e.g., 20 instead of 21 for W=4, lanes=4) so chunks
+        # balance evenly across QPs and stay aligned to power-of-two transfer boundaries.
+        lanes = max(1, int(self.lanes))
+        max_ring_chunks = (raw_max // lanes) * lanes if raw_max >= lanes else raw_max
+        min_packs = -(-half_shard // max_ring_chunks)
+        # Round up to 64 KiB (4096 packs) when above 64 KiB so stripes align with NIC/page boundaries.
+        if min_packs > 4096:
+            min_packs = ((min_packs + 4095) // 4096) * 4096
+        chunk_packs = max(
+            1,
+            min(
+                half_shard,
+                max(self._ring_chunk_packs, min_packs),
+            ),
+        )
+        chunks = -(-half_shard // chunk_packs)
+        return chunk_packs, chunks
+
     # -- channels / streams (single channel runtime) ---------------------------
 
     def prepare_channels(self, channel_ids: Sequence[str]) -> None:
@@ -828,6 +882,20 @@ class RoceOneshotAllReduce:
                         _scatter_gather_cute.get_launcher(
                             operation, *self._twoshot_launcher_key(dtype)
                         )
+                    if self.ring_rs_ag:
+                        ring_ops = (
+                            _ring_scatter_gather_cute.OPERATIONS
+                            if self.ring_rsag_allreduce
+                            else tuple(
+                                op
+                                for op in _ring_scatter_gather_cute.OPERATIONS
+                                if op != "ring_rsag"
+                            )
+                        )
+                        for operation in ring_ops:
+                            _ring_scatter_gather_cute.get_launcher(
+                                operation, *self._twoshot_launcher_key(dtype)
+                            )
             _allgather_cute.get_launcher(*self._gather_launcher_key())
             if self.max_varlen_bytes:
                 _varlen_cute.get_launcher(*self._varlen_launcher_key())
@@ -1026,7 +1094,23 @@ class RoceOneshotAllReduce:
         *,
         addend: Optional[torch.Tensor] = None,
     ) -> None:
-        """Launch the pipelined two-shot all-reduce of ``inp`` into ``out``."""
+        """Launch the pipelined two-shot (or 1-hop closed-ring RS+AG) all-reduce."""
+        if (
+            getattr(self, "ring_rsag_allreduce", False)
+            and self._uses_ring_rs_ag(nbytes)
+            and ("ring_rsag", inp.dtype) in getattr(prepared, "ring_sg_launchers", {})
+        ):
+            launcher = prepared.ring_sg_launchers[("ring_rsag", inp.dtype)]
+            src = inp if addend is None else inp + addend
+            self._launch_pipelined(
+                launcher,
+                src,
+                out,
+                nbytes,
+                capturing,
+                ring_bidir=True,
+            )
+            return
         try:
             launcher = prepared.twoshot_launchers[inp.dtype]
         except KeyError as exc:
@@ -1043,8 +1127,9 @@ class RoceOneshotAllReduce:
         *,
         col_row_packs: Optional[int] = None,
         addend: Optional[torch.Tensor] = None,
+        ring_bidir: bool = False,
     ) -> None:
-        """Launch one pipelined kernel (two-shot, reduce-scatter or shard gather) over an ``nbytes`` message."""
+        """Launch one pipelined kernel (two-shot, reduce-scatter, shard gather, or ring bidir)."""
         if (
             inp.data_ptr() % PACK_BYTES
             or out.data_ptr() % PACK_BYTES
@@ -1052,7 +1137,11 @@ class RoceOneshotAllReduce:
         ):
             # The alignment scratch is sized for one-shot messages only.
             raise ValueError("RoCE pipelined collectives need 16-byte aligned tensors")
-        chunk_packs, chunks = self._pipe_geometry(nbytes)
+        chunk_packs, chunks = (
+            self._ring_pipe_geometry(nbytes)
+            if ring_bidir
+            else self._pipe_geometry(nbytes)
+        )
         base = self._region.data_ptr()
         self._order_stream(capturing)
         args = (
@@ -1124,10 +1213,18 @@ class RoceOneshotAllReduce:
         """Run a published prepared RoCE reduce-scatter: ``out`` is this rank's shard of the sum.
 
         The sum of every rank's ``inp`` is split along dimension 0 into
-        ``world_size`` equal shards, rank ``r`` keeping shard ``r``, with the
-        arithmetic of the pipelined two-shot all-reduce (FP32 accumulation in
-        rank order), so a following ``gather_shards`` reproduces that
-        all-reduce's bits.  ``inp`` must satisfy ``should_reduce_scatter``.
+        ``world_size`` equal shards, rank ``r`` keeping shard ``r``.  When the
+        pipelined two-shot reduce-scatter path runs, it uses single-rounding
+        FP32 accumulation in rank order, so a following ``gather_shards``
+        reproduces ``all_reduce``'s bits.  On closed rings
+        (``ring=True, ring_open=False, world_size >= 3``) for eligible messages
+        at or above ``DEFAULT_RING_RS_MIN_BYTES`` (4 MiB), the 1-hop
+        bidirectional ring kernel (``KIND_RING_RS``, op kind 7) runs instead:
+        it executes hop-by-hop ``dtype``-rounded ring reduction, which is
+        cross-rank bit-exact and matches ``KIND_RING_RSAG`` (op kind 9)
+        bit-for-bit after ``gather_shards``, and matches single-rounding
+        rank-order FP32 ``KIND_TWOSHOT`` within standard floating-point
+        tolerance.  ``inp`` must satisfy ``should_reduce_scatter``.
         """
         from b12x.preparation.types import require_prepared
 
@@ -1219,21 +1316,37 @@ class RoceOneshotAllReduce:
             )
             with torch.cuda.device(self.device), context:
                 capturing = torch.cuda.is_current_stream_capturing()
-                launcher = getattr(prepared, "scatter_gather_launchers", {}).get(
-                    (operation, inp.dtype)
+                ring_op = "ring_rs" if operation == "reduce_scatter" else "ring_ag"
+                ring_launcher = (
+                    getattr(prepared, "ring_sg_launchers", {}).get((ring_op, inp.dtype))
+                    if col_row_packs == 0 and self._uses_ring_rs_ag(nbytes, ring_op)
+                    else None
                 )
-                if launcher is None:
-                    raise ValueError(
-                        f"RoCE {operation} of {inp.dtype} was not prepared"
+                if ring_launcher is not None:
+                    self._launch_pipelined(
+                        ring_launcher,
+                        inp,
+                        out,
+                        nbytes,
+                        capturing,
+                        ring_bidir=True,
                     )
-                self._launch_pipelined(
-                    launcher,
-                    inp,
-                    out,
-                    nbytes,
-                    capturing,
-                    col_row_packs=col_row_packs,
-                )
+                else:
+                    launcher = getattr(prepared, "scatter_gather_launchers", {}).get(
+                        (operation, inp.dtype)
+                    )
+                    if launcher is None:
+                        raise ValueError(
+                            f"RoCE {operation} of {inp.dtype} was not prepared"
+                        )
+                    self._launch_pipelined(
+                        launcher,
+                        inp,
+                        out,
+                        nbytes,
+                        capturing,
+                        col_row_packs=col_row_packs,
+                    )
                 self._mark_stream(capturing)
         if not capturing:
             self.check_health()

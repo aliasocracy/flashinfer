@@ -19,6 +19,14 @@ def _scatter_gather_operations() -> tuple[str, ...]:
     return OPERATIONS
 
 
+def _ring_scatter_gather_operations(*, include_rsag: bool = False) -> tuple[str, ...]:
+    from ._ring_scatter_gather_cute import OPERATIONS
+
+    if include_rsag:
+        return OPERATIONS
+    return tuple(op for op in OPERATIONS if op != "ring_rsag")
+
+
 def _dtypes(query: RoceQuery) -> tuple[torch.dtype, ...]:
     values = tuple(query.call.get("dtypes", ()))
     if not values:
@@ -34,6 +42,7 @@ def compile_roce(payload, ordinal: int):
     from . import (
         _allgather_cute,
         _ring2_cute,
+        _ring_scatter_gather_cute,
         _scatter_gather_cute,
         _twoshot_cute,
         _varlen_cute,
@@ -89,6 +98,23 @@ def compile_roce(payload, ordinal: int):
                         max_chunks,
                         ordinal,
                     )
+                if bool(setup.get("ring_rs_ag", False)) and query.world_size >= 3:
+                    for operation in _ring_scatter_gather_operations(
+                        include_rsag=bool(setup.get("ring_rsag_allreduce", False))
+                    ):
+                        programs[(operation, dtype)] = (
+                            _ring_scatter_gather_cute.get_launcher(
+                                operation,
+                                _DTYPE_NAMES[dtype],
+                                query.world_size,
+                                query.rank,
+                                int(setup["threads"]),
+                                int(setup["flag_stride"]),
+                                int(setup["hca_count"]),
+                                max_chunks,
+                                ordinal,
+                            )
+                        )
         varlen_chunks = int(setup.get("varlen_chunks", 0))
         if varlen_chunks:
             programs["varlen"] = _varlen_cute.get_launcher(
@@ -116,6 +142,9 @@ class _PreparedRoce:
     )
     # dtype -> launcher of the 4-rank closed-ring two-step split-buffer all-reduce.
     ring2_launchers: dict[torch.dtype, object] = field(default_factory=dict)
+    ring_sg_launchers: dict[tuple[str, torch.dtype], object] = field(
+        default_factory=dict
+    )
 
     @property
     def supports_gated_all_gather(self) -> bool:
@@ -277,6 +306,12 @@ def plan(
                 for key, value in programs.items()
                 if isinstance(key, tuple) and key[0] == "ring2"
             },
+            {
+                key: value
+                for key, value in programs.items()
+                if isinstance(key, tuple)
+                and key[0] in _ring_scatter_gather_operations(include_rsag=True)
+            },
         )
 
     return Plan(
@@ -301,6 +336,26 @@ def query_from_runtime(
     hca_names=None,
 ):
     """Build the RoCE query for an established runtime; ``hca_count`` is the runtime's rail count."""
+    setup = {
+        "threads": runtime._threads,
+        "slots": runtime._layout.slots,
+        "flag_stride": runtime._layout.flag_stride,
+        "hca_count": runtime.rail_count,
+        # Chunk-flag capacity of the two-shot path; 0 when the runtime has none.
+        "pipe_chunks": runtime._layout.max_chunks if runtime.pipe_bytes else 0,
+        # Chunk-flag capacity of the variable-length all-gather; 0 without one.
+        "varlen_chunks": runtime._layout.varlen_max_chunks
+        if runtime.max_varlen_bytes
+        else 0,
+        # 4-rank closed-ring two-step split-buffer all-reduce support.
+        "ring2": bool(
+            runtime.world_size == 4 and runtime.ring and not runtime.ring_open
+        ),
+    }
+    if getattr(runtime, "ring_rs_ag", False):
+        setup["ring_rs_ag"] = True
+        if getattr(runtime, "ring_rsag_allreduce", False):
+            setup["ring_rsag_allreduce"] = True
     return RoceQuery(
         surface=surface,
         world_size=runtime.world_size,
@@ -309,24 +364,7 @@ def query_from_runtime(
         peer_hosts=tuple(peer_hosts),
         hca_names=tuple(runtime.hca_names if hca_names is None else hca_names),
         call=FrozenMapping(call),
-        setup=FrozenMapping(
-            {
-                "threads": runtime._threads,
-                "slots": runtime._layout.slots,
-                "flag_stride": runtime._layout.flag_stride,
-                "hca_count": runtime.rail_count,
-                # Chunk-flag capacity of the two-shot path; 0 when the runtime has none.
-                "pipe_chunks": runtime._layout.max_chunks if runtime.pipe_bytes else 0,
-                # Chunk-flag capacity of the variable-length all-gather; 0 without one.
-                "varlen_chunks": runtime._layout.varlen_max_chunks
-                if runtime.max_varlen_bytes
-                else 0,
-                # 4-rank closed-ring two-step split-buffer all-reduce support.
-                "ring2": bool(
-                    runtime.world_size == 4 and runtime.ring and not runtime.ring_open
-                ),
-            }
-        ),
+        setup=FrozenMapping(setup),
     )
 
 

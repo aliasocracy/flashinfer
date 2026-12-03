@@ -214,3 +214,265 @@ def test_proxy_rejects_mismatched_gid_index_sequence():
             region_bytes=4096,
             slot_bytes=4096,
         )
+
+
+def test_ring_bidir_opcodes_credits_bounds_and_fault_guards(tmp_path):
+    """Real C proxy checks: ABI 14, full 10x10 credits, W=3..16 bounds, arrival, and guards."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from b12x.comm.roce import _ring_scatter_gather_cute as rsg
+    from b12x.comm.roce._proxy import ABI_VERSION
+
+    assert ABI_VERSION == 14
+    assert rsg.KIND_RING_RS == 7
+    assert rsg.KIND_RING_AG == 8
+    assert rsg.KIND_RING_RSAG == 9
+
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    if compiler is None:
+        pytest.skip("RoCE proxy C checks require a C compiler")
+    proxy_src = Path(rsg.__file__).with_name("_roce_proxy.c")
+    harness = tmp_path / "check_ring_bidir.c"
+    binary = tmp_path / "check_ring_bidir"
+    harness.write_text(
+        r"""
+#include ROCE_PROXY_SOURCE
+#include <assert.h>
+
+static void check_unknown_kind(uint32_t kind) {
+  uint32_t control[ROCE_CTRL_BYTES / sizeof(uint32_t)] = {0};
+  roce_ctx_t ctx = {0};
+  ctx.world = 4;
+  ctx.rank = 0;
+  ctx.region = (uint8_t*)control;
+  ctx.last_seq = 0;
+  control[CTRL_SEQ] = 1;
+  control[CTRL_SLOT_KIND + 1] = kind;
+  atomic_init(&ctx.running, 1);
+  atomic_init(&ctx.failed, 0);
+  proxy_main(&ctx);
+  assert(roce_failed(&ctx));
+  assert(strstr(roce_error(&ctx), "unknown op kind") != NULL);
+}
+
+int main(void) {
+  assert(ROCE_ABI_VERSION == 14);
+  assert(RING_WINDOW == 8);
+  assert(KIND_ONESHOT == 0);
+  assert(KIND_TWOSHOT == 1);
+  assert(KIND_VARLEN == 2);
+  assert(KIND_REDUCE_SCATTER == 3);
+  assert(KIND_GATHER_SHARDS == 4);
+  assert(KIND_RING2_STEP1 == 5u);
+  assert(KIND_RING2_STEP2 == 6u);
+  assert(KIND_RING_RS == 7);
+  assert(KIND_RING_AG == 8);
+  assert(KIND_RING_RSAG == 9);
+
+  // kind_phases() and kind_1hop() cover all valid opcodes and reject unknown kind 10.
+  assert(kind_phases(KIND_ONESHOT) == 0u);
+  assert(kind_phases(KIND_TWOSHOT) == (PIPE_PHASE_RS | PIPE_PHASE_AG));
+  assert(kind_phases(KIND_VARLEN) == 0u);
+  assert(kind_phases(KIND_REDUCE_SCATTER) == PIPE_PHASE_RS);
+  assert(kind_phases(KIND_GATHER_SHARDS) == PIPE_PHASE_AG);
+  assert(kind_phases(KIND_RING2_STEP1) == 0u);
+  assert(kind_phases(KIND_RING2_STEP2) == 0u);
+  assert(kind_phases(KIND_RING_RS) == PIPE_PHASE_RS);
+  assert(kind_phases(KIND_RING_AG) == PIPE_PHASE_AG);
+  assert(kind_phases(KIND_RING_RSAG) == (PIPE_PHASE_RS | PIPE_PHASE_AG));
+  assert(kind_phases(10u) == 0u);
+  for (uint32_t k = 0; k <= 10u; k++) {
+    assert(kind_1hop(k) == (k >= KIND_RING_RS && k <= KIND_RING_RSAG));
+  }
+  check_unknown_kind(10u);
+
+  // Full 10x10 credit_phases(prev, kind) truth table across opcodes 0..9.
+  const uint32_t R = CREDIT_RS;
+  const uint32_t A = CREDIT_AG;
+  const uint32_t expect_credit[10][10] = {
+      /* 0 ONESHOT       */ {0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+      /* 1 TWOSHOT       */ {0, 0, 0, 0, A, 0, 0, R, A, R},
+      /* 2 VARLEN        */ {0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+      /* 3 REDUCE_SCATTER*/ {0, R, 0, R, 0, 0, 0, R, A, R},
+      /* 4 GATHER_SHARDS */ {0, 0, 0, 0, A, 0, 0, R, A, R},
+      /* 5 RING2_STEP1   */ {0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+      /* 6 RING2_STEP2   */ {0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+      /* 7 RING_RS       */ {0, R, 0, R, A, 0, 0, R, 0, R},
+      /* 8 RING_AG       */ {0, R, 0, R, A, 0, 0, 0, A, 0},
+      /* 9 RING_RSAG     */ {0, R, 0, R, A, 0, 0, 0, A, 0},
+  };
+  for (uint32_t p = 0; p < 10u; p++) {
+    for (uint32_t k = 0; k < 10u; k++) {
+      assert(credit_phases(p, k) == expect_credit[p][k]);
+    }
+  }
+  // Explicit spot checks on key same-family, cross-family, and ring2 transitions.
+  assert(credit_phases(KIND_RING_RS, KIND_RING_RS) == CREDIT_RS);
+  assert(credit_phases(KIND_RING_RS, KIND_RING_RSAG) == CREDIT_RS);
+  assert(credit_phases(KIND_RING_AG, KIND_RING_AG) == CREDIT_AG);
+  assert(credit_phases(KIND_RING_RSAG, KIND_RING_AG) == CREDIT_AG);
+  assert(credit_phases(KIND_RING_RSAG, KIND_RING_RSAG) == 0u);
+  assert(credit_phases(KIND_RING_RSAG, KIND_RING_RS) == 0u);
+  assert(credit_phases(KIND_RING_AG, KIND_RING_RS) == 0u);
+  assert(credit_phases(KIND_RING_AG, KIND_RING_RSAG) == 0u);
+  assert(credit_phases(KIND_RING2_STEP1, KIND_RING_RS) == 0u);
+  assert(credit_phases(KIND_RING2_STEP2, KIND_RING_RSAG) == 0u);
+  assert(credit_phases(KIND_RING_RS, KIND_RING2_STEP1) == 0u);
+  assert(credit_phases(KIND_RING_AG, KIND_RING2_STEP2) == 0u);
+
+  // ring_dir_shard_bounds() contiguous, non-overlapping coverage across W = 3..16,
+  // including odd W, non-divisible pack counts, and degenerate nbytes == 16 (total == 1).
+  for (int W = 3; W <= 16; W++) {
+    roce_ctx_t ctx = {0};
+    ctx.world = W;
+    uint32_t totals[] = {1u, (uint32_t)W, (uint32_t)(2 * W * 3 + 5), (uint32_t)(2 * W * 17)};
+    for (size_t ti = 0; ti < sizeof(totals) / sizeof(totals[0]); ti++) {
+      uint32_t total = totals[ti];
+      uint32_t half_p = total / 2u;
+      for (int dir = 0; dir < 2; dir++) {
+        uint32_t expect = dir == 0 ? 0u : half_p;
+        for (int sh = 0; sh < W; sh++) {
+          uint32_t first = 0, end = 0;
+          ring_dir_shard_bounds(&ctx, dir, sh, total, &first, &end);
+          assert(first == expect);
+          assert(end >= first);
+          if (total == 1u && dir == 0) {
+            assert(first == 0u && end == 0u);
+          }
+          if (total == (uint32_t)(2 * W * 17)) {
+            assert(end - first == 17u);
+          }
+          expect = end;
+        }
+        assert(expect == (dir == 0 ? half_p : total));
+      }
+    }
+  }
+
+  // pipe_chunk_arrived() checks all rails for ring AG rows (world + dir).
+  {
+    const size_t flag_bytes = (size_t)(2 * 4 * ROCE_MAX_CHUNKS * 2) * ROCE_FLAG_STRIDE;
+    uint8_t* flags = (uint8_t*)calloc(1, flag_bytes);
+    assert(flags != NULL);
+    roce_ctx_t fctx = {0};
+    fctx.region = flags;
+    fctx.world = 4;
+    fctx.n_rail = 2;
+    fctx.pipe_flag_off = 0;
+    uint32_t slot_idx = 5u;
+    int dir = 1;
+    uint64_t base = (((uint64_t)fctx.world + (uint64_t)dir) * ROCE_MAX_CHUNKS + slot_idx) *
+                    (uint64_t)fctx.n_rail * ROCE_FLAG_STRIDE;
+    assert(pipe_chunk_arrived(&fctx, 42u, dir, slot_idx) == 0);
+    *(uint32_t*)(flags + base) = 42u;
+    assert(pipe_chunk_arrived(&fctx, 42u, dir, slot_idx) == 0);
+    *(uint32_t*)(flags + base + ROCE_FLAG_STRIDE) = 42u;
+    assert(pipe_chunk_arrived(&fctx, 42u, dir, slot_idx) == 1);
+    free(flags);
+  }
+
+  // run_ring_bidir_op() negative bounds and abort guards.
+  uint32_t control[ROCE_CTRL_BYTES / sizeof(uint32_t)] = {0};
+  uint8_t dummy_ring = 1;
+  roce_ctx_t ctx = {0};
+  ctx.region = (uint8_t*)control;
+  ctx.world = 4;
+  ctx.rank = 0;
+  ctx.pipe_bytes = 64u << 20;
+  ctx.shard_cap = 16u << 20;
+  atomic_init(&ctx.running, 1);
+
+  // ring == NULL rejected.
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "invalid ring_bidir") != NULL);
+
+  // ring_open rejected.
+  ctx.ring = &dummy_ring;
+  ctx.ring_open = 1;
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "invalid ring_bidir") != NULL);
+  ctx.ring_open = 0;
+
+  // world < 3 rejected.
+  ctx.world = 2;
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "invalid ring_bidir") != NULL);
+  ctx.world = 4;
+
+  // Zero, misaligned, and over-capacity nbytes rejected.
+  assert(run_ring_bidir_op(&ctx, 1, 0, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(run_ring_bidir_op(&ctx, 1, 24, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(run_ring_bidir_op(&ctx, 1, (64u << 20) + 16u, 32, 1, PIPE_PHASE_RS, 0) == -1);
+
+  // (W - 1) * chunks > ROCE_MAX_CHUNKS rejected.
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 32, 22, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "invalid ring_bidir") != NULL);
+
+  // Zero chunks / chunk_packs and insufficient chunk coverage rejected cleanly.
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 32, 0, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "chunk coverage") != NULL);
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 0, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "chunk coverage") != NULL);
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 4, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "chunk coverage") != NULL);
+
+  // Half-shard capacity overflow rejected with dedicated message when coverage passes.
+  ctx.shard_cap = 256;
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "half-shard") != NULL);
+  assert(strstr(ctx.err, "half_cap") != NULL);
+  assert(strstr(ctx.err, "chunk coverage") == NULL);
+  ctx.shard_cap = 16u << 20;
+
+  // CTRL_ERROR abort inside run_ring_bidir_op() idle poll.
+  control[CTRL_ERROR] = 7u;
+  atomic_store(&ctx.running, 1);
+  assert(run_ring_bidir_op(&ctx, 3, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "kernel timed out at seq 7") != NULL);
+  control[CTRL_ERROR] = 0u;
+
+  // c->running == 0 abort inside run_ring_bidir_op() idle poll.
+  atomic_store(&ctx.running, 0);
+  assert(run_ring_bidir_op(&ctx, 4, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "stopped inside ring_bidir op 4") != NULL);
+
+  // Shared pipe_op_release() publishes CTRL_PIPE_DONE when drained.
+  atomic_store(&ctx.running, 1);
+  ctx.ops_posted = 0;
+  ctx.n_hca = 0;
+  control[CTRL_PIPE_DONE] = 0u;
+  assert(pipe_op_release(&ctx, 9u, "ring_bidir") == 0);
+  assert(ctx.ops_posted == 1u);
+  assert(control[CTRL_PIPE_DONE] == 9u);
+
+  printf("OK\n");
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            compiler,
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            f'-DROCE_PROXY_SOURCE="{proxy_src}"',
+            str(harness),
+            "-libverbs",
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 and "infiniband/verbs.h" in proc.stderr:
+        pytest.skip("libibverbs headers not available")
+    assert proc.returncode == 0, proc.stderr
+    run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+    assert run.stdout.strip() == "OK"
