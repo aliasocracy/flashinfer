@@ -1446,10 +1446,10 @@ static int post_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes) {
   int passes = c->ring != NULL ? 2 : 1;
   for (int pass = 0; pass < passes; pass++) {
     int want_relayed = (c->ring != NULL && pass == 0);
-    for (int p = 0; p < c->world; p++) {
-      if (p == c->rank) {
-        continue;
-      }
+    // Rotate destination order by rank so each step forms a 1:1 permutation across peers instead
+    // of synchronizing (world - 1):1 incast onto rank 0, 1, ...
+    for (int step = 1; step < c->world; step++) {
+      int p = (c->rank + step) % c->world;
       if (c->ring != NULL && (ring_relayed(c, p) != 0) != want_relayed) {
         continue;
       }
@@ -1590,8 +1590,9 @@ static int post_pipe_chunk(roce_ctx_t* c, uint32_t seq, int phase, uint32_t chun
   int passes = c->hairpin_pacing ? 2 : 1;
   for (int pass = 0; pass < passes; pass++) {
     int want_paced = (c->hairpin_pacing && pass == 1);
-    for (int p = 0; p < c->world; p++) {
-      if (p == c->rank || (phase == 1 && c->relay && c->relay_via[p] >= 0)) {
+    for (int step = 1; step < c->world; step++) {
+      int p = (c->rank + step) % c->world;
+      if (phase == 1 && c->relay && c->relay_via[p] >= 0) {
         continue;
       }
       if (c->hairpin_pacing && (c->hairpin_peer[p] != 0) != want_paced) {
@@ -1716,10 +1717,8 @@ static uint32_t credit_phases(uint32_t prev, uint32_t kind) {
 static int post_credits(roce_ctx_t* c, uint32_t seq) {
   uint32_t value = seq;
   uint64_t credit_off = c->ctrl_off + 4ull * (CTRL_CREDIT + c->rank);
-  for (int p = 0; p < c->world; p++) {
-    if (p == c->rank) {
-      continue;
-    }
+  for (int step = 1; step < c->world; step++) {
+    int p = (c->rank + step) % c->world;
     if (ring_relayed(c, p)) {
       if (ring_post(c, p, c->region, 0, 0, credit_off, seq) != 0) {
         return -1;
@@ -2104,10 +2103,8 @@ static int run_varlen_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t 
       int passes = c->hairpin_pacing ? 2 : 1;
       for (int pass = 0; pass < passes; pass++) {
         int want_paced = (c->hairpin_pacing && pass == 1);
-        for (int p = 0; p < c->world; p++) {
-          if (p == c->rank) {
-            continue;
-          }
+        for (int step = 1; step < c->world; step++) {
+          int p = (c->rank + step) % c->world;
           if (c->hairpin_pacing && (c->hairpin_peer[p] != 0) != want_paced) {
             continue;
           }
