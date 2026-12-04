@@ -252,9 +252,10 @@ def test_zero_tokens_is_a_noop_and_live_count_is_capacity_checked() -> None:
             mtp.bind(binding.execution, **tensors, tokens=tokens)
 
 
+@pytest.mark.parametrize("hidden_size", (2048, 2560))
 @pytest.mark.parametrize(("tokens", "max_tokens"), [(1, 1), (3, 3), (17, 17)])
-def test_target_s4_h2560_geometry_matches_reference(
-    tokens: int, max_tokens: int
+def test_target_s4_qwen_geometry_matches_reference(
+    hidden_size: int, tokens: int, max_tokens: int
 ) -> None:
     device = require_sm120()
     binding, tensors = _make_case(
@@ -262,10 +263,10 @@ def test_target_s4_h2560_geometry_matches_reference(
         max_tokens=max_tokens,
         tokens=tokens,
         streams=4,
-        hidden_size=2560,
+        hidden_size=hidden_size,
     )
     _parameterize_weights(tensors)
-    binding = mtp.bind(binding.execution, **tensors, tokens=tokens)
+    binding = mtp.bind(binding.plan, **tensors, tokens=tokens)
     expected = _reference(binding)
     actual = mtp.run(binding)
     torch.cuda.synchronize(device)
@@ -610,9 +611,9 @@ def test_target_torch_compile_accepts_parameter_weights() -> None:
 
 def test_caps_and_run_validate_contract() -> None:
     device = require_sm120()
-    with pytest.raises(ValueError, match="Qwen3.8 CuTe contract"):
+    with pytest.raises(ValueError, match="Qwen CuTe contract"):
         mtp.Caps(device=device, max_tokens=1, hidden_size=63)
-    with pytest.raises(ValueError, match="Qwen3.8 CuTe contract"):
+    with pytest.raises(ValueError, match="Qwen CuTe contract"):
         mtp.Caps(device=device, max_tokens=1, streams=3)
     with pytest.raises(TypeError, match="torch.bfloat16"):
         mtp.Caps(device=device, max_tokens=1, dtype=torch.float16)
@@ -622,24 +623,48 @@ def test_caps_and_run_validate_contract() -> None:
             mtp.run(binding, eps=eps)
 
 
-def test_prefill_tile_selection_tiers() -> None:
-    assert _cute_prefill._select_tile_config(16, 2560) == (16, 16, 3, 1, 1, 1)
-    assert _cute_prefill._select_tile_config(32, 2560) == (32, 16, 3, 2, 1, 1)
-    assert _cute_prefill._select_tile_config(64, 2560) == (64, 64, 3, 2, 2, 4)
-    assert _cute_prefill._select_tile_config(128, 2560) == (64, 64, 3, 2, 2, 4)
-    assert _cute_prefill._select_tile_config(256, 2560) == (128, 64, 3, 4, 2, 4)
-    assert _cute_prefill._select_tile_config(512, 2560) == (128, 64, 3, 4, 2, 4)
-    assert _cute_prefill._select_tile_config(1024, 2560) == (128, 128, 3, 4, 2, 4)
-    assert _cute_prefill._select_tile_config(4096, 2560) == (128, 128, 3, 4, 2, 4)
-    assert _cute_prefill._select_tile_config(16384, 2560) == (128, 128, 3, 4, 2, 4)
+@pytest.mark.parametrize("hidden_size", (2048, 2560))
+def test_prefill_tile_selection_tiers(hidden_size: int) -> None:
+    assert _cute_prefill._select_tile_config(16, hidden_size) == (16, 16, 3, 1, 1, 1)
+    assert _cute_prefill._select_tile_config(32, hidden_size) == (32, 16, 3, 2, 1, 1)
+    assert _cute_prefill._select_tile_config(64, hidden_size) == (64, 64, 3, 2, 2, 4)
+    assert _cute_prefill._select_tile_config(128, hidden_size) == (64, 64, 3, 2, 2, 4)
+    assert _cute_prefill._select_tile_config(256, hidden_size) == (128, 64, 3, 4, 2, 4)
+    assert _cute_prefill._select_tile_config(512, hidden_size) == (128, 64, 3, 4, 2, 4)
+    assert _cute_prefill._select_tile_config(1024, hidden_size) == (
+        128,
+        128,
+        3,
+        4,
+        2,
+        4,
+    )
+    assert _cute_prefill._select_tile_config(4096, hidden_size) == (
+        128,
+        128,
+        3,
+        4,
+        2,
+        4,
+    )
+    assert _cute_prefill._select_tile_config(16384, hidden_size) == (
+        128,
+        128,
+        3,
+        4,
+        2,
+        4,
+    )
     # Non-64-aligned rows and narrow columns fall back to narrow N tiles safely.
-    assert _cute_prefill._select_tile_config(80, 2560) == (16, 16, 3, 1, 1, 1)
-    assert _cute_prefill._select_tile_config(1040, 2560) == (16, 16, 3, 1, 1, 4)
+    assert _cute_prefill._select_tile_config(80, hidden_size) == (16, 16, 3, 1, 1, 1)
+    assert _cute_prefill._select_tile_config(1040, hidden_size) == (16, 16, 3, 1, 1, 4)
     assert _cute_prefill._select_tile_config(1024, 32) == (128, 16, 3, 8, 1, 4)
 
 
+@pytest.mark.parametrize("hidden_size", (2048, 2560))
 @pytest.mark.parametrize("max_tokens", [64, 256, 1024])
 def test_wide_tile_prefill_matches_reference_and_preserves_tail(
+    hidden_size: int,
     max_tokens: int,
 ) -> None:
     device = require_sm120()
@@ -650,6 +675,7 @@ def test_wide_tile_prefill_matches_reference_and_preserves_tail(
         device=device,
         max_tokens=max_tokens,
         tokens=live_tokens,
+        hidden_size=hidden_size,
     )
     output_tail_before = tensors["output"][live_tokens:].clone()
     expected = _reference(binding)
@@ -671,12 +697,14 @@ def test_wide_tile_prefill_matches_reference_and_preserves_tail(
     torch.testing.assert_close(actual_full, expected_full, rtol=2e-2, atol=4e-2)
 
 
-def test_large_prefill_4096_cuda_graph_replay() -> None:
+@pytest.mark.parametrize("hidden_size", (2048, 2560))
+def test_large_prefill_4096_cuda_graph_replay(hidden_size: int) -> None:
     device = require_sm120()
     binding, _ = _make_case(
         device=device,
         max_tokens=4096,
         tokens=4096,
+        hidden_size=hidden_size,
     )
     mtp.run(binding)
     torch.cuda.synchronize(device)
@@ -696,4 +724,3 @@ def test_large_prefill_4096_cuda_graph_replay() -> None:
 
     assert allocated_after == allocated_before
     torch.testing.assert_close(captured, expected, rtol=2e-2, atol=4e-2)
-
