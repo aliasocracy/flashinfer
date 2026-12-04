@@ -194,10 +194,11 @@ _Static_assert(CTRL_CREDIT >= CTRL_READY_VL + ROCE_VARLEN_MAX_CHUNKS &&
 #define RING2_MAX_OUTSTANDING 6u
 _Static_assert((RING2_SIGNAL_STRIDE & (RING2_SIGNAL_STRIDE - 1u)) == 0,
                "RING2_SIGNAL_STRIDE must be a power of two");
-// Hardware-hairpin multi-hop transit pacing: keep per-(HCA, peer) in-flight
-// bytes across all lanes strictly below ConnectX-7's 512 KiB internal hairpin
-// RQ SRAM so multi-MB pipelined and varlen writes stay lossless on stock
-// mode legacy + Global Pause without CPU mailbox relaying or PFC/switchdev.
+// Hardware-hairpin multi-hop transit pacing: keep total in-flight bytes per
+// egress HCA across all multi-hop peers and lanes strictly below ConnectX-7's
+// 512 KiB internal hairpin RQ SRAM so multi-MB pipelined, varlen, and large
+// one-shot writes stay lossless on stock mode legacy + Global Pause without
+// CPU mailbox relaying or PFC/switchdev.
 #define HAIRPIN_SEG_BYTES (64u * 1024u)
 #define HAIRPIN_MAX_INFLIGHT_SEGS 2u
 _Static_assert(HAIRPIN_MAX_INFLIGHT_SEGS < ROCE_RESERVE_OPS,
@@ -626,8 +627,10 @@ roce_ctx_t* roce_create(int world, int rank, const char* const* hca_names, int n
 // Enable before exchanging blobs; startup allocation, never during replay.
 int roce_enable_ring_open(roce_ctx_t* c);
 int roce_enable_ring(roce_ctx_t* c) {
-  if ((c->world < 2 || c->world > ROCE_MAX_PEERS) || c->started || c->ring != NULL) {
-    snprintf(c->err, sizeof(c->err), "experimental ring requires 2..16 ranks before connect");
+  if ((c->world < 2 || c->world > ROCE_MAX_PEERS) || c->started || c->ring != NULL ||
+      c->hairpin_pacing) {
+    snprintf(c->err, sizeof(c->err),
+             "experimental ring requires 2..16 ranks without hairpin pacing before connect");
     return -1;
   }
   void* memory = NULL;
@@ -859,10 +862,10 @@ int roce_set_relay(roce_ctx_t* c, const int32_t* plan, int n) {
 }
 
 // Mark peers reached across intermediate NIC hardware hairpinning (non-zero in
-// `peers[p]`) so multi-MB pipelined and variable-length writes to those peers
-// are posted after 1-hop neighbors and paced to HAIRPIN_MAX_INFLIGHT_SEGS
-// (128 KiB) per egress HCA across all multi-hop peers. Call before roce_start
-// on non-ring transports.
+// `peers[p]`) so pipelined, variable-length, and over-budget one-shot writes to
+// those peers are posted after 1-hop neighbors and paced to
+// HAIRPIN_MAX_INFLIGHT_SEGS (128 KiB) per egress HCA across all multi-hop
+// peers. Call before roce_start on non-ring transports.
 int roce_set_hairpin_peers(roce_ctx_t* c, const uint8_t* peers, int n) {
   if (c == NULL) {
     return -1;
@@ -1174,6 +1177,10 @@ static int ring_service(roce_ctx_t* c) {
   return 0;
 }
 
+static inline uint32_t rail_stripe_packs(uint32_t packs, int rail, int n_rail) {
+  return packs / (uint32_t)n_rail + ((uint32_t)rail < packs % (uint32_t)n_rail);
+}
+
 // Post without waiting for delivery. A slot is reused only after its previous
 // packet's end-to-end ack, which also releases its outgoing descriptor. The
 // payload source is read by the first-hop write alone; its lifetime follows
@@ -1183,7 +1190,7 @@ static int ring_post(roce_ctx_t* c, int target, const uint8_t* send, uint64_t of
   int next = ring_next(c, target);
   uint32_t pack_offset = 0;
   for (int rail = 0; rail < c->n_rail; rail++) {
-    uint32_t count = packs / (uint32_t)c->n_rail + ((uint32_t)rail < packs % (uint32_t)c->n_rail);
+    uint32_t count = rail_stripe_packs(packs, rail, c->n_rail);
     uint32_t bytes = count * 16;
     uint64_t stripe_offset = (uint64_t)pack_offset * 16;
     uint32_t posted = 0;
@@ -1225,11 +1232,12 @@ static int ring_post(roce_ctx_t* c, int target, const uint8_t* send, uint64_t of
 
 // Post one RDMA write segment (or empty-payload flag write) on rail `k` to
 // peer `p` on `lane`. When `with_flag` is non-zero, chains the inline 4-byte
-// readiness `seq` write (signaled) onto the data write; otherwise signals the
-// data write directly.
+// readiness `seq` write (signaled when `flag_signaled` is non-zero) onto the
+// data write; otherwise signals the data write directly.
 static int post_rail_wr(roce_ctx_t* c, roce_hca_t* hca, int p, int k, int lane,
                         const uint8_t* local_buf, uint64_t remote_addr, uint32_t bytes,
-                        uint64_t flag_off, uint32_t seq, int with_flag, const char* op_name) {
+                        uint64_t flag_off, uint32_t seq, int with_flag, int flag_signaled,
+                        const char* op_name) {
   uint32_t seq_copy = seq;
   struct ibv_sge flag_sge = {
       .addr = (uint64_t)(uintptr_t)&seq_copy,
@@ -1242,7 +1250,7 @@ static int post_rail_wr(roce_ctx_t* c, roce_hca_t* hca, int p, int k, int lane,
   flag_wr.sg_list = &flag_sge;
   flag_wr.num_sge = 1;
   flag_wr.opcode = IBV_WR_RDMA_WRITE;
-  flag_wr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+  flag_wr.send_flags = IBV_SEND_INLINE | (flag_signaled ? IBV_SEND_SIGNALED : 0);
   flag_wr.wr.rdma.remote_addr = c->peer_addr[p] + flag_off + (uint64_t)k * ROCE_FLAG_STRIDE;
   flag_wr.wr.rdma.rkey = c->peer_rkey[k][p];
 
@@ -1278,7 +1286,9 @@ static int post_rail_wr(roce_ctx_t* c, roce_hca_t* hca, int p, int k, int lane,
     set_err(c, op_name, rc);
     return -1;
   }
-  hca->outstanding[p][lane] += 1;
+  if (!with_flag || flag_signaled) {
+    hca->outstanding[p][lane] += 1;
+  }
   hca->bytes_posted += bytes;
   return 0;
 }
@@ -1298,14 +1308,11 @@ static int post_striped(roce_ctx_t* c, int p, const uint8_t* send, uint64_t remo
     if (reserve(c, h, p, lane) != 0) {
       return -1;
     }
-    uint32_t stripe_packs = packs / (uint32_t)c->n_rail;
-    if ((uint32_t)k < packs % (uint32_t)c->n_rail) {
-      stripe_packs += 1;
-    }
+    uint32_t stripe_packs = rail_stripe_packs(packs, k, c->n_rail);
     uint32_t stripe_bytes = stripe_packs * 16;
     uint64_t byte_offset = (uint64_t)pack_offset * 16;
     if (post_rail_wr(c, hca, p, k, lane, send + byte_offset, remote + remote_off + byte_offset,
-                     stripe_bytes, flag_off, seq, 1, "ibv_post_send") != 0) {
+                     stripe_bytes, flag_off, seq, 1, 1, "ibv_post_send") != 0) {
       return -1;
     }
     pack_offset += stripe_packs;
@@ -1330,6 +1337,35 @@ static uint32_t hairpin_hca_outstanding(const roce_ctx_t* c, int h) {
   return total;
 }
 
+// True when a one-shot write of `nbytes` to every peer could exceed the
+// per-egress-HCA multi-hop hairpin budget (128 KiB) on any egress HCA,
+// accounting for all multi-hop hairpin peers sharing that HCA plus any
+// in-flight hairpin writes already queued on it.
+static int hairpin_oneshot_needs_pacing(const roce_ctx_t* c, uint32_t nbytes) {
+  if (!c->hairpin_pacing || c->n_rail <= 0) {
+    return 0;
+  }
+  uint64_t total_packs = nbytes / 16u;
+  uint64_t per_rail_bytes = ((total_packs + (uint64_t)c->n_rail - 1u) / (uint64_t)c->n_rail) * 16u;
+  uint64_t hca_budget = (uint64_t)HAIRPIN_SEG_BYTES * HAIRPIN_MAX_INFLIGHT_SEGS;
+  uint64_t hca_bytes[ROCE_MAX_HCAS];
+  memset(hca_bytes, 0, sizeof(hca_bytes));
+  for (int p = 0; p < c->world; p++) {
+    if (!c->hairpin_peer[p]) {
+      continue;
+    }
+    for (int k = 0; k < c->n_rail; k++) {
+      int h = c->rail_hca[p][k];
+      uint64_t existing = (uint64_t)hairpin_hca_outstanding(c, h) * HAIRPIN_SEG_BYTES;
+      hca_bytes[h] += per_rail_bytes;
+      if (existing + hca_bytes[h] > hca_budget) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 // Write `packs` 16-byte packs to a multi-hop hardware-hairpin peer `p`,
 // sub-segmenting each rail's stripe into <= HAIRPIN_SEG_BYTES signaled writes
 // capped at HAIRPIN_MAX_INFLIGHT_SEGS (128 KiB) in flight per egress HCA
@@ -1347,10 +1383,7 @@ static int post_striped_paced(roce_ctx_t* c, int p, const uint8_t* send, uint64_
   uint32_t pack_offset = 0;
   int remaining = c->n_rail;
   for (int k = 0; k < c->n_rail; k++) {
-    uint32_t stripe_packs = packs / (uint32_t)c->n_rail;
-    if ((uint32_t)k < packs % (uint32_t)c->n_rail) {
-      stripe_packs += 1;
-    }
+    uint32_t stripe_packs = rail_stripe_packs(packs, k, c->n_rail);
     stripe_bytes[k] = stripe_packs * 16;
     byte_offset[k] = (uint64_t)pack_offset * 16;
     posted[k] = 0;
@@ -1374,7 +1407,7 @@ static int post_striped_paced(roce_ctx_t* c, int p, const uint8_t* send, uint64_
       int last = (posted[k] + seg == stripe_bytes[k]);
       uint64_t seg_off = byte_offset[k] + posted[k];
       if (post_rail_wr(c, hca, p, k, lane, send + seg_off, remote + remote_off + seg_off, seg,
-                       flag_off, seq, last, "ibv_post_send(paced)") != 0) {
+                       flag_off, seq, last, 1, "ibv_post_send(paced)") != 0) {
         return -1;
       }
       posted[k] += seg;
@@ -1433,9 +1466,11 @@ static int post_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes) {
   uint64_t remote_off = c->recv_off + ((uint64_t)c->rank * ROCE_SLOTS + slot) * c->slot_bytes;
   uint64_t flag_off = c->flag_off + ((uint64_t)c->rank * ROCE_SLOTS + slot) * (uint64_t)c->n_rail *
                                         ROCE_FLAG_STRIDE;
-  int passes = c->ring != NULL ? 2 : 1;
+  int pace_hairpin = (c->ring == NULL) && hairpin_oneshot_needs_pacing(c, nbytes);
+  int passes = (c->ring != NULL || pace_hairpin) ? 2 : 1;
   for (int pass = 0; pass < passes; pass++) {
     int want_relayed = (c->ring != NULL && pass == 0);
+    int want_paced = (pace_hairpin && pass == 1);
     // Rotate destination order by rank so each step forms a 1:1 permutation across peers instead
     // of synchronizing (world - 1):1 incast onto rank 0, 1, ...
     for (int step = 1; step < c->world; step++) {
@@ -1443,10 +1478,10 @@ static int post_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes) {
       if (c->ring != NULL && (ring_relayed(c, p) != 0) != want_relayed) {
         continue;
       }
-      int pace_oneshot = c->hairpin_pacing && c->hairpin_peer[p] &&
-                         (uint64_t)nbytes > (uint64_t)HAIRPIN_SEG_BYTES *
-                                                HAIRPIN_MAX_INFLIGHT_SEGS * (uint64_t)c->n_rail;
-      int rc = pace_oneshot
+      if (pace_hairpin && (c->hairpin_peer[p] != 0) != want_paced) {
+        continue;
+      }
+      int rc = want_paced
                    ? post_striped_paced(c, p, send, remote_off, nbytes / 16, flag_off, seq, 0)
                    : post_striped(c, p, send, remote_off, nbytes / 16, flag_off, seq, 0);
       if (rc != 0) {
@@ -1463,7 +1498,6 @@ static int post_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes) {
 static int post_direct_striped_batched(roce_ctx_t* c, int p, const uint8_t* send,
                                        uint64_t remote_off, uint32_t packs, uint64_t flag_off,
                                        uint32_t seq) {
-  uint32_t seq_copy = seq;
   uint32_t pack_offset = 0;
   uint64_t remote = c->peer_addr[p];
   for (int k = 0; k < c->n_rail; k++) {
@@ -1472,62 +1506,16 @@ static int post_direct_striped_batched(roce_ctx_t* c, int p, const uint8_t* send
     if (reserve_limit(c, h, p, 0, RING2_MAX_OUTSTANDING) != 0) {
       return -1;
     }
-    uint32_t stripe_packs = packs / (uint32_t)c->n_rail;
-    if ((uint32_t)k < packs % (uint32_t)c->n_rail) {
-      stripe_packs += 1;
-    }
+    uint32_t stripe_packs = rail_stripe_packs(packs, k, c->n_rail);
     uint32_t stripe_bytes = stripe_packs * 16;
     uint64_t byte_offset = (uint64_t)pack_offset * 16;
     int signaled = (hca->ring2_unsignaled[p] == 0);
-    struct ibv_sge flag_sge = {
-        .addr = (uint64_t)(uintptr_t)&seq_copy,
-        .length = 4,
-        .lkey = 0,
-    };
-    struct ibv_send_wr flag_wr;
-    memset(&flag_wr, 0, sizeof(flag_wr));
-    flag_wr.wr_id = (uint64_t)p;
-    flag_wr.sg_list = &flag_sge;
-    flag_wr.num_sge = 1;
-    flag_wr.opcode = IBV_WR_RDMA_WRITE;
-    flag_wr.send_flags = IBV_SEND_INLINE | (signaled ? IBV_SEND_SIGNALED : 0);
-    flag_wr.wr.rdma.remote_addr = remote + flag_off + (uint64_t)k * ROCE_FLAG_STRIDE;
-    flag_wr.wr.rdma.rkey = c->peer_rkey[k][p];
-
-    struct ibv_send_wr data_wr;
-    struct ibv_sge data_sge;
-    struct ibv_send_wr* first_wr = &flag_wr;
-    if (stripe_bytes != 0) {
-      data_sge = (struct ibv_sge){
-          .addr = (uint64_t)(uintptr_t)(send + byte_offset),
-          .length = stripe_bytes,
-          .lkey = hca->mr->lkey,
-      };
-      memset(&data_wr, 0, sizeof(data_wr));
-      data_wr.wr_id = (uint64_t)p;
-      data_wr.next = &flag_wr;
-      data_wr.sg_list = &data_sge;
-      data_wr.num_sge = 1;
-      data_wr.opcode = IBV_WR_RDMA_WRITE;
-      if (stripe_bytes <= hca->max_inline) {
-        data_wr.send_flags = IBV_SEND_INLINE;
-      }
-      data_wr.wr.rdma.remote_addr = remote + remote_off + byte_offset;
-      data_wr.wr.rdma.rkey = c->peer_rkey[k][p];
-      first_wr = &data_wr;
-    }
-    struct ibv_send_wr* bad = NULL;
-    int rc = ibv_post_send(hca->qp[p][0], first_wr, &bad);
-    if (rc != 0) {
-      set_err(c, "ibv_post_send(ring2)", rc);
+    if (post_rail_wr(c, hca, p, k, 0, send + byte_offset, remote + remote_off + byte_offset,
+                     stripe_bytes, flag_off, seq, 1, signaled, "ibv_post_send(ring2)") != 0) {
       return -1;
-    }
-    if (signaled) {
-      hca->outstanding[p][0] += 1;
     }
     hca->ring2_unsignaled[p] =
         (uint8_t)((hca->ring2_unsignaled[p] + 1u) & (RING2_SIGNAL_STRIDE - 1u));
-    hca->bytes_posted += stripe_bytes;
     pack_offset += stripe_packs;
   }
   return 0;

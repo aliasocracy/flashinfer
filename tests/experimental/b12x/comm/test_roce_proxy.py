@@ -456,6 +456,100 @@ int main(void) {
   assert(ctx.ops_posted == 1u);
   assert(control[CTRL_PIPE_DONE] == 9u);
 
+  // rail_stripe_packs preserves pack total across rails.
+  assert(rail_stripe_packs(7u, 0, 1) == 7u);
+  assert(rail_stripe_packs(7u, 0, 2) == 4u);
+  assert(rail_stripe_packs(7u, 1, 2) == 3u);
+  assert(rail_stripe_packs(0u, 0, 2) == 0u);
+
+  // roce_set_hairpin_peers validation and order-independent ring mutual exclusion.
+  assert(roce_set_hairpin_peers(NULL, NULL, 0) == -1);
+  roce_ctx_t hp;
+  memset(&hp, 0, sizeof(hp));
+  hp.world = 4;
+  hp.rank = 0;
+  hp.n_hca = 2;
+  hp.n_rail = 2;
+  hp.n_lane = 4;
+
+  hp.started = 1;
+  uint8_t mask4[4] = {1, 0, 1, 0};
+  assert(roce_set_hairpin_peers(&hp, mask4, 4) == -1);
+  assert(strstr(hp.err, "non-ring transport before start") != NULL);
+  hp.started = 0;
+
+  hp.ring = (uint8_t*)0x1;
+  assert(roce_set_hairpin_peers(&hp, mask4, 4) == -1);
+  assert(strstr(hp.err, "non-ring transport before start") != NULL);
+  hp.ring = NULL;
+
+  assert(roce_set_hairpin_peers(&hp, NULL, 4) == -1);
+  assert(strstr(hp.err, "non-null") != NULL);
+
+  assert(roce_set_hairpin_peers(&hp, mask4, 3) == -1);
+  assert(strstr(hp.err, "requires 4 entries, got 3") != NULL);
+
+  // Masks out self (rank 0) and enables pacing for peer 2.
+  assert(roce_set_hairpin_peers(&hp, mask4, 4) == 0);
+  assert(hp.hairpin_pacing == 1);
+  assert(hp.hairpin_peer[0] == 0);
+  assert(hp.hairpin_peer[1] == 0);
+  assert(hp.hairpin_peer[2] == 1);
+  assert(hp.hairpin_peer[3] == 0);
+
+  // Reverse call order: roce_enable_ring rejects when hairpin_pacing is enabled.
+  assert(roce_enable_ring(&hp) == -1);
+  assert(strstr(hp.err, "without hairpin pacing") != NULL);
+
+  // Clearing mask disables pacing.
+  uint8_t zero4[4] = {1, 0, 0, 0};
+  assert(roce_set_hairpin_peers(&hp, zero4, 4) == 0);
+  assert(hp.hairpin_pacing == 0);
+
+  // hairpin_hca_outstanding sums across multiple multi-hop peers and lanes on one HCA,
+  // ignoring 1-hop non-hairpin peers and other HCAs.
+  roce_ctx_t chain8;
+  memset(&chain8, 0, sizeof(chain8));
+  chain8.world = 8;
+  chain8.rank = 0;
+  chain8.n_hca = 2;
+  chain8.n_rail = 2;
+  chain8.n_lane = 4;
+  uint8_t mask8[8] = {0, 0, 1, 1, 1, 1, 1, 1};
+  assert(roce_set_hairpin_peers(&chain8, mask8, 8) == 0);
+  for (int p = 2; p < 8; p++) {
+    chain8.rail_hca[p][0] = 0;
+    chain8.rail_hca[p][1] = 1;
+  }
+  chain8.hca[0].outstanding[1][0] = 5;  // 1-hop peer: ignored
+  chain8.hca[0].outstanding[2][0] = 1;
+  chain8.hca[0].outstanding[5][3] = 2;
+  chain8.hca[1].outstanding[3][1] = 4;  // different HCA: ignored for h=0
+  assert(hairpin_hca_outstanding(&chain8, 0) == 3u);
+  assert(hairpin_hca_outstanding(&chain8, 1) == 4u);
+
+  // hairpin_oneshot_needs_pacing accounts for aggregate multi-peer per-HCA bytes and
+  // already-in-flight hairpin writes on the same egress HCA.
+  memset(chain8.hca[0].outstanding, 0, sizeof(chain8.hca[0].outstanding));
+  memset(chain8.hca[1].outstanding, 0, sizeof(chain8.hca[1].outstanding));
+  // 6 multi-hop peers on HCA 0/1: 16 KiB -> 8 KiB/rail * 6 = 48 KiB <= 128 KiB (unpaced).
+  assert(hairpin_oneshot_needs_pacing(&chain8, 16u * 1024u) == 0);
+  // 64 KiB -> 32 KiB/rail * 6 = 192 KiB > 128 KiB (must pace!).
+  assert(hairpin_oneshot_needs_pacing(&chain8, 64u * 1024u) == 1);
+  // 256 KiB -> 128 KiB/rail * 6 = 768 KiB > 128 KiB (must pace!).
+  assert(hairpin_oneshot_needs_pacing(&chain8, 256u * 1024u) == 1);
+
+  // 4-node ring (1 multi-hop peer per HCA): 256 KiB -> 128 KiB/rail * 1 <= 128 KiB (unpaced)
+  // when idle, but paces when > 256 KiB or when a prior hairpin segment is still in flight.
+  assert(roce_set_hairpin_peers(&hp, mask4, 4) == 0);
+  hp.rail_hca[2][0] = 0;
+  hp.rail_hca[2][1] = 1;
+  assert(hairpin_oneshot_needs_pacing(&hp, 256u * 1024u) == 0);
+  assert(hairpin_oneshot_needs_pacing(&hp, 256u * 1024u + 16u) == 1);
+  hp.hca[0].outstanding[2][0] = 1;  // 64 KiB already in flight on HCA 0
+  assert(hairpin_oneshot_needs_pacing(&hp, 128u * 1024u) == 0);
+  assert(hairpin_oneshot_needs_pacing(&hp, 128u * 1024u + 16u) == 1);
+
   printf("OK\n");
   return 0;
 }
