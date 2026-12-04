@@ -15,6 +15,7 @@ from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
+from b12x._lib.utils.device import effective_cooperative_sms, get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation._efficiency import capture_autotune_effort
 from b12x.preparation.types import (
@@ -601,6 +602,12 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
     )
     with torch.cuda.device(core.device):
         props = torch.cuda.get_device_properties(core.device)
+        active_sms = get_active_sm_count(core.device)
+        effective_sms = effective_cooperative_sms(
+            core.device,
+            caps.reserve_sms,
+            available_sms=active_sms,
+        )
         native_direct = None
         native_tokens = int(caps.max_tokens)
         native_args = dict(
@@ -636,6 +643,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                     topk_ids_dtype=ids_dtype,
                     device=core.device,
                     compile_time_phase=1 if split else 0,
+                    reserve_sms=caps.reserve_sms,
                 )
                 for m in range(1, native_tokens + 1)
                 for ids_dtype in (torch.int32, torch.int64)
@@ -649,6 +657,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                         topk_ids_dtype=ids_dtype,
                         device=core.device,
                         compile_time_phase=3,
+                        reserve_sms=caps.reserve_sms,
                     )
                     for m in range(1, native_tokens + 1)
                     for ids_dtype in (torch.int32, torch.int64)
@@ -688,7 +697,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             moe_block_size=int(route_block),
             element_dtype=element_dtype,
             fast_math=caps.w4a16_fast_math,
-            sms=int(props.multi_processor_count),
+            sms=active_sms,
             max_shared_mem=int(
                 getattr(props, "shared_memory_per_block_optin", _DEFAULT_MAX_SHARED_MEM)
             ),
@@ -824,7 +833,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 hidden_size=core.k,
                 intermediate_size=core.n,
                 num_experts=core.weight_E,
-                sms=max(1, int(props.multi_processor_count) - int(caps.reserve_sms)),
+                sms=effective_sms,
                 ordinal=core.device.index,
                 fast_math=bool(caps.w4a16_fast_math),
                 terms=caps.w4a16_a4_prefill_terms,
@@ -971,14 +980,13 @@ def _compact_launches(plan, caps):
         _get_compiled_mxfp8_rows_quant,
         mxfp8_rows_quant_launch_options,
     )
-    from b12x._lib.utils.device import get_num_sm
     from b12x.moe._shared.kernels.w4a8_compact_micro import (
         _compiled_direct_w4a8_compact,
     )
 
     m = plan.max_rows // plan.num_topk
     ordinal = plan.device.index
-    sms = get_num_sm(plan.device)
+    sms = get_active_sm_count(plan.device)
     subgroup, threads = mxfp8_rows_quant_launch_options(m, "linear")
     quantize = _get_compiled_mxfp8_rows_quant(
         plan.k,
@@ -1117,6 +1125,7 @@ def _program_carriers(
                         weight_layout=weight_layout,
                         trellis_bits=caps.weight_plan.trellis_bits or 0,
                         trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
+                        reserve_sms=caps.reserve_sms,
                     )
                     launches.append(launch)
     elif plan.implementation == "dynamic":
