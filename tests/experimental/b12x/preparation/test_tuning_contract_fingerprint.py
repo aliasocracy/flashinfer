@@ -49,6 +49,51 @@ def test_every_registered_contract_has_deterministic_source_fingerprint():
         assert replace(contract).source_fingerprint == first
 
 
+def test_every_b12x_tuning_contract_and_pcie_collective_fingerprints():
+    import importlib
+    import b12x
+
+    b12x_root = Path(b12x.__file__).resolve().parent
+    seen: list[str] = []
+    for path in sorted(b12x_root.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        if "TuningContract(" not in text and "make_fixed_contract(" not in text:
+            continue
+        rel = path.relative_to(b12x_root).with_suffix("")
+        parts = rel.parts[:-1] if rel.parts[-1] == "__init__" else rel.parts
+        mod_name = "b12x" + ("." + ".".join(parts) if parts else "")
+        if mod_name == "b12x.preparation.tuning":
+            continue
+        mod = importlib.import_module(mod_name)
+        for attr in dir(mod):
+            value = getattr(mod, attr)
+            if isinstance(value, TuningContract):
+                fp = value.source_fingerprint
+                assert isinstance(fp, str) and len(fp) == 64
+                assert replace(value).source_fingerprint == fp
+                seen.append(f"{mod_name}:{attr}")
+
+    assert "b12x.comm.pcie._collective_tuning:TUNING" in seen
+
+    from b12x.comm.pcie import _preparation as pcie_prep
+
+    deps = SourceDependencies(b12x_root)
+    closure = dict(
+        deps.closure(
+            "b12x.comm.pcie._preparation",
+            Path(pcie_prep.__file__).resolve(),
+        )
+    )
+    for expected in (
+        "b12x.comm.pcie._oneshot_preparation",
+        "b12x.comm.pcie._dma_preparation",
+        "b12x.comm.pcie._twoshot_preparation",
+        "b12x.comm.pcie._dcp_preparation",
+        "b12x.comm.pcie._owner_preparation",
+    ):
+        assert expected in closure
+
+
 def test_source_dependencies_ast_fingerprint_ignores_comments_and_catches_code(
     tmp_path,
 ):
