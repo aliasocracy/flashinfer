@@ -101,8 +101,11 @@ class Nvfp4MaterializedPhase1Kernel:
         fast_math: bool = False,
         source_tile_m: int = 128,
         activation: str = "silu",
+        w13_layout: str = "w13",
         swiglu_limit: float | None = None,
         swiglu_clamp_after_silu: bool = False,
+        use_slot_map: bool = False,
+        per_expert_a2: bool = True,
     ):
         if source_tile_m not in (64, 128):
             raise ValueError(
@@ -112,12 +115,19 @@ class Nvfp4MaterializedPhase1Kernel:
             raise ValueError(
                 f"materialized NVFP4 phase 1 requires silu, got {activation!r}"
             )
+        if w13_layout not in ("w13", "w31"):
+            raise ValueError(
+                f"materialized NVFP4 phase 1 requires w13_layout in ('w13', 'w31'), got {w13_layout!r}"
+            )
         self.fast_math = bool(fast_math)
         self.source_tile_m = int(source_tile_m)
         self.source_halves = self.source_tile_m // self.tile_m
+        self.w13_layout = str(w13_layout)
         self.swiglu_clamp_after_silu = bool(swiglu_clamp_after_silu)
         self.has_swiglu_limit = swiglu_limit is not None
         self.swiglu_limit = 0.0 if swiglu_limit is None else float(swiglu_limit)
+        self.use_slot_map = bool(use_slot_map)
+        self.per_expert_a2 = bool(per_expert_a2)
 
     @cute.jit
     def __call__(
@@ -178,6 +188,10 @@ class Nvfp4MaterializedPhase1Kernel:
         input_k128_tiles: Int32,
         intermediate_tiles: Int32,
         w13_n128_tiles: Int32,
+        slot_idx: Int32,
+        w_base_off: Int64,
+        sfb_base_off: Int64,
+        slab_bytes: Int64,
     ):
         stage = k64_slice & Int32(1)
         stage_base = smem_base + stage * Int32(self.stage_bytes)
@@ -234,23 +248,42 @@ class Nvfp4MaterializedPhase1Kernel:
             )
 
         # B payload: the published w13 payload is plain row-major
-        # [E][w1_n][K/2 bytes]; the gated activation packs [up, gate] across
-        # N, so the up half of output tile t is expert rows
-        # [128t, 128t+128) and the gate half rows [128(t + intermediate_tiles),
-        # +128).  Pool-scaled weight-row offsets stay Int64.
-        expert_row_base = Int64(expert_idx) * Int64(w13_n128_tiles) * Int64(128)
-        up_row_base = expert_row_base + Int64(output_tile) * Int64(self.tile_n)
-        gate_row_base = expert_row_base + Int64(
-            output_tile + intermediate_tiles
-        ) * Int64(self.tile_n)
+        # [E][w1_n][K/2 bytes]; w13_layout=="w13" packs [up, gate] across N,
+        # while "w31" packs [gate, up].  Pool-scaled weight-row offsets stay Int64.
         w13_row_words = input_k128_tiles * Int32(16)
+        up_tile = (
+            output_tile
+            if cutlass.const_expr(self.w13_layout == "w13")
+            else output_tile + intermediate_tiles
+        )
+        gate_tile = (
+            output_tile + intermediate_tiles
+            if cutlass.const_expr(self.w13_layout == "w13")
+            else output_tile
+        )
+        if cutlass.const_expr(self.use_slot_map):
+            w_slot_word_base = (w_base_off + Int64(slot_idx) * slab_bytes) >> Int64(2)
+            up_word_base = w_slot_word_base + Int64(up_tile) * Int64(
+                self.tile_n
+            ) * Int64(w13_row_words)
+            gate_word_base = w_slot_word_base + Int64(gate_tile) * Int64(
+                self.tile_n
+            ) * Int64(w13_row_words)
+        else:
+            expert_row_base = Int64(expert_idx) * Int64(w13_n128_tiles) * Int64(128)
+            up_word_base = (
+                expert_row_base + Int64(up_tile) * Int64(self.tile_n)
+            ) * Int64(w13_row_words)
+            gate_word_base = (
+                expert_row_base + Int64(gate_tile) * Int64(self.tile_n)
+            ) * Int64(w13_row_words)
         for half in cutlass.range_constexpr(2):
             if cutlass.const_expr(half == 0):
                 b_base = up_b_base
-                row_base = up_row_base
+                word_base = up_word_base
             else:
                 b_base = gate_b_base
-                row_base = gate_row_base
+                word_base = gate_word_base
             for i in cutlass.range_constexpr(
                 (self.tile_n * 2 + self.threads_per_cta - 1) // self.threads_per_cta
             ):
@@ -258,10 +291,8 @@ class Nvfp4MaterializedPhase1Kernel:
                 if idx < Int32(self.tile_n * 2):
                     row = idx >> Int32(1)
                     vec = idx & Int32(1)
-                    # row_base is a weight-row index; scale it into words
-                    # before combining with the intra-row word offsets.
                     src_word = (
-                        row_base * Int64(w13_row_words)
+                        word_base
                         + Int64(row) * Int64(w13_row_words)
                         + Int64(k64_slice * Int32(8))
                         + Int64(vec * Int32(4))
@@ -275,19 +306,22 @@ class Nvfp4MaterializedPhase1Kernel:
         # published F8_128x4-swizzled sfb_w13 plane (one padded plane per
         # expert, byte offsets; the expert stride is the padded plane size).
         sfb_atom_bytes = Int64(input_k128_tiles * Int32(2)) * Int64(512)
-        # Publisher planes are compact: one padded 128-row atom contributes
-        # k4*512 bytes, and each expert holds w13_n128_tiles atoms.
-        sfb_expert_stride = Int64(w13_n128_tiles) * sfb_atom_bytes
+        if cutlass.const_expr(self.use_slot_map):
+            sfb_slot_base = sfb_base_off + Int64(slot_idx) * slab_bytes
+        else:
+            # Publisher planes are compact: one padded 128-row atom contributes
+            # k4*512 bytes, and each expert holds w13_n128_tiles atoms.
+            sfb_slot_base = Int64(expert_idx) * Int64(w13_n128_tiles) * sfb_atom_bytes
         for half in cutlass.range_constexpr(2):
             if cutlass.const_expr(half == 0):
                 sfb_base = up_sfb_base
-                n_local = output_tile * Int32(self.tile_n) + tid
+                n_local = up_tile * Int32(self.tile_n) + tid
             else:
                 sfb_base = gate_sfb_base
-                n_local = (output_tile + intermediate_tiles) * Int32(self.tile_n) + tid
+                n_local = gate_tile * Int32(self.tile_n) + tid
             if tid < Int32(self.tile_n):
                 sf_src = (
-                    Int64(expert_idx) * sfb_expert_stride
+                    sfb_slot_base
                     + Int64(n_local >> Int32(7)) * sfb_atom_bytes
                     + Int64(k64_slice * Int32(512))
                     + Int64(((n_local & Int32(127)) % Int32(32)) * Int32(16))
@@ -348,6 +382,10 @@ class Nvfp4MaterializedPhase1Kernel:
         input_k128_tiles: Int32,
         intermediate_tiles: Int32,
         w13_n128_tiles: Int32,
+        slot_idx: Int32,
+        w_base_off: Int64,
+        sfb_base_off: Int64,
+        slab_bytes: Int64,
     ):
         lane = tid & Int32(31)
         q = lane >> Int32(2)
@@ -368,6 +406,10 @@ class Nvfp4MaterializedPhase1Kernel:
             input_k128_tiles,
             intermediate_tiles,
             w13_n128_tiles,
+            slot_idx,
+            w_base_off,
+            sfb_base_off,
+            slab_bytes,
         )
         cute.arch.cp_async_commit_group()
 
@@ -417,6 +459,10 @@ class Nvfp4MaterializedPhase1Kernel:
                     input_k128_tiles,
                     intermediate_tiles,
                     w13_n128_tiles,
+                    slot_idx,
+                    w_base_off,
+                    sfb_base_off,
+                    slab_bytes,
                 )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(1)
@@ -551,7 +597,11 @@ class Nvfp4MaterializedPhase1Kernel:
         # the weight dequant alpha at FC1 (the a1 global scale is already
         # folded into the published SFA plane).
         alpha_value = alpha[expert_idx].to(cutlass.Float32)
-        quant_gs = global_scale[expert_idx].to(cutlass.Float32)
+        quant_gs = (
+            global_scale[expert_idx].to(cutlass.Float32)
+            if cutlass.const_expr(self.per_expert_a2)
+            else global_scale[Int32(0)].to(cutlass.Float32)
+        )
         epilogue_base = smem_base
         col_base = warp_idx * Int32(32) + (c << Int32(1))
         for nt in cutlass.range_constexpr(4):
@@ -721,8 +771,156 @@ class Nvfp4MaterializedPhase1Kernel:
                     input_k128_tiles,
                     intermediate_tiles,
                     w13_n128_tiles,
+                    expert_idx,
+                    Int64(0),
+                    Int64(0),
+                    Int64(0),
                 )
             task_slot += Int32(gdimz)
+
+    @cute.jit
+    def launch_direct_pool(
+        self,
+        packed_a_storage: cute.Tensor,
+        scale_storage: cute.Tensor,
+        device_pool_u32: cute.Tensor,
+        device_pool_u8: cute.Tensor,
+        intermediate_u32: cute.Tensor,
+        token_map: cute.Tensor,
+        task_expert: cute.Tensor,
+        task_valid_rows: cute.Tensor,
+        expert_tile_base: cute.Tensor,
+        slot_map: cute.Tensor,
+        active_flag: cute.Tensor,
+        alpha: cute.Tensor,
+        global_scale: cute.Tensor,
+        input_k128_tiles: cutlass.Int32,
+        intermediate_tiles: cutlass.Int32,
+        w13_n128_tiles: cutlass.Int32,
+        w_base_off: cutlass.Int64,
+        sfb_base_off: cutlass.Int64,
+        slab_bytes: cutlass.Int64,
+        max_active_clusters: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel_direct_pool(
+            packed_a_storage,
+            scale_storage,
+            device_pool_u32,
+            device_pool_u8,
+            intermediate_u32,
+            token_map,
+            task_expert,
+            task_valid_rows,
+            expert_tile_base,
+            slot_map,
+            active_flag,
+            alpha,
+            global_scale,
+            input_k128_tiles,
+            intermediate_tiles,
+            w13_n128_tiles,
+            w_base_off,
+            sfb_base_off,
+            slab_bytes,
+        ).launch(
+            grid=(1, 1, max_active_clusters * Int32(2)),
+            block=[self.threads_per_cta, 1, 1],
+            min_blocks_per_mp=2,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel_direct_pool(
+        self,
+        packed_a_u32: cute.Tensor,
+        scale_storage: cute.Tensor,
+        w13_b_u32: cute.Tensor,
+        sfb_w13: cute.Tensor,
+        intermediate_u32: cute.Tensor,
+        token_map: cute.Tensor,
+        task_expert: cute.Tensor,
+        task_valid_rows: cute.Tensor,
+        expert_tile_base: cute.Tensor,
+        slot_map: cute.Tensor,
+        active_flag: cute.Tensor,
+        alpha: cute.Tensor,
+        global_scale: cute.Tensor,
+        input_k128_tiles: cutlass.Int32,
+        intermediate_tiles: cutlass.Int32,
+        w13_n128_tiles: cutlass.Int32,
+        w_base_off: cutlass.Int64,
+        sfb_base_off: cutlass.Int64,
+        slab_bytes: cutlass.Int64,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        _, _, bidz = cute.arch.block_idx()
+        _, _, gdimz = cute.arch.grid_dim()
+        tid = Int32(tidx)
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+
+        smem = cutlass.utils.SmemAllocator()
+
+        @cute.struct
+        class Storage:
+            words: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint32, self.shared_words],
+                1024,
+            ]
+
+        storage = smem.allocate(Storage)
+        smem_base = shared_ptr_to_u32(storage.words.data_ptr())
+
+        if active_flag[Int32(0)].to(Int32) != Int32(0):
+            rows_capacity = Int32(token_map.shape[0])
+            num_experts = Int32(expert_tile_base.shape[0] - 1)
+            source_m_tiles = expert_tile_base[num_experts].to(Int32)
+            task_tail = source_m_tiles * Int32(self.source_halves) * intermediate_tiles
+            task_slot = Int32(bidz)
+            while task_slot < task_tail:
+                output_tile = task_slot % intermediate_tiles
+                source_half = task_slot // intermediate_tiles
+                if cutlass.const_expr(self.source_halves == 2):
+                    m_half = source_half & Int32(1)
+                    source_m_tile = source_half >> Int32(1)
+                else:
+                    m_half = Int32(0)
+                    source_m_tile = source_half
+                phase1_meta = source_m_tile * intermediate_tiles
+                expert_idx = task_expert[phase1_meta].to(Int32)
+                slot_idx = slot_map[expert_idx].to(Int32)
+                valid_rows = task_valid_rows[phase1_meta].to(Int32) - m_half * Int32(
+                    self.tile_m
+                )
+                if valid_rows > Int32(self.tile_m):
+                    valid_rows = Int32(self.tile_m)
+                if valid_rows > Int32(0) and slot_idx >= Int32(0):
+                    self._run_task(
+                        packed_a_u32,
+                        scale_storage,
+                        w13_b_u32,
+                        sfb_w13,
+                        intermediate_u32,
+                        alpha,
+                        global_scale,
+                        smem_base,
+                        tid,
+                        warp_idx,
+                        source_m_tile,
+                        m_half,
+                        expert_idx,
+                        output_tile,
+                        valid_rows,
+                        rows_capacity,
+                        input_k128_tiles,
+                        intermediate_tiles,
+                        w13_n128_tiles,
+                        slot_idx,
+                        w_base_off,
+                        sfb_base_off,
+                        slab_bytes,
+                    )
+                task_slot += Int32(gdimz)
 
 
 __all__ = ["Nvfp4MaterializedPhase1Kernel"]

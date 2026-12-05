@@ -402,16 +402,31 @@ class Nvfp4DecodeRouteGroupAndZero:
                 else Int32(self.num_experts)
             )
 
-            if cutlass.const_expr(self.m == 1 and not self.use_slot_map):
+            if cutlass.const_expr(self.m == 1):
                 if tid < Int32(self.top_k):
-                    eid = Int32(ids_t[Int64(tid)])
+                    loc_or_eid = Int32(ids_t[Int64(tid)])
                     wt = Float32(wts_t[Int64(tid)])
-                    valid = eid >= Int32(0) and eid < id_limit and wt != Float32(0.0)
-                    ue_t[Int64(tid)] = eid if valid else Int32(0)
-                    us_t[Int64(tid)] = eid if valid else Int32(0)
-                    uc_t[Int64(tid)] = Int32(1) if valid else Int32(0)
-                    ut_t[Int64(tid * Int32(8))] = Int32(0)
-                    uw_t[Int64(tid * Int32(8))] = wt if valid else Float32(0.0)
+                    valid = (
+                        loc_or_eid >= Int32(0)
+                        and loc_or_eid < id_limit
+                        and wt != Float32(0.0)
+                    )
+                    if valid:
+                        if cutlass.const_expr(self.use_slot_map):
+                            ue_t[Int64(tid)] = Int32(ae_t[Int64(loc_or_eid)])
+                            us_t[Int64(tid)] = Int32(smap_t[Int64(loc_or_eid)])
+                        else:
+                            ue_t[Int64(tid)] = loc_or_eid
+                            us_t[Int64(tid)] = loc_or_eid
+                        uc_t[Int64(tid)] = Int32(1)
+                        ut_t[Int64(tid * Int32(8))] = Int32(0)
+                        uw_t[Int64(tid * Int32(8))] = wt
+                    else:
+                        ue_t[Int64(tid)] = Int32(0)
+                        us_t[Int64(tid)] = Int32(0)
+                        uc_t[Int64(tid)] = Int32(0)
+                        ut_t[Int64(tid * Int32(8))] = Int32(0)
+                        uw_t[Int64(tid * Int32(8))] = Float32(0.0)
                 if tid == Int32(0):
                     un_t[Int64(0)] = Int32(self.top_k)
             else:
@@ -1636,6 +1651,7 @@ def nvfp4_decode_tc_direct_pool(
     w13_layout: str,
     swiglu_limit: float,
     swiglu_clamp_after_silu: bool,
+    fast_math: bool = True,
 ) -> None:
     """Execute NVFP4 Tensor-Core decode MoE directly over a slab device pool."""
     lim = None if swiglu_limit >= 1.0e30 else float(swiglu_limit)
@@ -1658,7 +1674,7 @@ def nvfp4_decode_tc_direct_pool(
         w13_layout=w13_layout,
         swiglu_limit=lim,
         swiglu_clamp_after_silu=bool(swiglu_clamp_after_silu),
-        fast_math=True,
+        fast_math=bool(fast_math),
         off_w1=int(off_w1),
         off_w1s=int(off_w1s),
         off_w2=int(off_w2),
@@ -1698,5 +1714,6 @@ def _fake_nvfp4_decode_tc_direct_pool(
     w13_layout,
     swiglu_limit,
     swiglu_clamp_after_silu,
+    fast_math=True,
 ):
     pass

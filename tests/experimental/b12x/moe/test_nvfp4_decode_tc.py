@@ -33,6 +33,7 @@ def _prepare_nvfp4_binding(
     output: torch.Tensor,
     decode_config: MoeDecodeConfig | None = None,
     autotune: bool = False,
+    fast_math: bool = True,
 ):
     declaration = fused_moe.plan_execution(
         experts=experts,
@@ -44,7 +45,7 @@ def _prepare_nvfp4_binding(
             apply_router_weight_on_input=False,
             deterministic_output=None,
         ),
-        invocation=FrozenMapping({"fast_math": True}),
+        invocation=FrozenMapping({"fast_math": bool(fast_math)}),
     )
 
     def prepare_call(state):
@@ -59,7 +60,7 @@ def _prepare_nvfp4_binding(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             output=output,
-            fast_math=True,
+            fast_math=bool(fast_math),
         )
         return PreparedCall(
             run=lambda: state.run(binding),
@@ -93,7 +94,7 @@ def _prepare_nvfp4_binding(
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
                 output=output,
-                fast_math=True,
+                fast_math=bool(fast_math),
             ),
             prepared_state,
         )
@@ -417,6 +418,158 @@ def test_nvfp4_decode_tc_direct_pool_and_zero_active_experts() -> None:
         "w13",
         1.0e38,
         False,
+    )
+    torch.cuda.synchronize()
+    assert float(out_zero.abs().max().item()) == 0.0
+
+
+def test_nvfp4_decode_tc_direct_pool_m1_fast_path_and_fast_math_flag() -> None:
+    require_b12x()
+    device = torch.device("cuda:0")
+    num_experts, hidden_size, intermediate_size, top_k, m = 24, 2560, 640, 10, 1
+    if not nvfp4_decode_tc_supported(
+        k=hidden_size,
+        inter=intermediate_size,
+        m=m,
+        top_k=top_k,
+        activation="silu",
+    ):
+        pytest.skip("SM120+ NVFP4 decode TC MoE not supported for this geometry")
+
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts, hidden_size, intermediate_size, device, seed=313
+    )
+    torch.manual_seed(414)
+    x = torch.randn((m, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+    experts = prepare_tp_moe_fp4_experts(
+        a=x,
+        a1_gscale=a1_gs,
+        w1_fp4=w1_fp4,
+        w1_blockscale=w1_s,
+        w1_alphas=w1_alpha,
+        a2_gscale=a2_gs,
+        w2_fp4=w2_fp4,
+        w2_blockscale=w2_s,
+        w2_alphas=w2_alpha,
+        activation="silu",
+        quant_mode="nvfp4",
+    )
+
+    b_w1 = w1_fp4[0].nbytes
+    b_w2 = w2_fp4[0].nbytes
+    b_w1s = w1_s[0].nbytes
+    b_w2s = w2_s[0].nbytes
+    slab_bytes = ((b_w1 + b_w2 + b_w1s + b_w2s + 4095) // 4096) * 4096
+    pool_slots = num_experts + 4
+    pool = torch.zeros((pool_slots, slab_bytes), dtype=torch.uint8, device=device)
+    perm = torch.randperm(pool_slots, device=device)[:num_experts].to(torch.int32)
+    off_w1, off_w2 = 0, b_w1
+    off_w1s = off_w2 + b_w2
+    off_w2s = off_w1s + b_w1s
+    for e in range(num_experts):
+        s = int(perm[e].item())
+        pool[s, off_w1 : off_w1 + b_w1].copy_(w1_fp4[e].contiguous().view(-1))
+        pool[s, off_w2 : off_w2 + b_w2].copy_(w2_fp4[e].contiguous().view(-1))
+        pool[s, off_w1s : off_w1s + b_w1s].copy_(
+            w1_s[e].contiguous().view(torch.uint8).view(-1)
+        )
+        pool[s, off_w2s : off_w2s + b_w2s].copy_(
+            w2_s[e].contiguous().view(torch.uint8).view(-1)
+        )
+
+    # Distinct experts per slot for m == 1, with two masked trailing routes.
+    chosen = torch.randperm(num_experts, device=device)[:top_k].to(torch.int32)
+    topk_ids = chosen.unsqueeze(0).clone()
+    topk_weights = torch.softmax(
+        torch.randn((m, top_k), dtype=torch.float32, device=device), dim=-1
+    ).contiguous()
+    topk_ids[0, -2:] = -1
+    topk_weights[0, -2:] = 0.0
+
+    scratch_bytes = nvfp4_decode_tc_scratch_nbytes(
+        m, hidden_size, intermediate_size, top_k
+    )
+    scratch = torch.empty((scratch_bytes,), dtype=torch.uint8, device=device)
+    active_count = torch.tensor([num_experts], dtype=torch.int32, device=device)
+    active_global = torch.arange(num_experts, dtype=torch.int32, device=device)
+
+    for fast_math in (True, False):
+        out_ref = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+        with _prepare_nvfp4_binding(
+            a=x,
+            experts=experts,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            output=out_ref,
+            decode_config=MoeDecodeConfig(
+                backend="micro",
+                route_planner="internal",
+                max_active_clusters=None,
+                nvfp4_decode_tc=True,
+            ),
+            fast_math=fast_math,
+        ) as (b_ref, _):
+            fused_moe.run(binding=b_ref)
+
+        out_pool = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+        torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+            x,
+            topk_ids,
+            topk_weights,
+            pool,
+            active_count,
+            active_global,
+            perm,
+            a1_gs,
+            w1_alpha,
+            a2_gs,
+            w2_alpha,
+            scratch,
+            out_pool,
+            num_experts,
+            intermediate_size,
+            slab_bytes,
+            off_w1,
+            off_w2,
+            off_w1s,
+            off_w2s,
+            "w13",
+            1.0e38,
+            False,
+            fast_math,
+        )
+        torch.cuda.synchronize()
+        assert _cos(out_pool, out_ref) >= 0.99998
+
+    # Dry-run with active_count == 0 and negative sentinel slots on m == 1.
+    out_zero = torch.full((m, hidden_size), 3.0, dtype=torch.bfloat16, device=device)
+    zero_count = torch.tensor([0], dtype=torch.int32, device=device)
+    bad_slots = torch.full((num_experts,), -999, dtype=torch.int32, device=device)
+    torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+        x,
+        torch.zeros_like(topk_ids),
+        torch.zeros_like(topk_weights),
+        pool,
+        zero_count,
+        bad_slots,
+        bad_slots,
+        a1_gs,
+        w1_alpha,
+        a2_gs,
+        w2_alpha,
+        scratch,
+        out_zero,
+        num_experts,
+        intermediate_size,
+        slab_bytes,
+        off_w1,
+        off_w2,
+        off_w1s,
+        off_w2s,
+        "w13",
+        1.0e38,
+        False,
+        True,
     )
     torch.cuda.synchronize()
     assert float(out_zero.abs().max().item()) == 0.0
