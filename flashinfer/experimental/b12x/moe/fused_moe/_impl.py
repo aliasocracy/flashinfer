@@ -1374,6 +1374,7 @@ class TPMoEFP4Binding:
     output_cast_target: torch.Tensor | None = None
     input_scales_static: bool = False
     compact_launches: object | None = None
+    nvfp4_decode_tc_launches: object | None = None
     weight_views_cache: dict | None = None
     fast_math: bool | None = None
     quant_mode: str | None = None
@@ -1440,6 +1441,8 @@ class TPMoEFP4Binding:
     kernel_workspace: torch.Tensor | None = None
     prequant_a_values: torch.Tensor | None = None
     prequant_a_scales: torch.Tensor | None = None
+    prequant_a4_x_q: torch.Tensor | None = None
+    prequant_a4_x_sf: torch.Tensor | None = None
     # Preserve the route geometry selected by the caller-owned scratch plan.
     # Re-running the live-batch heuristic here can select a smaller block than
     # the arena was sized for (for example, planned 64 versus live 48).
@@ -2033,6 +2036,23 @@ def _dynamic_tile_m(quant_mode: str = "nvfp4") -> int:
     return ovr[0] if ovr is not None else _LEVEL_TILE_M
 
 
+def _nvfp4_uses_separate_w13_halves(
+    quant_mode: str,
+    activation: str,
+    n: int,
+    *,
+    csf_inline_scales: bool = False,
+) -> bool:
+    """Whether dynamic NVFP4 uses independently aligned w13 gate/up halves."""
+    quant_mode = _normalize_quant_mode(quant_mode)
+    return bool(
+        quant_mode == "nvfp4"
+        and _get_activation_kernel_spec(activation, quant_mode=quant_mode).is_gated
+        and int(n) % 128 != 0
+        and (not csf_inline_scales or int(n) % 32 == 16)
+    )
+
+
 def _select_dynamic_tile_mn(
     routed_rows: int,
     n: int,
@@ -2042,6 +2062,7 @@ def _select_dynamic_tile_mn(
     activation: str = "silu",
     compute_capability: tuple[int, int] | None = None,
     planned_tile_m: int | None = None,
+    separate_w13_halves: bool | None = None,
 ) -> Tuple[int, int]:
     """Tile planner for the dynamic kernel.
 
@@ -2064,9 +2085,12 @@ def _select_dynamic_tile_mn(
         planned_tile_m = int(planned_tile_m)
         if planned_tile_m not in {16, 32, 64, 128}:
             raise ValueError("planned dynamic tile M must be one of 16, 32, 64, 128")
-        if quant_mode in _MX_BYTE_CONTAINER_QUANT_MODES and planned_tile_m != 128:
+        if (
+            quant_mode == "w6a8_mx"
+            or (quant_mode == "w8a8_mx" and not is_gated_moe_activation(activation))
+        ) and planned_tile_m != 128:
             raise ValueError(
-                "MX byte-container recipes support only the M128 dynamic tile"
+                f"{quant_mode} ({activation}) supports only the M128 dynamic tile"
             )
         return planned_tile_m, _LEVEL_TILE_N
     routed_rows = max(1, int(routed_rows))
@@ -2123,12 +2147,12 @@ def _select_dynamic_tile_mn(
     if activation == "relu2":
         return (_LEVEL_TILE_M, _LEVEL_TILE_N)
     # Gated NVFP4 supports the full M16/M32/M64/M128 ladder.  DSV4 TP2/TP4
-    # boundary probes put M16->M32 between 14 and 15 routed rows/expert
-    # (M16 wins at 14; M32 wins by 2.7-3.0% at 15), with later crossovers near
-    # 48 and 96.  Integer products keep this deterministic at boundaries.
+    # boundary probes put M16->M32 between 14 and 15 routed rows/expert, while
+    # SM120 prefill measurements match W4A8's M32->M64 crossover at 36 rows/expert
+    # (reducing expert-weight reads by ~2x on 512x320 M=2048 half-chunks).
     if routed_rows < 15 * num_experts:
         tile_m = 16
-    elif routed_rows < 48 * num_experts:
+    elif routed_rows < 36 * num_experts:
         tile_m = 32
     elif routed_rows < 96 * num_experts:
         tile_m = 64
@@ -2138,12 +2162,15 @@ def _select_dynamic_tile_mn(
         quant_mode == "nvfp4"
         and tile_m == 64
         and activation_spec.is_gated
+        and not bool(separate_w13_halves)
         and int(n) % 128 != 0
         and int(n) % 32 == 0
     ):
         # The swapped FC1 specialization uses a fixed M32 tile. The M64
         # tactic selects an M64 MMA atom, leaving zero FC1 M tiles and invalid
         # CuTe IR. M32 preserves the exact mid-atom gate-half addressing.
+        # Independently aligned w13 halves (separate_w13_halves=True) disable
+        # swap_ab and run M64 natively.
         tile_m = 32
     return (tile_m, _LEVEL_TILE_N)
 
@@ -2602,7 +2629,7 @@ _MICRO_DYNAMIC_CUTOVER_PAIRS_DEFAULT = 64
 # ceiling. Micro is correct for any 1<=m<=8 (not just powers of two).
 _MICRO_MAX_TOKENS = 8
 _COMPACT_W4A8_MAX_TOKENS = 64
-_COMPACT_W4A8_MAX_TOKENS_SM121 = 16
+_COMPACT_W4A8_MAX_TOKENS_SM121 = 64
 # Prepared MXFP4 decode keeps the shared-input producer through M=8, while
 # pair-direct routing wins through M=4 for the common top-k=8 regime.
 _W4A8_DECODE_MAX_ROUTED_ROWS = 64
@@ -3052,8 +3079,8 @@ def _w4a8_mx_micro_preferred(
             or query.routed_rows > _COALESCED_MAX_PAIRS
         ):
             # No-tune heuristic: coalesced compact decode stays on the micro
-            # kernel through 64 tokens (at most 1024 routed pairs) on SM120 and
-            # 16 tokens on SM121.
+            # kernel through 64 tokens (at most 1024 routed pairs) on both
+            # SM120 and SM121.
             return False
     return not (
         capability == (12, 1)
@@ -3319,6 +3346,12 @@ def _heuristic_moe_decode_config(
                 query.intermediate_size,
                 query.quant_mode,
             )
+            separate_w13_halves = _nvfp4_uses_separate_w13_halves(
+                query.quant_mode,
+                query.activation,
+                dynamic_n,
+                csf_inline_scales=query.csf_inline_scales,
+            )
             dynamic_tile_m = _select_dynamic_tile_mn(
                 query.routed_rows,
                 dynamic_n,
@@ -3328,6 +3361,7 @@ def _heuristic_moe_decode_config(
                 compute_capability=(
                     None if device is None else device.compute_capability
                 ),
+                separate_w13_halves=separate_w13_halves,
             )[0]
             if query.prequantized_input and dynamic_tile_m == 16:
                 dynamic_tile_m = 32
@@ -3865,7 +3899,9 @@ def _plan_core_workspace(
     dynamic_tile_m: int | None = None,
     dynamic_tile_n: int | None = None,
     dynamic_route_mode: str | None = None,
+    separate_w13_halves: bool | None = None,
     nvfp4_materialize_intermediate: bool = False,
+    nvfp4_decode_tc: bool = False,
     source_format: str = "modelopt_nvfp4",
     w13_layout: str = "w13",
     w4a16_weight_layout: str | None = None,
@@ -4382,13 +4418,14 @@ def _plan_core_workspace(
             and not collect_activation_amax
         ):
             from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
-                A4_PREFILL_ROUTE_BLOCK,
+                a4_prefill_block_m,
                 a4_prefill_scratch_bytes,
                 a4_prefill_supported,
             )
 
+            a4_block_m = a4_prefill_block_m(token_capacity, topk, route_E)
             # Keep small decode variants lean; A4 prefill scratch sizing applies at prefill route capacities.
-            if routed_capacity >= A4_PREFILL_ROUTE_BLOCK and a4_prefill_supported(
+            if routed_capacity >= a4_block_m and a4_prefill_supported(
                 prepared_layout=weight_layout,
                 scale_format=scale_format,
                 activation=activation,
@@ -4405,6 +4442,7 @@ def _plan_core_workspace(
                     intermediate_size=int(n),
                     num_experts=route_E,
                     terms=int(w4a16_a4_prefill_terms),
+                    block_m=a4_block_m,
                 )
                 intermediate_cache2_elements = max(
                     intermediate_cache2_elements,
@@ -4535,10 +4573,11 @@ def _plan_core_workspace(
             and source_format == "fp4_e8m0_k32"
             and n % 128 == 64
         )
-        if compact_micro:
-            # The compact launch reads `micro_intermediate` and the caller's
-            # operands; the legacy packed-input route is unused. Size those
-            # binding slots minimally instead of (routed_rows, routed_rows, k/2).
+        nvfp4_tc_micro = bool(nvfp4_decode_tc and quant_mode == "nvfp4")
+        if compact_micro or nvfp4_tc_micro:
+            # The compact and NVFP4 TC decode launches read `micro_intermediate`
+            # and the caller's operands; the legacy packed-input route is unused.
+            # Size those binding slots minimally instead of (routed_rows, routed_rows, k/2).
             micro_rows_pad_k = 1
             packed_input_shape = (1, 1, k // 2)
             token_map_shape = (1, 1)
@@ -4550,6 +4589,24 @@ def _plan_core_workspace(
             token_weights_shape = (state_E, max_rows)
         packed_input_dtype = torch.uint8
         micro_intermediate_elements = state_E * n
+        if nvfp4_tc_micro:
+            from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+                nvfp4_decode_tc_scratch_nbytes,
+            )
+
+            micro_intermediate_elements = max(
+                micro_intermediate_elements,
+                (
+                    nvfp4_decode_tc_scratch_nbytes(
+                        direct_micro_tokens,
+                        k,
+                        n,
+                        num_topk,
+                    )
+                    + 3
+                )
+                // 4,
+            )
         if quant_mode == "w4a8_mx":
             # tiny_decode stages fp32 [routed_rows, 2n] gate/up sums here.
             micro_intermediate_elements = max(
@@ -4653,6 +4710,7 @@ def _plan_core_workspace(
         num_experts=state_E,
         activation=activation_spec.activation,
         planned_tile_m=dynamic_tile_m,
+        separate_w13_halves=separate_w13_halves,
     )
     if dynamic_tile_n is not None and int(dynamic_tile_n) != selected_tile_n:
         raise ValueError(
@@ -5138,7 +5196,9 @@ def _alloc_workspace(
     dynamic_tile_m: int | None = None,
     dynamic_tile_n: int | None = None,
     dynamic_route_mode: str | None = None,
+    separate_w13_halves: bool | None = None,
     nvfp4_materialize_intermediate: bool = False,
+    nvfp4_decode_tc: bool = False,
     pool: TPMoEWorkspacePool | None = None,
     storage_key: tuple | None = None,
 ) -> TPMoEWorkspace | TPW4A16Workspace:
@@ -5165,7 +5225,9 @@ def _alloc_workspace(
         dynamic_tile_m=dynamic_tile_m,
         dynamic_tile_n=dynamic_tile_n,
         dynamic_route_mode=dynamic_route_mode,
+        separate_w13_halves=separate_w13_halves,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
+        nvfp4_decode_tc=nvfp4_decode_tc,
     )
     if pool is not None:
         if storage_key is None:
@@ -8650,6 +8712,7 @@ def _resolve_workspace_layout(
     quant_mode: str = "nvfp4",
     source_format: str = "modelopt_nvfp4",
     weight_layout: str | None = None,
+    separate_w13_halves: bool | None = None,
     decode_config: MoeDecodeConfig,
 ) -> tuple[str, int, int]:
     routed_rows = num_tokens * num_topk
@@ -8675,6 +8738,7 @@ def _resolve_workspace_layout(
         num_experts=weight_E,
         activation=activation,
         planned_tile_m=decode_config.dynamic_tile_m,
+        separate_w13_halves=separate_w13_halves,
     )
     return implementation, weight_E, align_up(routed_rows, tile_m)
 
@@ -8738,6 +8802,13 @@ def plan_tp_moe_execution(
         ).activation
     w13_layout = _normalize_w13_layout_for_activation(activation, w13_layout)
     routed_rows = num_tokens * num_topk
+    dynamic_kernel_n = _dynamic_kernel_intermediate_size(n, quant_mode)
+    separate_w13_halves = _nvfp4_uses_separate_w13_halves(
+        quant_mode,
+        activation,
+        dynamic_kernel_n,
+        csf_inline_scales=weight_plan.csf_inline_scales,
+    )
     implementation, state_E, max_rows = _resolve_workspace_layout(
         num_tokens=num_tokens,
         weight_E=weight_E,
@@ -8748,6 +8819,7 @@ def plan_tp_moe_execution(
         quant_mode=quant_mode,
         source_format=source_format,
         weight_layout=weight_plan.w4a8_weight_layout,
+        separate_w13_halves=separate_w13_halves,
         decode_config=decode_config,
     )
     if deterministic_output is None:
@@ -8761,7 +8833,6 @@ def plan_tp_moe_execution(
     dynamic_tile_n = None
     max_tokens_per_launch = num_tokens
     if implementation == "dynamic":
-        dynamic_kernel_n = _dynamic_kernel_intermediate_size(n, quant_mode)
         # Tile planner (same routed_rows/n as _plan_core_workspace and the kernel
         # build) -> the task/row geometry sized here matches what the kernel
         # indexes. Must NOT use the bare _dynamic_tile_m (would size for 128 while
@@ -8773,6 +8844,7 @@ def plan_tp_moe_execution(
             num_experts=state_E,
             activation=activation,
             planned_tile_m=decode_config.dynamic_tile_m,
+            separate_w13_halves=separate_w13_halves,
         )
         dynamic_physical_tiles, gate_tile_cnt, dynamic_task_capacity = (
             _dynamic_task_geometry(
@@ -8959,6 +9031,25 @@ def _validate_workspace(
         if workspace.micro_intermediate.nbytes < required:
             raise ValueError(
                 "compact W4A8 micro workspace is smaller than its planned capacity"
+            )
+    if (
+        plan.implementation == "micro"
+        and plan.quant_mode == "nvfp4"
+        and plan.decode_config.nvfp4_decode_tc
+    ):
+        from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+            nvfp4_decode_tc_scratch_nbytes,
+        )
+
+        required = nvfp4_decode_tc_scratch_nbytes(
+            plan.max_rows // plan.num_topk,
+            plan.k,
+            plan.n,
+            plan.num_topk,
+        )
+        if workspace.micro_intermediate.nbytes < required:
+            raise ValueError(
+                "NVFP4 decode TC workspace is smaller than its planned capacity"
             )
     if plan.implementation == "w4a16":
         if not isinstance(workspace, TPW4A16Workspace):
@@ -9392,15 +9483,36 @@ def _resolve_workspace(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
             pool=workspace,
             storage_key=key,
         )
         workspace.workspaces[key] = resolved
         return resolved
 
+    nvfp4_tc_too_small = False
+    if (
+        plan.implementation == "micro"
+        and plan.decode_config.nvfp4_decode_tc
+        and isinstance(resolved, TPMicroWorkspace)
+    ):
+        from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+            nvfp4_decode_tc_scratch_nbytes,
+        )
+
+        nvfp4_tc_too_small = (
+            resolved.micro_intermediate.nbytes
+            < nvfp4_decode_tc_scratch_nbytes(
+                plan.max_rows // plan.num_topk,
+                plan.k,
+                plan.n,
+                plan.num_topk,
+            )
+        )
     needs_growth = (
         resolved.state_E < plan.state_E
         or resolved.max_rows < plan.max_rows
+        or nvfp4_tc_too_small
         or (
             isinstance(resolved, (TPDynamicWorkspace, TPMicroWorkspace))
             and resolved.routed_rows_capacity < plan.routed_rows
@@ -9467,6 +9579,7 @@ def _resolve_workspace(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
             pool=workspace,
             storage_key=key,
         )
@@ -9615,6 +9728,7 @@ def plan_tp_moe_arena_layout(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
             source_format=source_format,
             w13_layout=w13_layout,
             w4a16_weight_layout=w4a16_weight_layout,
@@ -10594,6 +10708,7 @@ def plan_tp_moe_scratch(
         dynamic_tile_n=launch_plan.execution.tile_n,
         dynamic_route_mode=launch_plan.decode_config.dynamic_route_mode,
         nvfp4_materialize_intermediate=launch_plan.decode_config.nvfp4_materialize_intermediate,
+        nvfp4_decode_tc=launch_plan.decode_config.nvfp4_decode_tc,
         source_format=caps.source_format,
         w13_layout=caps.w13_layout,
         w4a16_weight_layout=caps.w4a16_weight_layout,
@@ -11243,6 +11358,7 @@ def materialize_tp_moe_arena_workspaces(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
             source_format=source_format,
             w13_layout=w13_layout,
             w4a16_weight_layout=w4a16_weight_layout,
@@ -13093,6 +13209,7 @@ def _get_dynamic_kernel(
         num_experts=E,
         activation=activation_spec.activation,
         planned_tile_m=planned_tile_m,
+        separate_w13_halves=separate_w13_halves,
     )
     # A capacity plan must retain its FC1/FC2 representation when the live
     # count shrinks to one; otherwise replay asks for an unprepared kernel.
@@ -13725,6 +13842,9 @@ def _launch_dynamic_flat(
     mac_backend = "dynamic_w4a8_decode" if decode_regime else "dynamic"
     effective_mac = _get_impl_mac(mac_backend, routed_rows=routed_rows)
     multicta_enabled = _dynamic_multicta_enabled()
+    separate_w13_halves = (
+        sfb_w13_mx.dtype == torch.float8_e4m3fn if quant_mode == "nvfp4" else None
+    )
     selected_tile_m = _select_dynamic_tile_mn(
         m * num_topk,
         n,
@@ -13732,6 +13852,7 @@ def _launch_dynamic_flat(
         num_experts=E,
         activation=activation,
         planned_tile_m=planned_tile_m,
+        separate_w13_halves=separate_w13_halves,
     )[0]
     materialize_intermediate = not raw_routes and (
         _w4a8_dynamic_materialized_enabled(
@@ -13882,9 +14003,7 @@ def _launch_dynamic_flat(
         w4a8_n64_repacked=w4a8_n64_repacked,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         csf_inline_scales=csf_inline_scales,
-        separate_w13_halves=(
-            sfb_w13_mx.dtype == torch.float8_e4m3fn if quant_mode == "nvfp4" else None
-        ),
+        separate_w13_halves=separate_w13_halves,
         mma_warps=mma_warps,
         materialized_fc1_cta_budget=materialized_fc1_cta_budget,
         direct_routing=direct_routing,
@@ -14092,15 +14211,7 @@ def _launch_dynamic_flat(
         m,
         max_rows,
         scatter_rows,
-        physical_tiles_capacity
-        * _select_dynamic_tile_mn(
-            m * num_topk,
-            n,
-            quant_mode,
-            num_experts=E,
-            activation=activation,
-            planned_tile_m=planned_tile_m,
-        )[0],
+        physical_tiles_capacity * selected_tile_m,
         task_capacity,
         physical_tiles_capacity,
         mac,
@@ -15927,6 +16038,31 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
     topk_weights = binding.topk_weights
     topk_ids = binding.topk_ids
     a4_launches = getattr(binding, "a4_prefill_launches", None)
+    if binding.prequant_a4_x_q is not None or binding.prequant_a4_x_sf is not None:
+        if a4_launches is None:
+            raise ValueError(
+                "prequantized A4 inputs require an active A4 prefill launch"
+            )
+        from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
+            validate_prequant_a4_inputs,
+        )
+
+        target_device = (
+            binding.output.device if binding.output is not None else a.device
+        )
+        validate_prequant_a4_inputs(
+            tokens=int(a.shape[0]),
+            hidden_size=int(a4_launches.hidden_size),
+            device=target_device,
+            terms=a4_launches.terms,
+            prequant_x_q=binding.prequant_a4_x_q,
+            prequant_x_sf=binding.prequant_a4_x_sf,
+            forbidden_buffers=(
+                binding.intermediate_cache2,
+                binding.intermediate_cache13,
+                binding.output,
+            ),
+        )
     csf_reset_barriers = (
         experts.nvfp4_csf is not None
         and binding.implementation == "micro"
@@ -16243,6 +16379,14 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             topk_ids = topk_ids.contiguous()
         a4_launches = binding.a4_prefill_launches
         if a4_launches is not None:
+            if a4_launches.csf_inline_scales and inline_scales is None:
+                raise RuntimeError(
+                    "A4 prefill inline CSF scales requested without compressed scale storage"
+                )
+            if not a4_launches.csf_inline_scales and inline_scales is not None:
+                raise RuntimeError(
+                    "A4 prefill expanded-scale launch received compressed inline CSF scale storage"
+                )
             from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
                 run_w4a16_a4_prefill,
             )
@@ -16258,6 +16402,8 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 intermediate_cache2=intermediate_cache2,
                 output=scatter_output,
                 launches=a4_launches,
+                prequant_x_q=binding.prequant_a4_x_q,
+                prequant_x_sf=binding.prequant_a4_x_sf,
             )
         result = run_w4a16_moe(
             a,
@@ -16529,6 +16675,40 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 if prequantized_input
                 else binding.prequant_a_scales
             ),
+        )
+        return scatter_output
+
+    if impl == "micro" and quant_mode == "nvfp4" and plan.decode_config.nvfp4_decode_tc:
+        from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+            launch_nvfp4_decode_tc,
+        )
+
+        nvfp4_tc = binding.nvfp4_decode_tc_launches
+        compiled_tc = (
+            nvfp4_tc.kernels.get(flat_ids.dtype) if nvfp4_tc is not None else None
+        )
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=flat_ids.view(m, num_topk),
+            topk_weights=flat_weights.view(m, num_topk),
+            w1_base=w1_fp4,
+            w1s_base=w1_blockscale,
+            w2_base=w2_fp4,
+            w2s_base=w2_blockscale,
+            w1_alphas=wv.w1_alpha,
+            w2_alphas=wv.w2_alpha,
+            a1_gscale=input_gs,
+            a2_gscale=down_input_scale,
+            scratch=s.micro_intermediate,
+            output=scatter_output,
+            num_experts=weight_E,
+            inter=n,
+            # `_get_weight_views` already flipped `w31` storage into `w13` order in place.
+            w13_layout="w13",
+            swiglu_limit=swiglu_limit,
+            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+            fast_math=bool(fast_math),
+            compiled=compiled_tc,
         )
         return scatter_output
 

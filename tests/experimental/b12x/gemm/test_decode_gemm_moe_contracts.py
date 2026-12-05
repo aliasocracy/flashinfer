@@ -156,6 +156,50 @@ def test_high_sm_mxfp8_bk64_prefill_shapes_and_plan_guard(sm_count, expected_m):
     assert _select_mxfp8_tile_k(expected_m, 1792, 5120, expected_m, sm_count) == 128
 
 
+@pytest.mark.parametrize("expected_m", [4096, 8192])
+@pytest.mark.parametrize("n,k", [(3792, 4608), (3280, 4608), (4096, 4608)])
+def test_low_sm_mxfp8_large_prefill_bk64_avoids_cliff(expected_m, n, k):
+    from b12x._lib.dense_gemm.policy import (
+        _select_default_dense_gemm_plan,
+        _select_mxfp8_tile_k,
+        _use_low_sm_mxfp8_large_prefill_bk64,
+        _validate_mxfp8_bk64_plan,
+    )
+    from b12x.gemm._tuning import DenseGemmQuery, TUNING as DENSE_TUNING
+
+    assert _use_low_sm_mxfp8_large_prefill_bk64(expected_m, n, k, GB10.sm_count)
+    plan = _select_default_dense_gemm_plan(
+        expected_m, n, k, GB10.sm_count, is_mxfp8=True, expected_m=expected_m
+    )
+    tile_k = _select_mxfp8_tile_k(expected_m, n, k, expected_m, GB10.sm_count)
+    assert plan.mma_tiler_mn == (128, 128)
+    assert tile_k == 64
+    _validate_mxfp8_bk64_plan(tile_k, plan.mma_tiler_mn, plan.swap_ab)
+    query = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.blockscaled.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=expected_m,
+        in_features=k,
+        out_features=n,
+        expected_m=expected_m,
+        sm_count=GB10.sm_count,
+        autotune_effort="off",
+    )
+    default = DENSE_TUNING.default_config(query, GB10)
+    assert (default.tile_m, default.tile_n, default.tile_k) == (128, 128, 64)
+    assert any(cfg == default for _, cfg in DENSE_TUNING.choices(query, GB10))
+    # Short-K (4608, 1536) and narrow-N (264, 4608) stay outside the BK64 rule.
+    assert not _use_low_sm_mxfp8_large_prefill_bk64(
+        expected_m, 4608, 1536, GB10.sm_count
+    )
+    assert not _use_low_sm_mxfp8_large_prefill_bk64(
+        expected_m, 264, 4608, GB10.sm_count
+    )
+
+
 # ---------------------------------------------------------------------------
 # 1. wo_projection persistent split-K flags & zero-memset execution
 # ---------------------------------------------------------------------------
@@ -475,7 +519,7 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
     from tests.experimental.b12x.moe.test_compact_w4a8_backend_race import _query
 
     assert 8 <= _COMPACT_W4A8_MAX_TOKENS <= 64
-    assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 16
+    assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 64
 
     # SM120: micro through _COMPACT_W4A8_MAX_TOKENS, dynamic M16 above the
     # threshold; inline CSF enabled by default.
@@ -508,7 +552,7 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
 
     # SM121 (GB10 Spark): coalesced micro through _COMPACT_W4A8_MAX_TOKENS_SM121,
     # dynamic M16 above the threshold; inline CSF enabled by default.
-    for tokens in (4, 7, 8, 16, 17):
+    for tokens in (4, 7, 8, 16, 24, 32, 64, 65):
         cfg = MOE_TUNING.default_config(_query(tokens), GB10)
         expected = "micro" if tokens <= _COMPACT_W4A8_MAX_TOKENS_SM121 else "dynamic"
         assert cfg.backend == expected
@@ -518,6 +562,9 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
                 12 if tokens < 12 else (16 if tokens <= 48 else 24)
             )
             assert cfg.micro_fc1_tile_n == (64 if tokens >= 4 else 128)
+        else:
+            assert cfg.dynamic_tile_m == 16
+            assert cfg.dynamic_route_mode == "grouped"
     assert 12 in {
         cfg.max_active_clusters
         for _, cfg in MOE_TUNING.eligible_plan(_query(16), GB10).candidates

@@ -812,6 +812,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
         )
         a4_prefill = None
         from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+            a4_prefill_block_m,
             a4_prefill_supported,
             compile_w4a16_a4_prefill,
         )
@@ -844,6 +845,16 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 warps=caps.w4a16_a4_prefill_warps,
                 swiglu_limit=core.swiglu_limit,
                 swiglu_clamp_after_silu=core.swiglu_clamp_after_silu,
+                block_m=a4_prefill_block_m(tokens, core.num_topk, core.weight_E),
+                csf_inline_scales=bool(
+                    caps.weight_plan.csf_inline_scales
+                    and caps.decode_config.csf_inline_scales
+                ),
+                max_shared_mem=int(
+                    getattr(
+                        props, "shared_memory_per_block_optin", _DEFAULT_MAX_SHARED_MEM
+                    )
+                ),
             )
             a4_prefill = compile_w4a16_a4_prefill(
                 **a4_args,
@@ -972,6 +983,50 @@ class _CompactLaunches:
     quantize: object
 
 
+@dataclass(frozen=True)
+class _Nvfp4DecodeTcLaunches:
+    kernels: object
+
+
+def _nvfp4_decode_tc_launches(plan, caps):
+    if not (
+        plan.implementation == "micro"
+        and plan.quant_mode == "nvfp4"
+        and plan.decode_config.nvfp4_decode_tc
+    ):
+        return None
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import compile_nvfp4_decode_tc
+
+    m = plan.max_rows // plan.num_topk
+    ordinal = plan.device.index
+    kernels = {
+        dtype: compile_nvfp4_decode_tc(
+            m=m,
+            k=plan.k,
+            inter=plan.n,
+            top_k=plan.num_topk,
+            num_experts=plan.weight_E,
+            ids_dtype=dtype,
+            weights_dtype=torch.float32,
+            # `_get_weight_views` normalizes gate-first (`w31`) storage into kernel-native `w13` order in place.
+            w13_layout="w13",
+            per_expert_a1=True,
+            per_expert_a2=True,
+            swiglu_limit=plan.swiglu_limit,
+            swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
+            fast_math=bool(caps.w4a16_fast_math),
+            use_slot_map=False,
+            device_ordinal=ordinal,
+        )
+        for dtype in (torch.int32, torch.int64)
+    }
+    flat_progs = tuple(prog for bundle in kernels.values() for prog in bundle)
+    return attach_programs(
+        _Nvfp4DecodeTcLaunches(MappingProxyType(kernels)),
+        *flat_progs,
+    )
+
+
 def _compact_launches(plan, caps):
     if not (
         plan.implementation == "micro"
@@ -1082,6 +1137,7 @@ def _program_carriers(
     w4a16_launches: _W4A16PrimaryLaunches | None = None,
     *,
     compact_launches=None,
+    nvfp4_decode_tc_launches=None,
     input_scale_count: int,
     intermediate_scale_count: int,
 ):
@@ -1112,6 +1168,9 @@ def _program_carriers(
                 "procedural_npk decode arm and no coupled "
                 "h512/h128/suh/svh boundary. Select backend='dynamic'."
             )
+        if nvfp4_decode_tc_launches is not None:
+            launches.append(nvfp4_decode_tc_launches)
+            return tuple(launches)
         compact = compact_launches
         if compact is not None:
             launches.append(compact)
@@ -1216,13 +1275,11 @@ def _program_carriers(
                 nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
                 csf_inline_scales=dynamic["csf_inline_scales"],
                 separate_w13_halves=(
-                    _impl._get_activation_kernel_spec(
-                        plan.activation, quant_mode=plan.quant_mode
-                    ).is_gated
-                    and dynamic["n"] % 128 != 0
-                    and (
-                        not caps.weight_plan.csf_inline_scales
-                        or dynamic["n"] % 32 == 16
+                    _impl._nvfp4_uses_separate_w13_halves(
+                        plan.quant_mode,
+                        plan.activation,
+                        dynamic["n"],
+                        csf_inline_scales=caps.weight_plan.csf_inline_scales,
                     )
                     if plan.quant_mode == "nvfp4"
                     else None
@@ -1281,6 +1338,7 @@ class _FusedMoePrograms:
     route_pack_launches: object | None
     w4a16: _W4A16PrimaryLaunches | None
     compact: object | None
+    nvfp4_decode_tc: object | None
     launchers: tuple
     # TrellisMX: the small-M arm's program carriers, which belong to the arm's
     # own plan rather than to the grouped scratch. Preparation loads them so
@@ -1459,11 +1517,13 @@ def compile_fused_moe(
         else None
     )
     compact = _compact_launches(scratch.launch_plan, caps)
+    nvfp4_tc = _nvfp4_decode_tc_launches(scratch.launch_plan, caps)
     launchers = _program_carriers(
         scratch,
         caps,
         w4a16,
         compact_launches=compact,
+        nvfp4_decode_tc_launches=nvfp4_tc,
         input_scale_count=int(scale_counts[0]),
         intermediate_scale_count=int(scale_counts[1]),
     )
@@ -1476,11 +1536,13 @@ def compile_fused_moe(
             scratch._prewarmed_route_pack_launches,
             w4a16,
             compact,
+            nvfp4_tc,
             launchers,
             trellismx=trellismx,
         ),
         *launchers,
         compact,
+        nvfp4_tc,
         *trellismx,
     )
 
@@ -1495,6 +1557,7 @@ class _FusedMoeState:
     route_launcher: object
     w4a16_launches: _W4A16PrimaryLaunches | None = None
     compact_launches: _CompactLaunches | None = None
+    nvfp4_decode_tc_launches: _Nvfp4DecodeTcLaunches | None = None
     execution_experts: object | None = None
     a4_prefill: bool | None = None
     # TrellisMX: the small-M arm's token limit this plan resolved and compiled;
@@ -1565,6 +1628,21 @@ class _FusedMoeState:
         weight_views_cache = kwargs.pop("_weight_views_cache", None)
         prequant_a_values = kwargs.pop("prequant_a_values", None)
         prequant_a_scales = kwargs.pop("prequant_a_scales", None)
+        prequant_a4_x_q = kwargs.pop("prequant_a4_x_q", None)
+        prequant_a4_x_sf = kwargs.pop("prequant_a4_x_sf", None)
+        has_prequant_a4 = prequant_a4_x_q is not None or prequant_a4_x_sf is not None
+        if has_prequant_a4 and (prequant_a4_x_q is None or prequant_a4_x_sf is None):
+            raise ValueError(
+                "prequant_a4_x_q and prequant_a4_x_sf must both be provided"
+            )
+        if has_prequant_a4 and (
+            prequant_a_values is not None
+            or prequant_a_scales is not None
+            or kwargs.get("a_scales") is not None
+        ):
+            raise ValueError(
+                "prequant_a4_x_q/prequant_a4_x_sf cannot be combined with MXFP8 prequant inputs"
+            )
         router_logits = kwargs.pop("router_logits", None)
         selected_logits = kwargs.pop("selected_logits", None)
         correction_bias = kwargs.pop("correction_bias", None)
@@ -1645,10 +1723,13 @@ class _FusedMoeState:
         binding = replace(
             self.scratch.bind(**kwargs),
             compact_launches=self.compact_launches,
+            nvfp4_decode_tc_launches=self.nvfp4_decode_tc_launches,
             output_layout=self.scratch.caps.output_layout,
             weight_views_cache=weight_views_cache,
             prequant_a_values=prequant_a_values,
             prequant_a_scales=prequant_a_scales,
+            prequant_a4_x_q=prequant_a4_x_q,
+            prequant_a4_x_sf=prequant_a4_x_sf,
             router_logits=router_logits,
             selected_logits=selected_logits,
             correction_bias=correction_bias,
@@ -1666,6 +1747,33 @@ class _FusedMoeState:
         ):
             raise ValueError(
                 "A4 prefill has no compatible prepared launch for this binding"
+            )
+        if has_prequant_a4:
+            if binding.a4_prefill_launches is None:
+                raise ValueError(
+                    "prequantized A4 inputs require an active A4 prefill launch"
+                )
+            from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
+                validate_prequant_a4_inputs,
+            )
+
+            target_device = (
+                binding.output.device
+                if binding.output is not None
+                else binding.a.device
+            )
+            validate_prequant_a4_inputs(
+                tokens=int(binding.a.shape[0]),
+                hidden_size=int(binding.a4_prefill_launches.hidden_size),
+                device=target_device,
+                terms=binding.a4_prefill_launches.terms,
+                prequant_x_q=prequant_a4_x_q,
+                prequant_x_sf=prequant_a4_x_sf,
+                forbidden_buffers=(
+                    binding.intermediate_cache2,
+                    binding.intermediate_cache13,
+                    binding.output,
+                ),
             )
         decoder = binding.experts.nvfp4_csf
         if (
@@ -2198,6 +2306,7 @@ def plan(
                 route_launcher,
                 programs.w4a16,
                 programs.compact,
+                programs.nvfp4_decode_tc,
                 execution_experts,
                 a4_prefill=query.a4_prefill,
                 trellismx_smallm_tokens=_query_smallm_tokens(query)
@@ -2260,6 +2369,16 @@ def _dynamic_route_plan_payloads(plan, caps):
     if not dynamic["external_route_plan"]:
         return ()
     planned = dynamic["planned_tile_m"]
+    separate_w13_halves = (
+        _impl._nvfp4_uses_separate_w13_halves(
+            plan.quant_mode,
+            plan.activation,
+            dynamic["n"],
+            csf_inline_scales=caps.weight_plan.csf_inline_scales,
+        )
+        if plan.quant_mode == "nvfp4"
+        else None
+    )
     tiles = (
         (
             int(
@@ -2270,6 +2389,7 @@ def _dynamic_route_plan_payloads(plan, caps):
                     num_experts=plan.weight_E,
                     activation=plan.activation,
                     planned_tile_m=planned,
+                    separate_w13_halves=separate_w13_halves,
                 )[0]
             ),
         )

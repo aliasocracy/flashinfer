@@ -75,6 +75,7 @@ class Nvfp4MaterializedPhase2Kernel:
         *,
         source_tile_m: int = 128,
         deterministic_output: bool = False,
+        use_slot_map: bool = False,
     ):
         if source_tile_m not in (64, 128):
             raise ValueError(
@@ -83,6 +84,7 @@ class Nvfp4MaterializedPhase2Kernel:
         self.source_tile_m = int(source_tile_m)
         self.source_halves = self.source_tile_m // self.tile_m
         self.deterministic_output = bool(deterministic_output)
+        self.use_slot_map = bool(use_slot_map)
 
     @cute.jit
     def __call__(
@@ -138,6 +140,10 @@ class Nvfp4MaterializedPhase2Kernel:
         rows_capacity: Int32,
         intermediate_tiles: Int32,
         output_n128_tiles: Int32,
+        slot_idx: Int32,
+        w_base_off: Int64,
+        sfb_base_off: Int64,
+        slab_bytes: Int64,
     ):
         stage = k64_slice & Int32(1)
         stage_base = smem_base + stage * Int32(self.stage_bytes)
@@ -191,11 +197,19 @@ class Nvfp4MaterializedPhase2Kernel:
         # contraction (intermediate) dim contiguous, so each hidden output
         # row's K64 slice is 32 contiguous bytes.  Pool-scaled weight-row
         # offsets stay Int64.
-        expert_row_base = (
-            Int64(expert_idx) * Int64(output_n128_tiles) * Int64(self.tile_n)
-        )
-        row_base = expert_row_base + Int64(output_tile) * Int64(self.tile_n)
         down_row_words = intermediate_tiles * Int32(16)
+        if cutlass.const_expr(self.use_slot_map):
+            w_slot_word_base = (w_base_off + Int64(slot_idx) * slab_bytes) >> Int64(2)
+            row_word_base = w_slot_word_base + Int64(output_tile) * Int64(
+                self.tile_n
+            ) * Int64(down_row_words)
+        else:
+            expert_row_base = (
+                Int64(expert_idx) * Int64(output_n128_tiles) * Int64(self.tile_n)
+            )
+            row_word_base = (
+                expert_row_base + Int64(output_tile) * Int64(self.tile_n)
+            ) * Int64(down_row_words)
         for i in cutlass.range_constexpr(
             (self.tile_n * 2 + self.threads_per_cta - 1) // self.threads_per_cta
         ):
@@ -204,9 +218,7 @@ class Nvfp4MaterializedPhase2Kernel:
                 row = idx >> Int32(1)
                 vec = idx & Int32(1)
                 src_word = (
-                    # row_base is a weight-row index; scale it into words
-                    # before combining with the intra-row word offsets.
-                    row_base * Int64(down_row_words)
+                    row_word_base
                     + Int64(row) * Int64(down_row_words)
                     + Int64(k64_slice * Int32(8))
                     + Int64(vec * Int32(4))
@@ -221,12 +233,17 @@ class Nvfp4MaterializedPhase2Kernel:
         # expert; the expert stride is the padded plane size).
         if tid < Int32(self.tile_n):
             sfb_atom_bytes = Int64(intermediate_tiles * Int32(2)) * Int64(512)
-            # Publisher planes are compact: each expert holds
-            # output_n128_tiles padded 128-row atoms of sfb_atom_bytes.
-            sfb_expert_stride = Int64(output_n128_tiles) * sfb_atom_bytes
+            if cutlass.const_expr(self.use_slot_map):
+                sfb_slot_base = sfb_base_off + Int64(slot_idx) * slab_bytes
+            else:
+                # Publisher planes are compact: each expert holds
+                # output_n128_tiles padded 128-row atoms of sfb_atom_bytes.
+                sfb_slot_base = (
+                    Int64(expert_idx) * Int64(output_n128_tiles) * sfb_atom_bytes
+                )
             n_local = output_tile * Int32(self.tile_n) + tid
             sf_src = (
-                Int64(expert_idx) * sfb_expert_stride
+                sfb_slot_base
                 + Int64(n_local >> Int32(7)) * sfb_atom_bytes
                 + Int64(k64_slice * Int32(512))
                 + Int64(((n_local & Int32(127)) % Int32(32)) * Int32(16))
@@ -258,6 +275,10 @@ class Nvfp4MaterializedPhase2Kernel:
         rows_capacity: Int32,
         intermediate_tiles: Int32,
         output_n128_tiles: Int32,
+        slot_idx: Int32,
+        w_base_off: Int64,
+        sfb_base_off: Int64,
+        slab_bytes: Int64,
     ):
         lane = tid & Int32(31)
         q = lane >> Int32(2)
@@ -277,6 +298,10 @@ class Nvfp4MaterializedPhase2Kernel:
             rows_capacity,
             intermediate_tiles,
             output_n128_tiles,
+            slot_idx,
+            w_base_off,
+            sfb_base_off,
+            slab_bytes,
         )
         cute.arch.cp_async_commit_group()
 
@@ -315,6 +340,10 @@ class Nvfp4MaterializedPhase2Kernel:
                     rows_capacity,
                     intermediate_tiles,
                     output_n128_tiles,
+                    slot_idx,
+                    w_base_off,
+                    sfb_base_off,
+                    slab_bytes,
                 )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(1)
@@ -537,8 +566,149 @@ class Nvfp4MaterializedPhase2Kernel:
                     rows_capacity,
                     intermediate_tiles,
                     output_n128_tiles,
+                    expert_idx,
+                    Int64(0),
+                    Int64(0),
+                    Int64(0),
                 )
             task_slot += Int32(gdimz)
+
+    @cute.jit
+    def launch_direct_pool(
+        self,
+        intermediate_u32: cute.Tensor,
+        device_pool_u32: cute.Tensor,
+        device_pool_u8: cute.Tensor,
+        scatter_output: cute.Tensor,
+        token_map: cute.Tensor,
+        token_weights: cute.Tensor,
+        task_expert: cute.Tensor,
+        task_valid_rows: cute.Tensor,
+        expert_tile_base: cute.Tensor,
+        slot_map: cute.Tensor,
+        active_flag: cute.Tensor,
+        down_alpha: cute.Tensor,
+        intermediate_tiles: cutlass.Int32,
+        output_n128_tiles: cutlass.Int32,
+        w_base_off: cutlass.Int64,
+        sfb_base_off: cutlass.Int64,
+        slab_bytes: cutlass.Int64,
+        max_active_clusters: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel_direct_pool(
+            intermediate_u32,
+            device_pool_u32,
+            device_pool_u8,
+            scatter_output,
+            token_map,
+            token_weights,
+            task_expert,
+            task_valid_rows,
+            expert_tile_base,
+            slot_map,
+            active_flag,
+            down_alpha,
+            intermediate_tiles,
+            output_n128_tiles,
+            w_base_off,
+            sfb_base_off,
+            slab_bytes,
+        ).launch(
+            grid=(1, 1, max_active_clusters * Int32(2)),
+            block=[self.threads_per_cta, 1, 1],
+            min_blocks_per_mp=2,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel_direct_pool(
+        self,
+        intermediate_u32: cute.Tensor,
+        down_b_u32: cute.Tensor,
+        sfb_down: cute.Tensor,
+        scatter_output: cute.Tensor,
+        token_map: cute.Tensor,
+        token_weights: cute.Tensor,
+        task_expert: cute.Tensor,
+        task_valid_rows: cute.Tensor,
+        expert_tile_base: cute.Tensor,
+        slot_map: cute.Tensor,
+        active_flag: cute.Tensor,
+        down_alpha: cute.Tensor,
+        intermediate_tiles: cutlass.Int32,
+        output_n128_tiles: cutlass.Int32,
+        w_base_off: cutlass.Int64,
+        sfb_base_off: cutlass.Int64,
+        slab_bytes: cutlass.Int64,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        _, _, bidz = cute.arch.block_idx()
+        _, _, gdimz = cute.arch.grid_dim()
+        tid = Int32(tidx)
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+
+        smem = cutlass.utils.SmemAllocator()
+
+        @cute.struct
+        class Storage:
+            words: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint32, self.shared_words],
+                1024,
+            ]
+
+        storage = smem.allocate(Storage)
+        smem_base = shared_ptr_to_u32(storage.words.data_ptr())
+
+        if active_flag[Int32(0)].to(Int32) != Int32(0):
+            rows_capacity = Int32(token_map.shape[0])
+            num_experts = Int32(expert_tile_base.shape[0] - 1)
+            source_m_tiles = expert_tile_base[num_experts].to(Int32)
+            task_tail = source_m_tiles * Int32(self.source_halves) * output_n128_tiles
+            task_slot = Int32(bidz)
+            while task_slot < task_tail:
+                output_tile = task_slot % output_n128_tiles
+                source_half = task_slot // output_n128_tiles
+                if cutlass.const_expr(self.source_halves == 2):
+                    m_half = source_half & Int32(1)
+                    source_m_tile = source_half >> Int32(1)
+                else:
+                    m_half = Int32(0)
+                    source_m_tile = source_half
+                phase1_meta = source_m_tile * intermediate_tiles
+                expert_idx = task_expert[phase1_meta].to(Int32)
+                slot_idx = slot_map[expert_idx].to(Int32)
+                valid_rows = task_valid_rows[phase1_meta].to(Int32) - m_half * Int32(
+                    self.tile_m
+                )
+                valid_rows = cutlass.min(valid_rows, Int32(self.tile_m))
+                valid_rows = cutlass.max(valid_rows, Int32(0))
+                if valid_rows > Int32(0) and slot_idx >= Int32(0):
+                    self._run_task(
+                        intermediate_u32,
+                        down_b_u32,
+                        sfb_down,
+                        scatter_output,
+                        token_map,
+                        token_weights,
+                        down_alpha,
+                        smem_base,
+                        tid,
+                        warp_idx,
+                        source_m_tile,
+                        m_half,
+                        expert_idx,
+                        output_tile,
+                        valid_rows,
+                        rows_capacity,
+                        intermediate_tiles,
+                        output_n128_tiles,
+                        slot_idx,
+                        w_base_off,
+                        sfb_base_off,
+                        slab_bytes,
+                    )
+                task_slot += Int32(gdimz)
 
 
 __all__ = ["Nvfp4MaterializedPhase2Kernel"]

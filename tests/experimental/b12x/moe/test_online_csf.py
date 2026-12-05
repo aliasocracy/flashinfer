@@ -13,7 +13,9 @@ from ..conftest import require_b12x
 from ..quantization.test_mxfp4_csf import fixture
 
 
-def _replay_matches_native(native, online, buffers, *, e, h, tokens, topk, device):
+def _replay_matches_native(
+    native, online, buffers, *, e, h, tokens, topk, device, activation_mode=None
+):
     """Graph-replay both arms with poisoned shared scratch; outputs must be bitwise equal."""
     plans = [
         moe.plan_execution(
@@ -21,6 +23,7 @@ def _replay_matches_native(native, online, buffers, *, e, h, tokens, topk, devic
             capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=topk),
             invocation={"fast_math": False},
             routing=moe.RoutingSpec(deterministic_output=True),
+            activation_mode=activation_mode,
         )
         for owner in (native, online)
     ]
@@ -219,6 +222,68 @@ def test_nvfp4_online_compression_matches_native_experts(
     )
 
 
+@pytest.mark.parametrize("tokens,exec_mode", [(4, "a16"), (33, "a4")])
+def test_nvfp4_dual_a4_a16_online_compression_matches_native_experts(tokens, exec_mode):
+    device = require_b12x()
+    e, h, n, topk = 8, 256, 192, 2
+    domain = _build_domain(E=e, K=h, n=n, m=tokens, top_k=topk, seed=947)
+    s13 = domain["w13_sfb"].view(torch.float8_e4m3fn).view(e, 2 * n, h // 16)
+    s2 = domain["w2_sfb"].view(torch.float8_e4m3fn).view(e, h, n // 16)
+    one = torch.ones(e, device=device)
+
+    def plan(compression):
+        return moe.plan_weights(
+            source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+            activation=moe.ActivationSpec(
+                mode="a4",
+                nonlinearity="situ",
+                io_dtype=torch.bfloat16,
+                a16_max_tokens=16,
+            ),
+            geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=n),
+            constraints=moe.WeightPlanConstraints(scale_compression=compression),
+        )
+
+    packed = moe.PackedWeights(
+        w13=domain["w13_packed"],
+        w2=domain["w2_packed"],
+        w13_block_scales=s13,
+        w2_block_scales=s2,
+        w13_global_scales=one,
+        w2_global_scales=one,
+        input_scale=one,
+        intermediate_scale=one,
+        immutable_input_scales=True,
+    )
+    buffers = (torch.empty_like(s13), torch.empty_like(s2))
+    sources = (s13.clone(), s2.clone())
+    online_weights = replace(
+        packed,
+        w13=packed.w13.clone(),
+        w2=packed.w2.clone(),
+        w13_block_scales=sources[0],
+        w2_block_scales=sources[1],
+    )
+    native = moe.prepare_weights(plan=plan(None), weights=packed)
+    online = moe.prepare_weights(
+        plan=plan("csf"), weights=online_weights, scale_scratch=buffers
+    )
+    _assert_scales_released(online, sources, buffers)
+    assert online._impl.representation.value.w13_scale.data_ptr() == buffers[0].data_ptr()
+    assert online._impl.representation.value.w2_scale.data_ptr() == buffers[1].data_ptr()
+    _replay_matches_native(
+        native,
+        online,
+        buffers,
+        e=e,
+        h=h,
+        tokens=tokens,
+        topk=topk,
+        device=device,
+        activation_mode=exec_mode,
+    )
+
+
 def test_online_compression_requires_supported_plans_and_scratch():
     device = require_b12x()
     with pytest.raises(ValueError, match="None or 'csf'"):
@@ -228,6 +293,20 @@ def test_online_compression_requires_supported_plans_and_scratch():
             source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
             activation=moe.ActivationSpec(
                 mode="a4", nonlinearity="silu", io_dtype=torch.bfloat16
+            ),
+            geometry=moe.MoEGeometry(
+                num_experts=8, hidden_size=512, intermediate_size=192
+            ),
+            constraints=moe.WeightPlanConstraints(scale_compression="csf"),
+        )
+    with pytest.raises(ValueError, match="gated native MXFP4"):
+        moe.plan_weights(
+            source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
+            activation=moe.ActivationSpec(
+                mode="a8",
+                nonlinearity="silu",
+                io_dtype=torch.bfloat16,
+                a16_max_tokens=16,
             ),
             geometry=moe.MoEGeometry(
                 num_experts=8, hidden_size=512, intermediate_size=192

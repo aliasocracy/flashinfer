@@ -27,7 +27,9 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
         else (ActivationMode.A8, ActivationMode.A16)
     ):
         raise ValueError("CSF scales require native FP4 expert activation modes")
-    if plan.activation.a16_max_tokens and mode is not ActivationMode.A16:
+    if plan.activation.a16_max_tokens and not (
+        mode is ActivationMode.A16 or (nvfp4 and mode is ActivationMode.A4)
+    ):
         raise ValueError(
             "CSF expansion requires a uniform native scale layout per weight plan"
         )
@@ -171,7 +173,18 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
         )
         output.copy_(target)
         outputs.append(output)
-    if a16:
+    if a16 or (nvfp4 and native is not None):
+        if not a16 and (
+            getattr(native, "w13_scale", None) is None
+            or native.w13_scale.untyped_storage().data_ptr()
+            != prepared._impl.w1_blockscale.untyped_storage().data_ptr()
+            or getattr(native, "w2_scale", None) is None
+            or native.w2_scale.untyped_storage().data_ptr()
+            != prepared._impl.w2_blockscale.untyped_storage().data_ptr()
+        ):
+            raise ValueError(
+                "Dual A4/A16 CSF requires shared native scale storage across modes"
+            )
         replacements = dict(w13_scale=outputs[0], w2_scale=outputs[1])
         if getattr(native, "micro_w13_scale", None) is not None:
             replacements.update(micro_w13_scale=outputs[0], micro_w2_scale=outputs[1])
