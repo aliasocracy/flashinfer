@@ -1315,6 +1315,7 @@ class TPMoEFP4Binding:
     output_cast_target: torch.Tensor | None = None
     input_scales_static: bool = False
     compact_launches: object | None = None
+    nvfp4_decode_tc_launches: object | None = None
     weight_views_cache: dict | None = None
     fast_math: bool | None = None
     quant_mode: str | None = None
@@ -3724,6 +3725,7 @@ def _plan_core_workspace(
     dynamic_tile_n: int | None = None,
     dynamic_route_mode: str | None = None,
     nvfp4_materialize_intermediate: bool = False,
+    nvfp4_decode_tc: bool = False,
     source_format: str = "modelopt_nvfp4",
     w13_layout: str = "w13",
     w4a16_weight_layout: str | None = None,
@@ -4391,10 +4393,11 @@ def _plan_core_workspace(
             and source_format == "fp4_e8m0_k32"
             and n % 128 == 64
         )
-        if compact_micro:
-            # The compact launch reads `micro_intermediate` and the caller's
-            # operands; the legacy packed-input route is unused. Size those
-            # binding slots minimally instead of (routed_rows, routed_rows, k/2).
+        nvfp4_tc_micro = bool(nvfp4_decode_tc and quant_mode == "nvfp4")
+        if compact_micro or nvfp4_tc_micro:
+            # The compact and NVFP4 TC decode launches read `micro_intermediate`
+            # and the caller's operands; the legacy packed-input route is unused.
+            # Size those binding slots minimally instead of (routed_rows, routed_rows, k/2).
             micro_rows_pad_k = 1
             packed_input_shape = (1, 1, k // 2)
             token_map_shape = (1, 1)
@@ -4406,6 +4409,24 @@ def _plan_core_workspace(
             token_weights_shape = (state_E, max_rows)
         packed_input_dtype = torch.uint8
         micro_intermediate_elements = state_E * n
+        if nvfp4_tc_micro:
+            from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+                nvfp4_decode_tc_scratch_nbytes,
+            )
+
+            micro_intermediate_elements = max(
+                micro_intermediate_elements,
+                (
+                    nvfp4_decode_tc_scratch_nbytes(
+                        direct_micro_tokens,
+                        k,
+                        n,
+                        num_topk,
+                    )
+                    + 3
+                )
+                // 4,
+            )
         if quant_mode == "w4a8_mx":
             # tiny_decode stages fp32 [routed_rows, 2n] gate/up sums here.
             micro_intermediate_elements = max(
@@ -4995,6 +5016,7 @@ def _alloc_workspace(
     dynamic_tile_n: int | None = None,
     dynamic_route_mode: str | None = None,
     nvfp4_materialize_intermediate: bool = False,
+    nvfp4_decode_tc: bool = False,
     pool: TPMoEWorkspacePool | None = None,
     storage_key: tuple | None = None,
 ) -> TPMoEWorkspace | TPW4A16Workspace:
@@ -5022,6 +5044,7 @@ def _alloc_workspace(
         dynamic_tile_n=dynamic_tile_n,
         dynamic_route_mode=dynamic_route_mode,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
+        nvfp4_decode_tc=nvfp4_decode_tc,
     )
     if pool is not None:
         if storage_key is None:
@@ -8352,6 +8375,25 @@ def _validate_workspace(
             raise ValueError(
                 "compact W4A8 micro workspace is smaller than its planned capacity"
             )
+    if (
+        plan.implementation == "micro"
+        and plan.quant_mode == "nvfp4"
+        and plan.decode_config.nvfp4_decode_tc
+    ):
+        from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+            nvfp4_decode_tc_scratch_nbytes,
+        )
+
+        required = nvfp4_decode_tc_scratch_nbytes(
+            plan.max_rows // plan.num_topk,
+            plan.k,
+            plan.n,
+            plan.num_topk,
+        )
+        if workspace.micro_intermediate.nbytes < required:
+            raise ValueError(
+                "NVFP4 decode TC workspace is smaller than its planned capacity"
+            )
     if plan.implementation == "w4a16":
         if not isinstance(workspace, TPW4A16Workspace):
             raise TypeError("expected a TPW4A16Workspace for the W4A16 backend")
@@ -8784,15 +8826,36 @@ def _resolve_workspace(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
             pool=workspace,
             storage_key=key,
         )
         workspace.workspaces[key] = resolved
         return resolved
 
+    nvfp4_tc_too_small = False
+    if (
+        plan.implementation == "micro"
+        and plan.decode_config.nvfp4_decode_tc
+        and isinstance(resolved, TPMicroWorkspace)
+    ):
+        from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+            nvfp4_decode_tc_scratch_nbytes,
+        )
+
+        nvfp4_tc_too_small = (
+            resolved.micro_intermediate.nbytes
+            < nvfp4_decode_tc_scratch_nbytes(
+                plan.max_rows // plan.num_topk,
+                plan.k,
+                plan.n,
+                plan.num_topk,
+            )
+        )
     needs_growth = (
         resolved.state_E < plan.state_E
         or resolved.max_rows < plan.max_rows
+        or nvfp4_tc_too_small
         or (
             isinstance(resolved, (TPDynamicWorkspace, TPMicroWorkspace))
             and resolved.routed_rows_capacity < plan.routed_rows
@@ -8859,6 +8922,7 @@ def _resolve_workspace(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
             pool=workspace,
             storage_key=key,
         )
@@ -9006,6 +9070,7 @@ def plan_tp_moe_arena_layout(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
             source_format=source_format,
             w13_layout=w13_layout,
             w4a16_weight_layout=w4a16_weight_layout,
@@ -9928,6 +9993,7 @@ def plan_tp_moe_scratch(
         dynamic_tile_n=launch_plan.execution.tile_n,
         dynamic_route_mode=launch_plan.decode_config.dynamic_route_mode,
         nvfp4_materialize_intermediate=launch_plan.decode_config.nvfp4_materialize_intermediate,
+        nvfp4_decode_tc=launch_plan.decode_config.nvfp4_decode_tc,
         source_format=caps.source_format,
         w13_layout=caps.w13_layout,
         w4a16_weight_layout=caps.w4a16_weight_layout,
@@ -10577,6 +10643,7 @@ def materialize_tp_moe_arena_workspaces(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
             source_format=source_format,
             w13_layout=w13_layout,
             w4a16_weight_layout=w4a16_weight_layout,
@@ -15241,6 +15308,40 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 if prequantized_input
                 else binding.prequant_a_scales
             ),
+        )
+        return scatter_output
+
+    if impl == "micro" and quant_mode == "nvfp4" and plan.decode_config.nvfp4_decode_tc:
+        from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+            launch_nvfp4_decode_tc,
+        )
+
+        nvfp4_tc = binding.nvfp4_decode_tc_launches
+        compiled_tc = (
+            nvfp4_tc.kernels.get(flat_ids.dtype) if nvfp4_tc is not None else None
+        )
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=flat_ids.view(m, num_topk),
+            topk_weights=flat_weights.view(m, num_topk),
+            w1_base=w1_fp4,
+            w1s_base=w1_blockscale,
+            w2_base=w2_fp4,
+            w2s_base=w2_blockscale,
+            w1_alphas=wv.w1_alpha,
+            w2_alphas=wv.w2_alpha,
+            a1_gscale=input_gs,
+            a2_gscale=down_input_scale,
+            scratch=s.micro_intermediate,
+            output=scatter_output,
+            num_experts=weight_E,
+            inter=n,
+            # `_get_weight_views` already flipped `w31` storage into `w13` order in place.
+            w13_layout="w13",
+            swiglu_limit=swiglu_limit,
+            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+            fast_math=bool(fast_math),
+            compiled=compiled_tc,
         )
         return scatter_output
 

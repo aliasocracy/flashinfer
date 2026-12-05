@@ -968,6 +968,50 @@ class _CompactLaunches:
     quantize: object
 
 
+@dataclass(frozen=True)
+class _Nvfp4DecodeTcLaunches:
+    kernels: object
+
+
+def _nvfp4_decode_tc_launches(plan, caps):
+    if not (
+        plan.implementation == "micro"
+        and plan.quant_mode == "nvfp4"
+        and plan.decode_config.nvfp4_decode_tc
+    ):
+        return None
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import compile_nvfp4_decode_tc
+
+    m = plan.max_rows // plan.num_topk
+    ordinal = plan.device.index
+    kernels = {
+        dtype: compile_nvfp4_decode_tc(
+            m=m,
+            k=plan.k,
+            inter=plan.n,
+            top_k=plan.num_topk,
+            num_experts=plan.weight_E,
+            ids_dtype=dtype,
+            weights_dtype=torch.float32,
+            # `_get_weight_views` normalizes gate-first (`w31`) storage into kernel-native `w13` order in place.
+            w13_layout="w13",
+            per_expert_a1=True,
+            per_expert_a2=True,
+            swiglu_limit=plan.swiglu_limit,
+            swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
+            fast_math=bool(caps.w4a16_fast_math),
+            use_slot_map=False,
+            device_ordinal=ordinal,
+        )
+        for dtype in (torch.int32, torch.int64)
+    }
+    flat_progs = tuple(prog for bundle in kernels.values() for prog in bundle)
+    return attach_programs(
+        _Nvfp4DecodeTcLaunches(MappingProxyType(kernels)),
+        *flat_progs,
+    )
+
+
 def _compact_launches(plan, caps):
     if not (
         plan.implementation == "micro"
@@ -1037,6 +1081,7 @@ def _program_carriers(
     w4a16_launches: _W4A16PrimaryLaunches | None = None,
     *,
     compact_launches=None,
+    nvfp4_decode_tc_launches=None,
     input_scale_count: int,
     intermediate_scale_count: int,
 ):
@@ -1056,6 +1101,9 @@ def _program_carriers(
             (w4a16_launches or _w4a16_primary_launches(scratch, caps)).carriers()
         )
     elif plan.implementation == "micro":
+        if nvfp4_decode_tc_launches is not None:
+            launches.append(nvfp4_decode_tc_launches)
+            return tuple(launches)
         compact = compact_launches
         if compact is not None:
             launches.append(compact)
@@ -1212,6 +1260,7 @@ class _FusedMoePrograms:
     route_pack_launches: object | None
     w4a16: _W4A16PrimaryLaunches | None
     compact: object | None
+    nvfp4_decode_tc: object | None
     launchers: tuple
 
 
@@ -1276,11 +1325,13 @@ def compile_fused_moe(
         else None
     )
     compact = _compact_launches(scratch.launch_plan, caps)
+    nvfp4_tc = _nvfp4_decode_tc_launches(scratch.launch_plan, caps)
     launchers = _program_carriers(
         scratch,
         caps,
         w4a16,
         compact_launches=compact,
+        nvfp4_decode_tc_launches=nvfp4_tc,
         input_scale_count=int(scale_counts[0]),
         intermediate_scale_count=int(scale_counts[1]),
     )
@@ -1293,10 +1344,12 @@ def compile_fused_moe(
             scratch._prewarmed_route_pack_launches,
             w4a16,
             compact,
+            nvfp4_tc,
             launchers,
         ),
         *launchers,
         compact,
+        nvfp4_tc,
     )
 
 
@@ -1310,6 +1363,7 @@ class _FusedMoeState:
     route_launcher: object
     w4a16_launches: _W4A16PrimaryLaunches | None = None
     compact_launches: _CompactLaunches | None = None
+    nvfp4_decode_tc_launches: _Nvfp4DecodeTcLaunches | None = None
     execution_experts: object | None = None
     a4_prefill: bool | None = None
 
@@ -1442,6 +1496,7 @@ class _FusedMoeState:
         binding = replace(
             self.scratch.bind(**kwargs),
             compact_launches=self.compact_launches,
+            nvfp4_decode_tc_launches=self.nvfp4_decode_tc_launches,
             output_layout=self.scratch.caps.output_layout,
             weight_views_cache=weight_views_cache,
             prequant_a_values=prequant_a_values,
@@ -1918,6 +1973,7 @@ def plan(
                 route_launcher,
                 programs.w4a16,
                 programs.compact,
+                programs.nvfp4_decode_tc,
                 replace(experts._impl, nvfp4_csf=scale_decoder)
                 if scale_decoder is not None
                 else experts._impl,
