@@ -2646,6 +2646,17 @@ def plan_kda_fused_verify(
         raise ValueError(
             f"fused verify requires {expected_channels} channels and BF16 rounding"
         )
+    query_max_seqs = getattr(query, "max_seqs", None)
+    conv_max_seqs = getattr(cq, "max_seqs", None)
+    if query_max_seqs is not None and conv_max_seqs is not None:
+        if int(query_max_seqs) != int(conv_max_seqs):
+            raise ValueError(
+                "fused KDA verify requires matching request capacity between recurrence and conv plans"
+            )
+    elif decay_mode == "scalar_gdn":
+        raise ValueError(
+            "fused scalar-GDN verify requires max_seqs on both recurrence and conv plans"
+        )
     if query.state_index_columns > 8:
         raise ValueError(
             "fused KDA verify requires a verify window of at most 8 tokens"
@@ -3536,7 +3547,10 @@ def prepare_kda_fused_verify(
 
     When ``plan`` (from ``plan_kda_fused_verify``) is prepared through
     ``PreparationSession``, this function reuses its compiled launcher without
-    compiling outside the session.
+    compiling outside the session. For parallel ``decay_mode='scalar_gdn'``
+    execution, callers must supply ``binding.q_norm_scratch`` matching the
+    ``q_norm_scratch`` buffer declared by
+    ``plan_kda_fused_verify(...).scratch_specs()``.
 
     With ``retain_examples=False`` the binding keeps only compiled programs and
     tensor metadata. Supply ``binding`` and ``conv`` to ``run_kda_fused_verify``

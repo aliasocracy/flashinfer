@@ -1275,7 +1275,7 @@ def compile_nvfp4_decode_tc(
     fast_math: bool = False,
     use_slot_map: bool = False,
     device_ordinal: int | None = None,
-) -> tuple[object, object, object, object]:
+) -> _Nvfp4DecodeTcBundle:
     dev_idx = (
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
@@ -1495,6 +1495,20 @@ def launch_nvfp4_decode_tc(
         raise ValueError(
             "NVFP4 decode TC requires 2D tensors for a, topk_ids, topk_weights, and output"
         )
+    if a.dtype != torch.bfloat16 or output.dtype != torch.bfloat16:
+        raise TypeError(
+            f"NVFP4 decode TC requires bfloat16 a and output, "
+            f"got a={a.dtype}, output={output.dtype}"
+        )
+    if (
+        not a.is_contiguous()
+        or not topk_ids.is_contiguous()
+        or not topk_weights.is_contiguous()
+        or not output.is_contiguous()
+    ):
+        raise ValueError(
+            "NVFP4 decode TC requires contiguous a, topk_ids, topk_weights, and output"
+        )
     m, k = int(a.shape[0]), int(a.shape[1])
     top_k = int(topk_ids.shape[1])
     if (
@@ -1541,6 +1555,10 @@ def launch_nvfp4_decode_tc(
         raise ValueError(
             f"NVFP4 decode TC runtime tokens {m} exceeds planned capacity {plan_m}"
         )
+    if int(a.data_ptr()) % 16 != 0:
+        raise ValueError("NVFP4 decode TC requires 16-byte aligned a")
+    if int(output.data_ptr()) % 4 != 0:
+        raise ValueError("NVFP4 decode TC requires 4-byte aligned output")
     use_slot_map = gather_src_slots is not None
     per_expert_a1 = int(a1_gscale.numel()) > 1
     per_expert_a2 = int(a2_gscale.numel()) > 1
@@ -1730,7 +1748,12 @@ def nvfp4_decode_tc_direct_pool(
     swiglu_clamp_after_silu: bool,
     fast_math: bool = True,
 ) -> None:
-    """Execute NVFP4 Tensor-Core decode MoE directly over a slab device pool."""
+    """Legacy un-planned direct-pool custom op (deprecated).
+
+    Prefer ``b12x.moe.fused_moe.plan_nvfp4_decode_tc_direct_pool`` with
+    ``b12x::prepared_nvfp4_decode_tc_direct_pool`` so kernel compilation stays
+    inside ``PreparationSession`` instead of lazily compiling on invocation.
+    """
     lim = None if swiglu_limit >= 1.0e30 else float(swiglu_limit)
     launch_nvfp4_decode_tc(
         a=a,

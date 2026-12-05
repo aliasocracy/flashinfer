@@ -587,6 +587,17 @@ def test_plan_scalar_gdn_fused_verify_contract():
             decay_mode="scalar_gdn",
             record_width=window - 1,
         )
+    with pytest.raises(ValueError, match="matching request capacity"):
+        fused.plan_kda_fused_verify(
+            replace(query, max_seqs=seqs + 1),
+            conv_plan,
+            conv_weight=conv_weight,
+            norm_weight=norm_weight,
+            conv_state=conv_state,
+            decay_mode="scalar_gdn",
+            round_normalized=True,
+            record_width=window,
+        )
 
 
 def test_parallel_scalar_gdn_requires_caller_q_norm_scratch_without_fallback(

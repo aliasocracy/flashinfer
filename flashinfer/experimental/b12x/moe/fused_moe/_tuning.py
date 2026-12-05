@@ -542,8 +542,6 @@ def _nvfp4_materialization_eligible(query, config):
 def _nvfp4_decode_tc_query_supported(
     query: MoeDecodeQuery,
     device: DeviceIdentity | None,
-    *,
-    csf_inline_scales: bool = False,
 ) -> bool:
     if device is not None and device.compute_capability[0] < 12:
         return False
@@ -564,7 +562,7 @@ def _nvfp4_decode_tc_query_supported(
         io_dtype=query.io_dtype,
         apply_router_weight_on_input=query.apply_router_weight_on_input,
         collect_activation_amax=query.collect_activation_amax,
-        csf_inline_scales=csf_inline_scales,
+        csf_inline_scales=False,
         split_fc1_scales=query.split_fc1_scales,
         output_layout=query.output_layout,
         deterministic_output=bool(query.deterministic_output),
@@ -712,9 +710,7 @@ def validate_moe_decode_config(
         and not config.csf_inline_scales
         and config.route_planner == "internal"
         and config.max_active_clusters is None
-        and _nvfp4_decode_tc_query_supported(
-            query, _device, csf_inline_scales=config.csf_inline_scales
-        )
+        and _nvfp4_decode_tc_query_supported(query, _device)
     ):
         raise ValueError(
             "nvfp4_decode_tc requires SM120+ NVFP4 SiLU micro execution without inline CSF scales"

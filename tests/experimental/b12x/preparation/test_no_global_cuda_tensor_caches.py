@@ -117,13 +117,24 @@ def _find_cached_device_tensor_allocations(tree: ast.AST, label: str) -> list[st
 def _is_empty_dict_expr(expr: ast.expr | None) -> bool:
     if isinstance(expr, ast.Dict):
         return True
-    if (
-        isinstance(expr, ast.Call)
-        and isinstance(expr.func, ast.Name)
-        and expr.func.id == "dict"
-    ):
-        return True
+    if isinstance(expr, ast.Call):
+        callee = expr.func
+        if isinstance(callee, ast.Name) and callee.id in {"dict", "defaultdict"}:
+            return True
+        if isinstance(callee, ast.Attribute) and callee.attr == "defaultdict":
+            return True
     return False
+
+
+def _root_subscript_name(target: ast.AST) -> str | None:
+    node = target
+    seen_subscript = False
+    while isinstance(node, ast.Subscript):
+        seen_subscript = True
+        node = node.value
+    if seen_subscript and isinstance(node, ast.Name):
+        return node.id
+    return None
 
 
 def _annotation_mentions_tensor(annotation: ast.expr | None) -> bool:
@@ -193,16 +204,23 @@ def _find_unregistered_global_cuda_tensor_dicts(
                     tensor_helpers.add(node.name)
                     break
 
+    _SCALAR_CONVERTERS = frozenset({"bool", "int", "float", "str", "len"})
+
     def _expr_taint(expr: ast.AST, tainted_names: set[str]) -> str | None:
-        for sub in ast.walk(expr):
-            if isinstance(sub, ast.Call):
-                detail = _call_allocates_non_cpu_tensor(sub)
-                if detail is not None:
-                    return detail
-                if isinstance(sub.func, ast.Name) and sub.func.id in tensor_helpers:
-                    return f"{sub.func.id}(...)"
-            elif isinstance(sub, ast.Name) and sub.id in tainted_names:
-                return sub.id
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Name) and expr.func.id in _SCALAR_CONVERTERS:
+                return None
+            detail = _call_allocates_non_cpu_tensor(expr)
+            if detail is not None:
+                return detail
+            if isinstance(expr.func, ast.Name) and expr.func.id in tensor_helpers:
+                return f"{expr.func.id}(...)"
+        elif isinstance(expr, ast.Name) and expr.id in tainted_names:
+            return expr.id
+        for child in ast.iter_child_nodes(expr):
+            reason = _expr_taint(child, tainted_names)
+            if reason is not None:
+                return reason
         return None
 
     for fn in ast.walk(tree):
@@ -240,21 +258,29 @@ def _find_unregistered_global_cuda_tensor_dicts(
             writes: list[tuple[str, ast.AST]] = []
             if isinstance(sub, ast.Assign):
                 for tgt in sub.targets:
-                    if (
-                        isinstance(tgt, ast.Subscript)
-                        and isinstance(tgt.value, ast.Name)
-                        and tgt.value.id in module_dicts
-                    ):
-                        writes.append((tgt.value.id, sub.value))
+                    root_name = _root_subscript_name(tgt)
+                    if root_name is not None and root_name in module_dicts:
+                        writes.append((root_name, sub.value))
+            elif isinstance(sub, ast.AugAssign) and isinstance(sub.op, ast.BitOr):
+                if isinstance(sub.target, ast.Name) and sub.target.id in module_dicts:
+                    writes.append((sub.target.id, sub.value))
+                else:
+                    root_name = _root_subscript_name(sub.target)
+                    if root_name is not None and root_name in module_dicts:
+                        writes.append((root_name, sub.value))
             elif (
                 isinstance(sub, ast.Call)
                 and isinstance(sub.func, ast.Attribute)
-                and sub.func.attr == "setdefault"
-                and len(sub.args) >= 2
                 and isinstance(sub.func.value, ast.Name)
                 and sub.func.value.id in module_dicts
             ):
-                writes.append((sub.func.value.id, sub.args[1]))
+                if sub.func.attr == "setdefault" and len(sub.args) >= 2:
+                    writes.append((sub.func.value.id, sub.args[1]))
+                elif sub.func.attr == "update":
+                    for arg in sub.args:
+                        writes.append((sub.func.value.id, arg))
+                    for kw in sub.keywords:
+                        writes.append((sub.func.value.id, kw.value))
             for name, rhs in writes:
                 if (
                     name in reported
@@ -390,6 +416,107 @@ def test_detector_rejects_unregistered_global_cuda_tensor_dicts():
         _find_unregistered_global_cuda_tensor_dicts(good_cpu_dict, "synthetic.py") == []
     )
 
+    bad_defaultdict_nested = ast.parse(
+        "from collections import defaultdict\n"
+        "import torch\n"
+        "_NESTED = defaultdict(dict)\n"
+        "def store(dev, key):\n"
+        "    _NESTED[dev][key] = torch.ones((1,), device=dev)\n"
+    )
+    assert (
+        len(
+            _find_unregistered_global_cuda_tensor_dicts(
+                bad_defaultdict_nested, "synthetic.py"
+            )
+        )
+        == 1
+    )
+
+    bad_update = ast.parse(
+        "import torch\n"
+        "_UPD = {}\n"
+        "def store(dev):\n"
+        "    _UPD.update({dev: torch.zeros((1,), device=dev)})\n"
+    )
+    assert (
+        len(_find_unregistered_global_cuda_tensor_dicts(bad_update, "synthetic.py"))
+        == 1
+    )
+
+    bad_bitor = ast.parse(
+        "import torch\n"
+        "_OR = {}\n"
+        "def store(dev):\n"
+        "    _OR |= {dev: torch.zeros((1,), device=dev)}\n"
+    )
+    assert (
+        len(_find_unregistered_global_cuda_tensor_dicts(bad_bitor, "synthetic.py")) == 1
+    )
+
+
+def test_device_constants_allocator_calling_convention():
+    from b12x._lib import device_constants
+    from b12x._lib.quant import lut_e4m3
+    from b12x.moe.fused_moe import trellis_layout
+
+    kw_calls: list[tuple[tuple[int, ...], torch.dtype, torch.device]] = []
+    pos_kw_calls: list[tuple[tuple[int, ...], torch.dtype, torch.device]] = []
+
+    def kw_only_alloc(
+        shape: tuple[int, ...], *, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        kw_calls.append((tuple(shape), dtype, torch.device(device)))
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    def pos_or_kw_alloc(
+        shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        pos_kw_calls.append((tuple(shape), dtype, torch.device(device)))
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    extent = trellis_layout.TrellisExtent(
+        global_intermediate_size=128,
+        first_slot=0,
+        slot_count=4,
+    )
+
+    # Every allocator matching ConstantAllocator works via both allocate= and scoped hook.
+    for alloc_fn, log in (
+        (kw_only_alloc, kw_calls),
+        (pos_or_kw_alloc, pos_kw_calls),
+        (torch.empty, None),
+    ):
+        before = 0 if log is None else len(log)
+        t1 = device_constants.allocate_constant(
+            (4,), dtype=torch.float32, device="cpu", allocate=alloc_fn
+        )
+        t2 = device_constants.copy_to_device_constant(
+            torch.arange(4, dtype=torch.int32), "cpu", allocate=alloc_fn
+        )
+        with device_constants.persistent_constant_allocator(None):
+            t3 = lut_e4m3.lut_e4m3_direct_table("cpu", allocate=alloc_fn)
+        t4 = trellis_layout.intermediate_hadamard_sign_table(
+            extent=extent, device="cpu", allocate=alloc_fn
+        )
+        assert t1.shape == (4,) and t2.tolist() == [0, 1, 2, 3]
+        assert t3.shape == (3 * (1 << 16),) and t4.shape == (8, 3 * 128)
+        if log is not None:
+            assert len(log) - before == 4
+
+        before_scoped = 0 if log is None else len(log)
+        with device_constants.persistent_constant_allocator(alloc_fn):
+            s1 = device_constants.allocate_constant(
+                (2,), dtype=torch.float16, device="cpu"
+            )
+            s2 = lut_e4m3.lut_e4m3_direct_table("cpu")
+            s3 = trellis_layout.intermediate_hadamard_sign_table(
+                extent=extent, device="cpu"
+            )
+        assert s1.shape == (2,) and s2.shape == (3 * (1 << 16),)
+        assert s3.shape == (8, 3 * 128)
+        if log is not None:
+            assert len(log) - before_scoped == 3
+
 
 def test_migrated_caches_use_central_device_constants_registry():
     from b12x._lib import device_constants
@@ -482,10 +609,10 @@ def test_device_constants_allocator_hook_keeps_transient_mempool_clean():
     persistent_pool = torch.cuda.MemPool()
     transient_pool = torch.cuda.MemPool()
 
-    def persistent_alloc(shape, dtype, dev):
+    def persistent_alloc(shape, *, dtype, device):
         # Allocate into a distinct persistent pool outside the active transient pool.
-        with torch.cuda.use_mem_pool(persistent_pool, device=dev):
-            t = torch.empty(shape, dtype=dtype, device=dev)
+        with torch.cuda.use_mem_pool(persistent_pool, device=device):
+            t = torch.empty(shape, dtype=dtype, device=device)
         persistent_backing.append(t)
         return t
 

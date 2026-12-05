@@ -19,13 +19,23 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import RLock
-from typing import TypeVar
+from typing import Protocol, TypeVar
 
 import torch
 
 T = TypeVar("T")
 
-ConstantAllocator = Callable[[tuple[int, ...], torch.dtype, torch.device], torch.Tensor]
+
+class ConstantAllocator(Protocol):
+    """Allocator hook matching ``torch.empty(shape, dtype=..., device=...)``."""
+
+    def __call__(
+        self,
+        shape: tuple[int, ...],
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor: ...
 
 
 def _default_allocate(
@@ -113,6 +123,10 @@ def persistent_constant_allocator(
 ):
     """Bind a persistent-constant allocator and isolated constant cache scope.
 
+    The active scope is stored in a ``ContextVar``, so it is thread- and
+    task-local and is not inherited by spawned ``CompilePool`` worker processes
+    or newly created threads.
+
     Passing an existing ``scope`` re-enters the same cache across repeated
     ``with storage:`` entries while keeping allocations isolated from other
     scopes and from the process default cache.
@@ -141,8 +155,8 @@ def allocate_constant(
         return allocate(shape, dtype=dtype, device=resolved)
     hook = active_scope().allocator
     if hook is not None:
-        return hook(shape, dtype, resolved)
-    return _default_allocate(shape, dtype, resolved)
+        return hook(shape, dtype=dtype, device=resolved)
+    return _default_allocate(shape, dtype=dtype, device=resolved)
 
 
 def copy_to_device_constant(

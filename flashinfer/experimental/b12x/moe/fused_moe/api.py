@@ -59,7 +59,7 @@ from ._preparation import (
     Nvfp4DecodeTcDirectPoolInvocation,
     RouteTopKInvocation,
     plan_fc2 as _plan_fc2,
-    plan_nvfp4_decode_tc_direct_pool as _plan_nvfp4_decode_tc_direct_pool,
+    plan_nvfp4_decode_tc_direct_pool,
     plan_route_topk as _plan_route_topk,
     variant_for,
 )
@@ -481,22 +481,6 @@ def run_sparse(plan: Plan, *, binding: SparseBinding):
     if binding.plan is not plan:
         raise ValueError("sparse binding belongs to another prepared plan")
     return _state_for(plan, binding.hidden_states).run_sparse(binding)
-
-
-def plan_nvfp4_decode_tc_direct_pool(
-    invocation: Nvfp4DecodeTcDirectPoolInvocation,
-    *,
-    device: torch.device | str | None = None,
-    override=None,
-    declaration_invocation: FrozenMapping = FrozenMapping(),
-) -> Plan:
-    """Declare a PreparationSession Plan for NVFP4 decode TC direct-pool MoE."""
-    return _plan_nvfp4_decode_tc_direct_pool(
-        invocation,
-        device=device,
-        override=override,
-        declaration_invocation=declaration_invocation,
-    )
 
 
 def run_nvfp4_decode_tc_direct_pool(

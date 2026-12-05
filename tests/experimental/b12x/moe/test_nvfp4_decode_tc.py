@@ -651,14 +651,7 @@ def test_nvfp4_decode_tc_csf_inline_scales_gating() -> None:
     csf_query = replace(base_query, csf_inline_scales=True)
 
     assert _nvfp4_decode_tc_query_supported(base_query, DEVICE) is True
-    assert (
-        _nvfp4_decode_tc_query_supported(csf_query, DEVICE, csf_inline_scales=False)
-        is True
-    )
-    assert (
-        _nvfp4_decode_tc_query_supported(csf_query, DEVICE, csf_inline_scales=True)
-        is False
-    )
+    assert _nvfp4_decode_tc_query_supported(csf_query, DEVICE) is True
 
     tc_expanded = MoeDecodeConfig(
         backend="micro",
@@ -736,6 +729,127 @@ def test_nvfp4_decode_tc_direct_pool_plan_contract_registers_jobs_and_scratch() 
                 swiglu_limit=float("nan"),
             ),
             device=torch.device("cpu"),
+        )
+
+
+def test_nvfp4_decode_tc_validates_rank_bf16_dtype_and_contiguity() -> None:
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        _Nvfp4DecodeTcBundle,
+        launch_nvfp4_decode_tc,
+    )
+    from b12x.moe.fused_moe._preparation import _Nvfp4DecodeTcDirectPoolState
+
+    m, k, inter, top_k, num_experts = 2, 256, 128, 4, 8
+    a_ok = torch.zeros((m, k), dtype=torch.bfloat16)
+    ids_ok = torch.zeros((m, top_k), dtype=torch.int32)
+    wts_ok = torch.ones((m, top_k), dtype=torch.float32)
+    out_ok = torch.zeros((m, k), dtype=torch.bfloat16)
+    dummy = torch.zeros((16,), dtype=torch.uint8)
+    gscale = torch.ones((num_experts,), dtype=torch.float32)
+    scratch = torch.empty(
+        (nvfp4_decode_tc_scratch_nbytes(m, k, inter, top_k),), dtype=torch.uint8
+    )
+    bundle = _Nvfp4DecodeTcBundle(
+        (None, None, None, None), max_m=m, top_k=top_k, k=k, inter=inter
+    )
+
+    def _call_launch(*, a=a_ok, ids=ids_ok, wts=wts_ok, out=out_ok):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=dummy,
+            w1s_base=dummy,
+            w2_base=dummy,
+            w2s_base=dummy,
+            w1_alphas=gscale,
+            w2_alphas=gscale,
+            a1_gscale=gscale,
+            a2_gscale=gscale,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            compiled=bundle,
+        )
+
+    # 1D inputs raise ValueError (not IndexError), both directly and via direct-pool state.
+    with pytest.raises(ValueError, match="2D tensors"):
+        _call_launch(a=torch.zeros((k,), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="2D tensors"):
+        _call_launch(ids=torch.zeros((top_k,), dtype=torch.int32))
+
+    # Non-BF16 a or output raises TypeError instead of writing OOB / corrupting bytes.
+    for bad_dtype in (torch.float16, torch.float32, torch.uint8):
+        with pytest.raises(TypeError, match="bfloat16"):
+            _call_launch(a=torch.zeros((m, k), dtype=bad_dtype))
+        with pytest.raises(TypeError, match="bfloat16"):
+            _call_launch(out=torch.zeros((m, k), dtype=bad_dtype))
+
+    # Non-contiguous inputs/outputs raise ValueError.
+    with pytest.raises(ValueError, match="contiguous"):
+        _call_launch(a=torch.zeros((k, m), dtype=torch.bfloat16).t())
+    with pytest.raises(ValueError, match="contiguous"):
+        _call_launch(ids=torch.zeros((top_k, m), dtype=torch.int32).t())
+    with pytest.raises(ValueError, match="contiguous"):
+        _call_launch(wts=torch.ones((top_k, m), dtype=torch.float32).t())
+    with pytest.raises(ValueError, match="contiguous"):
+        _call_launch(out=torch.zeros((k, m), dtype=torch.bfloat16).t())
+
+    # Direct-pool state forwards 1D/dtype/contiguity validation without pre-ndim IndexError.
+    query = fused_moe.Nvfp4DecodeTcDirectPoolInvocation(
+        max_tokens=m,
+        hidden_size=k,
+        intermediate_size=inter,
+        top_k=top_k,
+        num_experts=num_experts,
+        ids_dtype=torch.int32,
+        weights_dtype=torch.float32,
+    ).query()
+    state = _Nvfp4DecodeTcDirectPoolState(
+        query=query, compiled=bundle, device=torch.device("cpu")
+    )
+    with pytest.raises(ValueError, match="2D tensors"):
+        state.run(
+            a=torch.zeros((k,), dtype=torch.bfloat16),
+            local_ids=ids_ok,
+            local_weights=wts_ok,
+            device_pool=dummy,
+            active_count=torch.tensor([num_experts], dtype=torch.int32),
+            active_expert_ids=torch.arange(num_experts, dtype=torch.int32),
+            gather_src_slots=torch.arange(num_experts, dtype=torch.int32),
+            a1_gscale=gscale,
+            w1_alphas=gscale,
+            a2_gscale=gscale,
+            w2_alphas=gscale,
+            scratch=scratch,
+            output=out_ok,
+            slab_bytes=4096,
+            off_w1=0,
+            off_w2=0,
+            off_w1s=0,
+            off_w2s=0,
+        )
+    with pytest.raises(TypeError, match="bfloat16"):
+        state.run(
+            a=a_ok,
+            local_ids=ids_ok,
+            local_weights=wts_ok,
+            device_pool=dummy,
+            active_count=torch.tensor([num_experts], dtype=torch.int32),
+            active_expert_ids=torch.arange(num_experts, dtype=torch.int32),
+            gather_src_slots=torch.arange(num_experts, dtype=torch.int32),
+            a1_gscale=gscale,
+            w1_alphas=gscale,
+            a2_gscale=gscale,
+            w2_alphas=gscale,
+            scratch=scratch,
+            output=torch.zeros((m, k), dtype=torch.float32),
+            slab_bytes=4096,
+            off_w1=0,
+            off_w2=0,
+            off_w1s=0,
+            off_w2s=0,
         )
 
 

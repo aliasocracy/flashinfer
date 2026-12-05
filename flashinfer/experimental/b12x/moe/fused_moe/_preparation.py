@@ -2570,16 +2570,6 @@ class _Nvfp4DecodeTcDirectPoolState:
         from b12x.moe._shared.kernels.nvfp4_decode_tc import launch_nvfp4_decode_tc
 
         query = self.query
-        if int(a.shape[1]) != query.hidden_size:
-            raise ValueError(
-                f"NVFP4 decode TC direct-pool hidden_size={int(a.shape[1])} "
-                f"differs from prepared {query.hidden_size}"
-            )
-        if int(local_ids.shape[1]) != query.top_k:
-            raise ValueError(
-                f"NVFP4 decode TC direct-pool top_k={int(local_ids.shape[1])} "
-                f"differs from prepared {query.top_k}"
-            )
         if _normalize_dtype_name(local_ids.dtype) != query.ids_dtype:
             raise TypeError(
                 f"NVFP4 decode TC direct-pool ids dtype {local_ids.dtype} "
