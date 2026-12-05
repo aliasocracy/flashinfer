@@ -576,7 +576,10 @@ class MoEDynamicKernelBackend:
             self.w4a8_repacked
             and self.direct_routing
             and self.materialize_intermediate
-            and mma_tiler_mn in {(16, 128), (32, 128)}
+            and (
+                mma_tiler_mn == (16, 128)
+                or (self.p8_small_m and mma_tiler_mn == (32, 128))
+            )
         )
         self.w4a8_m16_materialized = bool(
             self.w4a8_repacked
@@ -889,8 +892,13 @@ class MoEDynamicKernelBackend:
                 not self.materialize_intermediate
                 or (
                     self.w4a8_repacked
-                    and (quant_recipe == "w4a8_mx" or self.p8_small_m)
-                    and mma_tiler_mn in {(16, 128), (32, 128)}
+                    and (
+                        (quant_recipe == "w4a8_mx" and mma_tiler_mn == (16, 128))
+                        or (
+                            self.p8_small_m
+                            and mma_tiler_mn in {(16, 128), (32, 128)}
+                        )
+                    )
                 )
             )
         ):
