@@ -239,7 +239,7 @@ def _tc_split_k_candidates(query, device=None):
     n_blocks = (query.out_features + 15) // 16
     chunks = query.in_features // tc_chunk_k(query.in_features)
     max_ctas = (
-        max(96, 2 * int(sm_count))
+        max(128, 3 * int(sm_count))
         if (sm_count is not None and sm_count <= 64)
         else 1024
     )
@@ -464,7 +464,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=22,
+    candidate_contract_version=23,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

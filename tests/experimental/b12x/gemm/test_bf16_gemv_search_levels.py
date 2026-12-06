@@ -695,3 +695,28 @@ def test_hyperconnection_gate_non_sm12x_default_stays_in_space():
                     assert default.implementation == "tc"
                     assert default in selected
                     assert all(c.implementation != "torch" for c in selected)
+
+
+def test_small_sm_tc_split_k_allows_3x_sm_min_128_ctas():
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
+    sm120_110 = DeviceIdentity("nvidia", (12, 0), 110, "RTX-PRO-5000")
+
+    # Shared-expert gate_up shape (N=512 -> 32 n_blocks, K=2048 -> 32 chunks):
+    # split_k=4 yields 128 CTAs (within max(128, 3 * 48) = 144), while split_k=8
+    # yields 256 CTAs (still pruned on <=64-SM GPUs).
+    for max_rows in (1, 8, 12, 16):
+        q = replace(query(), max_rows=max_rows, out_features=512, in_features=2048)
+        gb10_splits = _tc_split_k_candidates(q, gb10)
+        assert 4 in gb10_splits
+        assert 8 not in gb10_splits
+
+        default = TUNING.default_config(q, gb10)
+        TUNING.validate_config(q, default, gb10)
+        space = TUNING.parameter_space(q, gb10)
+        space.validate(TUNING.config_payload(default))
+        selected = {c for _, c in TUNING.choices(q, gb10)}
+        assert default in selected
+        assert GemvConfig(backend="tc", split_k=4) in selected
+
+        # Large-SM devices (>=96 SMs) remain unchanged (max_ctas=1024 -> sk=8 included).
+        assert 8 in _tc_split_k_candidates(q, sm120_110)
