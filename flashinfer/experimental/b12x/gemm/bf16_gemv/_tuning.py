@@ -238,11 +238,9 @@ def _tc_split_k_candidates(query, device=None):
     sm_count = _device_sm_count(device)
     n_blocks = (query.out_features + 15) // 16
     chunks = query.in_features // tc_chunk_k(query.in_features)
-    max_ctas = (
-        max(128, 3 * int(sm_count))
-        if (sm_count is not None and sm_count <= 64)
-        else 1024
-    )
+    # Allow up to 3*SM CTAs (min 128) on <=64-SM GPUs so 32-block narrow-N shapes
+    # (e.g., N=512, K=2048 on 48-SM GB10) can race 4-way split-K while sk=8/16 stay pruned.
+    max_ctas = 1024 if sm_count is None or sm_count > 64 else max(128, 3 * sm_count)
     cands = []
     if n_blocks >= 32:
         cands.append(1)

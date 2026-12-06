@@ -499,6 +499,7 @@ def test_low_sm_and_none_default_membership_across_tc_pruned_regime():
         (384, 32),
         # 497 <= N <= 4096 (n_blocks >= 32, 1 in tc_splits -> tc_splits[0] == 1)
         (497, 4096),
+        (512, 2048),
         (512, 2560),
         (1024, 512),
         (4096, 2560),
@@ -704,12 +705,21 @@ def test_small_sm_tc_split_k_allows_3x_sm_min_128_ctas():
     # Shared-expert gate_up shape (N=512 -> 32 n_blocks, K=2048 -> 32 chunks):
     # split_k=4 yields 128 CTAs (within max(128, 3 * 48) = 144), while split_k=8
     # yields 256 CTAs (still pruned on <=64-SM GPUs).
-    for max_rows in (1, 8, 12, 16):
-        q = replace(query(), max_rows=max_rows, out_features=512, in_features=2048)
-        gb10_splits = _tc_split_k_candidates(q, gb10)
-        assert 4 in gb10_splits
-        assert 8 not in gb10_splits
+    base_q = replace(
+        query(),
+        max_rows=1,
+        out_features=512,
+        in_features=2048,
+        autotune_effort="default",
+    )
+    gb10_splits = _tc_split_k_candidates(base_q, gb10)
+    assert 4 in gb10_splits
+    assert 8 not in gb10_splits
+    # Large-SM devices (>64 SMs) remain unchanged (max_ctas=1024 -> sk=8 included).
+    assert 8 in _tc_split_k_candidates(base_q, sm120_110)
 
+    for max_rows in (1, 8, 12, 16):
+        q = replace(base_q, max_rows=max_rows)
         default = TUNING.default_config(q, gb10)
         TUNING.validate_config(q, default, gb10)
         space = TUNING.parameter_space(q, gb10)
@@ -717,6 +727,3 @@ def test_small_sm_tc_split_k_allows_3x_sm_min_128_ctas():
         selected = {c for _, c in TUNING.choices(q, gb10)}
         assert default in selected
         assert GemvConfig(backend="tc", split_k=4) in selected
-
-        # Large-SM devices (>=96 SMs) remain unchanged (max_ctas=1024 -> sk=8 included).
-        assert 8 in _tc_split_k_candidates(q, sm120_110)
