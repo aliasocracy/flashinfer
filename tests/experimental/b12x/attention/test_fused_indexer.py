@@ -1410,6 +1410,7 @@ def test_fused_indexer_page_splits1_barrier_and_acquire_merge_state():
     torch.cuda.synchronize(dev)
     _assert_varlen_topk_matches_golden(out_i, out_v, golden_p, topk, atol=2e-2)
 
+
 @pytest.mark.parametrize("initialize", [True, False])
 def test_paged_scratch_shared_arena_poisoned_merge_state_no_deadlock(initialize: bool):
     """Shared scratch arenas and _initialize=False binds must zero merge_state per launch.
@@ -1427,9 +1428,9 @@ def test_paged_scratch_shared_arena_poisoned_merge_state_no_deadlock(initialize:
         plan_indexer_paged_scratch,
     )
 
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
-    dev = torch.device("cuda")
+    from ..conftest import require_b12x
+
+    dev = require_b12x()
     torch.manual_seed(703)
     rows, pages, heads, topk = 2, 32, 32, 512
     q = (torch.randn((rows, heads, 128), device=dev) * 0.5).to(torch.float8_e4m3fn)
