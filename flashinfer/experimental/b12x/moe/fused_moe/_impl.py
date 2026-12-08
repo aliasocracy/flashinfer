@@ -3401,7 +3401,7 @@ def _heuristic_moe_decode_config(
             query.quant_mode == "w4a8_mx"
             and query.source_format == "fp4_e8m0_k32"
             and query.intermediate_size % 128 == 64
-            and query.activation == "silu"
+            and is_gated_moe_activation(query.activation)
         )
         if compact_n64_pipeline:
             # Larger compact launches use the split-materialized M16 kernels
