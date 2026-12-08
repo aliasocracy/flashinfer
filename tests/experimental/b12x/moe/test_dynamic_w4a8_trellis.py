@@ -16,6 +16,8 @@ import cutlass
 import cutlass.cute as cute
 import pytest
 import torch
+
+from b12x._lib.utils.device import get_visible_sm_count
 from cutlass.cute.runtime import make_ptr
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
@@ -619,7 +621,7 @@ def test_dynamic_trellis_split_materialized_matches_scaffold(m: int) -> None:
         seed=20260812,
         tile_m=64,
         split_materialized=True,
-        mac=64,
+        mac=min(64, get_visible_sm_count(torch.device('cuda', 0))),
     )
     assert torch.isfinite(got).all()
     cosine = torch.nn.functional.cosine_similarity(
@@ -644,7 +646,7 @@ def test_dynamic_trellis_intermediate_hadamard_split_matches_scaffold(m: int) ->
         tile_m=64,
         split_materialized=True,
         intermediate_hadamard=True,
-        mac=64,
+        mac=min(64, get_visible_sm_count(torch.device('cuda', 0))),
     )
     assert torch.isfinite(got).all()
     cosine = torch.nn.functional.cosine_similarity(
