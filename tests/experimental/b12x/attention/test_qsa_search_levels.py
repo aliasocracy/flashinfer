@@ -170,6 +170,9 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
                 assert TUNING.default_config(q_variant, dev) in choices
                 for cfg in choices:
                     TUNING.validate_config(q_variant, cfg, dev)
+                if dev == rtx_5090:
+                    assert {cfg.sparse_gqa_split_cta_cap for cfg in choices} == {0}
+                    assert len(choices) == (1 if effort == "off" else 3)
 
     for invalid in (-1, 128, 512, True):
         with pytest.raises((TypeError, ValueError), match="sparse_gqa_split_cta_cap"):

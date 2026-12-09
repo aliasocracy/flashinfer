@@ -347,25 +347,16 @@ def _encode_query(query: QsaQuery) -> dict[str, object]:
 def _parameters(query: QsaQuery, device: DeviceIdentity | None) -> ParameterSpace:
     default_cap = _default_config(query, device).sparse_gqa_split_cta_cap
     cap_active = (
-        query.attention_splits == 0
+        getattr(device, "compute_capability", None) == (12, 1)
+        and query.attention_splits == 0
         and query.max_q_rows > 4
         and query.max_q_rows * query.kv_heads > 16
     )
-    cap_values = (0, 256) if cap_active else (default_cap,)
-    knobs = (
-        Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
-        Knob(
-            name="sparse_gqa_direct_kv_warps",
-            values=(1, 2, 4),
-            binding=ParameterBinding.COMPILE,
-        ),
-        Knob(
-            name="sparse_gqa_split_cta_cap",
-            values=cap_values,
-            binding=ParameterBinding.COMPILE,
-        ),
+    return ParameterSpace.create(
+        TUNING.knobs,
+        values={"sparse_gqa_split_cta_cap": (0, 256) if cap_active else (default_cap,)},
+        autotune_effort=query.autotune_effort,
     )
-    return ParameterSpace.create(knobs, autotune_effort=query.autotune_effort)
 
 
 TUNING = TuningContract(

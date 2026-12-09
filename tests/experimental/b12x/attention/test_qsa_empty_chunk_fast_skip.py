@@ -285,7 +285,7 @@ def test_run_prepared_selection_only_groups_only_passes_none_query(monkeypatch):
     fake_state = SimpleNamespace(
         abi=None,
         caps=fake_caps,
-        config=SimpleNamespace(sparse_gqa_direct_kv_warps=4),
+        config=SimpleNamespace(sparse_gqa_direct_kv_warps=4, sparse_gqa_split_cta_cap=0),
         score_chunk_groups=16,
         score_workspace_width=528,
         num_score_chunks=1,
