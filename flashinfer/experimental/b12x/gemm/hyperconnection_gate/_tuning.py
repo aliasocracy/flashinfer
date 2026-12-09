@@ -143,8 +143,12 @@ def default_config(query, device):
             # tile_m=32 MMA tile; 4-row/CTA SIMT GEMV + gate mean reads the weight
             # matrix with higher effective bandwidth while keeping logits in L2.
             if (
-                (query.max_rows == 1 and query.rank >= 96 and out_features >= 2048)
-                or (query.max_rows <= 4 and query.rank >= 192 and out_features >= 4096)
+                query.streams >= 4
+                and out_features >= 4096
+                and (
+                    (query.max_rows == 1 and query.rank >= 96)
+                    or (query.max_rows <= 4 and query.rank >= 192)
+                )
             ):
                 return Config(
                     implementation="simt",

@@ -272,10 +272,15 @@ def test_sm121_default_config_tunes_decode_and_prefill_and_preserves_sm120():
         for other in (rtx_5090, rtx_5080, None):
             assert TUNING.default_config(q, other) == Config()
 
-    # Low-rank, mid-M, tiny-width, and 8-stream prefill retain fused 32x32x64 st=3.
+    # Low-rank, mid-M, narrow-width, low-stream decode, and 8-stream prefill
+    # retain fused 32x32x64 st=3.
     unchanged_queries = (
         gate.Query(max_rows=1, hidden_size=2560, streams=4, rank=64),
         gate.Query(max_rows=4, hidden_size=2560, streams=4, rank=128),
+        gate.Query(max_rows=1, hidden_size=512, streams=4, rank=320),
+        gate.Query(max_rows=4, hidden_size=512, streams=4, rank=320),
+        gate.Query(max_rows=1, hidden_size=2560, streams=2, rank=320),
+        gate.Query(max_rows=4, hidden_size=2560, streams=2, rank=320),
         gate.Query(max_rows=8, hidden_size=2560, streams=4, rank=320),
         gate.Query(max_rows=512, hidden_size=2560, streams=4, rank=320),
         gate.Query(max_rows=1024, hidden_size=2560, streams=8, rank=320),
@@ -285,3 +290,78 @@ def test_sm121_default_config_tunes_decode_and_prefill_and_preserves_sm120():
         cfg = TUNING.default_config(q, gb10)
         assert cfg == Config()
         TUNING.validate_config(q, cfg, gb10)
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected_cfg"),
+    [
+        (
+            1,
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=4,
+                block_threads=128,
+                gate_block=256,
+            ),
+        ),
+        (
+            4,
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=4,
+                block_threads=128,
+                gate_block=256,
+            ),
+        ),
+        (
+            1024,
+            gate.Config(tile_m=64, tile_h=32, tile_k=32, num_stages=3),
+        ),
+    ],
+)
+def test_sm121_promoted_defaults_match_reference(rows, expected_cfg):
+    device = require_b12x()
+    streams, hidden, rank = 4, 2560, 320
+    torch.manual_seed(20261209 + rows)
+    x = torch.randn((rows, rank), dtype=torch.bfloat16, device=device) * 0.125
+    w = (
+        torch.randn((streams * hidden, rank), dtype=torch.bfloat16, device=device)
+        * 0.125
+    )
+    v = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device)
+    out = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    workspace = torch.empty(
+        (rows, streams * hidden), dtype=torch.bfloat16, device=device
+    )
+    query = gate.Query(
+        max_rows=rows, hidden_size=hidden, streams=streams, rank=rank
+    )
+    is_sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+    plan = gate.plan(query, override=None if is_sm121 else expected_cfg)
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1
+    ) as session:
+        captured = {}
+
+        def prepare(state):
+            captured["run"] = lambda: state.run(x, w, v, out, workspace)
+            return PreparedCall(run=captured["run"])
+
+        with session.prepare((plan.request(name="hc_gate", prepare_call=prepare),)):
+            if is_sm121:
+                assert plan.selection.config == expected_cfg
+            session.freeze()
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    captured["run"]()
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+    torch.testing.assert_close(
+        out,
+        gate.reference(x, w, v, streams=streams),
+        rtol=0.008,
+        atol=0.002,
+    )
