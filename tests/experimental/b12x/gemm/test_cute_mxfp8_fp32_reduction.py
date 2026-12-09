@@ -9,7 +9,7 @@ import torch
 from b12x import gemm
 from b12x.preparation import PreparationSession, PreparedCall
 from b12x.quantization import mxfp8
-from flashinfer.experimental.b12x.gemm._tuning import TUNING
+from b12x.gemm._tuning import TUNING
 from ..conftest import require_b12x
 from ._mxfp8_rows_fixture import rows_and_bases
 
