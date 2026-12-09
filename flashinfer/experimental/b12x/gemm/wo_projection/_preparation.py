@@ -524,6 +524,15 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         need_quantizers = query.operation != "prequantized" or (
             not use_fused_b and not a_lowering.quantize_c
         )
+        quantizers = (
+            compile_wo_quantizers(_compile_query_payload(query), device.ordinal)
+            if need_quantizers
+            else None
+        )
+        if quantizers is not None:
+            load_programs(
+                (quantizers.grouped, quantizers.inv_rope, quantizers.group_major)
+            )
         return _PreparedWO(
             _materialize_wo_projection_scratch(
                 caps, config=config, include_x_q=query.operation != "prequantized"
@@ -539,11 +548,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 if use_fused_b
                 else None
             ),
-            (
-                compile_wo_quantizers(_compile_query_payload(query), device.ordinal)
-                if need_quantizers
-                else None
-            ),
+            quantizers,
         )
 
     return Plan(
