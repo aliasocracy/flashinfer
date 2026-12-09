@@ -10,6 +10,7 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+from b12x._lib.compile_plan import load_programs
 from b12x.preparation import (
     FrozenMapping,
     MemoryRequirements,
@@ -262,10 +263,12 @@ def make_plan(
             operation,
             compact_rows,
             spec,
-            compile_engram(
-                TUNING.encode_query(query),
-                TUNING.encode_config(selection.config),
-                caps.device.index,
+            load_programs(
+                compile_engram(
+                    TUNING.encode_query(query),
+                    TUNING.encode_config(selection.config),
+                    caps.device.index,
+                )
             ),
             query.resident_scales,
         )
