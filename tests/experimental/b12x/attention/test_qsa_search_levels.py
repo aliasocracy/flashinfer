@@ -132,3 +132,72 @@ def test_effort_capture_serialization_and_program_key_neutrality(monkeypatch):
 def test_unset_environment_captures_the_default_tier(monkeypatch):
     monkeypatch.delenv("B12X_AUTOTUNE_EFFORT", raising=False)
     assert query().autotune_effort is AutotuneEffort.DEFAULT
+
+
+def test_sm121_default_split_cta_cap_and_sm120_preservation():
+    from b12x.attention.qsa import _contract as contract
+
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx_5090 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+    rtx_5080 = DeviceIdentity("nvidia", (12, 0), 84, "NVIDIA GeForce RTX 5080")
+
+    base_q = query()
+    sm121_cfg = TUNING.default_config(base_q, gb10)
+    assert sm121_cfg == QsaConfig(
+        backend="cutedsl",
+        sparse_gqa_direct_kv_warps=2,
+        sparse_gqa_split_cta_cap=256,
+    )
+    TUNING.validate_config(base_q, sm121_cfg, gb10)
+
+    sm120_cfg = QsaConfig(
+        backend="cutedsl",
+        sparse_gqa_direct_kv_warps=2,
+        sparse_gqa_split_cta_cap=0,
+    )
+    for other in (rtx_5090, rtx_5080, None):
+        assert TUNING.default_config(base_q, other) == sm120_cfg
+        TUNING.validate_config(base_q, sm120_cfg, other)
+
+    for effort in ("off", "default", "audit"):
+        for q_variant in (
+            replace(base_q, autotune_effort=effort),
+            replace(base_q, autotune_effort=effort, max_q_rows=4),
+            replace(base_q, autotune_effort=effort, attention_splits=16),
+        ):
+            for dev in (gb10, rtx_5090):
+                choices = {cfg for _, cfg in TUNING.choices(q_variant, dev)}
+                assert TUNING.default_config(q_variant, dev) in choices
+                for cfg in choices:
+                    TUNING.validate_config(q_variant, cfg, dev)
+
+    for invalid in (-1, 128, 512, True):
+        with pytest.raises((TypeError, ValueError), match="sparse_gqa_split_cta_cap"):
+            TUNING.validate_config(
+                base_q,
+                replace(sm121_cfg, sparse_gqa_split_cta_cap=invalid),
+                gb10,
+            )
+
+    # Verify _target_splits CTA cap math, explicit attention_splits override, and scratch reduction.
+    caps_kv2 = contract._caps_from_query(replace(base_q, max_q_rows=65, kv_heads=2), ordinal=0)
+    expected_kv2 = {1: 64, 4: 32, 8: 16, 12: 8, 16: 8, 24: 4, 32: 4, 48: 2, 64: 2, 65: 1}
+    for rows, splits in expected_kv2.items():
+        assert contract._target_splits(caps_kv2, rows, split_cta_cap=256) == (16, splits)
+    caps_kv1 = contract._caps_from_query(
+        replace(base_q, max_q_rows=129, q_heads=12, kv_heads=1), ordinal=0
+    )
+    expected_kv1 = {1: 64, 4: 32, 16: 16, 24: 8, 32: 8, 48: 4, 64: 4, 96: 2, 128: 2, 129: 1}
+    for rows, splits in expected_kv1.items():
+        assert contract._target_splits(caps_kv1, rows, split_cta_cap=256) == (16, splits)
+
+    # Explicit attention_splits always overrides automatic split policy.
+    fixed_caps = replace(caps_kv2, attention_splits=16)
+    assert contract._target_splits(fixed_caps, 64, split_cta_cap=256) == (16, 16)
+
+    # Scratch partial buffer shrinks 8x on kv_heads=2 (product 1024 -> 128).
+    legacy_layout = contract._scratch_layout(caps_kv2, split_cta_cap=0)
+    capped_layout = contract._scratch_layout(caps_kv2, split_cta_cap=256)
+    assert legacy_layout[4] == 1024
+    assert capped_layout[4] == 128
+    assert capped_layout[0].partial_output_nbytes * 8 == legacy_layout[0].partial_output_nbytes

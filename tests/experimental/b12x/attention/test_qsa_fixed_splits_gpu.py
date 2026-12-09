@@ -379,3 +379,80 @@ def test_fixed_splits_draft_reuse_causal_tail_and_invalid_sources(splits):
         assert torch.all(binding._draft_work_positions[:1] == -1)
     for tensor, saved in zip(persistent, snapshots, strict=True):
         assert torch.equal(tensor, saved)
+
+
+@pytest.mark.parametrize(
+    ("kv_heads", "rows"),
+    [
+        (2, 32),
+        (2, 64),
+        (1, 64),
+        (1, 128),
+    ],
+)
+def test_sm121_split_cta_cap_matches_legacy_splits_under_graph_replay(
+    kv_heads: int,
+    rows: int,
+) -> None:
+    from b12x.attention.qsa._tuning import QsaConfig
+    from .test_qsa_contract import _invocation
+
+    device = require_b12x()
+    is_sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+
+    def _make_binding(override):
+        caps = _caps(
+            device,
+            max_batch=1,
+            max_raw_state_slots=1,
+            max_q_rows=rows,
+            max_seq_len=4096,
+            num_main_cache_pages=64,
+            num_compressed_cache_pages=64,
+            main_page_size=64,
+            compressed_page_size=16,
+            q_heads=12 * kv_heads,
+            kv_heads=kv_heads,
+            index_heads=4,
+            attention_splits=0,
+            max_speculative_tokens=3,
+        )
+        plan = qsa.plan(caps, invocation=_invocation(caps), override=override)
+        binding = _allocate_binding(caps, plan=plan)
+        for name, seed in (
+            ("main_k_cache", 911),
+            ("main_v_cache", 912),
+            ("compressed_k_cache", 913),
+        ):
+            tensor = getattr(binding, name)
+            tensor.copy_(_random(tuple(tensor.shape), seed))
+        for table in (binding.main_block_table, binding.compressed_block_table):
+            table[0].copy_(torch.arange(table.shape[1] - 1, -1, -1, device=device))
+        binding.raw_k_ring.zero_()
+        binding.raw_logical_positions.fill_(-1)
+        binding.raw_rope_positions.fill_(-1)
+        return binding
+
+    legacy_cfg = QsaConfig(
+        backend="cutedsl", sparse_gqa_direct_kv_warps=2, sparse_gqa_split_cta_cap=0
+    )
+    capped_cfg = QsaConfig(
+        backend="cutedsl", sparse_gqa_direct_kv_warps=2, sparse_gqa_split_cta_cap=256
+    )
+    legacy_binding = _make_binding(override=legacy_cfg)
+    capped_binding = _make_binding(override=None if is_sm121 else capped_cfg)
+    assert capped_binding.state.config.sparse_gqa_split_cta_cap == 256
+    assert capped_binding.scratch.numel() < legacy_binding.scratch.numel()
+
+    def _run_graph(binding):
+        dynamic = _inputs(binding, start=2051, live=rows)
+        binding.output.fill_(float("nan"))
+        graph, output = _capture(lambda: qsa.run(binding, **dynamic), lambda: None)
+        _replay_without_allocations(graph, binding)
+        return output.clone()
+
+    legacy_out = _run_graph(legacy_binding)
+    capped_out = _run_graph(capped_binding)
+    torch.testing.assert_close(
+        capped_out, legacy_out, rtol=_REFERENCE_RTOL, atol=_REFERENCE_ATOL
+    )
