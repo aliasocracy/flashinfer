@@ -163,27 +163,46 @@ def _split_budget(query: PagedDecodeQuery, head_splits: int) -> int:
     )
 
 
-def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
-    """Measured defaults on SM120 (RTX PRO 6000, 188 SMs).
+def _is_sm121(device) -> bool:
+    if device is None:
+        return False
+    cap = getattr(device, "compute_capability", None)
+    if cap is None:
+        identity = getattr(device, "identity", None)
+        cap = getattr(identity, "compute_capability", None)
+    return (
+        isinstance(cap, (tuple, list))
+        and len(cap) == 2
+        and all(type(v) is int and v >= 0 for v in cap)
+        and (cap[0], cap[1]) == (12, 1)
+    )
 
-    Full-context layers split the KV range across CTAs.  Sliding-window layers
-    scan one window per request: no split, with the GQA group sliced across
-    CTAs instead.  Non-causal (speculative-drafter) layers pick by batch size.
+
+def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
+    """Measured defaults on SM120 (188 SMs) and SM121 (GB10, 48 SMs).
+
+    Full-context layers split the KV range across CTAs.  On SM120, sliding-window
+    layers slice the GQA group across CTAs (head_splits=4) to fill 188 SMs, and
+    non-causal drafter layers pick head splits by batch size.  On SM121 (48 SMs,
+    24 MiB L2, LPDDR5x), head_splits > 1 rereads each KV head from DRAM and
+    thrashes L2, so SM121 keeps the smallest legal head_splits (1 when it fits)
+    and splits KV when few (batch, kv_head) pairs are active.
     """
     hs_choices = [hs for hs in _head_split_choices(query) if _rows_fit(query, hs)]
+    is_sm121 = _is_sm121(device)
     if not query.causal:
         if query.max_batch <= 2:
-            split, hs = True, 4
+            split, hs = True, 1 if is_sm121 else 4
         elif query.max_batch <= 12:
             split, hs = True, 1
         else:
-            split, hs = False, 2
+            split, hs = False, 1 if is_sm121 else 2
     elif query.window_left < 0 or (
         query.window_left >= 1024 and query.max_batch * query.num_kv_heads <= 8
     ):
         split, hs = True, 1
     else:
-        split, hs = False, 4
+        split, hs = False, 1 if is_sm121 else 4
     if hs not in hs_choices:
         hs = min(hs_choices, key=lambda value: abs(value - hs))
     # FP8 stages are half the bytes, so the ring runs deeper.
@@ -268,7 +287,7 @@ TUNING = TuningContract(
     validate_config=validate_config,
     default_config=default_config,
     knobs=(Knob(name="head_splits", values=None, binding=ParameterBinding.COMPILE),),
-    candidate_contract_version=7,
+    candidate_contract_version=8,
     parameters=_parameters,
     materialize=_materialize,
 )
