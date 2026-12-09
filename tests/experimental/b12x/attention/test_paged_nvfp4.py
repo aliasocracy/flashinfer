@@ -1953,3 +1953,235 @@ def test_paged_nvfp4_split_kv_graph_replay_dynamic_q_sinks_and_relbias(window_le
             f"turns={q_lens} win={window_left} rel_l2={rel_l2.item()}"
         )
     graph.reset()
+
+
+def test_paged_nvfp4_sm121_default_stages_cpu():
+    """SM121 defaults non-relative-bias prefill to 3 stages; SM120 and relbias stay at 4."""
+    from dataclasses import replace as _replace
+
+    from b12x.attention.paged_nvfp4._tuning import (
+        TUNING,
+        PagedNVFP4Query,
+        default_config,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 1),
+        sm_count=48,
+        product_name="nvidia gb10",
+    )
+    sm120 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 0),
+        sm_count=170,
+        product_name="nvidia geforce rtx 5090",
+    )
+
+    for has_sinks, sink_layout, window_left in (
+        (False, "head", -1),
+        (True, "head", -1),
+        (True, "row", 1024),
+    ):
+        plain_query = PagedNVFP4Query(
+            kv_format="nvfp4_4o6k",
+            num_q_heads=32,
+            num_kv_heads=4,
+            head_dim_qk=128,
+            head_dim_vo=128,
+            page_size=128,
+            max_batch=1,
+            max_q_per_req=1024,
+            window_left=window_left,
+            causal=True,
+            has_sinks=has_sinks,
+            sink_layout=sink_layout,
+            has_factored_relative_bias=False,
+            autotune_effort="default",
+        )
+        assert default_config(plain_query, sm121).num_stages == 3
+        assert default_config(plain_query, sm120).num_stages == 4
+        assert default_config(plain_query, None).num_stages == 4
+
+        default_eligible = TUNING.eligible_plan(plain_query, sm121)
+        assert [c.num_stages for _, c in default_eligible.candidates] == [3]
+
+        audit_query = _replace(plain_query, autotune_effort="audit")
+        audit_eligible = TUNING.eligible_plan(audit_query, sm121)
+        assert [c.num_stages for _, c in audit_eligible.candidates] == [2, 3, 4]
+
+        rel_query = _replace(plain_query, has_factored_relative_bias=True)
+        assert default_config(rel_query, sm121).num_stages == 4
+        assert default_config(rel_query, sm120).num_stages == 4
+        rel_eligible = TUNING.eligible_plan(rel_query, sm121)
+        assert [c.num_stages for _, c in rel_eligible.candidates] == [4]
+
+
+@pytest.mark.parametrize("has_sinks", [False, True])
+def test_paged_nvfp4_sm121_default_matches_4stage_and_reference_under_frozen_graph_replay(
+    has_sinks,
+):
+    """Unoverridden default prefill matches explicit 4-stage and FP32 oracle under frozen replay."""
+    from ..conftest import require_b12x
+
+    device = require_b12x()
+    torch.manual_seed(20261209 + int(has_sinks))
+
+    hq, hkv, d, page_size = 32, 4, 128, 128
+    ctx, qlen = 512, 256
+    tot = ctx + qlen
+    num_pages = (tot + page_size - 1) // page_size
+
+    writer = _prepare_kv_writer(hkv, d, page_size, device)
+    k_cache = torch.empty(
+        (num_pages, page_size, hkv, d // 2), dtype=torch.uint8, device=device
+    )
+    v_cache = torch.empty(
+        (num_pages, page_size, hkv, d // 2), dtype=torch.uint8, device=device
+    )
+    k_scales = torch.empty(
+        (num_pages, page_size, hkv, d // 16),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    v_scales = torch.empty(
+        (num_pages, page_size, hkv, d // 16),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    k_raw = (torch.randn(tot, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+    v_raw = (torch.randn(tot, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+    slots = torch.arange(tot, dtype=torch.int64, device=device)
+    paged_kv_write.run(
+        writer,
+        key=k_raw,
+        value=v_raw,
+        k_cache=k_cache,
+        k_scales=k_scales,
+        v_cache=v_cache,
+        v_scales=v_scales,
+        slot_mapping=slots,
+    )
+
+    q = (torch.randn(qlen, hq, d, device=device) * 0.5).to(torch.bfloat16)
+    page_table = torch.arange(num_pages, dtype=torch.int32, device=device).unsqueeze(0)
+    cache_seqlens = torch.tensor([tot], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, qlen], dtype=torch.int32, device=device)
+    sinks = (
+        torch.randn((qlen, hq), dtype=torch.float32, device=device) * 0.5
+        if has_sinks
+        else None
+    )
+
+    caps = paged_nvfp4.Caps(
+        device=device,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=d,
+        head_dim_vo=d,
+        page_size=page_size,
+        max_batch=1,
+        max_q_per_req=qlen,
+        has_sinks=has_sinks,
+        sink_layout="row" if has_sinks else "head",
+        has_factored_relative_bias=False,
+    )
+    from dataclasses import replace as _replace
+
+    default_plan = paged_nvfp4.plan(caps)
+
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as sess:
+        default_cfg = default_plan.contract.default_config(
+            default_plan.query, sess.device.identity
+        )
+        stage4_plan = paged_nvfp4.plan(
+            caps, override=_replace(default_cfg, num_stages=4)
+        )
+        sess.prepare(
+            (
+                default_plan.request(
+                    name="default",
+                    prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                ),
+                stage4_plan.request(
+                    name="stage4",
+                    prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        expected_stages = (
+            3 if torch.cuda.get_device_capability(device) == (12, 1) else 4
+        )
+        assert default_plan.selection.config.num_stages == expected_stages
+        assert stage4_plan.selection.config.num_stages == 4
+        assert (
+            default_plan.selection.config.split_kv
+            == stage4_plan.selection.config.split_kv
+        )
+
+        sess.freeze()
+
+        out_default = torch.full_like(q, float("nan"))
+        out_stage4 = torch.full_like(q, float("nan"))
+        scratch_default = _alloc_scratch(default_plan, device)
+        scratch_stage4 = _alloc_scratch(stage4_plan, device)
+        b_default = paged_nvfp4.bind(
+            default_plan,
+            q=q,
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            output=out_default,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            attention_sink_bias=sinks,
+            scratch=scratch_default,
+        )
+        b_stage4 = paged_nvfp4.bind(
+            stage4_plan,
+            q=q,
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            output=out_stage4,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            attention_sink_bias=sinks,
+            scratch=scratch_stage4,
+        )
+
+        g_default = torch.cuda.CUDAGraph()
+        g_stage4 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_default):
+            paged_nvfp4.run(b_default)
+        with torch.cuda.graph(g_stage4):
+            paged_nvfp4.run(b_stage4)
+
+        out_default.fill_(float("nan"))
+        out_stage4.fill_(float("nan"))
+        for buf in scratch_default + scratch_stage4:
+            buf.fill_(0x7F)
+        g_default.replay()
+        g_stage4.replay()
+        torch.cuda.synchronize()
+        g_default.reset()
+        g_stage4.reset()
+
+    assert torch.isfinite(out_default).all()
+    assert torch.isfinite(out_stage4).all()
+    torch.testing.assert_close(out_default, out_stage4, rtol=0, atol=0)
+
+    k_deq = _dequant_nvfp4_block16(k_cache, k_scales)
+    v_deq = _dequant_nvfp4_block16(v_cache, v_scales)
+    ref = _reference_attention(
+        q, k_deq, v_deq, page_table, cache_seqlens, cu_seqlens_q, sinks=sinks
+    )
+    rel_l2 = (
+        (out_default.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
+    ).item()
+    assert rel_l2 < 4e-2, f"unexpected rel_l2={rel_l2}"
