@@ -749,7 +749,7 @@ def test_blockscaled_quantized_mxfp8_frozen_capture_without_prime(rows):
     from b12x.gemm.blockscaled._tuning import BlockscaledConfig
     from b12x.preparation import PreparationSession, PreparedCall
 
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = require_b12x()
     n, k = 256, 512
     x = torch.randn((rows, k), dtype=torch.bfloat16, device=device) * 0.25
     w_q = torch.randint(0, 120, (n, k), dtype=torch.uint8, device=device).view(
@@ -789,6 +789,12 @@ def test_blockscaled_quantized_mxfp8_frozen_capture_without_prime(rows):
         graph = torch.cuda.CUDAGraph()
         with session.capture(), torch.cuda.graph(graph):
             blockscaled.mm(x, weight, plan=decl, out=out, workspace=ws)
+        out.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize(device)
-        assert torch.isfinite(out.float()).all()
+        x_q = quantize_mxfp8_rows_torch(x)
+        expected = (
+            dequantize_mxfp8_rows_torch(x_q.values, x_q.scale_rows)
+            @ dequantize_mxfp8_rows_torch(w_q, w_sf.unsqueeze(0)).T
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(out, expected, rtol=0.025, atol=0.025)
