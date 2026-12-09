@@ -174,6 +174,18 @@ def _device_sm_count(device) -> int | None:
     return sm_count
 
 
+def _device_compute_capability(device) -> tuple[int, int] | None:
+    if device is None:
+        return None
+    cap = getattr(device, "compute_capability", None)
+    if cap is None:
+        identity = getattr(device, "identity", None)
+        cap = getattr(identity, "compute_capability", None)
+    if isinstance(cap, tuple) and len(cap) == 2:
+        return cap
+    return None
+
+
 def _weight_bytes(query) -> int:
     elem_bytes = 4 if query.weight_dtype == "float32" else 2
     return query.in_features * query.out_features * elem_bytes
@@ -193,6 +205,8 @@ def _wide_lm_head_excludes_torch(query, sm_count: int | None) -> bool:
 
 def default_config(query, device):
     sm_count = _device_sm_count(device)
+    sm121 = _device_compute_capability(device) == (12, 1)
+    k5120_router = query.in_features == 5120 and query.out_features in (32, 384, 512)
     weight_bytes = _weight_bytes(query)
     wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
     tc_excludes_torch = (
@@ -221,6 +235,24 @@ def default_config(query, device):
                 tc_splits[-1],
             )
             return GemvConfig(backend="tc", split_k=best_sk)
+        if sm121 and not k5120_router:
+            if 32 <= query.out_features <= 128 and 4 <= query.max_rows <= 8:
+                best_sk = (
+                    4
+                    if 4 in tc_splits
+                    else (2 if 2 in tc_splits else tc_splits[0])
+                )
+                return GemvConfig(backend="tc", split_k=best_sk)
+            if 129 <= query.out_features <= 4096 and 6 <= query.max_rows <= 8:
+                if query.in_features >= 2048 and 4 in tc_splits:
+                    best_sk = 4
+                elif query.in_features >= 1024 and 2 in tc_splits:
+                    best_sk = 2
+                elif 1 in tc_splits:
+                    best_sk = 1
+                else:
+                    best_sk = tc_splits[0]
+                return GemvConfig(backend="tc", split_k=best_sk)
         if query.max_rows > 8:
             # efficiency_predicates prunes backend="torch" whenever _tc_eligible,
             # max_rows <= 16, and out_features <= 4096 regardless of sm_count
@@ -251,8 +283,7 @@ def default_config(query, device):
     rows_per_tile = 8
     if (
         query.source_dtype == query.weight_dtype == "bfloat16"
-        and query.in_features == 5120
-        and query.out_features in (32, 384, 512)
+        and k5120_router
         and query.max_rows <= 8
         and query.source_contiguous
         and query.source_aligned
@@ -260,6 +291,20 @@ def default_config(query, device):
         and query.weight_aligned
     ):
         rows_per_tile = 2 if query.out_features == 32 else 4
+    elif (
+        sm121
+        and query.source_dtype == query.weight_dtype == "bfloat16"
+        and query.max_rows <= 8
+        and query.source_contiguous
+        and query.source_aligned
+        and query.weight_contiguous
+        and query.weight_aligned
+        and (
+            query.out_features <= 16
+            or (17 <= query.out_features <= 128 and query.max_rows <= 2)
+        )
+    ):
+        rows_per_tile = 1
     block_threads = 128
     if (
         rows_per_tile == 8
@@ -520,7 +565,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=24,
+    candidate_contract_version=25,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

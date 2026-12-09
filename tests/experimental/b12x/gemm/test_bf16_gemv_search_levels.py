@@ -999,3 +999,39 @@ def test_draft_lm_nvfp4_wide_n_policy_and_mhc_knobs(monkeypatch):
     assert "split_lagged_cluster_size(" not in run_body.replace(
         "_select_split_lagged_cluster_size(", ""
     )
+
+
+def test_sm121_small_and_medium_n_decode_defaults():
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+    # Tiny-N shared-expert gate [1, 2048] uses rows_per_tile=1 on SM121 for M=1..8
+    # to launch M parallel CTAs instead of serializing M rows on one SM.
+    for rows in (1, 4, 6, 8):
+        q_gate = replace(query(), max_rows=rows, in_features=2048, out_features=1)
+        cfg_gb10 = TUNING.default_config(q_gate, gb10)
+        assert cfg_gb10 == GemvConfig(backend="simt", rows_per_tile=1, block_threads=128)
+        assert cfg_gb10 in {c for _, c in TUNING.choices(q_gate, gb10)}
+        TUNING.validate_config(q_gate, cfg_gb10, gb10)
+        assert TUNING.default_config(q_gate, rtx).rows_per_tile == 8
+
+    # Small-N projections (e.g. Qwen4 in_proj_ba [64, 2048]) use rows_per_tile=1 at M<=2
+    # and TC split-K=4 at M=4..8 on SM121.
+    q_ba_m1 = replace(query(), max_rows=1, in_features=2048, out_features=64)
+    assert TUNING.default_config(q_ba_m1, gb10) == GemvConfig(
+        backend="simt", rows_per_tile=1, block_threads=128
+    )
+    for rows in (4, 6, 8):
+        q_ba = replace(query(), max_rows=rows, in_features=2048, out_features=64)
+        cfg = TUNING.default_config(q_ba, gb10)
+        assert cfg == GemvConfig(backend="tc", split_k=4)
+        assert cfg in {c for _, c in TUNING.choices(q_ba, gb10)}
+        TUNING.validate_config(q_ba, cfg, gb10)
+
+    # Medium-N projections at M=6..8 use TC on SM121 (e.g. shared_expert.down [2048, 512]).
+    for n, k, expected_sk in ((2048, 512, 1), (1024, 2048, 2), (256, 2048, 4)):
+        q_med = replace(query(), max_rows=6, in_features=k, out_features=n)
+        cfg = TUNING.default_config(q_med, gb10)
+        assert cfg == GemvConfig(backend="tc", split_k=expected_sk)
+        assert cfg in {c for _, c in TUNING.choices(q_med, gb10)}
+        TUNING.validate_config(q_med, cfg, gb10)
