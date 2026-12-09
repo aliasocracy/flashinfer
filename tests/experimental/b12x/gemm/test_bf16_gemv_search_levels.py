@@ -1003,35 +1003,108 @@ def test_draft_lm_nvfp4_wide_n_policy_and_mhc_knobs(monkeypatch):
 
 def test_sm121_small_and_medium_n_decode_defaults():
     gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
-    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    rtx_pro = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    rtx_5080 = DeviceIdentity("nvidia", (12, 0), 84, "RTX 5080")
 
     # Tiny-N shared-expert gate [1, 2048] uses rows_per_tile=1 on SM121 for M=1..8
     # to launch M parallel CTAs instead of serializing M rows on one SM.
     for rows in (1, 4, 6, 8):
-        q_gate = replace(query(), max_rows=rows, in_features=2048, out_features=1)
+        q_gate = replace(
+            query(),
+            max_rows=rows,
+            in_features=2048,
+            out_features=1,
+            autotune_effort="default",
+        )
         cfg_gb10 = TUNING.default_config(q_gate, gb10)
-        assert cfg_gb10 == GemvConfig(backend="simt", rows_per_tile=1, block_threads=128)
-        assert cfg_gb10 in {c for _, c in TUNING.choices(q_gate, gb10)}
-        TUNING.validate_config(q_gate, cfg_gb10, gb10)
-        assert TUNING.default_config(q_gate, rtx).rows_per_tile == 8
+        assert cfg_gb10 == GemvConfig(
+            backend="simt", rows_per_tile=1, block_threads=128
+        )
+        assert TUNING.default_config(q_gate, rtx_pro) == GemvConfig(
+            backend="tc", split_k=16
+        )
+        assert TUNING.default_config(q_gate, rtx_5080) == GemvConfig(
+            backend="simt", rows_per_tile=8, block_threads=128
+        )
+        assert TUNING.default_config(q_gate, None) == GemvConfig(
+            backend="simt", rows_per_tile=8, block_threads=128
+        )
 
     # Small-N projections (e.g. Qwen4 in_proj_ba [64, 2048]) use rows_per_tile=1 at M<=2
-    # and TC split-K=4 at M=4..8 on SM121.
-    q_ba_m1 = replace(query(), max_rows=1, in_features=2048, out_features=64)
+    # and TC split-K=4 at M=4..8 on SM121, while SM120 <96-SM and device=None stay unchanged.
+    q_ba_m1 = replace(
+        query(),
+        max_rows=1,
+        in_features=2048,
+        out_features=64,
+        autotune_effort="default",
+    )
     assert TUNING.default_config(q_ba_m1, gb10) == GemvConfig(
         backend="simt", rows_per_tile=1, block_threads=128
     )
+    assert TUNING.default_config(q_ba_m1, rtx_5080) == GemvConfig(
+        backend="simt", rows_per_tile=8, block_threads=128
+    )
+    assert TUNING.default_config(q_ba_m1, None) == GemvConfig(
+        backend="simt", rows_per_tile=8, block_threads=128
+    )
+
     for rows in (4, 6, 8):
-        q_ba = replace(query(), max_rows=rows, in_features=2048, out_features=64)
-        cfg = TUNING.default_config(q_ba, gb10)
-        assert cfg == GemvConfig(backend="tc", split_k=4)
-        assert cfg in {c for _, c in TUNING.choices(q_ba, gb10)}
-        TUNING.validate_config(q_ba, cfg, gb10)
+        q_ba = replace(
+            query(),
+            max_rows=rows,
+            in_features=2048,
+            out_features=64,
+            autotune_effort="default",
+        )
+        assert TUNING.default_config(q_ba, gb10) == GemvConfig(backend="tc", split_k=4)
+        assert TUNING.default_config(q_ba, rtx_5080) == GemvConfig(
+            backend="simt", rows_per_tile=8, block_threads=128
+        )
 
     # Medium-N projections at M=6..8 use TC on SM121 (e.g. shared_expert.down [2048, 512]).
     for n, k, expected_sk in ((2048, 512, 1), (1024, 2048, 2), (256, 2048, 4)):
-        q_med = replace(query(), max_rows=6, in_features=k, out_features=n)
-        cfg = TUNING.default_config(q_med, gb10)
-        assert cfg == GemvConfig(backend="tc", split_k=expected_sk)
-        assert cfg in {c for _, c in TUNING.choices(q_med, gb10)}
-        TUNING.validate_config(q_med, cfg, gb10)
+        q_med = replace(
+            query(),
+            max_rows=6,
+            in_features=k,
+            out_features=n,
+            autotune_effort="default",
+        )
+        assert TUNING.default_config(q_med, gb10) == GemvConfig(
+            backend="tc", split_k=expected_sk
+        )
+        assert TUNING.default_config(q_med, rtx_5080) == GemvConfig(
+            backend="simt", rows_per_tile=8, block_threads=128
+        )
+
+    # K=5120 router override remains preserved on SM121.
+    for router_n in (32, 384, 512):
+        q_router = replace(
+            query(),
+            max_rows=6,
+            in_features=5120,
+            out_features=router_n,
+            autotune_effort="default",
+        )
+        assert TUNING.default_config(q_router, gb10).backend == "simt"
+
+    # Full SM121 boundary sweep: default is valid, inside choices, and sole off-effort choice.
+    for n in (1, 16, 17, 32, 48, 64, 128, 129, 256, 512, 1024, 2048, 4096):
+        for k in (32, 512, 1024, 2048, 4096, 5120):
+            for rows in range(1, 9):
+                q = replace(
+                    query(),
+                    max_rows=rows,
+                    in_features=k,
+                    out_features=n,
+                    autotune_effort="default",
+                )
+                default = TUNING.default_config(q, gb10)
+                TUNING.validate_config(q, default, gb10)
+                choices = {c for _, c in TUNING.choices(q, gb10)}
+                off_choices = {
+                    c for _, c in TUNING.choices(replace(q, autotune_effort="off"), gb10)
+                }
+                assert default in choices
+                assert off_choices == {default}

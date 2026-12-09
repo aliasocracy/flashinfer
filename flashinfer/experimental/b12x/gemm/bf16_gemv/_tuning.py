@@ -181,9 +181,17 @@ def _device_compute_capability(device) -> tuple[int, int] | None:
     if cap is None:
         identity = getattr(device, "identity", None)
         cap = getattr(identity, "compute_capability", None)
-    if isinstance(cap, tuple) and len(cap) == 2:
-        return cap
+    if (
+        isinstance(cap, (tuple, list))
+        and len(cap) == 2
+        and all(type(v) is int and v >= 0 for v in cap)
+    ):
+        return (cap[0], cap[1])
     return None
+
+
+def _preferred_split(tc_splits: tuple[int, ...], *preferred: int) -> int:
+    return next((sk for sk in preferred if sk in tc_splits), tc_splits[0])
 
 
 def _weight_bytes(query) -> int:
@@ -237,22 +245,16 @@ def default_config(query, device):
             return GemvConfig(backend="tc", split_k=best_sk)
         if sm121 and not k5120_router:
             if 32 <= query.out_features <= 128 and 4 <= query.max_rows <= 8:
-                best_sk = (
-                    4
-                    if 4 in tc_splits
-                    else (2 if 2 in tc_splits else tc_splits[0])
-                )
-                return GemvConfig(backend="tc", split_k=best_sk)
+                return GemvConfig(backend="tc", split_k=_preferred_split(tc_splits, 4))
             if 129 <= query.out_features <= 4096 and 6 <= query.max_rows <= 8:
-                if query.in_features >= 2048 and 4 in tc_splits:
-                    best_sk = 4
-                elif query.in_features >= 1024 and 2 in tc_splits:
-                    best_sk = 2
-                elif 1 in tc_splits:
-                    best_sk = 1
-                else:
-                    best_sk = tc_splits[0]
-                return GemvConfig(backend="tc", split_k=best_sk)
+                order = (
+                    (4, 2, 1)
+                    if query.in_features >= 2048
+                    else ((2, 1) if query.in_features >= 1024 else (1,))
+                )
+                return GemvConfig(
+                    backend="tc", split_k=_preferred_split(tc_splits, *order)
+                )
         if query.max_rows > 8:
             # efficiency_predicates prunes backend="torch" whenever _tc_eligible,
             # max_rows <= 16, and out_features <= 4096 regardless of sm_count
