@@ -754,7 +754,8 @@ def _parameters(query, device):
                 and p["tile_n"] == 64
             ):
                 return True
-            return row_tile < 128 or query.max_rows >= 64 or query.in_features <= 512
+            effective_m = max(query.max_rows, query.expected_m or 0)
+            return row_tile < 128 or effective_m >= 64 or query.in_features <= 512
         if query.recipe in ("mxfp8", "block_fp8", "tensor_fp8"):
             return row_tile < 128 or query.max_rows >= 64 or p["tile_k"] == 64
         return True

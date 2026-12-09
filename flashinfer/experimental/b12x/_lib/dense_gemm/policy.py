@@ -195,19 +195,13 @@ def _select_default_mma_tiler_mn(
             return (64, 64)
         return (64, 128)
 
-    if (
-        48 <= plan_m <= 64
-        and n >= 4096
-        and k is not None
-        and k >= 5120
-        and _use_low_sm_dense_tactics(sm_count)
-    ):
-        # Joint tile/BK/load sweeps across Qwen TP=1/2/4/8 and the common
-        # corpus found a bounded medium-M window where doubling the N-tile
-        # count wins after swapping the logical operands. TMA remains the load
-        # path; _select_default_dense_gemm_plan attaches swapped storage to the
-        # narrow tile.
-        return (64, 32)
+    if _use_low_sm_dense_tactics(sm_count) and 64 < plan_m <= 128:
+        # On low-SM GPUs, splitting 65..128 rows across two 64-row M tiles
+        # doubles DRAM weight traffic and disables evict-first loads (which
+        # require max_rows <= tile_m). Keep a single 128-row covering tile;
+        # GB10 sweeps favor (128, 64) through n <= 1024 and (128, 128) for
+        # n >= 1280.
+        return (128, 128) if n > 1024 else (128, 64)
 
     planned_coarse_tiles = ((plan_m + coarse_tile[0] - 1) // coarse_tile[0]) * (
         (n + coarse_tile[1] - 1) // coarse_tile[1]
@@ -353,15 +347,14 @@ def _select_fp4_tile_k(
 ) -> int:
     """Select the staged K depth for prequantized NVFP4 GEMM."""
     plan_m = expected_m if expected_m is not None else m
+    if _use_low_sm_dense_tactics(sm_count):
+        if plan_m <= 256 and k >= 512 and k % 256 == 0:
+            return 256
+        return 128
     if plan_m <= 128 and k >= 4096 and k % 256 == 0:
         tile_n = mma_tiler_mn[1]
         n_tiles = (n + tile_n - 1) // tile_n
-        if _use_low_sm_dense_tactics(sm_count):
-            minimum_tiles = max(1, sm_count // 2)
-        elif plan_m >= 48:
-            minimum_tiles = (sm_count + 2) // 3
-        else:
-            minimum_tiles = sm_count + 1
+        minimum_tiles = (sm_count + 2) // 3 if plan_m >= 48 else sm_count + 1
         if tile_n <= 64 or n_tiles >= minimum_tiles:
             return 256
     return 128

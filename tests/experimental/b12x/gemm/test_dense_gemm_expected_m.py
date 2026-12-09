@@ -80,18 +80,20 @@ def test_expected_m_bounds_the_complete_scheduling_specialization(
     assert len(policies) == 1
 
 
-@pytest.mark.parametrize("m", (1, 2, 4, 6, 8, 16, 32, 64, 128))
+@pytest.mark.parametrize("m", (1, 2, 4, 6, 8, 16, 32, 64, 128, 192, 256))
 @pytest.mark.parametrize(
     "n,k,expected_tile_k",
     (
         (17408, 5120, 256),
         (8704, 5120, 256),
         (4352, 5120, 256),
-        (2176, 5120, 128),
+        (2176, 5120, 256),
         (5120, 17408, 256),
         (5120, 8704, 256),
         (5120, 4352, 256),
         (5120, 2176, 128),
+        (2560, 2560, 256),
+        (1024, 512, 256),
     ),
 )
 def test_qwen38_tp_fp4_decode_follows_bk256_cutoff(
@@ -103,33 +105,50 @@ def test_qwen38_tp_fp4_decode_follows_bk256_cutoff(
     assert _select_fp4_tile_k(m, n, k, None, 48, (64, 128)) == expected_tile_k
 
 
-def test_fp4_bk256_uses_tile_and_half_sm_wave_cutoffs() -> None:
-    assert _select_fp4_tile_k(1, 1024, 4096, None, 48, (64, 64)) == 256
-    assert _select_fp4_tile_k(1, 3072, 4096, None, 48, (64, 128)) == 256
-    assert _select_fp4_tile_k(1, 2944, 4096, None, 48, (64, 128)) == 128
+def test_fp4_bk256_uses_low_sm_depth_and_m_cutoffs() -> None:
+    assert _select_fp4_tile_k(1, 1024, 512, None, 48, (64, 64)) == 256
+    assert _select_fp4_tile_k(256, 2560, 2560, None, 48, (128, 128)) == 256
+    assert _select_fp4_tile_k(1, 2944, 4096, None, 48, (64, 128)) == 256
 
 
 def test_fp4_bk256_policy_preserves_unqualified_regimes() -> None:
-    assert _select_fp4_tile_k(129, 17408, 5120, None, 48, (128, 128)) == 128
-    assert _select_fp4_tile_k(1, 4096, 3072, None, 48, (64, 128)) == 128
+    assert _select_fp4_tile_k(257, 17408, 5120, None, 48, (128, 128)) == 128
+    assert _select_fp4_tile_k(1, 4096, 256, None, 48, (64, 128)) == 128
+    assert _select_fp4_tile_k(1, 4096, 640, None, 48, (64, 128)) == 128
     assert _select_fp4_tile_k(1, 4096, 5376, None, 188, (64, 128)) == 128
-    assert _select_fp4_tile_k(1, 17408, 5120, 129, 48, (64, 128)) == 128
+    assert _select_fp4_tile_k(1, 17408, 5120, 257, 48, (64, 128)) == 128
 
 
-@pytest.mark.parametrize("plan_m", (48, 64))
-def test_fp4_medium_m_deep_k_plan_uses_swapped_narrow_tile(plan_m: int) -> None:
+@pytest.mark.parametrize(
+    "plan_m,n,k,expected_tile",
+    (
+        (48, 4096, 5376, (64, 128)),
+        (64, 5120, 5120, (64, 128)),
+        (64, 17408, 5120, (64, 64)),
+        (80, 512, 2560, (128, 64)),
+        (96, 1024, 2560, (128, 64)),
+        (96, 1280, 2560, (128, 128)),
+        (128, 2560, 2560, (128, 128)),
+    ),
+)
+def test_low_sm_fp4_medium_m_plan_keeps_unswapped_single_m_tile(
+    plan_m: int,
+    n: int,
+    k: int,
+    expected_tile: tuple[int, int],
+) -> None:
     plan = _select_default_dense_gemm_plan(
         plan_m,
-        4096,
-        5376,
+        n,
+        k,
         48,
         is_mxfp8=False,
         expected_m=plan_m,
     )
 
-    assert plan.mma_tiler_mn == (64, 32)
+    assert plan.mma_tiler_mn == expected_tile
     assert plan.load_path == "tma"
-    assert plan.swap_ab
+    assert not plan.swap_ab
 
 
 @pytest.mark.parametrize(
