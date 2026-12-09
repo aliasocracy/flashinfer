@@ -33,6 +33,7 @@ class WorkspaceRecord:
 WORKSPACE_RECORD_BYTES = WorkspaceRecord.BYTES
 # Prepared-tile bytes one window may occupy; two windows stay L2 resident.
 WINDOW_BYTES_BUDGET = 36 << 20
+SM121_WINDOW_BYTES_BUDGET = 9 << 20
 SM12X_SHARED_MEMORY_LIMIT = 99 * 1024
 
 

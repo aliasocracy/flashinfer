@@ -17,6 +17,7 @@ from .._shared.delta_prefill.workspace import (
     K_SPLIT_CHOICES,
     STAGE_CHOICES,
     V_SPLIT_CHOICES,
+    SM121_WINDOW_BYTES_BUDGET,
     WINDOW_BYTES_BUDGET,
     WORKSPACE_RECORD_BYTES,
     WorkspaceRecord,
@@ -66,15 +67,46 @@ class KdaPrefillConfig(PrefillConfig):
     """Launch configuration for lower-bounded KDA prefill."""
 
 
+def _window_bytes_budget(query: KdaPrefillQuery, device) -> int:
+    if (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and query.max_seqs == 1
+    ):
+        # GB10 (SM121) has a 24 MiB L2 cache; keep two pipeline windows (~18 MiB)
+        # L2-resident for single-sequence prefill. Multi-sequence plans keep the
+        # larger budget so per-window recurrent-state reloads stay amortized across
+        # concurrent sequences.
+        return SM121_WINDOW_BYTES_BUDGET
+    return WINDOW_BYTES_BUDGET
+
+
+def _default_stages(query: KdaPrefillQuery, device) -> int:
+    if (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and query.max_seqs == 1
+        and query.heads >= device.sm_count
+    ):
+        # KDA keeps a dedicated value staging buffer (reuse_value_buffer=False),
+        # so stages=3 uses ~50.5 KiB SMEM (1 CTA/SM) while stages=2 uses ~34.3 KiB
+        # (2 CTAs/SM). Once 2*heads >= 2*sm_count CTAs (>= 2 waves), 2-CTA
+        # residency eliminates wave-tail stalls.
+        return 2
+    return 3
+
+
 def _default_config(query: KdaPrefillQuery, device) -> KdaPrefillConfig:
-    del device
     return KdaPrefillConfig(
         backend=BACKEND,
         v_split=64,
         k_split=1,
-        stages=3,
+        stages=_default_stages(query, device),
         window_tiles=default_window_tiles(
-            query.heads, query.max_tokens, query.max_seqs
+            query.heads,
+            query.max_tokens,
+            query.max_seqs,
+            window_bytes_budget=_window_bytes_budget(query, device),
         ),
     )
 
@@ -127,11 +159,16 @@ def _validate_config(query: KdaPrefillQuery, config: KdaPrefillConfig, device) -
 
 
 def _tuning_parameters(query: KdaPrefillQuery, device):
-    del device
     capacity = tiles_capacity(query.max_tokens, query.max_seqs)
     windows = powers_of_two(capacity) | {
         capacity,
         default_window_tiles(query.heads, query.max_tokens, query.max_seqs),
+        default_window_tiles(
+            query.heads,
+            query.max_tokens,
+            query.max_seqs,
+            window_bytes_budget=_window_bytes_budget(query, device),
+        ),
     }
     return ParameterSpace.create(
         TUNING.knobs,
