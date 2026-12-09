@@ -724,3 +724,109 @@ def test_compile_indexer_context_key_and_merge_splits_mismatch_guard(monkeypatch
     monkeypatch.setenv("B12X_DSA_MQ_MERGE_SPLIT", "0")
     with pytest.raises(ValueError, match="merge_splits"):
         mxfp4_prep.MXFP4PreparedState(caps, query, None, device, stale_programs)
+
+
+def test_sm121_single_row_mxfp4_defaults_to_compact_512_two_pass():
+    from dataclasses import replace
+
+    from b12x.attention.dsa_indexer._tuning import DsaIndexerQuery, TUNING
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx_5090 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+    rtx_5080 = DeviceIdentity("nvidia", (12, 0), 84, "NVIDIA GeForce RTX 5080")
+
+    def make_query(
+        *,
+        max_q_rows: int,
+        pages: int,
+        num_q_heads: int = 64,
+        pt_rows: int | None = None,
+        max_candidates: int = 0,
+        candidate_topk_blocks: int = 0,
+    ) -> DsaIndexerQuery:
+        resolved_pt_rows = max_q_rows if pt_rows is None else pt_rows
+        return DsaIndexerQuery(
+            source_layout="paged",
+            mode="decode",
+            dtype="bfloat16",
+            kv_dtype="uint8",
+            num_q_heads=num_q_heads,
+            num_idx_heads=1,
+            max_q_rows=max_q_rows,
+            max_k_rows=pages * 64,
+            top_k=512,
+            page_size=64,
+            score_mode="relu",
+            shared_page_table=False,
+            max_page_table_width=pages,
+            route="auto",
+            output_physical_slots=False,
+            supertile_k=0,
+            prefill_block_k=0,
+            reserve_paged_logits=False,
+            paged_logits_k_rows=0,
+            operands=FrozenMapping(
+                {
+                    "q_mxfp4": FrozenMapping({"alignment": 16}),
+                    "q_scales": FrozenMapping({"alignment": 16}),
+                    "page_table": FrozenMapping(
+                        {"shape": (resolved_pt_rows, pages), "alignment": 16}
+                    ),
+                }
+            ),
+            cache_format="mxfp4",
+            max_candidates=max_candidates,
+            candidate_topk_blocks=candidate_topk_blocks,
+        )
+
+    # Single-row dense MXFP4 decode on SM121 selects 512 threads, 2 passes, compact shared.
+    for num_q_heads in (32, 64):
+        for pages in (16, 128, 512):
+            for rows in (1, 2, 4, 8, 15):
+                q = make_query(max_q_rows=rows, pages=pages, num_q_heads=num_q_heads)
+                cfg = TUNING.default_config(q, gb10)
+                assert cfg.mxfp4 is not None
+                assert cfg.mxfp4.mxfp4_threads == 512
+                assert cfg.mxfp4.mxfp4_score_passes == 2
+                assert cfg.mxfp4.mxfp4_compact_shared is True
+                TUNING.validate_config(q, cfg, gb10)
+                off_set = {
+                    c
+                    for _, c in TUNING.choices(replace(q, autotune_effort="off"), gb10)
+                }
+                def_set = {c for _, c in TUNING.choices(q, gb10)}
+                audit_set = {
+                    c
+                    for _, c in TUNING.choices(
+                        replace(q, autotune_effort="audit"), gb10
+                    )
+                }
+                assert off_set == {cfg}
+                assert cfg in def_set
+                assert def_set <= audit_set
+
+                # SM120 devices keep the 1024-thread, 1-pass, non-compact default.
+                for sm120 in (rtx_5090, rtx_5080):
+                    sm120_cfg = TUNING.default_config(q, sm120)
+                    assert sm120_cfg.mxfp4.mxfp4_threads == 1024
+                    assert sm120_cfg.mxfp4.mxfp4_score_passes == 1
+                    assert sm120_cfg.mxfp4.mxfp4_compact_shared is False
+
+    # Multi-query (rows >= 16 or explicit request page table), small width (<= 512),
+    # hierarchical, and candidate-list routes remain unchanged on SM121.
+    unchanged_queries = (
+        make_query(max_q_rows=16, pages=128),
+        make_query(max_q_rows=32, pages=512),
+        make_query(max_q_rows=8, pages=128, pt_rows=2),
+        make_query(max_q_rows=4, pages=8),
+        make_query(max_q_rows=4, pages=128, max_candidates=2048),
+        make_query(max_q_rows=4, pages=128, candidate_topk_blocks=16),
+    )
+    for q in unchanged_queries:
+        cfg = TUNING.default_config(q, gb10)
+        assert cfg.mxfp4 is not None
+        assert cfg.mxfp4.mxfp4_threads == 1024
+        assert cfg.mxfp4.mxfp4_score_passes == 1
+        assert cfg.mxfp4.mxfp4_compact_shared is False
+        TUNING.validate_config(q, cfg, gb10)

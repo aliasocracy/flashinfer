@@ -300,12 +300,32 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
 
 
 def _default(query, device) -> DsaIndexerConfig:
-    return DsaIndexerConfig(
-        backend=_BACKEND,
-        mxfp4=default_fused_config(query, device)
-        if query.cache_format == "mxfp4"
-        else None,
-    )
+    if query.cache_format != "mxfp4":
+        return DsaIndexerConfig(backend=_BACKEND, mxfp4=None)
+    fused = default_fused_config(query, device)
+    # On SM121 (GB10), single-row dense MXFP4 decode benefits from halving
+    # thread count per CTA to 512 with 2 score passes and compact shared memory,
+    # keeping 1024 scored keys per carry pass while reducing per-CTA overhead.
+    # Leave multi-query (max_q_rows >= 16 or explicit request page table),
+    # hierarchical, candidate-list, and small-output (<= 512) paths unchanged.
+    if (
+        device is not None
+        and getattr(device, "compute_capability", None) == (12, 1)
+        and not query.candidate_topk_blocks
+        and not query.max_candidates
+        and query.max_q_rows < 16
+        and query.max_page_table_width * query.page_size > 512
+    ):
+        from ._mxfp4_preparation import _explicit_request_page_table
+
+        if not _explicit_request_page_table(query):
+            fused = replace(
+                fused,
+                mxfp4_threads=512,
+                mxfp4_score_passes=2,
+                mxfp4_compact_shared=True,
+            )
+    return DsaIndexerConfig(backend=_BACKEND, mxfp4=fused)
 
 
 def _tuning_ctas(query: DsaIndexerQuery, device: DeviceIdentity | None) -> int:
@@ -626,7 +646,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=16,
+    candidate_contract_version=17,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),
