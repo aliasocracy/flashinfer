@@ -1026,7 +1026,8 @@ class PagedAttentionWorkspace:
             plan is not None
             and self.mode == "verify"
             and self.use_cuda_graph
-            and tuple(torch.cuda.get_device_capability(self.device)) == (12, 0)
+            and tuple(torch.cuda.get_device_capability(self.device))
+            in ((12, 0), (12, 1))
             and plan.split_kv
             and not plan.msa_block_sparse
             and plan.window_left < 0
