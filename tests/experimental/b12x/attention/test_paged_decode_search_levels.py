@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from b12x.attention.paged_decode import _preparation, _tuning
-from b12x.preparation import DeviceIdentity, FrozenMapping, autotune_effort
+from b12x.preparation import DetectedDevice, DeviceIdentity, FrozenMapping, autotune_effort
 
 
 DEVICE = DeviceIdentity("nvidia", (12, 0), 188, "Synthetic SM120")
@@ -87,7 +87,6 @@ def test_effort_is_captured_in_query_and_excluded_from_compile_key():
     )
 
 
-
 def test_sm121_defaults_avoid_redundant_kv_head_splits():
     gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
     rtx_5080 = DeviceIdentity("nvidia", (12, 0), 84, "RTX 5080")
@@ -155,18 +154,23 @@ def test_sm121_defaults_avoid_redundant_kv_head_splits():
         assert {c for _, c in _tuning.TUNING.choices(q_nc, gb10)} == {cfg_gb10}
         assert _tuning.TUNING.default_config(q_nc, DEVICE).head_splits == sm120_hs
 
-    # When head_splits=1 does not fit CTA row capacity, SM121 falls back to the smallest legal slice.
+    # DetectedDevice(.identity) wrapper is accepted identically to DeviceIdentity.
+    assert _tuning.TUNING.default_config(q_swa512_b2, DetectedDevice(0, gb10)) == cfg_512
+
+    # When head_splits=1 does not fit CTA row capacity in the changed else: (split_kv=False)
+    # branch, SM121 falls back to the smallest legal slice (2) while SM120 still picks 4.
     q_wide = query(
-        num_q_heads=64,
+        num_q_heads=32,
         num_kv_heads=1,
-        max_batch=4,
-        max_q_per_req=8,
+        max_batch=16,
+        max_q_per_req=6,
         window_left=4096,
         causal=True,
         sm_count=48,
     )
     cfg_wide = _tuning.TUNING.default_config(q_wide, gb10)
-    assert cfg_wide.head_splits == 4
+    assert (cfg_wide.split_kv, cfg_wide.head_splits) == (False, 2)
+    assert _tuning.TUNING.default_config(q_wide, DEVICE).head_splits == 4
     _tuning.validate_config(q_wide, cfg_wide, gb10)
     assert cfg_wide in {c for _, c in _tuning.TUNING.choices(q_wide, gb10)}
 

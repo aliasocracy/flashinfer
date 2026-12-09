@@ -168,25 +168,21 @@ def _is_sm121(device) -> bool:
         return False
     cap = getattr(device, "compute_capability", None)
     if cap is None:
-        identity = getattr(device, "identity", None)
-        cap = getattr(identity, "compute_capability", None)
-    return (
-        isinstance(cap, (tuple, list))
-        and len(cap) == 2
-        and all(type(v) is int and v >= 0 for v in cap)
-        and (cap[0], cap[1]) == (12, 1)
-    )
+        cap = getattr(getattr(device, "identity", None), "compute_capability", None)
+    return cap == (12, 1)
 
 
 def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     """Measured defaults on SM120 (188 SMs) and SM121 (GB10, 48 SMs).
 
-    Full-context layers split the KV range across CTAs.  On SM120, sliding-window
+    Full-context layers and low-occupancy sliding-window layers
+    (window_left >= 1024 and max_batch * num_kv_heads <= 8) split the KV range
+    across CTAs on both architectures.  On SM120, non-split sliding-window
     layers slice the GQA group across CTAs (head_splits=4) to fill 188 SMs, and
-    non-causal drafter layers pick head splits by batch size.  On SM121 (48 SMs,
-    24 MiB L2, LPDDR5x), head_splits > 1 rereads each KV head from DRAM and
-    thrashes L2, so SM121 keeps the smallest legal head_splits (1 when it fits)
-    and splits KV when few (batch, kv_head) pairs are active.
+    non-causal drafter layers pick head_splits=4/2 at low/high batch sizes.
+    On SM121 (48 SMs, 24 MiB L2, LPDDR5x), head_splits > 1 rereads each KV head
+    from DRAM and thrashes L2, so those two branches request head_splits=1 and
+    rely on the hs_choices clamp below when a larger slice is required to fit.
     """
     hs_choices = [hs for hs in _head_split_choices(query) if _rows_fit(query, hs)]
     is_sm121 = _is_sm121(device)
