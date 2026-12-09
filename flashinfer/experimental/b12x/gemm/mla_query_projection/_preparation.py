@@ -129,7 +129,7 @@ def plan(query: ProjectionQuery, *, invocation=FrozenMapping(), override=None) -
     def materialize(selection, device):
         compiler = compile_bf16 if query.weight_format == "bf16" else compile_mxfp8
         compiled = compiler(TUNING.encode_query(query), device.ordinal)
-        load_programs(getattr(compiled, "compiled", compiled))
+        load_programs(compiled)
         return _ProjectionExecutionState(
             query,
             torch.device("cuda", device.ordinal),

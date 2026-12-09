@@ -288,7 +288,7 @@ def plan(
             device.ordinal,
             device.identity.sm_count,
         )
-        load_programs((programs.dense, programs.quantize))
+        load_programs(programs)
         resolved_device = torch.device("cuda", device.ordinal)
         lowering = programs.lowering
         core = _module__lib_dense_gemm_preparation._DenseExecutionState(

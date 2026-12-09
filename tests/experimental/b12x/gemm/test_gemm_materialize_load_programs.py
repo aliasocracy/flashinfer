@@ -107,10 +107,14 @@ def test_wo_projection_mxfp8_frozen_capture_without_prime() -> None:
     groups, width, rank, hidden, m = 2, 4096, 1024, 5120, 4
     src = torch.randn(m, groups, width, device=device, dtype=torch.bfloat16) / 8
     sa = torch.exp2(
-        torch.randint(-2, 3, (groups * rank // 128, width // 128), device=device).float()
+        torch.randint(
+            -2, 3, (groups * rank // 128, width // 128), device=device
+        ).float()
     )
     sb = torch.exp2(
-        torch.randint(-2, 3, (hidden // 128, groups * rank // 128), device=device).float()
+        torch.randint(
+            -2, 3, (hidden // 128, groups * rank // 128), device=device
+        ).float()
     )
     weights = wo.pack_weights(
         (torch.randn(groups * rank, width, device=device) / width**0.5).to(
@@ -144,7 +148,7 @@ def test_wo_projection_mxfp8_frozen_capture_without_prime() -> None:
         def prepare(state):
             sc = tuple(
                 torch.empty(s.shape, dtype=s.dtype, device=device)
-                for s in state._scratch_state.scratch_specs()
+                for s in state.scratch_specs()
             )
             binding = state.bind(scratch=sc, source_tgd=src, weights=weights, out=out)
             captured["run"] = lambda: state.run(binding)
@@ -171,8 +175,12 @@ def test_wo_projection_mxfp8_frozen_capture_without_prime() -> None:
 
 
 def test_block_fp8_linear_split_k_frozen_capture_without_prime(monkeypatch) -> None:
+    from b12x._lib.dense_gemm import config as dense_config
+    from b12x._lib.dense_gemm import preparation as dense_prep
+
     device = require_b12x()
-    monkeypatch.setenv("B12X_DENSE_SPLITK_TURBO", "0")
+    monkeypatch.setattr(dense_config, "_B12X_DENSE_SPLITK_TURBO", False)
+    monkeypatch.setattr(dense_prep, "_B12X_DENSE_SPLITK_TURBO", False)
     torch.manual_seed(104)
     m, n, k = 4, 256, 512
     x = torch.randn(m, k, device=device, dtype=torch.bfloat16) / 4
@@ -212,6 +220,7 @@ def test_block_fp8_linear_split_k_frozen_capture_without_prime(monkeypatch) -> N
         captured = {}
 
         def prepare(state):
+            assert state.dense.reduction is not None
             sc = tuple(
                 torch.empty(s.shape, dtype=s.dtype, device=device)
                 for s in state.scratch.scratch_specs()
