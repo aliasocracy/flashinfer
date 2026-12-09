@@ -3383,6 +3383,18 @@ def _heuristic_moe_decode_config(
         if device is not None
         else _current_compute_capability()
     )
+    if capability == (12, 1):
+        from ._tuning import _nvfp4_decode_tc_query_supported
+
+        if _nvfp4_decode_tc_query_supported(query, device):
+            return MoeDecodeConfig(
+                backend="micro",
+                route_planner="internal",
+                max_active_clusters=None,
+                dynamic_tile_m=None,
+                dynamic_route_mode=None,
+                nvfp4_decode_tc=True,
+            )
     if (
         backend == "micro"
         and capability == (12, 0)
