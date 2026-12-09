@@ -255,6 +255,8 @@ def test_v41_heterogeneous_attention_replay_and_live_rows(
             out=active_output,
         )
 
+    use_fp8 = plan.selection.config.v41_compute_mode == "fp8"
+
     def check(actual, lse, live):
         physical = (
             table[:live]
@@ -277,7 +279,7 @@ def test_v41_heterogeneous_attention_replay_and_live_rows(
             return_lse=True,
             cache_format="deepseek_v41",
         )
-        if fp8 and live:
+        if use_fp8 and live:
             from b12x.testing.reference.v41_fp8 import (
                 canonical_fp8_rows,
                 split64_fp8_attention,
@@ -312,10 +314,13 @@ def test_v41_heterogeneous_attention_replay_and_live_rows(
                     mode == "decode" and not plan.selection.config.single_pass
                 ),
             )
-        tolerance = 0.008 if fp8 else 0.035
+        tolerance = 0.008 if use_fp8 else 0.035
         torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
         torch.testing.assert_close(
-            lse, expected_lse, atol=0.005 if fp8 else 0.025, rtol=0.005 if fp8 else 0.01
+            lse,
+            expected_lse,
+            atol=0.005 if use_fp8 else 0.025,
+            rtol=0.005 if use_fp8 else 0.01,
         )
         if live:
             assert torch.equal(actual[0], torch.zeros_like(actual[0]))
@@ -325,7 +330,7 @@ def test_v41_heterogeneous_attention_replay_and_live_rows(
     check(warm_output, warm_lse, rows)
     # Runtime environment mutations must not change an already-selected plan.
     if arithmetic == "auto":
-        monkeypatch.setenv("B12X_MLA_SM120_DSV41_NATIVE", "0" if fp8 else "h8")
+        monkeypatch.setenv("B12X_MLA_SM120_DSV41_NATIVE", "0" if use_fp8 else "h8")
 
     mla_session.freeze()
     graph = torch.cuda.CUDAGraph()
