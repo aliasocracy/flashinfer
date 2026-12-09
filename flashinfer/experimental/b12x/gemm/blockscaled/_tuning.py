@@ -290,12 +290,11 @@ def _tc_gemv_default_config(query, device=None):
     else:
         sk = splits[0]
     chunks_per_split = (active_k // 64) // sk
-    if sm121 and n_per_cta == 16 and sk in (2, 4) and active_k <= 2048:
-        warps = 2 if chunks_per_split <= 4 else 4
-    elif (
+    if (
         chunks_per_split > 4
         and chunks_per_split % 8 == 0
         and (query.num_tokens <= 16 or (device is not None and device.sm_count <= 64))
+        and not (sm121 and n_per_cta == 16 and sk in (2, 4) and active_k <= 2048)
     ):
         warps = 8
     else:
@@ -349,6 +348,7 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
             sm121
             and n_per_cta == 32
             and n >= 24576
+            and k % 2048 == 0
             and chunks_per_split > 8
             and (m <= 12 or k >= 4096)
         ):
@@ -559,7 +559,7 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
             64 <= n_blocks * sk <= 448
             or (sk == 2 and n_blocks <= 224)
             or (sk == 7 and query.num_tokens >= 17 and n_blocks <= 224)
-            or (sm121_dsmem and sk in (2, 4) and n_blocks * sk >= 64)
+            or (sm121_dsmem and sk in (2, 4) and n_blocks <= 1024 and n_blocks * sk >= 64)
         ):
             cands.append(sk)
     if not cands:
