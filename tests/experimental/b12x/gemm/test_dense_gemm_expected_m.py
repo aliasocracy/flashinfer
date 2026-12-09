@@ -1745,3 +1745,122 @@ def test_q8_n32_dense_support_matches_packed_codec(recipe):
         weight_only=recipe,
     )
     assert supported == (recipe in ("q8_0", "mxfp8"))
+
+
+@pytest.mark.parametrize(
+    ("n", "k", "expected_m", "expected_tile"),
+    [
+        # Wide-N medium-M on low-SM -> single covering M tile to unlock evict_first.
+        (2048, 2048, 33, (64, 128)),
+        (2560, 2560, 48, (64, 128)),
+        (4096, 4096, 64, (64, 128)),
+        (10240, 2560, 64, (64, 128)),
+        (2048, 2048, 65, (128, 64)),
+        (4096, 4096, 96, (128, 64)),
+        (5120, 5120, 128, (128, 64)),
+        (14336, 4096, 128, (128, 64)),
+        # Short-K wide-N (k <= 1024, n >= 4096) also receives the covering M tile.
+        (4096, 512, 48, (64, 128)),
+        (10240, 1024, 64, (64, 128)),
+        (8192, 1024, 96, (128, 64)),
+        (14336, 1024, 128, (128, 64)),
+        # Narrow-N keeps (64, 64) for M<=64 and upgrades 64<M<=128 to (128, 64).
+        (512, 4096, 64, (64, 64)),
+        (1536, 4096, 64, (64, 64)),
+        (512, 4096, 96, (128, 64)),
+        (1024, 4096, 128, (128, 64)),
+        (1536, 5120, 128, (128, 64)),
+        # Boundaries outside 32 < expected_m <= 128 are unchanged.
+        (4096, 4096, 32, (32, 128)),
+        (4096, 4096, 129, (64, 128)),
+        (1024, 4096, 129, (64, 128)),
+    ],
+)
+def test_low_sm_mxfp8_medium_m_selects_single_m_tile_and_unlocks_evict_first(
+    n: int,
+    k: int,
+    expected_m: int,
+    expected_tile: tuple[int, int],
+) -> None:
+    from b12x import gemm
+    from b12x.gemm._tuning import TUNING
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), LOW_SM, "SM121")
+    sm120 = DeviceIdentity("nvidia", (12, 0), HIGH_SM, "SM120")
+
+    # M-independence within the regime: live M does not alter the chosen tile.
+    tiles = {
+        _select_default_dense_gemm_plan(
+            live_m, n, k, LOW_SM, is_mxfp8=True, expected_m=expected_m
+        ).mma_tiler_mn
+        for live_m in (1, 16, 48, 64, 128, 512)
+    }
+    assert tiles == {expected_tile}
+
+    # Verify default_config sets evict_first=True when max_rows <= tile_m and stays in choices.
+    q = gemm.DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=expected_m,
+        in_features=k,
+        out_features=n,
+        output_mode="provided",
+        alpha_mode="unit",
+        workspace_form="owned",
+        expected_m=expected_m,
+    )
+    cfg_121 = TUNING.default_config(q, sm121)
+    assert (cfg_121.tile_m, cfg_121.tile_n) == expected_tile
+    assert cfg_121.evict_first is (expected_m <= expected_tile[0])
+    TUNING.validate_config(q, cfg_121, sm121)
+    for effort in ("off", "default", "audit"):
+        active = gemm.DenseGemmQuery(**{**q.__dict__, "autotune_effort": effort})
+        choices = {cfg for _, cfg in TUNING.choices(active, sm121)}
+        assert cfg_121 in choices
+        if effort == "off":
+            assert choices == {cfg_121}
+
+    # High-SM (SM120/SM103) retains its exact prior defaults.
+    if 32 < expected_m <= 128:
+        cfg_120 = TUNING.default_config(q, sm120)
+        assert (cfg_120.tile_m, cfg_120.tile_n) == ((32, 128) if n > 1536 else (64, 64))
+        assert cfg_120.evict_first is False
+
+    # No-hint path (expected_m=None) is unchanged on low-SM.
+    assert _select_default_dense_gemm_plan(
+        expected_m, n, k, LOW_SM, is_mxfp8=True, expected_m=None
+    ).mma_tiler_mn == ((64, 128) if n > 1536 else (64, 64))
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k", "expected_tile"),
+    [
+        # Narrow unaligned output retains (64, 32) swapped storage at low SM.
+        (96, 132, 7168, (64, 32)),
+        (128, 240, 4096, (64, 32)),
+        # Wide unaligned output retains transposed prior (32, 128) -> (128, 32) since evict_first is False when swapped.
+        (48, 4096, 4096, (128, 32)),
+        (96, 4096, 4096, (128, 32)),
+    ],
+)
+def test_low_sm_mxfp8_medium_m_preserves_swapped_output_storage(
+    m: int,
+    n: int,
+    k: int,
+    expected_tile: tuple[int, int],
+) -> None:
+    plan = _select_default_dense_gemm_plan(
+        m,
+        n,
+        k,
+        LOW_SM,
+        is_mxfp8=True,
+        expected_m=m,
+        select_swapped_output_storage=True,
+    )
+    assert plan.swap_ab is True
+    assert plan.mma_tiler_mn == expected_tile

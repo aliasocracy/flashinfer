@@ -468,6 +468,24 @@ def _select_default_dense_gemm_plan(
     elif (
         is_mxfp8
         and not block_fp8
+        and not select_swapped_output_storage
+        and expected_m is not None
+        and 32 < expected_m <= 128
+        and _use_low_sm_dense_tactics(sm_count)
+    ):
+        # On low-SM Blackwell (GB10, 48 SMs), 32x128 (or 64x64 for n<=1536) splits
+        # medium-batch MXFP8 across 2-4 M tiles, reloading weights and
+        # disqualifying TMA evict_first (which requires max_rows <= tile_m).
+        # Keeping one covering M tile ((64, 128) for 32<M<=64 on N>1536, and
+        # (128, 64) for 64<M<=128) reads weights once and unlocks evict_first.
+        if expected_m <= 64:
+            if n > 1536:
+                tile = (64, 128)
+        else:
+            tile = (128, 64)
+    elif (
+        is_mxfp8
+        and not block_fp8
         and k <= 1024
         and n >= 4096
         and _use_low_sm_dense_tactics(sm_count)
