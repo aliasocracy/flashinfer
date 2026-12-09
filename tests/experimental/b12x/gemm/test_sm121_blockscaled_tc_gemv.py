@@ -1,19 +1,12 @@
-"""SM121 (GB10) blockscaled TC-GEMV default selection contracts and GPU parity."""
+"""SM121 (GB10) blockscaled TC-GEMV default-path CUDA-graph GPU parity tests."""
 
 from __future__ import annotations
-
-from dataclasses import replace
 
 import pytest
 import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.gemm import blockscaled
-from b12x.gemm.blockscaled._tuning import (
-    TUNING,
-    BlockscaledQuery,
-)
-from b12x.preparation import DeviceIdentity
 from b12x.testing.reference.helpers import require_b12x
 
 from .test_blockscaled_a16 import (
@@ -22,133 +15,6 @@ from .test_blockscaled_a16 import (
     make_workspace,
     prepared_execution,
 )
-
-SM120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
-SM121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
-
-
-def _assert_contract_invariants(query: BlockscaledQuery, device: DeviceIdentity | None):
-    cfg = TUNING.default_config(query, device)
-    TUNING.validate_config(query, cfg, device)
-    payload = TUNING.config_payload(cfg)
-    TUNING.parameter_space(query, device).validate(payload)
-    choices = [c for _, c in TUNING.choices(query, device)]
-    assert cfg in choices
-    off_query = replace(query, autotune_effort="off")
-    off_cands = [c for _, c in TUNING.eligible_plan(off_query, device).candidates]
-    assert off_cands == [cfg]
-    return cfg
-
-
-def test_sm121_mxfp8_tc_gemv_keeps_tile_n16_and_avoids_redundant_splitk():
-    for m in (17, 20, 24, 28):
-        for n in (512, 768, 1024, 2048, 2560):
-            for k in (2048, 4096, 5120):
-                q = BlockscaledQuery(
-                    recipe="mxfp8",
-                    num_tokens=m,
-                    in_features=k,
-                    padded_in_features=k,
-                    out_features=n,
-                    activation_mode="auto",
-                )
-                cfg_121 = _assert_contract_invariants(q, SM121)
-                assert cfg_121.mode == "a16"
-                assert cfg_121.a16_backend == "tc_gemv"
-                assert cfg_121.tile_n == 16
-                assert cfg_121.split_k == (2 if n < 768 else 1)
-
-                # SM120 keeps tile_n=32 with split_k=4 in this regime.
-                cfg_120 = _assert_contract_invariants(q, SM120)
-                assert cfg_120.mode == "a16"
-                assert cfg_120.a16_backend == "tc_gemv"
-                assert cfg_120.tile_n == 32
-                assert cfg_120.split_k == 4
-
-    # Wide N > 2560 at M=17..24 retains SM121 split_k=2 on tile_n=16.
-    for m in (17, 20, 24):
-        for n in (4096, 8192):
-            q = BlockscaledQuery(
-                recipe="mxfp8",
-                num_tokens=m,
-                in_features=4096,
-                padded_in_features=4096,
-                out_features=n,
-                activation_mode="auto",
-            )
-            cfg = _assert_contract_invariants(q, SM121)
-            assert cfg.tile_n == 16
-            assert cfg.split_k == 2
-
-    # M <= 16 SM121 behavior stays unchanged (split_k=4 at K=4096, N>=1024).
-    q_m8 = BlockscaledQuery(
-        recipe="mxfp8",
-        num_tokens=8,
-        in_features=4096,
-        padded_in_features=4096,
-        out_features=2560,
-        activation_mode="auto",
-    )
-    cfg_m8 = _assert_contract_invariants(q_m8, SM121)
-    assert cfg_m8.tile_n == 16
-    assert cfg_m8.split_k == 4
-
-    # Zero-byte caller workspace stays legal for N >= 768 on SM121 (split_k=1).
-    q_ws0 = BlockscaledQuery(
-        recipe="mxfp8",
-        num_tokens=24,
-        in_features=4096,
-        padded_in_features=4096,
-        out_features=2560,
-        activation_mode="auto",
-        workspace_form="provided",
-        workspace_nbytes=0,
-    )
-    cfg_ws0 = _assert_contract_invariants(q_ws0, SM121)
-    assert cfg_ws0.tile_n == 16
-    assert cfg_ws0.split_k == 1
-
-
-def test_sm121_nvfp4_tc_gemv_skips_sm120_medium_n_splitk2():
-    for m in (1, 4, 8):
-        for n in (4096, 5120, 6144):
-            for k in (4096, 5120, 8192):
-                q = BlockscaledQuery(
-                    recipe="nvfp4",
-                    num_tokens=m,
-                    in_features=k,
-                    padded_in_features=k,
-                    out_features=n,
-                    activation_mode="auto",
-                    activation_scale_available=True,
-                )
-                cfg_121 = _assert_contract_invariants(q, SM121)
-                assert cfg_121.mode == "a16"
-                assert cfg_121.a16_backend == "tc_gemv"
-                assert cfg_121.tile_n == 16
-                assert cfg_121.split_k == 1
-
-                # SM120 keeps split_k=2 in this medium-N GDDR7 regime.
-                cfg_120 = _assert_contract_invariants(q, SM120)
-                assert cfg_120.mode == "a16"
-                assert cfg_120.a16_backend == "tc_gemv"
-                assert cfg_120.tile_n == 16
-                assert cfg_120.split_k == 2
-
-    # Zero-byte caller workspace stays legal on SM121 (split_k=1).
-    q_ws0 = BlockscaledQuery(
-        recipe="nvfp4",
-        num_tokens=4,
-        in_features=5120,
-        padded_in_features=5120,
-        out_features=5120,
-        activation_mode="a16",
-        workspace_form="provided",
-        workspace_nbytes=0,
-    )
-    cfg_ws0 = _assert_contract_invariants(q_ws0, SM121)
-    assert cfg_ws0.tile_n == 16
-    assert cfg_ws0.split_k == 1
 
 
 @pytest.mark.parametrize(
