@@ -3949,7 +3949,7 @@ def test_nvfp4_decode_tc_narrow_k_scalar_epilogue_fallback(
     assert _cos(out_pdl0[:-1], out_ref[:-1]) >= 0.9999
 
 
-def test_nvfp4_decode_tc_default_on_sm121() -> None:
+def test_nvfp4_decode_tc_default_on_sm121(monkeypatch) -> None:
     from dataclasses import replace
 
     from b12x.moe.fused_moe._tuning import TUNING, MoeDecodeQuery
@@ -3988,7 +3988,7 @@ def test_nvfp4_decode_tc_default_on_sm121() -> None:
         controls=FrozenMapping({}),
     )
 
-    # Eligible SM121 NVFP4 SiLU decode queries default to nvfp4_decode_tc through 256 routed rows.
+    # Eligible SM121 NVFP4 SiLU decode queries (M <= 32, routed_rows <= 256) default to nvfp4_decode_tc.
     for m in (1, 6, 16, 32):
         q = replace(base_query, num_tokens=m, routed_rows=m * 8)
         cfg_gb10 = TUNING.default_config(q, gb10)
@@ -3996,7 +3996,9 @@ def test_nvfp4_decode_tc_default_on_sm121() -> None:
         assert cfg_gb10.route_planner == "internal"
         assert cfg_gb10.nvfp4_decode_tc is True
         assert cfg_gb10.csf_inline_scales is False
+        assert cfg_gb10 in {c for _, c in TUNING.choices(q, gb10)}
         TUNING.validate_config(q, cfg_gb10, gb10)
+        assert TUNING.lower(q, gb10, TUNING.config_payload(cfg_gb10)) == cfg_gb10
 
         # SM120 default remains unchanged.
         cfg_rtx = TUNING.default_config(q, rtx)
@@ -4007,14 +4009,40 @@ def test_nvfp4_decode_tc_default_on_sm121() -> None:
     cfg_csf = TUNING.default_config(q_csf, gb10)
     assert cfg_csf.nvfp4_decode_tc is True
     assert cfg_csf.csf_inline_scales is False
+    assert cfg_csf in {c for _, c in TUNING.choices(q_csf, gb10)}
     TUNING.validate_config(q_csf, cfg_csf, gb10)
 
-    # Ineligible queries (deterministic_output, routed_rows > 256, prequantized_input) fall back cleanly.
+    # Prefill-sized M > 32 (even with routed_rows <= 256) stays on dynamic.
+    q_prefill = replace(base_query, num_tokens=40, top_k=2, routed_rows=80)
+    cfg_prefill = TUNING.default_config(q_prefill, gb10)
+    assert cfg_prefill.backend == "dynamic"
+    assert cfg_prefill.nvfp4_decode_tc is False
+
+    # Ineligible queries (deterministic_output, apply_router_weight_on_input, routed_rows > 256,
+    # dynamic_down_scale, dynamic_tile_mn, prequantized_input, or cutover=0) fall back cleanly.
+    from b12x.moe.fused_moe._tuning import _nvfp4_decode_tc_query_supported
+
+    assert (
+        _nvfp4_decode_tc_query_supported(
+            replace(base_query, prequantized_input=True), gb10
+        )
+        is False
+    )
     for ineligible in (
         replace(base_query, deterministic_output=True),
-        replace(base_query, num_tokens=64, routed_rows=512),
         replace(base_query, apply_router_weight_on_input=True),
+        replace(base_query, num_tokens=64, routed_rows=512),
+        replace(base_query, controls=FrozenMapping({"dynamic_down_scale": True})),
+        replace(base_query, controls=FrozenMapping({"dynamic_tile_mn": (16, 128)})),
     ):
         cfg = TUNING.default_config(ineligible, gb10)
         assert cfg.nvfp4_decode_tc is False
         TUNING.validate_config(ineligible, cfg, gb10)
+
+    from b12x.moe.fused_moe import _impl as fused_moe_impl
+
+    monkeypatch.setattr(fused_moe_impl, "_MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE", {})
+    monkeypatch.setenv("B12X_MICRO_DYNAMIC_CUTOVER_PAIRS", "0")
+    cfg_cutover = TUNING.default_config(base_query, gb10)
+    assert cfg_cutover.backend == "dynamic"
+    assert cfg_cutover.nvfp4_decode_tc is False

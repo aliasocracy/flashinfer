@@ -3383,7 +3383,12 @@ def _heuristic_moe_decode_config(
         if device is not None
         else _current_compute_capability()
     )
-    if capability == (12, 1):
+    if (
+        capability == (12, 1)
+        and query.num_tokens <= 32
+        and _get_micro_dynamic_cutover_pairs(query.quant_mode) != 0
+        and query.controls.get("dynamic_tile_mn") is None
+    ):
         from ._tuning import _nvfp4_decode_tc_query_supported
 
         if _nvfp4_decode_tc_query_supported(query, device):
