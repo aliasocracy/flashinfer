@@ -328,7 +328,13 @@ def _tc_gemv_default_config(query, device=None):
                 and query.num_tokens <= 16
                 and ((active_k // 64) // 4) % 8 == 0
             )
-            or (active_k >= 2048 and 4 <= query.num_tokens <= 8 and n_blocks >= 384)
+            or (active_k == 1536 and query.num_tokens <= 16 and n_blocks >= 128)
+            or (
+                active_k >= 2048
+                and 4 <= query.num_tokens <= 8
+                and n_blocks >= 384
+                and ((active_k // 64) // 4) % 8 == 0
+            )
         )
     ):
         sk = 4
@@ -341,15 +347,21 @@ def _tc_gemv_default_config(query, device=None):
         and (
             query.num_tokens <= 16
             or (query.num_tokens <= 24 and query.out_features > 2560)
+            or (query.num_tokens <= 32 and query.out_features >= 4096)
         )
     ):
         sk = 2
     else:
         sk = splits[0]
     chunks_per_split = (active_k // 64) // sk
+    # On SM121 (n_per_cta=16), MXFP8MultiRowTCGemvKernel pairs two 64-element
+    # K-chunks into 256-bit v8 weight loads (pair_steps = chunks_per_warp // 2).
+    # Require an even chunks_per_warp (chunks_per_split % 16 == 0) for warps=8
+    # so warps avoid the unpaired v4 tail loop and odd-warp 128B straddling.
+    warps8_div = 16 if (sm121 and n_per_cta == 16) else 8
     if (
         chunks_per_split > 4
-        and chunks_per_split % 8 == 0
+        and chunks_per_split % warps8_div == 0
         and (query.num_tokens <= 16 or (device is not None and device.sm_count <= 64))
         and not (sm121 and n_per_cta == 16 and sk in (2, 4) and active_k <= 2048)
     ):
@@ -428,6 +440,7 @@ def _default_config(query, device):
     if query.activation_mode == "quantized" or query.recipe == "mxfp4":
         return BlockscaledConfig(mode="quantized")
     sm120 = device is not None and device.compute_capability == (12, 0)
+    sm121 = device is not None and device.compute_capability == (12, 1)
     if (
         mxfp8_a16_tc_gemv_eligible(query, device)
         and not _mxfp8_tc_gemv_large_k_excluded(query)
@@ -435,6 +448,12 @@ def _default_config(query, device):
             not query.source_contiguous
             or query.num_tokens <= 28
             or (sm120 and query.num_tokens <= 48 and query.out_features <= 5120)
+            or (
+                sm121
+                and query.num_tokens <= 32
+                and query.out_features >= 2048
+                and query.in_features >= 1536
+            )
         )
     ):
         return _tc_gemv_default_config(query, device)
