@@ -136,6 +136,7 @@ class MoeDecodeConfig:
     micro_fc1_pipeline_stages: int = 2
     w4a16_direct_schedule: str = "fused"
     w4a16_packed_schedule: str = "fused"
+    w4a16_small_m_occupancy: int = 1
     nvfp4_decode_tc: bool = False
 
     @classmethod
@@ -162,7 +163,11 @@ class MoeDecodeConfig:
             "w4a16_fc1_pipeline_stages",
             "w4a16_direct_schedule",
         }
-        if set(payload) - {"w4a16_packed_schedule", "nvfp4_decode_tc"} != expected:
+        if (
+            set(payload)
+            - {"w4a16_packed_schedule", "w4a16_small_m_occupancy", "nvfp4_decode_tc"}
+            != expected
+        ):
             raise ValueError(
                 "MoE decode config fields must be exactly "
                 f"{sorted(expected)}; got {sorted(payload)}"
@@ -231,6 +236,11 @@ class MoeDecodeConfig:
             raise TypeError(
                 "w4a16_tile_config must contain FC1 K/N and FC2 K/N integers"
             )
+        w4a16_small_m_occupancy = payload.get("w4a16_small_m_occupancy", 1)
+        if type(w4a16_small_m_occupancy) is not int:
+            raise TypeError("w4a16_small_m_occupancy must be an integer")
+        if w4a16_small_m_occupancy not in (1, 2):
+            raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
         nvfp4_decode_tc = payload.get("nvfp4_decode_tc", False)
         if type(nvfp4_decode_tc) is not bool:
             raise TypeError("nvfp4_decode_tc must be a boolean")
@@ -256,6 +266,7 @@ class MoeDecodeConfig:
             w4a16_fc1_pipeline_stages=payload["w4a16_fc1_pipeline_stages"],
             w4a16_direct_schedule=payload["w4a16_direct_schedule"],
             w4a16_packed_schedule=payload.get("w4a16_packed_schedule", "fused"),
+            w4a16_small_m_occupancy=w4a16_small_m_occupancy,
             nvfp4_decode_tc=nvfp4_decode_tc,
         )
 
@@ -282,6 +293,7 @@ class MoeDecodeConfig:
             "w4a16_fc1_pipeline_stages": self.w4a16_fc1_pipeline_stages,
             "w4a16_direct_schedule": self.w4a16_direct_schedule,
             "w4a16_packed_schedule": self.w4a16_packed_schedule,
+            "w4a16_small_m_occupancy": self.w4a16_small_m_occupancy,
             "nvfp4_decode_tc": self.nvfp4_decode_tc,
         }
 
@@ -373,6 +385,7 @@ def _validate_w4a16_launch(query, config):
             scale_format=query.w4a16_scale_format or "e4m3_k16",
             uses_m_block_8=block == 8,
             pipeline_stages=phase_stages,
+            small_m_occupancy=config.w4a16_small_m_occupancy,
         ):
             raise ValueError(
                 "W4A16 tile/pipeline exceeds geometry or shared-memory limits"
@@ -464,6 +477,57 @@ def _w4a16_a4_prefill_active(query) -> bool:
         and query.hidden_size % 256 == 0
         and query.intermediate_size % 64 == 0
     )
+
+
+def _w4a16_small_m_occupancy_pinned(query: MoeDecodeQuery) -> int | None:
+    """Return an explicit caller or environment small-M occupancy pin, if any."""
+    raw = query.controls.get("w4a16_small_m_occupancy")
+    if raw is None:
+        return None
+    if query.controls.get("w4a16_small_m_occupancy_pinned", False) or int(raw) == 2:
+        return int(raw)
+    return None
+
+
+def _w4a16_small_m_occupancy_eligible(
+    query: MoeDecodeQuery,
+    config: MoeDecodeConfig | None = None,
+) -> bool:
+    """Whether packed NVFP4 W4A16 small-M (m8) two-CTA occupancy applies."""
+    if config is not None and config.backend != "w4a16":
+        return False
+    if query.quant_mode != "w4a16" and "w4a16" not in query.quant_modes:
+        return False
+    if query.source_format != "modelopt_nvfp4":
+        return False
+    if _w4a16_a4_prefill_active(query):
+        return False
+    from ._impl import _w4a16_weight_layout_for_source
+
+    layout = query.w4a16_weight_layout or _w4a16_weight_layout_for_source(
+        query.source_format,
+        hidden_size=query.hidden_size,
+        intermediate_size=query.intermediate_size,
+    )
+    if layout != "packed":
+        return False
+    if query.w4a16_scale_format not in (None, "e4m3_k16"):
+        return False
+    block = (
+        config.w4a16_block_size_m
+        if config is not None and config.w4a16_block_size_m is not None
+        else query.w4a16_block_size_m
+    )
+    if block is not None:
+        return block == 8
+    from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
+
+    route_experts = (
+        query.num_experts
+        if query.route_num_experts is None
+        else query.route_num_experts
+    )
+    return select_route_block_size_m(query.num_tokens, query.top_k, route_experts) == 8
 
 
 def _csf_inline_eligible(query, config):
@@ -627,6 +691,22 @@ def validate_moe_decode_config(
         raise ValueError(
             "route outputs and split FC1 gains require the monolithic dynamic backend"
         )
+    if type(config.w4a16_small_m_occupancy) is not int:
+        raise TypeError("w4a16_small_m_occupancy must be an integer")
+    if config.w4a16_small_m_occupancy not in (1, 2):
+        raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
+    if config.w4a16_small_m_occupancy == 2:
+        if not _w4a16_small_m_occupancy_eligible(query, config):
+            raise ValueError(
+                "w4a16_small_m_occupancy=2 requires packed NVFP4 W4A16 m8 execution"
+            )
+        if (
+            config.w4a16_pipeline_stages is not None
+            and config.w4a16_pipeline_stages > 3
+        ):
+            raise ValueError(
+                "w4a16_small_m_occupancy=2 requires at most 3 pipeline stages"
+            )
     _validate_w4a16_launch(query, config)
     if type(config.micro_fc1_tile_n) is not int:
         raise TypeError("micro_fc1_tile_n must be an integer")
@@ -993,6 +1073,27 @@ def _csf_default_config(query, config, device):
                 )
             ),
         )
+    if device.compute_capability == (12, 1):
+        # On SM121 (48 SMs, LPDDR5x), inline CSF scale decode under 1 CTA/SM
+        # stalls on scale memory latency, whereas 2 CTAs/SM (3 stages) hides
+        # that latency and eliminates the upfront expand_scales launch for
+        # small-M packed NVFP4 W4A16 decode. Keep A4 prefill on expanded scales
+        # and respect explicit occupancy=1 pins.
+        a4_active = _w4a16_a4_prefill_active(query)
+        if (
+            config.backend == "w4a16"
+            and not a4_active
+            and config.w4a16_small_m_occupancy == 2
+            and _csf_inline_eligible(query, config)
+            and query.routed_rows <= 16 * query.num_experts
+            and query.num_tokens <= 32
+            and (
+                query.num_tokens >= 8
+                or (query.num_tokens >= 2 and query.hidden_size >= 4096)
+            )
+        ):
+            return replace(config, csf_inline_scales=True)
+        return config
     if device.compute_capability != (12, 0):
         return config
     nvfp4 = _nvfp4_query(query)
@@ -1076,6 +1177,29 @@ def _default_config(
             )
         query = replace(query, quant_mode=non_a16[0])
     config = _heuristic_moe_decode_config(query, device)
+    if config.backend == "w4a16":
+        pinned_occ = _w4a16_small_m_occupancy_pinned(query)
+        if pinned_occ is not None:
+            if pinned_occ == 1 or _w4a16_small_m_occupancy_eligible(query, config):
+                config = replace(config, w4a16_small_m_occupancy=pinned_occ)
+        elif (
+            device is not None
+            and device.compute_capability == (12, 1)
+            and _w4a16_small_m_occupancy_eligible(query, config)
+        ):
+            sm121_csf_occ2 = (
+                query.csf_inline_scales
+                and _csf_inline_eligible(query, config)
+                and query.routed_rows <= 16 * query.num_experts
+                and query.num_tokens <= 32
+                and (
+                    query.num_tokens >= 8
+                    or (query.num_tokens >= 2 and query.hidden_size >= 4096)
+                )
+            )
+            sm121_narrow_occ2 = query.intermediate_size <= 512 and query.num_tokens <= 2
+            if sm121_csf_occ2 or sm121_narrow_occ2:
+                config = replace(config, w4a16_small_m_occupancy=2)
     config = replace(
         config,
         nvfp4_share_input=bool(
@@ -1320,6 +1444,11 @@ def _tuning_parameters(query, device):
         w4a16_values["w4a16_fc1_pipeline_stages"] = (None, 2, 3, 4, 5)
     if _split_packed_projections_supported(query):
         w4a16_values["w4a16_packed_schedule"] = ("fused", "split")
+    if _w4a16_small_m_occupancy_eligible(query):
+        pinned_occ = _w4a16_small_m_occupancy_pinned(query)
+        w4a16_values["w4a16_small_m_occupancy"] = (
+            (pinned_occ,) if pinned_occ is not None else (1, 2)
+        )
     # Compact W4A8 backend, tile, and inline-scale choices are measured, not
     # pruned. The per-row micro kernel, the M16 dynamic kernel, and inline
     # scales each win in a band that depends on the device and routing density;
@@ -1386,6 +1515,13 @@ def _tuning_parameters(query, device):
             lambda p: (
                 p["backend"] != "micro"
                 or (nvfp4_tc_supported if p["nvfp4_decode_tc"] else micro_supported)
+            ),
+            lambda p: (
+                p["w4a16_small_m_occupancy"] != 2
+                or (
+                    p["w4a16_block_size_m"] in (None, 8)
+                    and p["w4a16_pipeline_stages"] in (None, 2, 3)
+                )
             ),
             micro_grid_fits,
         ),
@@ -1658,7 +1794,7 @@ NVFP4_PREFILL_DIRECT_POOL_TUNING = replace(
 TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=33,
-    config_schema_version=35,
+    config_schema_version=36,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
     encode_query=MoeDecodeQuery.to_dict,
@@ -1667,7 +1803,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=84,
+    candidate_contract_version=85,
     knobs=(
         Knob(
             name="backend",
@@ -1809,6 +1945,13 @@ TUNING = TuningContract(
             values=(None,),
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "w4a16", "w4a16_route_mode": "packed"}),
+        ),
+        Knob(
+            name="w4a16_small_m_occupancy",
+            values=(1,),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "w4a16"}),
+            otherwise=1,
         ),
     ),
     materialize=_materialize_tuning,
