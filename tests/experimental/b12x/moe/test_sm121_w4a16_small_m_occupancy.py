@@ -34,8 +34,9 @@ def _w4a16_query(
     a4_prefill: bool | None = False,
     controls: dict[str, object] | None = None,
 ) -> MoeDecodeQuery:
-    base_controls = {
+    base_controls: dict[str, object] = {
         "w4a16_small_m_occupancy": 1,
+        "w4a16_small_m_occupancy_pinned": False,
         "w4a16_a4_prefill_enabled": bool(a4_prefill),
     }
     if controls:
@@ -76,6 +77,7 @@ def _w4a16_query(
 def _assert_default_valid_and_reachable(
     query: MoeDecodeQuery, device: DeviceIdentity
 ) -> MoeDecodeConfig:
+    TUNING.validate_query(query, device)
     cfg = TUNING.default_config(query, device)
     TUNING.validate_config(query, cfg, device)
     choices = [candidate for _, candidate in TUNING.choices(query, device)]
@@ -103,25 +105,47 @@ def test_config_round_trip_and_validation() -> None:
         MoeDecodeConfig.from_config(
             FrozenMapping({**cfg.to_dict(), "w4a16_small_m_occupancy": True})
         )
-    with pytest.raises(ValueError, match="at most 3 pipeline stages"):
-        TUNING.validate_config(
-            query,
-            replace(
-                cfg,
-                w4a16_route_mode="packed",
-                w4a16_tile_config=(128, 64, 128, 64),
-                w4a16_block_size_m=8,
-                w4a16_pipeline_stages=4,
-                w4a16_small_m_occupancy=2,
-            ),
-            SM121,
-        )
+    for bad_stage_kwargs in (
+        {"w4a16_pipeline_stages": 4},
+        {"w4a16_pipeline_stages": 3, "w4a16_fc1_pipeline_stages": 4},
+    ):
+        with pytest.raises(ValueError, match="at most 3 pipeline stages"):
+            TUNING.validate_config(
+                query,
+                replace(
+                    cfg,
+                    w4a16_route_mode="packed",
+                    w4a16_tile_config=(128, 64, 128, 64),
+                    w4a16_block_size_m=8,
+                    w4a16_small_m_occupancy=2,
+                    **bad_stage_kwargs,
+                ),
+                SM121,
+            )
     with pytest.raises(ValueError, match="packed NVFP4 W4A16 m8"):
         TUNING.validate_config(
             _w4a16_query(num_tokens=4096, a4_prefill=True),
             replace(cfg, w4a16_route_mode="packed", w4a16_small_m_occupancy=2),
             SM121,
         )
+
+
+def test_query_control_validation_rejects_malformed_occupancy_controls() -> None:
+    for bad_occ, exc_type in (
+        (True, TypeError),
+        ("2", TypeError),
+        (2.0, TypeError),
+        (0, ValueError),
+        (3, ValueError),
+    ):
+        q = _w4a16_query(controls={"w4a16_small_m_occupancy": bad_occ})
+        with pytest.raises(exc_type, match="w4a16_small_m_occupancy"):
+            TUNING.validate_query(q, SM121)
+
+    for bad_pinned in (1, "true", None):
+        q = _w4a16_query(controls={"w4a16_small_m_occupancy_pinned": bad_pinned})
+        with pytest.raises(TypeError, match="w4a16_small_m_occupancy_pinned"):
+            TUNING.validate_query(q, SM121)
 
 
 @pytest.mark.parametrize("device", [SM120, SM121])
@@ -142,7 +166,10 @@ def test_explicit_occupancy_pin_respected_in_default_and_search() -> None:
     q_pin1 = _w4a16_query(
         num_tokens=8,
         csf_inline_scales=True,
-        controls={"w4a16_small_m_occupancy": 1, "w4a16_small_m_occupancy_pinned": True},
+        controls={
+            "w4a16_small_m_occupancy": 1,
+            "w4a16_small_m_occupancy_pinned": True,
+        },
     )
     cfg1 = _assert_default_valid_and_reachable(q_pin1, SM121)
     assert cfg1.w4a16_small_m_occupancy == 1
@@ -152,11 +179,85 @@ def test_explicit_occupancy_pin_respected_in_default_and_search() -> None:
     q_pin2 = _w4a16_query(
         num_tokens=8,
         csf_inline_scales=True,
-        controls={"w4a16_small_m_occupancy": 2, "w4a16_small_m_occupancy_pinned": True},
+        controls={
+            "w4a16_small_m_occupancy": 2,
+            "w4a16_small_m_occupancy_pinned": True,
+        },
     )
     cfg2 = _assert_default_valid_and_reachable(q_pin2, SM120)
     assert cfg2.w4a16_small_m_occupancy == 2
     assert {c.w4a16_small_m_occupancy for _, c in TUNING.choices(q_pin2, SM120)} == {2}
+
+
+def test_hybrid_a4_prefill_none_preserves_occ2_pin_and_search() -> None:
+    # Hybrid plans (a4_prefill=None with w4a16_a4_prefill_enabled=True) still
+    # compile W4A16 m8 decode kernels with small_m_occupancy while keeping
+    # csf_inline_scales=False on SM121 because A4 prefill is active.
+    q_hybrid_pin2 = _w4a16_query(
+        num_tokens=4,
+        csf_inline_scales=True,
+        a4_prefill=None,
+        controls={
+            "w4a16_a4_prefill_enabled": True,
+            "w4a16_small_m_occupancy": 2,
+            "w4a16_small_m_occupancy_pinned": True,
+        },
+    )
+    for dev in (SM120, SM121):
+        cfg = _assert_default_valid_and_reachable(q_hybrid_pin2, dev)
+        assert cfg.w4a16_small_m_occupancy == 2
+        if dev == SM121:
+            assert cfg.csf_inline_scales is False
+
+    q_hybrid_unpinned = _w4a16_query(
+        num_tokens=4,
+        csf_inline_scales=True,
+        a4_prefill=None,
+        controls={"w4a16_a4_prefill_enabled": True},
+    )
+    choices = [cfg for _, cfg in TUNING.choices(q_hybrid_unpinned, SM121)]
+    assert {cfg.w4a16_small_m_occupancy for cfg in choices} == {1, 2}
+
+
+def test_bucketed_token_capacity_straddling_m8_to_m16_is_ineligible() -> None:
+    # num_tokens=24, num_experts=32, top_k=8 has unbucketed 24*8/32 = 6.0 (< 7.2),
+    # but route_pack_token_capacity buckets 24 -> 32 (32*8/32 = 8.0 >= 7.2 -> m16).
+    q_m16 = _w4a16_query(
+        num_tokens=24,
+        num_experts=32,
+        hidden_size=4096,
+        intermediate_size=1024,
+        top_k=8,
+        csf_inline_scales=True,
+        a4_prefill=False,
+    )
+    cfg = _assert_default_valid_and_reachable(q_m16, SM121)
+    assert cfg.w4a16_small_m_occupancy == 1
+    assert cfg.csf_inline_scales is False
+    # For w4a16_block_size_m=None, autotuner must not emit duplicate occ=2 candidates.
+    none_block_choices = [
+        c for _, c in TUNING.choices(q_m16, SM121) if c.w4a16_block_size_m is None
+    ]
+    assert {c.w4a16_small_m_occupancy for c in none_block_choices} == {1}
+
+
+def test_route_num_experts_zero_falls_back_to_num_experts() -> None:
+    # ExecutionCapacity uses route_num_experts=0 as an unmapped sentinel.
+    q = replace(
+        _w4a16_query(
+            num_tokens=4,
+            num_experts=288,
+            hidden_size=4096,
+            intermediate_size=1024,
+            top_k=8,
+            csf_inline_scales=True,
+            a4_prefill=False,
+        ),
+        route_num_experts=0,
+    )
+    cfg = _assert_default_valid_and_reachable(q, SM121)
+    assert cfg.w4a16_small_m_occupancy == 2
+    assert cfg.csf_inline_scales is True
 
 
 @pytest.mark.parametrize("num_tokens", [2, 4, 8, 16, 32])
@@ -313,13 +414,14 @@ def test_w4a16_small_m_occupancy_tuning_config_cuda_graph_parity(
 
     def run_graph(
         override: MoeDecodeConfig | None,
-    ) -> tuple[torch.Tensor, MoeDecodeConfig]:
+    ) -> tuple[torch.Tensor, MoeDecodeConfig, int]:
         xp = moe.plan_execution(
             experts=experts,
             capacity=cap,
             invocation={"fast_math": True, "a4_prefill": False},
             override=override,
         )
+        blocks_holder = [1]
 
         def prep(state):
             sc = tuple(
@@ -335,6 +437,7 @@ def test_w4a16_small_m_occupancy_tuning_config_cuda_graph_parity(
                 scratch=sc,
                 input_scales_static=True,
             )
+            blocks_holder[0] = int(bd.fused_launch.blocks_per_sm)
             return PreparedCall(run=lambda: state.run(bd), output=out, owners=(sc, bd))
 
         with PreparationSession(
@@ -346,18 +449,42 @@ def test_w4a16_small_m_occupancy_tuning_config_cuda_graph_parity(
             call.run()
             torch.cuda.synchronize(device)
             g = torch.cuda.CUDAGraph()
-            with sess.capture(), torch.cuda.graph(g):
-                call.run()
-            sess.freeze()
-            g.replay()
-            torch.cuda.synchronize(device)
-            return call.output.clone(), sel
+            try:
+                with sess.capture(), torch.cuda.graph(g):
+                    call.run()
+                sess.freeze()
+                call.output.zero_()
+                g.replay()
+                torch.cuda.synchronize(device)
+                return call.output.clone(), sel, blocks_holder[0]
+            finally:
+                g.reset()
 
-    out_def, sel_def = run_graph(None)
-    if torch.cuda.get_device_capability(device) == (12, 1):
-        assert sel_def.w4a16_small_m_occupancy == 2
-        assert sel_def.csf_inline_scales is True
-
+    out_def, sel_def, bps_def = run_graph(None)
+    occ2_cfg = replace(sel_def, w4a16_small_m_occupancy=2, csf_inline_scales=True)
     ref_cfg = replace(sel_def, w4a16_small_m_occupancy=1, csf_inline_scales=False)
-    out_ref, _ = run_graph(ref_cfg)
-    torch.testing.assert_close(out_def, out_ref, rtol=0.0, atol=0.0)
+    if torch.cuda.get_device_capability(device) == (12, 1):
+        assert sel_def == occ2_cfg
+        out_occ2, bps_occ2 = out_def, bps_def
+    else:
+        out_occ2, _, bps_occ2 = run_graph(occ2_cfg)
+    out_ref, _, bps_ref = run_graph(ref_cfg)
+
+    if bps_occ2 == bps_ref:
+        torch.testing.assert_close(out_occ2, out_ref, rtol=0.0, atol=0.0)
+    else:
+        # When occ=2 doubles grid_x, split-K partitioning changes FP32 K-slice
+        # associativity before 7-bit BF16 rounding (<= 1 BF16 ULP).
+        o2_f32 = out_occ2.float()
+        ref_f32 = out_ref.float()
+        diff = (o2_f32 - ref_f32).abs()
+        differ_frac = float((out_occ2 != out_ref).sum().item()) / float(out_ref.numel())
+        rel_l2 = float(diff.norm().item()) / max(float(ref_f32.norm().item()), 1e-12)
+        cos = float(
+            torch.nn.functional.cosine_similarity(
+                ref_f32.reshape(1, -1), o2_f32.reshape(1, -1)
+            ).item()
+        )
+        assert differ_frac <= 0.01, f"M={num_tokens}: differ_frac={differ_frac:.4f}"
+        assert rel_l2 <= 1e-3, f"M={num_tokens}: rel_l2={rel_l2:.3e}"
+        assert cos >= 0.99999, f"M={num_tokens}: cos={cos:.8f}"

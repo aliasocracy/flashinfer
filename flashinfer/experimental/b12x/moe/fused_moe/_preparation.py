@@ -196,13 +196,9 @@ def _control_snapshot(
                 if w4a16_small_m_occupancy_override is not None
                 else _w4a16_small_m_occupancy()
             ),
-            **(
-                {"w4a16_small_m_occupancy_pinned": True}
-                if (
-                    w4a16_small_m_occupancy_override is not None
-                    or "B12X_W4A16_SMALL_M_OCCUPANCY" in _impl.os.environ
-                )
-                else {}
+            "w4a16_small_m_occupancy_pinned": bool(
+                w4a16_small_m_occupancy_override is not None
+                or "B12X_W4A16_SMALL_M_OCCUPANCY" in _impl.os.environ
             ),
             "w4a16_fp32_topk_weights": _FP32_TOPK_WEIGHTS,
             "w4a16_a4_prefill_enabled": a4_enabled,

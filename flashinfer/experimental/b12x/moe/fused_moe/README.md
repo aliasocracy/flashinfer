@@ -44,9 +44,13 @@ Session preparation can fix this choice with
 `True` for A4 prefill, and may pass `"a4_prefill_terms": 1` or `2` (default `1`
 for explicit `ActivationSpec.a4_prefill=True`) to select single- or two-plane
 residual activation quantization or `"w4a16_small_m_occupancy": 1` or `2`
-(defaulting to `B12X_W4A16_SMALL_M_OCCUPANCY`, `1` when unset) to select the
-W4A16 small-M resident CTA occupancy per SM without environment controls. The declared choice
-participates in the tuning query
+to pin the W4A16 small-M resident CTA occupancy per SM without environment
+controls. When neither `invocation["w4a16_small_m_occupancy"]` nor
+`B12X_W4A16_SMALL_M_OCCUPANCY` is set, `MoeDecodeConfig.w4a16_small_m_occupancy`
+is a compile-bound tuning knob searched over `(1, 2)` for eligible packed NVFP4
+`m8` W4A16 plans; setting either pins occupancy in both default selection and
+autotuning (on SM121, pinning `1` also disables the inline-CSF decode default).
+The declared choice participates in the tuning query
 and compilation identity. Binding inherits it when the argument is omitted;
 an explicit conflicting choice is rejected. An A16 declaration can tune both
 inline CSF and scratch expansion even when the weights retain A4 capability.
@@ -93,7 +97,13 @@ rows divided by the declared expert count. NVFP4 switches to M32 at 12 rows
 per expert and eligible materialized M128 at 48; noncompact MXFP4 uses M32
 from 16 rows per expert and retains its dense M64 crossover. These are untuned
 defaults; autotuning retains both supported scale choices, including compact
-N64 inline candidates. SM121 retains its device-specific defaults.
+N64 inline candidates. On SM121, untuned packed NVFP4 `m8` W4A16 decode defaults
+to `w4a16_small_m_occupancy=2` with `csf_inline_scales=True` for NVFP4+CSF
+non-A4-prefill workloads (`routed_rows <= 16 * num_experts`, `num_tokens <= 32`,
+and `num_tokens >= 8` or `num_tokens >= 2` with `hidden_size >= 4096`), and to
+`w4a16_small_m_occupancy=2` for narrow experts (`intermediate_size <= 512`) at
+`num_tokens <= 2`; SM121 A4 prefill retains `w4a16_small_m_occupancy=1` and
+expanded scales.
 
 M16/M32 inline candidates at routing densities above one tile per expert are
 searched only at `B12X_AUTOTUNE_EFFORT=audit`; the default effort omits them.

@@ -437,6 +437,15 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
         query.numerical_recipe, str
     ):
         raise TypeError("MoE numerical_recipe must be a string or null")
+    if "w4a16_small_m_occupancy" in query.controls:
+        occ = query.controls["w4a16_small_m_occupancy"]
+        if type(occ) is not int:
+            raise TypeError("w4a16_small_m_occupancy must be an integer (1 or 2)")
+        if occ not in (1, 2):
+            raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
+    if "w4a16_small_m_occupancy_pinned" in query.controls:
+        if type(query.controls["w4a16_small_m_occupancy_pinned"]) is not bool:
+            raise TypeError("w4a16_small_m_occupancy_pinned must be boolean")
     if type(query.shared_input_scales) is not bool:
         raise TypeError("shared_input_scales must be boolean")
     if type(query.csf_inline_scales) is not bool:
@@ -484,8 +493,17 @@ def _w4a16_small_m_occupancy_pinned(query: MoeDecodeQuery) -> int | None:
     raw = query.controls.get("w4a16_small_m_occupancy")
     if raw is None:
         return None
-    if query.controls.get("w4a16_small_m_occupancy_pinned", False) or int(raw) == 2:
-        return int(raw)
+    if type(raw) is not int:
+        raise TypeError("w4a16_small_m_occupancy must be an integer (1 or 2)")
+    if raw not in (1, 2):
+        raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
+    pinned = query.controls.get("w4a16_small_m_occupancy_pinned", False)
+    if type(pinned) is not bool:
+        raise TypeError("w4a16_small_m_occupancy_pinned must be boolean")
+    # Also honor legacy hand-built queries that set controls["w4a16_small_m_occupancy"]=2
+    # without recording w4a16_small_m_occupancy_pinned.
+    if pinned or raw == 2:
+        return raw
     return None
 
 
@@ -500,7 +518,9 @@ def _w4a16_small_m_occupancy_eligible(
         return False
     if query.source_format != "modelopt_nvfp4":
         return False
-    if _w4a16_a4_prefill_active(query):
+    # Exclude only plans fixed to A4 prefill; hybrid plans (a4_prefill=None)
+    # still compile W4A16 small-M decode kernels with small_m_occupancy.
+    if query.a4_prefill is True:
         return False
     from ._impl import _w4a16_weight_layout_for_source
 
@@ -520,14 +540,30 @@ def _w4a16_small_m_occupancy_eligible(
     )
     if block is not None:
         return block == 8
-    from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
-
-    route_experts = (
-        query.num_experts
-        if query.route_num_experts is None
-        else query.route_num_experts
+    from b12x.moe._shared.kernels.w4a16.host import (
+        route_pack_token_capacity,
+        select_route_block_size_m,
     )
-    return select_route_block_size_m(query.num_tokens, query.top_k, route_experts) == 8
+
+    route_experts = query.route_num_experts or query.num_experts
+    bucketed_tokens = route_pack_token_capacity(query.num_tokens, query.top_k)
+    return select_route_block_size_m(bucketed_tokens, query.top_k, route_experts) == 8
+
+
+def _sm121_csf_small_m_band(query: MoeDecodeQuery, config: MoeDecodeConfig) -> bool:
+    """Small-M packed NVFP4+CSF decode band where SM121 prefers occ=2 + inline CSF."""
+    return bool(
+        query.csf_inline_scales
+        and config.backend == "w4a16"
+        and not _w4a16_a4_prefill_active(query)
+        and _csf_inline_eligible(query, config)
+        and query.routed_rows <= 16 * query.num_experts
+        and query.num_tokens <= 32
+        and (
+            query.num_tokens >= 8
+            or (query.num_tokens >= 2 and query.hidden_size >= 4096)
+        )
+    )
 
 
 def _csf_inline_eligible(query, config):
@@ -703,6 +739,9 @@ def validate_moe_decode_config(
         if (
             config.w4a16_pipeline_stages is not None
             and config.w4a16_pipeline_stages > 3
+        ) or (
+            config.w4a16_fc1_pipeline_stages is not None
+            and config.w4a16_fc1_pipeline_stages > 3
         ):
             raise ValueError(
                 "w4a16_small_m_occupancy=2 requires at most 3 pipeline stages"
@@ -1079,18 +1118,8 @@ def _csf_default_config(query, config, device):
         # that latency and eliminates the upfront expand_scales launch for
         # small-M packed NVFP4 W4A16 decode. Keep A4 prefill on expanded scales
         # and respect explicit occupancy=1 pins.
-        a4_active = _w4a16_a4_prefill_active(query)
-        if (
-            config.backend == "w4a16"
-            and not a4_active
-            and config.w4a16_small_m_occupancy == 2
-            and _csf_inline_eligible(query, config)
-            and query.routed_rows <= 16 * query.num_experts
-            and query.num_tokens <= 32
-            and (
-                query.num_tokens >= 8
-                or (query.num_tokens >= 2 and query.hidden_size >= 4096)
-            )
+        if config.w4a16_small_m_occupancy == 2 and _sm121_csf_small_m_band(
+            query, config
         ):
             return replace(config, csf_inline_scales=True)
         return config
@@ -1187,16 +1216,7 @@ def _default_config(
             and device.compute_capability == (12, 1)
             and _w4a16_small_m_occupancy_eligible(query, config)
         ):
-            sm121_csf_occ2 = (
-                query.csf_inline_scales
-                and _csf_inline_eligible(query, config)
-                and query.routed_rows <= 16 * query.num_experts
-                and query.num_tokens <= 32
-                and (
-                    query.num_tokens >= 8
-                    or (query.num_tokens >= 2 and query.hidden_size >= 4096)
-                )
-            )
+            sm121_csf_occ2 = _sm121_csf_small_m_band(query, config)
             sm121_narrow_occ2 = query.intermediate_size <= 512 and query.num_tokens <= 2
             if sm121_csf_occ2 or sm121_narrow_occ2:
                 config = replace(config, w4a16_small_m_occupancy=2)
@@ -1529,10 +1549,12 @@ def _tuning_parameters(query, device):
             compact_packed_search,
             # External multi-CTA Triton route planning loses to the internal
             # planner at M>=4096 due to launch overhead and unsorted scatter.
-            lambda p: not (
-                query.prequantized_input
-                and query.num_tokens >= 4096
-                and p["route_planner"] == "triton"
+            lambda p: (
+                not (
+                    query.prequantized_input
+                    and query.num_tokens >= 4096
+                    and p["route_planner"] == "triton"
+                )
             ),
             # Caps below a quarter of the ladder's top rung never win a race.
             lambda p: (
