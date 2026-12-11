@@ -49,9 +49,9 @@ from b12x.comm.pcie._cute_intrinsics import (
     st_relaxed_sys_global_v4_u32,
 )
 from b12x.comm.pcie._oneshot_cute import (
-    _MAX_RANKS,
     _PLAIN_GRAPH_ARRIVED_OFFSET,
     _PLAIN_GRAPH_EPOCH_OFFSET,
+    _MAX_RANKS,
     get_oneshot_launcher,
 )
 from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReducePool, _CuTeOneshotBackend

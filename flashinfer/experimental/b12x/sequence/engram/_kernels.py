@@ -6,7 +6,11 @@ import torch
 import triton
 import triton.language as tl
 
+from ._impl import _HASH_VEC_BLOCK_T
 from ..ple_hash._kernels import _request_ids_kernel, _source_token
+
+_HASH_VEC_NUM_HEADS = 24
+_HASH_VEC_NUM_WARPS = 4
 
 
 @triton.jit
@@ -22,8 +26,8 @@ def _compress(ids, token_mask, token_map, num_tokens, compressed, V: tl.constexp
     tl.store(compressed + i, value)
 
 
-@triton.jit
-def _hash(
+@triton.jit(do_not_specialize=["total_tokens"])
+def _hash_vec(
     compressed,
     starts,
     slots,
@@ -34,29 +38,67 @@ def _hash(
     primes,
     offsets,
     hashes,
+    total_tokens,
     PAD: tl.constexpr,
+    BLOCK_T: tl.constexpr = _HASH_VEC_BLOCK_T,
+    NUM_HEADS: tl.constexpr = _HASH_VEC_NUM_HEADS,
 ):
-    t, head = tl.program_id(0), tl.program_id(1)
-    req = tl.load(request_ids + t)
-    live = (t < tl.load(num_tokens)) & (req >= 0)
-    start = tl.load(starts + req, live, 0)
-    slot = tl.load(slots + req, live, 0)
-    blocked = tl.full((), False, tl.int1)
-    mixed = tl.full((), 0, tl.int64)
-    order = head // 8 + 2
-    for lag in tl.static_range(4):
-        source = _source_token(
-            compressed, history, start, slot, t - start, -lag, -1, live, MAX_ORDER=4
-        )
-        blocked |= source == -1
-        value = tl.where(blocked, PAD, source).to(tl.int64)
-        multiplier = tl.load(multipliers + lag)
-        mixed ^= tl.where(lag < order, value * multiplier, 0)
-    prime = tl.load(primes + head)
-    remainder = mixed % prime
-    remainder = tl.where(remainder < 0, remainder + prime, remainder)
-    result = remainder + tl.load(offsets + head)
-    tl.store(hashes + t.to(tl.int64) * 24 + head, tl.where(live, result, -1))
+    """Vectorized BLOCK_T=128 Engram XOR-mod hashing.
+
+    Computes ``mixed_order2``, ``mixed_order3``, ``mixed_order4`` once per token instead of
+    24x, reducing 442K 1-thread CTAs (T=18432, 24 heads) to 144 4-warp CTAs.
+    """
+    t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+    in_bounds = t < total_tokens
+    nt = tl.load(num_tokens)
+    req = tl.load(request_ids + t, mask=in_bounds, other=-1)
+    live = in_bounds & (t < nt) & (req >= 0)
+    start = tl.load(starts + req, mask=live, other=0)
+    slot = tl.load(slots + req, mask=live, other=0)
+    q_rel = t - start
+
+    blocked = tl.full((BLOCK_T,), False, tl.int1)
+    m0 = tl.load(multipliers + 0)
+    m1 = tl.load(multipliers + 1)
+    m2 = tl.load(multipliers + 2)
+    m3 = tl.load(multipliers + 3)
+
+    s0 = _source_token(
+        compressed, history, start, slot, q_rel, 0, -1, live, MAX_ORDER=4
+    )
+    blocked = blocked | (s0 == -1)
+    v0 = tl.where(blocked, PAD, s0).to(tl.int64)
+
+    s1 = _source_token(
+        compressed, history, start, slot, q_rel, -1, -1, live, MAX_ORDER=4
+    )
+    blocked = blocked | (s1 == -1)
+    v1 = tl.where(blocked, PAD, s1).to(tl.int64)
+
+    s2 = _source_token(
+        compressed, history, start, slot, q_rel, -2, -1, live, MAX_ORDER=4
+    )
+    blocked = blocked | (s2 == -1)
+    v2 = tl.where(blocked, PAD, s2).to(tl.int64)
+
+    s3 = _source_token(
+        compressed, history, start, slot, q_rel, -3, -1, live, MAX_ORDER=4
+    )
+    blocked = blocked | (s3 == -1)
+    v3 = tl.where(blocked, PAD, s3).to(tl.int64)
+
+    mixed_order2 = (v0 * m0) ^ (v1 * m1)
+    mixed_order3 = mixed_order2 ^ (v2 * m2)
+    mixed_order4 = mixed_order3 ^ (v3 * m3)
+
+    t64 = t.to(tl.int64) * NUM_HEADS
+    for h in tl.static_range(NUM_HEADS):
+        mixed = mixed_order2 if h < 8 else (mixed_order3 if h < 16 else mixed_order4)
+        prime = tl.load(primes + h)
+        remainder = mixed % prime
+        remainder = tl.where(remainder < 0, remainder + prime, remainder)
+        result = remainder + tl.load(offsets + h)
+        tl.store(hashes + t64 + h, tl.where(live, result, -1), mask=in_bounds)
 
 
 @triton.jit(do_not_specialize=["prepared_tokens"])
