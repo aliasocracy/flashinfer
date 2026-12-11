@@ -843,15 +843,26 @@ class _KernelCaps:
         )
 
 
-def _qwen_row_splits(rows: int, kv_heads: int) -> int:
+def _qwen_row_splits(
+    rows: int, kv_heads: int, *, split_cta_cap: int = 0
+) -> int:
     if rows == 1:
         return 64
     if rows <= 4:
         return 32
-    return 16 if rows <= split_row_limit(kv_heads) else 1
+    if rows > split_row_limit(kv_heads):
+        return 1
+    splits = 16
+    if split_cta_cap > 0:
+        row_heads = rows * kv_heads
+        while splits > 2 and row_heads * splits > split_cta_cap:
+            splits //= 2
+    return splits
 
 
-def _target_splits(caps: Caps, rows: int) -> tuple[int, int]:
+def _target_splits(
+    caps: Caps, rows: int, *, split_cta_cap: int = 0
+) -> tuple[int, int]:
     from ._sparse_gqa_cute_config import (
         BLOCK_N as QWEN_CUTE_BLOCK_N,
         NUM_SPLITS as QWEN_CUTE_NUM_SPLITS,
@@ -867,7 +878,7 @@ def _target_splits(caps: Caps, rows: int) -> tuple[int, int]:
         splits=QWEN_CUTE_NUM_SPLITS,
     ):
         return QWEN_CUTE_BLOCK_N, caps.attention_splits or _qwen_row_splits(
-            int(rows), int(caps.kv_heads)
+            int(rows), int(caps.kv_heads), split_cta_cap=split_cta_cap
         )
     raise NotImplementedError(
         "QSA requires the CuTe Qwen sparse-GQA geometry: q_heads divisible by "
@@ -880,6 +891,8 @@ def _target_splits(caps: Caps, rows: int) -> tuple[int, int]:
 
 def _scratch_layout(
     caps: Caps,
+    *,
+    split_cta_cap: int = 0,
 ) -> tuple[_ScratchLayout, int, int, int, int, int]:
     workspace_q_rows = int(caps.max_q_rows)
     score_width_limit = max(
@@ -910,7 +923,7 @@ def _scratch_layout(
     )
     score_nbytes = workspace_q_rows * score_workspace_width * torch.float32.itemsize
     max_split_row_product = max(
-        rows * _target_splits(caps, rows)[1]
+        rows * _target_splits(caps, rows, split_cta_cap=split_cta_cap)[1]
         for rows in range(1, min(workspace_q_rows, split_row_limit(caps.kv_heads)) + 1)
     )
     partial_output_nbytes = (
@@ -1284,7 +1297,9 @@ def _materialize(
         num_score_chunks,
         max_split_row_product,
         workspace_q_rows,
-    ) = _scratch_layout(caps)
+    ) = _scratch_layout(
+        caps, split_cta_cap=config.sparse_gqa_split_cta_cap
+    )
     return _MaterializedPlan(
         caps=caps,
         abi=abi,
@@ -1592,6 +1607,7 @@ def compile_qsa(
                 dcp_rank=caps.dcp_rank,
                 cp_kv_cache_interleave_size=caps.cp_kv_cache_interleave_size,
                 attention_splits=caps.attention_splits,
+                sparse_gqa_split_cta_cap=config.sparse_gqa_split_cta_cap,
                 programs=SimpleNamespace(support=support, sparse=sparse),
             )
         if not support:
@@ -2501,6 +2517,7 @@ def _qsa_decode_impl(
     dcp_rank: int = 0,
     cp_kv_cache_interleave_size: int = 1,
     attention_splits: int = 0,
+    sparse_gqa_split_cta_cap: int = 0,
     programs: QsaPrograms | None = None,
     cache_only: bool = False,
     groups_only: bool = False,
@@ -2916,7 +2933,9 @@ def _qsa_decode_impl(
             attention_slice = slice(
                 row_offset + attention_start, row_offset + attention_start + count
             )
-            block_n, splits = _target_splits(caps, count)
+            block_n, splits = _target_splits(
+                caps, count, split_cta_cap=int(sparse_gqa_split_cta_cap)
+            )
             split_output = None
             split_lse = None
             if caps.attention_splits or splits > 1:
@@ -3146,6 +3165,7 @@ def _qsa_decode_op(
         dcp_rank=state.caps.dcp_rank,
         cp_kv_cache_interleave_size=state.caps.cp_kv_cache_interleave_size,
         attention_splits=state.caps.attention_splits,
+        sparse_gqa_split_cta_cap=state.config.sparse_gqa_split_cta_cap,
         programs=state.programs,
         cache_only=cache_only,
         groups_only=groups_only,
@@ -3471,6 +3491,7 @@ def _qsa_decode_shared_op(
         dcp_rank=state.caps.dcp_rank,
         cp_kv_cache_interleave_size=state.caps.cp_kv_cache_interleave_size,
         attention_splits=state.caps.attention_splits,
+        sparse_gqa_split_cta_cap=state.config.sparse_gqa_split_cta_cap,
         programs=state.programs,
         cache_only=cache_only,
         groups_only=groups_only,
@@ -3758,6 +3779,7 @@ def _run(
             dcp_rank=caps.dcp_rank,
             cp_kv_cache_interleave_size=caps.cp_kv_cache_interleave_size,
             attention_splits=caps.attention_splits,
+            sparse_gqa_split_cta_cap=binding.state.config.sparse_gqa_split_cta_cap,
             programs=programs,
             cache_only=cache_only,
             groups_only=groups_only,
@@ -4428,7 +4450,11 @@ def _qsa_attention_op(
     for start in range(0, rows, work_rows):
         count = min(work_rows, rows - start)
         row_slice = slice(start, start + count)
-        block_n, splits = _target_splits(state.caps, count)
+        block_n, splits = _target_splits(
+            state.caps,
+            count,
+            split_cta_cap=state.config.sparse_gqa_split_cta_cap,
+        )
         launch_sparse_paged_gqa(
             query=query[row_slice],
             key_cache=main_k_cache,

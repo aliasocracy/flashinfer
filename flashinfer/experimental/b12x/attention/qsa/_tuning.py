@@ -109,12 +109,18 @@ class QsaQuery:
 class QsaConfig:
     backend: str
     sparse_gqa_direct_kv_warps: int = 2
+    sparse_gqa_split_cta_cap: int = 0
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "QsaConfig":
-        if set(payload) != {"backend", "sparse_gqa_direct_kv_warps"}:
+        if set(payload) != {
+            "backend",
+            "sparse_gqa_direct_kv_warps",
+            "sparse_gqa_split_cta_cap",
+        }:
             raise ValueError(
-                "QSA configs require exactly backend and sparse_gqa_direct_kv_warps"
+                "QSA configs require exactly backend, sparse_gqa_direct_kv_warps, "
+                "and sparse_gqa_split_cta_cap"
             )
         backend = payload["backend"]
         if not isinstance(backend, str):
@@ -122,25 +128,37 @@ class QsaConfig:
         direct_kv_warps = payload["sparse_gqa_direct_kv_warps"]
         if not isinstance(direct_kv_warps, int) or isinstance(direct_kv_warps, bool):
             raise TypeError("QSA sparse_gqa_direct_kv_warps must be an integer")
+        split_cta_cap = payload["sparse_gqa_split_cta_cap"]
+        if not isinstance(split_cta_cap, int) or isinstance(split_cta_cap, bool):
+            raise TypeError("QSA sparse_gqa_split_cta_cap must be an integer")
         return cls(
             backend=backend,
             sparse_gqa_direct_kv_warps=direct_kv_warps,
+            sparse_gqa_split_cta_cap=split_cta_cap,
         )
 
     def to_dict(self) -> dict[str, object]:
         return {
             "backend": self.backend,
             "sparse_gqa_direct_kv_warps": self.sparse_gqa_direct_kv_warps,
+            "sparse_gqa_split_cta_cap": self.sparse_gqa_split_cta_cap,
         }
 
 
 def _default_config(
     _query: QsaQuery,
-    _device: DeviceIdentity | None,
+    device: DeviceIdentity | None,
 ) -> QsaConfig:
+    # On SM121 (GB10, 48 SMs), capping rows * kv_heads * splits <= 256 avoids
+    # 4x-16x oversplitting and FP32 partial-merge overhead for larger row counts
+    # while keeping decode (rows <= 4 or rows * kv_heads <= 16) unchanged.
+    split_cta_cap = (
+        256 if getattr(device, "compute_capability", None) == (12, 1) else 0
+    )
     return QsaConfig(
         backend="cutedsl",
         sparse_gqa_direct_kv_warps=2,
+        sparse_gqa_split_cta_cap=split_cta_cap,
     )
 
 
@@ -304,6 +322,12 @@ def _validate_config(
         or config.sparse_gqa_direct_kv_warps not in (1, 2, 4)
     ):
         raise ValueError("QSA sparse_gqa_direct_kv_warps must be 1, 2, or 4")
+    if (
+        not isinstance(config.sparse_gqa_split_cta_cap, int)
+        or isinstance(config.sparse_gqa_split_cta_cap, bool)
+        or config.sparse_gqa_split_cta_cap not in (0, 256)
+    ):
+        raise ValueError("QSA sparse_gqa_split_cta_cap must be 0 or 256")
 
 
 # The cache page counts size the caller's pools; they do not change which
@@ -320,14 +344,25 @@ def _encode_query(query: QsaQuery) -> dict[str, object]:
     }
 
 
-def _parameters(query: QsaQuery, _device: DeviceIdentity | None) -> ParameterSpace:
-    return ParameterSpace.create(TUNING.knobs, autotune_effort=query.autotune_effort)
+def _parameters(query: QsaQuery, device: DeviceIdentity | None) -> ParameterSpace:
+    default_cap = _default_config(query, device).sparse_gqa_split_cta_cap
+    cap_active = (
+        getattr(device, "compute_capability", None) == (12, 1)
+        and query.attention_splits == 0
+        and query.max_q_rows > 4
+        and query.max_q_rows * query.kv_heads > 16
+    )
+    return ParameterSpace.create(
+        TUNING.knobs,
+        values={"sparse_gqa_split_cta_cap": (0, 256) if cap_active else (default_cap,)},
+        autotune_effort=query.autotune_effort,
+    )
 
 
 TUNING = TuningContract(
     component_id="attention.qsa",
     query_schema_version=24,
-    config_schema_version=22,
+    config_schema_version=23,
     query_fields=_KEY_FIELDS,
     config_fields=frozenset(QsaConfig.__dataclass_fields__),
     encode_query=_encode_query,
@@ -343,9 +378,14 @@ TUNING = TuningContract(
             values=(1, 2, 4),
             binding=ParameterBinding.COMPILE,
         ),
+        Knob(
+            name="sparse_gqa_split_cta_cap",
+            values=(0, 256),
+            binding=ParameterBinding.COMPILE,
+        ),
     ),
     parameters=_parameters,
-    candidate_contract_version=5,
+    candidate_contract_version=6,
 )
 
 
