@@ -137,6 +137,30 @@ def parameters(query, device):
 
 def default_config(query, device):
     if _fused_supported(device):
+        if getattr(device, "compute_capability", None) == (12, 1):
+            out_features = query.streams * query.hidden_size
+            # On SM121 (GB10), small-M high-rank decode wastes most of the fused
+            # tile_m=32 MMA tile; 4-row/CTA SIMT GEMV + gate mean reads the weight
+            # matrix with higher effective bandwidth while keeping logits in L2.
+            if (
+                query.streams >= 4
+                and out_features >= 4096
+                and (
+                    (query.max_rows == 1 and query.rank >= 96)
+                    or (query.max_rows <= 4 and query.rank >= 192)
+                )
+            ):
+                return Config(
+                    implementation="simt",
+                    rows_per_tile=4,
+                    block_threads=128,
+                    gate_block=256,
+                )
+            # For large-M high-rank prefill with <= 4 streams, tile_m=64 doubles
+            # weight reuse across rows while tile_k=32 keeps 3-stage SMEM compact
+            # without spilling the accumulator (64 * 32 * streams <= 8192).
+            if query.max_rows >= 1024 and query.rank >= 256 and query.streams <= 4:
+                return Config(tile_m=64, tile_h=32, tile_k=32, num_stages=3)
         return Config()
     existing = GEMV_TUNING.default_config(projection_query(query), device)
     return Config(
@@ -189,6 +213,7 @@ TUNING = TuningContract(
         ),
         Knob(name="gate_block", values=None, binding=ParameterBinding.COMPILE),
     ),
+    candidate_contract_version=2,
     parameters=parameters,
     materialize=lambda q, d, c: Config(**dict(c)),
 )
