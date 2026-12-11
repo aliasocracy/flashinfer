@@ -411,7 +411,7 @@ def test_multiquery_dense_bit_exact_page_sizes_and_heads(page_size: int, heads: 
     )
     state, binding, _ = _prepare_and_run(caps, args)
     assert state.multiquery_dense is not None
-    assert int(binding.runtime.scratch["merge_state"].count_nonzero().item()) == 0
+    assert int(binding.runtime.scratch["state"].count_nonzero().item()) == 0
     ref = _reference_scores(
         q_mxfp4,
         q_scales,
@@ -566,8 +566,8 @@ def test_multiquery_explicit_request_mapping_qtile8(
 
 
 @pytest.mark.parametrize("hierarchical", [False, True])
-def test_multiquery_default_qtile8_shared_pages_h32(hierarchical: bool):
-    """Default policy selects q_tile=8, ctas=1 for wave-neutral H=32 shared-page batches."""
+def test_multiquery_default_qtile8_request_mapped_h32(hierarchical: bool):
+    """Default policy selects q_tile=8, ctas=1 for wave-neutral H=32 request-mapped batches."""
     from b12x.attention.dsa_indexer._mxfp4_tuning import multiquery_q_tile
     from b12x.preparation.device import detect_device
 
@@ -637,7 +637,7 @@ def test_multiquery_default_qtile8_shared_pages_h32(hierarchical: bool):
         width=width,
         hierarchical=hierarchical,
         sms=sm_count,
-        shared_pages=True,
+        num_requests=batch,
     )
     spec = state.multiquery_hierarchical if hierarchical else state.multiquery_dense
     assert spec is not None and spec[:2] == (expected_qt, 1)

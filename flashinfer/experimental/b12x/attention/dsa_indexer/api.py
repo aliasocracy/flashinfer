@@ -47,6 +47,7 @@ class Caps:
     max_candidates: int = 0
     candidate_topk_blocks: int = 0
     reserve_sms: int = 0
+    persistent_merge_state: bool = False
 
     def __post_init__(self):
         device = torch.device(self.device)
@@ -87,6 +88,9 @@ class Caps:
         object.__setattr__(
             self, "candidate_topk_blocks", int(self.candidate_topk_blocks)
         )
+        object.__setattr__(
+            self, "persistent_merge_state", bool(self.persistent_merge_state)
+        )
         validate_reserve_sms(self.reserve_sms)
         if self.cache_format == "fp8":
             if self.page_size != PAGED_INDEX_PAGE_SIZE:
@@ -95,6 +99,8 @@ class Caps:
                 )
             if self.max_candidates or self.candidate_topk_blocks:
                 raise ValueError("FP8 indexer does not support MXFP4 candidate routes")
+            if self.persistent_merge_state:
+                raise ValueError("FP8 indexer does not support persistent_merge_state")
             return
         if self.route not in ("auto", "paged_fused"):
             raise ValueError("MXFP4 route must be auto or paged_fused")
@@ -145,6 +151,7 @@ def bind(
     score_width: int | None = None,
     request_ids: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
+    persistent_merge_state: torch.Tensor | None = None,
 ) -> Binding:
     """Bind real tensors to a prepared FP8 or MXFP4 plan.
 
@@ -155,6 +162,15 @@ def bind(
     Only MXFP4 accepts request grouping metadata. Supply at most one of
     ``request_ids`` (a request row per query) and ``query_start_loc`` (query
     offsets delimiting each request).
+
+    When the plan was prepared with ``Caps(..., persistent_merge_state=True)``
+    (or ``persistent_merge_state`` in invocation metadata) and
+    ``merge_state_numel(plan, device=...) > 0``, callers must pass a
+    contiguous, 16-byte-aligned ``int32`` CUDA tensor of at least
+    ``merge_state_numel`` elements that has been **zero-initialized once before
+    first use**. The self-resetting kernel restores its state words to zero
+    before returning so repeated launches and CUDA-graph replays stay clean
+    without an external reset kernel.
     """
     if not isinstance(plan, Plan):
         raise TypeError("bind requires a session-prepared Plan")
@@ -185,6 +201,7 @@ def bind(
             score_width=score_width,
             request_ids=request_ids,
             query_start_loc=query_start_loc,
+            persistent_merge_state=persistent_merge_state,
         )
         return Binding(
             plan=plan,
@@ -201,6 +218,8 @@ def bind(
         raise ValueError("FP8 prepared plan requires q_fp8 only")
     if request_ids is not None or query_start_loc is not None:
         raise ValueError("request grouping metadata requires an MXFP4 prepared plan")
+    if persistent_merge_state is not None:
+        raise ValueError("persistent_merge_state requires an MXFP4 prepared plan")
     if (active_width is None) != (plan.query.operands["active_width"] is None):
         raise ValueError("active_width presence must match the prepared declaration")
     caps = state.layout.caps
@@ -251,10 +270,15 @@ def quantize_q_mxfp4(
     *,
     q_mxfp4: torch.Tensor,
     q_scales: torch.Tensor,
+    angles: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize Q with the callable retained by an MXFP4 prepared plan."""
+    """Quantize Q with the callable retained by an MXFP4 prepared plan.
+
+    When ``angles`` (shape ``(tokens, 64)`` float32, packed ``[cos(:32), sin(:32)]``)
+    is supplied, fuses tail-64 interleaved Q-RoPE (rounded to BF16) into the CuTe quantizer.
+    """
     return _mxfp4_state(plan, query.device).quantize_query(
-        query, q_mxfp4=q_mxfp4, q_scales=q_scales
+        query, q_mxfp4=q_mxfp4, q_scales=q_scales, angles=angles
     )
 
 
@@ -277,6 +301,25 @@ def scratch_specs(plan: Plan, *, device: torch.device):
         raise TypeError("scratch_specs requires a session-prepared Plan")
     state = require_prepared(plan, "attention.dsa_indexer", device)
     return state.layout.scratch_specs()
+
+
+def merge_state_numel(plan: Plan, *, device: torch.device) -> int:
+    """Return int32 element count for caller-owned ``persistent_merge_state``, or 0 if unused.
+
+    When non-zero and the plan was prepared with ``Caps(..., persistent_merge_state=True)``,
+    allocate ``torch.zeros((numel,), dtype=torch.int32, device=device)`` (16-byte aligned,
+    zero-initialized once before first use) and pass it as ``persistent_merge_state`` to
+    :func:`bind`. MultiQuery plans do not use cooperative merge state and return ``0``.
+    """
+    if not isinstance(plan, Plan):
+        raise TypeError("merge_state_numel requires a session-prepared Plan")
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    state = require_prepared(plan, "attention.dsa_indexer", dev)
+    if isinstance(state, MXFP4PreparedState):
+        return state.merge_state_numel
+    return 0
 
 
 def run(binding: Binding) -> torch.Tensor:
@@ -323,6 +366,7 @@ __all__ = [
     "bind",
     "run",
     "scratch_specs",
+    "merge_state_numel",
     "invocation_from_descriptors",
     "invocation_from_tensors",
     "quantize_q_mxfp4",
