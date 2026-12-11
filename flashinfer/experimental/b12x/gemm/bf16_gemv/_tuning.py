@@ -352,6 +352,25 @@ def default_config(query, device):
             )
             return GemvConfig(backend="prefill", prefill_tile=opt_tile)
         return GemvConfig(backend="prefill", prefill_tile=None)
+    # On SM121 (48 SMs, 24 MiB L2, LPDDR5x), wide LM heads up to M=256 remain
+    # DRAM-bandwidth-bound and benefit from Bf16PrefillKernel tk=128 TMA with
+    # evict-first weight streaming while keeping backend="torch" unpruned.
+    if (
+        sm121
+        and _prefill_eligible(query)
+        and query.out_features >= 32768
+        and 17 <= query.max_rows <= 256
+        and query.in_features >= 1024
+        and query.in_features % 128 == 0
+    ):
+        opt_tile = (
+            (48, 64, 128, 3, 2)
+            if query.max_rows <= 48
+            else (
+                (64, 64, 128, 4, 2) if query.max_rows <= 128 else (128, 64, 128, 4, 2)
+            )
+        )
+        return GemvConfig(backend="prefill", prefill_tile=opt_tile)
     if (
         _torch_eligible(query)
         and query.max_rows > 8
