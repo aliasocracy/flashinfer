@@ -192,3 +192,51 @@ def test_bf16_constraint_requires_mixed_v41_cache_format():
             cache_format="deepseek_v4",
             compute_mode="bf16",
         )
+
+
+def test_sm121_v41_auto_defaults_to_bf16_and_preserves_sm120_and_v4():
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx_5080 = DeviceIdentity("nvidia", (12, 0), 84, "NVIDIA GeForce RTX 5080")
+
+    for mode in ("decode", "extend", "verify", "draft_extend"):
+        for heads in (8, 16, 24, 32, 64, 128):
+            plan = declaration(heads=heads, mode=mode, arithmetic="auto")
+            q = plan.query
+            cfg_gb10 = TUNING.default_config(q, gb10)
+            assert cfg_gb10.v41_compute_mode == "bf16"
+            assert cfg_gb10.v41_heads_per_block == 16
+            TUNING.validate_config(q, cfg_gb10, gb10)
+            off_set = {
+                c
+                for _, c in TUNING.choices(
+                    replace(q, autotune_effort="off"), gb10
+                )
+            }
+            def_set = {c for _, c in TUNING.choices(q, gb10)}
+            audit_set = {
+                c
+                for _, c in TUNING.choices(
+                    replace(q, autotune_effort="audit"), gb10
+                )
+            }
+            assert off_set == {cfg_gb10}
+            assert cfg_gb10 in def_set
+            assert def_set <= audit_set
+
+            for other in (DEVICE, rtx_5080, None):
+                cfg_other = TUNING.default_config(q, other)
+                assert cfg_other.v41_compute_mode == "fp8"
+                assert cfg_other.v41_heads_per_block == (
+                    8 if mode == "decode" and heads % 16 else 16
+                )
+
+    # deepseek_v4 must retain v41_compute_mode="fp8" on SM121.
+    v4_query = replace(
+        declaration(heads=64, mode="decode", arithmetic="auto").query,
+        cache_format="deepseek_v4",
+        kv_dtype="float8_e4m3fn",
+    )
+    cfg_v4 = TUNING.default_config(v4_query, gb10)
+    assert cfg_v4.v41_compute_mode == "fp8"
+    assert cfg_v4.v41_heads_per_block == 16
+    TUNING.validate_config(v4_query, cfg_v4, gb10)
