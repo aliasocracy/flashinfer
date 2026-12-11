@@ -45,6 +45,10 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.dsmem import (
+    _is_offline_compile_worker,
+    device_cluster_launch_supported,
+)
 
 from ._cute_kernels import _add, _fake_pointer, _numeric_type, _pointer
 
@@ -102,7 +106,7 @@ def _st_cluster(smem_ptr, rank, value, *, loc=None, ip=None):
         None,
         [address, Float32(value).ir_value()],
         "st.shared::cluster.f32 [$0], $1;",
-        "r,f",
+        "r,f,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1689,6 +1693,10 @@ class _ScalarGdnVRecurrenceNormPdl:
             start = Int32(starts[request])
             end = Int32(starts[request + 1])
             count = end - start
+            if cutlass.const_expr(self.tiles > 1):
+                # Peers' shared memory may be written only once every CTA of the cluster runs.
+                # Overlap V conv and state/Q/K DRAM loads with cluster_arrive_relaxed -> cluster_wait.
+                cute.arch.cluster_arrive_relaxed()
             source = Int64(indices[request.to(Int64) * index_stride])
             norm_value = Float32(norm_weight[row])
             slot = Int64(conv_slots[request])
@@ -1839,6 +1847,8 @@ class _ScalarGdnVRecurrenceNormPdl:
                         vectors[1, p_idx, col4 + Int32(elem)] = u32_as_f32(kw[elem])
                     vec_idx += Int32(threads)
 
+            if cutlass.const_expr(self.tiles > 1):
+                cute.arch.cluster_wait()
             cute.arch.sync_threads()
 
             # 4. Scalar-GDN recurrence.
@@ -1984,8 +1994,29 @@ def _use_parallel_scalar_gdn(query) -> bool:
     return int(query.value_heads) > int(query.key_heads)
 
 
-def _parallel_scalar_gdn_block_v(query, active_sms: int | None) -> int:
-    if int(query.max_seqs) <= 1 and (active_sms is None or active_sms >= 4):
+def _parallel_scalar_gdn_cluster_supported(
+    device: int | torch.device | str | None,
+) -> bool:
+    if device is None:
+        return True
+    if get_sm_version(device) < 90:
+        return False
+    if _is_offline_compile_worker():
+        return True
+    return device_cluster_launch_supported(device)
+
+
+def _parallel_scalar_gdn_block_v(
+    query,
+    active_sms: int | None,
+    *,
+    cluster_supported: bool = True,
+) -> int:
+    if (
+        cluster_supported
+        and int(query.max_seqs) <= 1
+        and (active_sms is None or active_sms >= 4)
+    ):
         return 32
     return 128
 
@@ -2294,6 +2325,7 @@ def _fused_verify_context_key(
     decay_mode="kda",
     round_normalized=False,
     record_width=0,
+    cluster_supported=None,
 ):
     del (
         query_payload,
@@ -2307,7 +2339,16 @@ def _fused_verify_context_key(
     )
     if decay_mode != "scalar_gdn":
         return ()
-    return (int(get_active_sm_count(int(device_ordinal))),)
+    ordinal = int(device_ordinal)
+    eff_cluster_supported = (
+        _parallel_scalar_gdn_cluster_supported(ordinal)
+        if cluster_supported is None
+        else bool(cluster_supported)
+    )
+    return (
+        int(get_active_sm_count(ordinal)),
+        bool(eff_cluster_supported),
+    )
 
 
 @program_cache(scope="preparation", context_key=_fused_verify_context_key)
@@ -2322,6 +2363,7 @@ def _compile_fused_verify(
     decay_mode: str = "kda",
     round_normalized: bool = False,
     record_width: int = 0,
+    cluster_supported: bool | None = None,
 ):
     """Importable compile factory for ``plan_kda_fused_verify`` (runs in CompilePool)."""
     from b12x._lib.compile_plan import attach_programs
@@ -2365,9 +2407,17 @@ def _compile_fused_verify(
             Float32,
         )
         if _use_parallel_scalar_gdn(query):
-            active_sms = get_active_sm_count(int(device_ordinal))
-            eff_block_v = _parallel_scalar_gdn_block_v(query, active_sms)
-            use_pdl = get_sm_version(int(device_ordinal)) >= 90
+            ordinal = int(device_ordinal)
+            active_sms = get_active_sm_count(ordinal)
+            eff_cluster_supported = (
+                _parallel_scalar_gdn_cluster_supported(ordinal)
+                if cluster_supported is None
+                else bool(cluster_supported)
+            )
+            eff_block_v = _parallel_scalar_gdn_block_v(
+                query, active_sms, cluster_supported=eff_cluster_supported
+            )
+            use_pdl = get_sm_version(ordinal) >= 90
             qk_types = (
                 BFloat16,
                 weight_type,
@@ -2445,7 +2495,7 @@ def _compile_fused_verify(
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key(
                         "sequence.gdn_decode.scalar_gdn_fused_verify_v",
-                        2,
+                        3,
                         base_key,
                     ),
                 )
@@ -2493,7 +2543,7 @@ def _compile_fused_verify(
                 Float32(1e-6),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdn_decode.scalar_gdn_fused_verify", 2, key
+                    "sequence.gdn_decode.scalar_gdn_fused_verify", 3, key
                 ),
             )
         return attach_programs(launch, launch)
@@ -2555,7 +2605,7 @@ def _compile_fused_verify(
             Float32(1e-6),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdn_decode.kda_fused_verify", 2, key
+                "sequence.gdn_decode.kda_fused_verify", 3, key
             ),
         )
     return attach_programs(launch, launch)
@@ -2705,6 +2755,15 @@ def plan_kda_fused_verify(
     contract = _kda_fused_verify_contract()
     device = conv_state.device
 
+    def _resolve_cluster_supported(detected_device) -> bool | None:
+        if (
+            decay_mode != "scalar_gdn"
+            or detected_device is None
+            or detected_device.ordinal is None
+        ):
+            return None
+        return _parallel_scalar_gdn_cluster_supported(detected_device.ordinal)
+
     def compile_jobs(_config, detected_device):
         return (
             CompileJob.create(
@@ -2719,6 +2778,7 @@ def plan_kda_fused_verify(
                 decay_mode=decay_mode,
                 round_normalized=bool(round_normalized),
                 record_width=eff_record_width,
+                cluster_supported=_resolve_cluster_supported(detected_device),
             ),
         )
 
@@ -2758,6 +2818,7 @@ def plan_kda_fused_verify(
             decay_mode=decay_mode,
             round_normalized=bool(round_normalized),
             record_width=eff_record_width,
+            cluster_supported=_resolve_cluster_supported(detected_device),
         )
         load_programs(launch)
         state = _PreparedKdaFusedVerifyState(
@@ -2815,20 +2876,30 @@ def _prepare_scalar_gdn(
 
     use_parallel = _use_parallel_scalar_gdn(query)
     active_sms = None
+    cluster_supported = True
     if (
         isinstance(binding.output, torch.Tensor)
         and binding.output.device.type == "cuda"
     ):
         active_sms = get_active_sm_count(binding.output.device)
+        cluster_supported = _parallel_scalar_gdn_cluster_supported(
+            binding.output.device
+        )
     if use_parallel:
         eff_block_v = (
             launch.block_v
             if isinstance(launch, _ScalarGdnParallelLaunches)
-            else _parallel_scalar_gdn_block_v(query, active_sms)
+            else _parallel_scalar_gdn_block_v(
+                query, active_sms, cluster_supported=cluster_supported
+            )
         )
     else:
         eff_block_v = int(block_v)
     tiles = 128 // int(eff_block_v)
+    if tiles > 1 and not cluster_supported:
+        raise ValueError(
+            f"fused scalar-GDN verify requires hardware cluster launch support for cluster size {tiles}"
+        )
     if active_sms is not None and active_sms < tiles:
         if not use_parallel and plan is None and int(block_v) == 16 and active_sms >= 4:
             block_v = 32
@@ -3089,7 +3160,7 @@ def _prepare_scalar_gdn(
                 Float32(1e-6),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdn_decode.scalar_gdn_fused_verify_v", 2, base_key
+                    "sequence.gdn_decode.scalar_gdn_fused_verify_v", 3, base_key
                 ),
             )
         launch = _ScalarGdnParallelLaunches(
@@ -3136,7 +3207,7 @@ def _prepare_scalar_gdn(
                 Float32(1e-6),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdn_decode.scalar_gdn_fused_verify", 2, key
+                    "sequence.gdn_decode.scalar_gdn_fused_verify", 3, key
                 ),
             )
 
@@ -3505,7 +3576,7 @@ def prepare(
                 Float32(1e-6),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdn_decode.kda_fused_verify", 2, key
+                    "sequence.gdn_decode.kda_fused_verify", 3, key
                 ),
             )
 
