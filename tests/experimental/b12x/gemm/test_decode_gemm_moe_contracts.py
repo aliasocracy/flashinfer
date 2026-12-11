@@ -859,6 +859,155 @@ def test_dense_gemm_decode_enables_evict_first_on_sm121_and_blockscaled_search()
     assert DENSE_TUNING.default_config(prefill_q, GB10).evict_first is False
 
 
+@pytest.mark.parametrize(
+    "identity,recipe,rows,out_features,in_features,expected_evict",
+    [
+        # GB10 (SM121, 48 SMs): single-M-tile TMA quantized projections enable evict_first.
+        (GB10, "mxfp8", 40, 5120, 2560, True),
+        # Multi-M-tile MXFP8 (M=96 > tile_m=64) keeps evict_first disabled.
+        (GB10, "mxfp8", 96, 5120, 2560, False),
+        (GB10, "nvfp4", 40, 5120, 2560, True),
+        (GB10, "nvfp4", 128, 5120, 2560, True),
+        (GB10, "mxfp4", 64, 5120, 2560, True),
+        # SM120 / SM103: standard MXFP8 stays evict_first=False; wide-N NVFP4 enables it.
+        (RTX, "mxfp8", 40, 5120, 2560, False),
+        (RTX, "nvfp4", 64, 32768, 2560, True),
+        (
+            DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300"),
+            "mxfp8",
+            40,
+            5120,
+            2560,
+            False,
+        ),
+        (
+            DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300"),
+            "nvfp4",
+            64,
+            32768,
+            2560,
+            True,
+        ),
+    ],
+)
+def test_blockscaled_default_dense_lowering_matches_dense_default_config_and_equivalence(
+    identity, recipe, rows, out_features, in_features, expected_evict
+):
+    from b12x.gemm._tuning import TUNING as DENSE_TUNING
+    from b12x.gemm.blockscaled._preparation import _dense_lowering
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        BlockscaledQuery,
+        _equivalence,
+        quantized_expected_m,
+        quantized_query,
+    )
+
+    device = SimpleNamespace(identity=identity)
+    query = BlockscaledQuery(
+        recipe=recipe,
+        num_tokens=rows,
+        in_features=in_features,
+        padded_in_features=in_features,
+        out_features=out_features,
+        activation_mode="quantized",
+        global_scale_kind="multiplier" if recipe == "nvfp4" else "none",
+    )
+    inner = quantized_query(query, expected_m=quantized_expected_m(query))
+    default_dense = DENSE_TUNING.default_config(inner, identity)
+    cfg_default = BlockscaledConfig(mode="quantized", dense_config=None)
+    cfg_explicit = BlockscaledConfig(
+        mode="quantized",
+        dense_config=DENSE_TUNING.config_payload(default_dense),
+    )
+
+    assert _equivalence(query, identity, cfg_default) == _equivalence(
+        query, identity, cfg_explicit
+    )
+    lowering_default = _dense_lowering(query, cfg_default, device)
+    lowering_explicit = _dense_lowering(query, cfg_explicit, device)
+    assert lowering_default == lowering_explicit
+    assert lowering_default.evict_first is expected_evict
+
+
+@pytest.mark.parametrize(
+    "identity,recipe,call_kind,max_rows,expected_m,out_features,in_features,input_dtype,source_scale_form,expected_evict",
+    [
+        # GB10 prequantized packed MXFP8 and tensor_fp8 apply DENSE_TUNING.default_config.
+        (GB10, "mxfp8", "packed", 40, 40, 5120, 2560, "float8_e4m3fn", "compact", True),
+        (
+            GB10,
+            "tensor_fp8",
+            "packed",
+            40,
+            40,
+            5120,
+            2560,
+            "float8_e4m3fn",
+            "none",
+            True,
+        ),
+        # Bounded dynamic max_rows=512 > 128 keeps evict_first disabled even when expected_m=40.
+        (
+            GB10,
+            "mxfp8",
+            "packed",
+            512,
+            40,
+            5120,
+            2560,
+            "float8_e4m3fn",
+            "compact",
+            False,
+        ),
+        # SM120 standard prequantized MXFP8 stays False; wide-N serialized NVFP4 enables it.
+        (RTX, "mxfp8", "packed", 40, 40, 5120, 2560, "float8_e4m3fn", "compact", False),
+        (
+            RTX,
+            "nvfp4",
+            "serialized",
+            64,
+            64,
+            32768,
+            2560,
+            "uint8",
+            "swizzled",
+            True,
+        ),
+    ],
+)
+def test_fixed_blockscaled_lowering_applies_dense_default_config(
+    identity,
+    recipe,
+    call_kind,
+    max_rows,
+    expected_m,
+    out_features,
+    in_features,
+    input_dtype,
+    source_scale_form,
+    expected_evict,
+):
+    from b12x.gemm.blockscaled._preparation import _fixed_lowering
+    from b12x.gemm.blockscaled._tuning import FixedBlockscaledQuery
+
+    device = SimpleNamespace(identity=identity)
+    query = FixedBlockscaledQuery(
+        recipe=recipe,
+        call_kind=call_kind,
+        max_rows=max_rows,
+        in_features=in_features,
+        padded_in_features=in_features,
+        out_features=out_features,
+        input_dtype=input_dtype,
+        output_dtype="bfloat16",
+        expected_m=expected_m,
+        source_scale_form=source_scale_form,
+    )
+    lowering, _ = _fixed_lowering(query, device)
+    assert lowering.evict_first is expected_evict
+
+
 def test_w4a8_coalesced_fc1_min_blocks_and_split_lagged_max_tokens():
     from b12x.moe._shared.kernels.w4a8_compact_activation import (
         W4A8CompactMicroActivationKernel,
