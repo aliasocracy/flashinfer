@@ -221,6 +221,19 @@ def _weight_bytes(query) -> int:
     return query.in_features * query.out_features * elem_bytes
 
 
+def _sm121_medium_m_torch_preferred(query, sm121: bool, weight_bytes: int) -> bool:
+    """On SM121, wide-N (1024..4096, >=8 MiB) M=9..16 BF16 projections stream
+    faster through cuBLAS than TC-GEMV in cold DRAM."""
+    return (
+        sm121
+        and _torch_eligible(query)
+        and query.output_dtype == "bfloat16"
+        and 9 <= query.max_rows <= 16
+        and 1024 <= query.out_features <= 4096
+        and weight_bytes >= (8 << 20)
+    )
+
+
 def _small_n_excludes_torch(query, weight_bytes: int, sm_count: int | None) -> bool:
     """Block cuBLASLt 2-kernel split-K on small-N BF16 shapes where single-launch tc is eligible (SM120 >=128 SMs, M<=64)."""
     from ._tensor_core import bf16_tc_gemv_max_rows
@@ -261,7 +274,12 @@ def default_config(query, device):
         else query.out_features <= 4096
     )
     tc_excludes_torch = _tc_eligible(query) and (
-        (query.max_rows <= 16 and small_m_tc_bounds) or small_n_no_torch
+        (
+            query.max_rows <= 16
+            and small_m_tc_bounds
+            and not _sm121_medium_m_torch_preferred(query, sm121, weight_bytes)
+        )
+        or small_n_no_torch
     )
     if tc_excludes_torch:
         n_blocks = (query.out_features + 15) // 16
@@ -308,7 +326,15 @@ def default_config(query, device):
         if sm121 and not k5120_router:
             if 32 <= query.out_features <= 128 and 4 <= query.max_rows <= 8:
                 return GemvConfig(backend="tc", split_k=_preferred_split(tc_splits, 4))
-            if 129 <= query.out_features <= 4096 and 6 <= query.max_rows <= 8:
+            if (
+                129 <= query.out_features <= 4096
+                and 6 <= query.max_rows <= 8
+                and not (
+                    query.output_dtype == "bfloat16"
+                    and query.out_features >= 1024
+                    and weight_bytes >= (8 << 20)
+                )
+            ):
                 order = (
                     (4, 2, 1)
                     if query.in_features >= 2048
@@ -370,10 +396,20 @@ def default_config(query, device):
     if (
         rows_per_tile == 8
         and query.max_rows <= 8
-        and query.out_features >= 16384
+        and query.in_features >= 1024
         and sm_count is not None
         and sm_count <= 64
         and query.out_features // 8 >= sm_count
+        and (
+            query.out_features >= 16384
+            or (
+                sm121
+                and query.output_dtype == "bfloat16"
+                and 6 <= query.max_rows <= 8
+                and 1024 <= query.out_features <= 4096
+                and weight_bytes >= (8 << 20)
+            )
+        )
     ):
         block_threads = 256
     return GemvConfig(
@@ -509,6 +545,7 @@ def _parameters(query, device):
         )
 
     sm_count = _device_sm_count(device)
+    sm121 = _device_compute_capability(device) == (12, 1)
     n_blocks = (query.out_features + 15) // 16
     weight_bytes = _weight_bytes(query)
     min_dram_ctas = (
@@ -589,6 +626,9 @@ def _parameters(query, device):
                             _tc_eligible(query)
                             and query.max_rows <= 16
                             and small_m_tc_bounds
+                            and not _sm121_medium_m_torch_preferred(
+                                query, sm121, weight_bytes
+                            )
                         )
                         or small_n_no_torch
                         or wide_lm_no_torch
@@ -646,7 +686,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=33,
+    candidate_contract_version=34,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

@@ -11,7 +11,10 @@ from b12x.gemm.bf16_gemv._tuning import (
     GemvConfig,
     GemvQuery,
     TUNING,
+    _device_compute_capability,
+    _sm121_medium_m_torch_preferred,
     _tc_split_k_candidates,
+    _weight_bytes,
 )
 from b12x.preparation import DetectedDevice, DeviceIdentity
 
@@ -557,7 +560,16 @@ def test_low_sm_and_none_default_membership_across_tc_pruned_regime():
                 assert off_selected == {default}
                 assert selected <= audit_selected
 
-                torch_pruned = _tc_eligible(q) and rows <= 16 and n <= 4096
+                torch_pruned = (
+                    _tc_eligible(q)
+                    and rows <= 16
+                    and n <= 4096
+                    and not _sm121_medium_m_torch_preferred(
+                        q,
+                        _device_compute_capability(device) == (12, 1),
+                        _weight_bytes(q),
+                    )
+                )
                 if torch_pruned:
                     assert GemvConfig(backend="torch") not in selected
                     if _torch_eligible(q):
@@ -628,14 +640,23 @@ def test_low_sm_and_none_default_membership_fp32_output_and_unaligned_output():
                                 replace(q, autotune_effort="off"), device
                             )
                         }
-                        assert default.backend == "tc"
-                        assert default == GemvConfig(
-                            backend="tc",
-                            split_k=_tc_split_k_candidates(q, device)[0],
+                        sm121_torch = _sm121_medium_m_torch_preferred(
+                            q,
+                            _device_compute_capability(device) == (12, 1),
+                            _weight_bytes(q),
                         )
+                        if sm121_torch:
+                            assert default == GemvConfig(backend="torch")
+                            assert GemvConfig(backend="torch") in selected
+                        else:
+                            assert default.backend == "tc"
+                            assert default == GemvConfig(
+                                backend="tc",
+                                split_k=_tc_split_k_candidates(q, device)[0],
+                            )
+                            assert GemvConfig(backend="torch") not in selected
                         assert default in selected
                         assert off_selected == {default}
-                        assert GemvConfig(backend="torch") not in selected
 
 
 @pytest.mark.parametrize(
@@ -842,10 +863,15 @@ def test_biased_tc_default_membership_across_devices():
                         assert default in selected
                         assert off_selected == {default}
                         assert selected <= audit_selected
-                        if rows <= 16:
+                        sm121_torch = _sm121_medium_m_torch_preferred(
+                            q,
+                            _device_compute_capability(device) == (12, 1),
+                            _weight_bytes(q),
+                        )
+                        if rows <= 16 and not sm121_torch:
                             assert GemvConfig(backend="torch") not in selected
                         if 9 <= rows <= 16:
-                            assert default.backend == "tc"
+                            assert default.backend == ("torch" if sm121_torch else "tc")
 
 
 def test_small_k16_default_membership_across_devices():
