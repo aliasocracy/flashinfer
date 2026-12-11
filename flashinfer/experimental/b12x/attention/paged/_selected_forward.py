@@ -2186,14 +2186,14 @@ def _compile(
         if kv_is_nvfp4:
             compile_spec = KernelCompileSpec.from_key(
                 "attention.paged.selected_forward",
-                9,
+                10,
                 (*base_spec_values, key_scale_strides, value_scale_strides),
                 labels=(*base_spec_labels, "key_scale_strides", "value_scale_strides"),
             )
         else:
             compile_spec = KernelCompileSpec.from_key(
                 "attention.paged.selected_forward",
-                8,
+                9,
                 base_spec_values,
                 labels=base_spec_labels,
             )
