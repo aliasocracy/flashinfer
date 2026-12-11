@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, fields
 
 from b12x.preparation import (
+    DeviceIdentity,
     FrozenMapping,
     Knob,
     ParameterBinding,
@@ -24,6 +25,7 @@ PAGE_SIZES = (128,)
 SINK_LAYOUTS = ("head", "row")
 STAGE_CHOICES = (2, 3, 4)
 SMEM_HEADROOM_BYTES = 2048
+_SM121_CAPABILITY = (12, 1)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -139,8 +141,20 @@ def validate_query(query: PagedNVFP4Query) -> None:
         raise ValueError("sink_layout='row' requires has_sinks=True")
 
 
-def default_config(query: PagedNVFP4Query, device=None) -> PagedNVFP4Config:
-    stages = 4
+def _is_sm121(device: DeviceIdentity | None) -> bool:
+    if device is None:
+        return False
+    identity = getattr(device, "identity", device)
+    return getattr(identity, "compute_capability", None) == _SM121_CAPABILITY
+
+
+def default_config(
+    query: PagedNVFP4Query, device: DeviceIdentity | None = None
+) -> PagedNVFP4Config:
+    # On SM121 (GB10), 3 pipeline stages (24,672 B SMEM/CTA vs 32,896 B for 4
+    # stages) consistently outperforms 4 stages for non-relative-bias prefill
+    # and chunked extend while keeping 4 stages for factored relative bias.
+    stages = 3 if (_is_sm121(device) and not query.has_factored_relative_bias) else 4
     while (
         stages > 2
         and _stage_bytes(query, 32, stages) + SMEM_HEADROOM_BYTES > SMEM_LIMIT
@@ -210,8 +224,10 @@ def _parameters(query: PagedNVFP4Query, device):
         TUNING.knobs,
         values={"num_stages": STAGE_CHOICES},
         predicates=(
-            lambda p: _stage_bytes(query, 32, p["num_stages"]) + SMEM_HEADROOM_BYTES
-            <= SMEM_LIMIT,
+            lambda p: (
+                _stage_bytes(query, 32, p["num_stages"]) + SMEM_HEADROOM_BYTES
+                <= SMEM_LIMIT
+            ),
         ),
         efficiency_predicates=(lambda p: p["num_stages"] == default_stages,),
         autotune_effort=query.autotune_effort,
