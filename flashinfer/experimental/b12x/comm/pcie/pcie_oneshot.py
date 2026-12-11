@@ -26,7 +26,11 @@ logger = logging.getLogger(__name__)
 SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 10)
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 DEFAULT_MAX_SIZE = 8 * 1024 * 1024
-DEFAULT_RANK_DATA_BYTES = 8 * 1024 * 1024
+# CuTe oneshot stores 128-byte (16 x uint64) peer-pointer tables in rank_data:
+# one signal table, two double-buffered eager tables, plus one per registered
+# input buffer. 64 KiB holds 512 tables while fitting inside PyTorch's
+# small-block allocator pool instead of consuming 8 MiB (4 x 2 MiB VMM granules).
+DEFAULT_RANK_DATA_BYTES = 64 * 1024
 TP2_PLAIN_REMOTE_PUSH_MAX_ROWS = 512
 TP2_PLAIN_REMOTE_PUSH_AUTO_MAX_ROWS = 64
 _TP2_SIMPLE_THREADS = 128
@@ -45,7 +49,44 @@ AUTOTUNE_CEILING = 1 * 1024 * 1024
 AUTOTUNE_FINE_STEP = 8 * 1024
 IPC_SLAB_ALIGNMENT = 256
 ONESHOT_REQUIRED_SMS = 36
+_PAYLOAD_READY_HARD_MAX_BLOCKS = 64
+_TRIMMED_WIDE_MIN_PACKS = (
+    65_536  # 1 MiB (> M=64 decode 40,960 packs; covers 128-row 1.25 MiB suffix)
+)
+_TRIMMED_WIDE_MIN_BLOCKS = 24
+_TRIMMED_WIDE_DEFAULT_BLOCKS = 32
+_TRIMMED_WIDE_GRIDS = (24, 32, 36)
 _SINGLE_CHANNEL_ID = "__single__"
+
+
+def pcie_oneshot_wide_threads(size_packs: int, default_threads: int) -> int:
+    """Return 512 for wide payloads (>= 65,536 packs / 1 MiB), else ``default_threads``."""
+    if int(size_packs) >= _TRIMMED_WIDE_MIN_PACKS:
+        return 512
+    return int(default_threads)
+
+
+def pcie_oneshot_is_trimmed_wide(
+    size_packs: int,
+    *,
+    has_live_rows: bool = False,
+) -> bool:
+    """Return True for trimmed live_rows payloads >= 1 MiB (never triggers on decode M<=64)."""
+    return bool(has_live_rows and int(size_packs) >= _TRIMMED_WIDE_MIN_PACKS)
+
+
+def pcie_oneshot_trimmed_wide_blocks(
+    size_packs: int,
+    threads: int,
+    *,
+    max_blocks: int | None = None,
+) -> int:
+    """Select default CTA count in [24, 36] for trimmed wide oneshot (default 32)."""
+    cap = _MAX_BLOCKS if max_blocks is None else min(int(max_blocks), _MAX_BLOCKS)
+    target = min(_TRIMMED_WIDE_DEFAULT_BLOCKS, cap)
+    needed = max(1, (int(size_packs) + int(threads) - 1) // int(threads))
+    return max(min(_TRIMMED_WIDE_MIN_BLOCKS, cap), min(target, needed))
+
 
 # CUDA graph nodes and the native runtime retain raw pointers into rank_data.
 # GC cannot synchronize arbitrary streams, so an abandoned runtime must keep
@@ -226,10 +267,8 @@ def _payload_ready_capability(
     )
     if not supported:
         return False, ONESHOT_REQUIRED_SMS
-    per_channel_sms = (
-        min(int(sms) for _major, _minor, sms in capabilities) // channels
-    )
-    max_blocks = min(64, per_channel_sms)
+    per_channel_sms = min(int(sms) for _major, _minor, sms in capabilities) // channels
+    max_blocks = min(_PAYLOAD_READY_HARD_MAX_BLOCKS, per_channel_sms)
     return True, max(ONESHOT_REQUIRED_SMS, max_blocks)
 
 
@@ -257,7 +296,7 @@ def _tp2_plain_remote_push_rows(inp: torch.Tensor) -> Optional[int]:
     if (
         inp.dtype not in (torch.float16, torch.bfloat16)
         or inp.ndim == 0
-        or int(inp.shape[-1]) not in (2560, TP2_PLAIN_REMOTE_PUSH_HIDDEN_SIZE)
+        or int(inp.shape[-1]) not in (2560, TP2_PLAIN_REMOTE_PUSH_HIDDEN_SIZE, 5120)
         or inp.numel() % int(inp.shape[-1]) != 0
     ):
         return None
@@ -351,6 +390,33 @@ def _validate_plain_addend(
         raise ValueError(
             "plain oneshot addend and output must be exact aliases or disjoint"
         )
+
+
+def _validate_plain_live_rows(inp: torch.Tensor, live_rows: torch.Tensor) -> int:
+    if not isinstance(live_rows, torch.Tensor):
+        raise TypeError("live_rows must be a torch.Tensor")
+    if live_rows.device != inp.device:
+        raise ValueError("live_rows tensor must be on the same device as the input")
+    if live_rows.dtype != torch.int32:
+        raise ValueError(
+            f"live_rows tensor must have dtype torch.int32, got {live_rows.dtype}"
+        )
+    if (
+        live_rows.ndim not in (0, 1)
+        or live_rows.numel() != 1
+        or not live_rows.is_contiguous()
+    ):
+        raise ValueError(
+            "live_rows tensor must be a contiguous 1-element int32 scalar or [1] tensor"
+        )
+    if live_rows.data_ptr() % 4 != 0:
+        raise ValueError("live_rows tensor must be 4-byte aligned")
+    if inp.ndim < 2 or inp.shape[0] <= 0:
+        raise ValueError("live_rows trimming requires a non-empty >=2D input tensor")
+    row_bytes = (inp.numel() // int(inp.shape[0])) * inp.element_size()
+    if row_bytes <= 0 or row_bytes % 16 != 0:
+        raise ValueError("live_rows trimming requires 16-byte-aligned row stride")
+    return row_bytes // 16
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -1535,17 +1601,22 @@ class _CuTeOneshotBackend:
     ) -> int:
         if len(pointers) != state.world_size:
             raise ValueError("pointer table must match world size")
-        if offset is None:
+        advance = offset is None
+        if advance:
             offset = _align_up(state.next_table_offset, _POINTER_TABLE_BYTES)
-            state.next_table_offset = offset + _POINTER_TABLE_BYTES
         end = offset + _POINTER_TABLE_BYTES
         if end > state.rank_data.numel():
-            raise RuntimeError("rank data buffer overflow")
+            raise RuntimeError(
+                f"rank data buffer overflow ({end} > {state.rank_data.numel()} bytes); "
+                "increase rank_data_bytes when initializing PCIeOneshotAllReduce / PCIeAllReduce"
+            )
         values = [_pointer_as_i64(pointer) for pointer in pointers]
         values.extend([0] * (_MAX_RANKS - len(values)))
         destination = state.rank_data[offset:end].view(torch.int64)
         source = torch.tensor(values, dtype=torch.int64, device=state.rank_data.device)
         destination.copy_(source)
+        if advance:
+            state.next_table_offset = end
         return int(state.rank_data.data_ptr()) + offset
 
     def init_custom_ar(
@@ -1561,7 +1632,7 @@ class _CuTeOneshotBackend:
             raise ValueError(f"invalid rank {rank} for world size {world_size}")
         if rank_data.device.type != "cuda" or rank_data.dtype != torch.uint8:
             raise ValueError("rank_data must be a CUDA uint8 tensor")
-        if rank_data.numel() < 2 * _POINTER_TABLE_BYTES:
+        if rank_data.numel() < 3 * _POINTER_TABLE_BYTES:
             raise ValueError("rank_data is too small for CuTe pointer tables")
 
         state = _CuTeOneshotState(
@@ -1630,18 +1701,20 @@ class _CuTeOneshotBackend:
         state.plain_graph_plans.clear()
 
     @staticmethod
-    def _launch_geometry(size_packs: int) -> tuple[int, int]:
+    def _launch_geometry(
+        size_packs: int,
+        *,
+        has_live_rows: bool = False,
+    ) -> tuple[int, int]:
         # Longer payloads need enough outstanding peer loads to fill PCIe.
         bulk = size_packs >= 2048
-        threads = int(os.getenv("B12X_PCIE_ONESHOT_THREADS", "512" if bulk else "256"))
+        threads = 512 if bulk else 256
         threads = min(512, max(64, (threads // 32) * 32))
-        block_limit = int(
-            os.getenv("B12X_PCIE_ONESHOT_BLOCK_LIMIT", "32" if bulk else "8")
-        )
-        if block_limit <= 0 or block_limit > _MAX_BLOCKS:
-            raise ValueError(
-                f"B12X_PCIE_ONESHOT_BLOCK_LIMIT must be in [1, {_MAX_BLOCKS}]"
+        if pcie_oneshot_is_trimmed_wide(size_packs, has_live_rows=has_live_rows):
+            return threads, pcie_oneshot_trimmed_wide_blocks(
+                size_packs, threads, max_blocks=_MAX_BLOCKS
             )
+        block_limit = 32 if bulk else 8
         blocks = max(1, min(block_limit, (size_packs + threads - 1) // threads))
         return threads, blocks
 
@@ -1688,6 +1761,7 @@ class _CuTeOneshotBackend:
         inp: torch.Tensor,
         *,
         graph_channel: bool = False,
+        has_live_rows: bool = False,
     ) -> tuple[str, int, int]:
         """Select a plain all-reduce transport and its launch geometry."""
 
@@ -1704,7 +1778,11 @@ class _CuTeOneshotBackend:
                 "simple": "tp2_remote_push_simple",
             }[mode]
             return transport, threads, blocks
-        threads, blocks = cls._launch_geometry(inp.numel() * inp.element_size() // 16)
+        size_packs = inp.numel() * inp.element_size() // 16
+        threads, blocks = cls._launch_geometry(
+            size_packs,
+            has_live_rows=has_live_rows,
+        )
         nbytes = inp.numel() * inp.element_size()
         if (
             graph_channel
@@ -1720,7 +1798,15 @@ class _CuTeOneshotBackend:
             transport = tp4_bf16_transport(
                 nbytes, payload_ready=True, twoshot_available=False
             )
-            return transport, 256, 16
+            tp4_threads = pcie_oneshot_wide_threads(size_packs, 256)
+            tp4_blocks = (
+                pcie_oneshot_trimmed_wide_blocks(
+                    size_packs, tp4_threads, max_blocks=_MAX_BLOCKS
+                )
+                if pcie_oneshot_is_trimmed_wide(size_packs, has_live_rows=has_live_rows)
+                else 16
+            )
+            return transport, tp4_threads, tp4_blocks
         return "pull", threads, blocks
 
     @classmethod
@@ -1728,6 +1814,8 @@ class _CuTeOneshotBackend:
         cls,
         state: _CuTeOneshotState,
         inp: torch.Tensor,
+        *,
+        has_live_rows: bool = False,
     ) -> _PlainGraphLaunchPlan:
         """Create the immutable launch contract admitted before graph capture."""
 
@@ -1735,6 +1823,7 @@ class _CuTeOneshotBackend:
             state,
             inp,
             graph_channel=True,
+            has_live_rows=has_live_rows,
         )
         slot_ptrs = (0, 0, 0, 0)
         if state.world_size == 2 and state.plain_remote_push_region_packs > 0:
@@ -1765,6 +1854,8 @@ class _CuTeOneshotBackend:
     def _plain_graph_plan_key(
         cls,
         inp: torch.Tensor,
+        *,
+        has_live_rows: bool = False,
     ) -> tuple[object, ...]:
         """Return the tensor contract that identifies a prepared graph plan."""
 
@@ -1773,6 +1864,7 @@ class _CuTeOneshotBackend:
             tuple(inp.shape),
             tuple(inp.stride()),
             cls._device_index(inp.device),
+            bool(has_live_rows),
         )
 
     @staticmethod
@@ -3239,9 +3331,12 @@ class PCIeOneshotAllReduce:
         self_device = self.device
         state = self._ext._state(self._ptr)
         if query.surface.endswith(".all_reduce"):
+            has_live_rows = bool(query.call.get("has_live_rows", False))
             metadata = _MetadataInput(setup)
-            state.plain_graph_plans[self._ext._plain_graph_plan_key(metadata)] = (
-                self._ext._plain_graph_plan(state, metadata)
+            state.plain_graph_plans[
+                self._ext._plain_graph_plan_key(metadata, has_live_rows=has_live_rows)
+            ] = self._ext._plain_graph_plan(
+                state, metadata, has_live_rows=has_live_rows
             )
 
     def _prepare_prepared_surface(self, query, inp: torch.Tensor) -> None:
@@ -3272,9 +3367,10 @@ class PCIeOneshotAllReduce:
         ):
             raise ValueError("registered graph input is absent from the native runtime")
         if query.surface.endswith(".all_reduce"):
-            state.plain_graph_plans[self._ext._plain_graph_plan_key(inp)] = (
-                self._ext._plain_graph_plan(state, inp)
-            )
+            has_live_rows = bool(query.call.get("has_live_rows", False))
+            state.plain_graph_plans[
+                self._ext._plain_graph_plan_key(inp, has_live_rows=has_live_rows)
+            ] = self._ext._plain_graph_plan(state, inp, has_live_rows=has_live_rows)
 
     def _prepared_launcher(self, launchers, inp: torch.Tensor):
         state = self._ext._state(self._ptr)
@@ -3297,10 +3393,12 @@ class PCIeOneshotAllReduce:
         launchers,
         *,
         addend: Optional[torch.Tensor] = None,
+        live_rows: Optional[torch.Tensor] = None,
     ) -> None:
         launcher, state = self._prepared_launcher(launchers, inp)
         call = query.call
         has_addend = bool(call.get("has_addend", False))
+        has_live_rows = bool(call.get("has_live_rows", False))
         if has_addend:
             if addend is None:
                 raise ValueError(
@@ -3309,7 +3407,18 @@ class PCIeOneshotAllReduce:
             _validate_plain_addend(inp, out, addend)
         elif addend is not None:
             raise ValueError("plain all-reduce plan does not accept an addend tensor")
-        plan = state.plain_graph_plans.get(self._ext._plain_graph_plan_key(inp))
+        row_packs = 0
+        if has_live_rows:
+            if live_rows is None:
+                raise ValueError(
+                    "trimmed live_rows all-reduce plan requires a live_rows tensor"
+                )
+            row_packs = _validate_plain_live_rows(inp, live_rows)
+        elif live_rows is not None:
+            raise ValueError("plain all-reduce plan does not accept a live_rows tensor")
+        plan = state.plain_graph_plans.get(
+            self._ext._plain_graph_plan_key(inp, has_live_rows=has_live_rows)
+        )
         if plan is None:
             raise RuntimeError(
                 "oneshot graph resources were not bound during preparation"
@@ -3317,7 +3426,12 @@ class PCIeOneshotAllReduce:
         table_address, _ = self._ext._select_table(state, inp.data_ptr())
         from ._collective_tuning import _PAYLOAD_READY_TRANSPORTS
 
-        kwargs = {"addend_address": addend.data_ptr()} if has_addend else {}
+        kwargs: dict[str, int] = {}
+        if has_addend:
+            kwargs["addend_address"] = addend.data_ptr()
+        if has_live_rows:
+            kwargs["live_rows_address"] = live_rows.data_ptr()
+            kwargs["row_packs"] = row_packs
         with torch.cuda.device(inp.device):
             launcher(
                 table_address,
@@ -3427,6 +3541,7 @@ class PCIeOneshotAllReduce:
         plan: Plan,
         out: Optional[torch.Tensor] = None,
         addend: Optional[torch.Tensor] = None,
+        live_rows: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
         with _device_guard(self.device):
@@ -3435,6 +3550,7 @@ class PCIeOneshotAllReduce:
                 plan=plan,
                 out=out,
                 addend=addend,
+                live_rows=live_rows,
                 peer_input_ptrs=peer_input_ptrs,
             )
 
@@ -3445,6 +3561,7 @@ class PCIeOneshotAllReduce:
         plan: Plan,
         out: Optional[torch.Tensor] = None,
         addend: Optional[torch.Tensor] = None,
+        live_rows: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
         if self._closed:
@@ -3466,10 +3583,12 @@ class PCIeOneshotAllReduce:
         _validate_plain_io(inp, out)
         state = require_prepared(plan, "comm.pcie", self.device)
         state.require_runtime(self)
+        kwargs = {}
         if addend is not None:
-            state.run_plain(inp, out, addend=addend)
-        else:
-            state.run_plain(inp, out)
+            kwargs["addend"] = addend
+        if live_rows is not None:
+            kwargs["live_rows"] = live_rows
+        state.run_plain(inp, out, **kwargs)
         return out
 
     def all_reduce_fused_add_rms_norm(
@@ -4318,6 +4437,7 @@ class PCIeOneshotAllReducePool:
         plan: Plan,
         out: Optional[torch.Tensor] = None,
         addend: Optional[torch.Tensor] = None,
+        live_rows: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
         stream: object = None,
         channel_id: Optional[str] = None,
@@ -4328,6 +4448,7 @@ class PCIeOneshotAllReducePool:
                 plan=plan,
                 out=out,
                 addend=addend,
+                live_rows=live_rows,
                 peer_input_ptrs=peer_input_ptrs,
                 stream=stream,
                 channel_id=channel_id,
@@ -4340,6 +4461,7 @@ class PCIeOneshotAllReducePool:
         plan: Plan,
         out: Optional[torch.Tensor] = None,
         addend: Optional[torch.Tensor] = None,
+        live_rows: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
         stream: object = None,
         channel_id: Optional[str] = None,
@@ -4354,6 +4476,7 @@ class PCIeOneshotAllReducePool:
                     plan=plan,
                     out=out,
                     addend=addend,
+                    live_rows=live_rows,
                     peer_input_ptrs=peer_input_ptrs,
                 )
         return channel.all_reduce(
@@ -4361,6 +4484,7 @@ class PCIeOneshotAllReducePool:
             plan=plan,
             out=out,
             addend=addend,
+            live_rows=live_rows,
             peer_input_ptrs=peer_input_ptrs,
         )
 

@@ -58,20 +58,29 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
             "DMA preparation crossover metadata differs from its runtime channel"
         )
     world = int(runtime.world_size)
+    flag_slots = int(getattr(runtime, "_flag_slots", 272))
     if world == 16:
         steps = 16
         slab_nbytes = int(runtime._slab_nbytes)
         local_accum_nbytes = int(runtime._local_accum.nbytes)
         counter_bytes = 0
     else:
-        steps = 2 * (world - 1)
-        slab_nbytes = 256 * 128 + steps * int(runtime.shard_capacity)
+        steps = int(getattr(runtime, "_scratch_slots", 2 * (world - 1)))
+        counters_bytes = ((3 * flag_slots * 4 + 255) // 256) * 256
+        header_bytes = ((flag_slots * 128 + counters_bytes + 255) // 256) * 256
+        slab_nbytes = int(
+            getattr(
+                runtime,
+                "_slab_nbytes",
+                header_bytes + steps * int(runtime.shard_capacity),
+            )
+        )
         local_accum_nbytes = 0
-        counter_bytes = 3 * 256 * 4
+        counter_bytes = 0
     setup = FrozenMapping(
         {
             "shard_capacity": int(runtime.shard_capacity),
-            "flag_slots": 256,
+            "flag_slots": flag_slots,
             "flag_stride": 128,
             "steps": steps,
             "slab_nbytes": slab_nbytes,
@@ -169,11 +178,63 @@ class _DmaExecutionState:
     def run(self, inp, *, out=None):
         return self.runtime._run_prepared(inp, out=out, state=self)
 
-    def run_all_gather(self, inp, *, out=None):
-        return self.runtime._run_prepared_all_gather(inp, out=out, state=self)
+    def run_all_gather(
+        self, inp, *, out=None, shard_bytes_per_rank=None, segments=None
+    ):
+        return self.runtime._run_prepared_all_gather(
+            inp,
+            out=out,
+            state=self,
+            shard_bytes_per_rank=shard_bytes_per_rank,
+            segments=segments,
+        )
 
-    def run_reduce_scatter(self, inp, *, out=None):
-        return self.runtime._run_prepared_reduce_scatter(inp, out=out, state=self)
+    def run_all_gather_to_scratch(
+        self, inp, *, shard_bytes_per_rank=None, segments=None
+    ):
+        return self.runtime._run_prepared_all_gather_to_scratch(
+            inp,
+            state=self,
+            shard_bytes_per_rank=shard_bytes_per_rank,
+            segments=segments,
+        )
+
+    def run_all_gather_segments_to_scratch(
+        self,
+        segments,
+        *,
+        shard_shape,
+        dtype,
+        shard_bytes_per_rank=None,
+        local_view=None,
+    ):
+        return self.runtime._run_prepared_all_gather_to_scratch(
+            None,
+            state=self,
+            shard_bytes_per_rank=shard_bytes_per_rank,
+            segments=segments,
+            shard_shape=shard_shape,
+            dtype=dtype,
+            local_view=local_view,
+        )
+
+    def release_all_gather_scratch(self):
+        return self.runtime._release_prepared_all_gather_scratch(state=self)
+
+    def run_reduce_scatter(
+        self, inp, *, out=None, piece_slice=None, p2p_done_event=None
+    ):
+        if p2p_done_event is None:
+            return self.runtime._run_prepared_reduce_scatter(
+                inp, out=out, state=self, piece_slice=piece_slice
+            )
+        return self.runtime._run_prepared_reduce_scatter(
+            inp,
+            out=out,
+            state=self,
+            piece_slice=piece_slice,
+            p2p_done_event=p2p_done_event,
+        )
 
     def run_all_to_all(self, inp, *, out=None):
         return self.runtime._run_prepared_all_to_all(inp, out=out, state=self)
@@ -189,7 +250,30 @@ class _DmaExecutionState:
                 "128-element shard alignment"
             )
         self.runtime._prime_prepared(self)
-        self.run(inp, out=out)
+        if getattr(self.runtime, "all_reduce_capable", True) or (
+            getattr(self.runtime, "half_slot_all_reduce", False)
+            and out.shape == inp.shape
+        ):
+            self.run(inp, out=out)
+        else:
+            world = int(self.runtime.world_size)
+            if inp.ndim < 2 or inp.shape[0] % world != 0:
+                raise ValueError(
+                    "RS-only DMA priming requires a >=2D input whose leading "
+                    f"dimension is divisible by world_size={world}, got shape={tuple(inp.shape)}"
+                )
+            shard_rows = inp.shape[0] // world
+            if (
+                out.ndim < 2
+                or out.shape[0] < shard_rows
+                or tuple(out.shape[1:]) != tuple(inp.shape[1:])
+            ):
+                raise ValueError(
+                    "RS-only DMA priming output must have at least "
+                    f"{shard_rows} leading rows matching tail shape {tuple(inp.shape[1:])}, "
+                    f"got shape={tuple(out.shape)}"
+                )
+            self.run_reduce_scatter(inp, out=out[:shard_rows])
 
 
 def prepared_call(state: object, *, inp, out) -> PreparedCall:
@@ -235,7 +319,7 @@ def plan(
         int(query.setup["slab_nbytes"])
         + int(query.setup.get("local_accum_nbytes", 0))
         + int(query.setup["stage_nbytes"])
-        + int(query.setup.get("counter_bytes", 3 * int(query.setup["flag_slots"]) * 4))
+        + int(query.setup.get("counter_bytes", 0))
     )
     memory = FixedMemoryRequirements(
         MemoryRequirements(

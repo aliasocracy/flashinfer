@@ -11,8 +11,8 @@ def test_all_gather_heads_uses_all_warps_staggered_push_and_cg_receive() -> None
 
     src = inspect.getsource(kernels._AllGatherHeadsLaunch.gather)
     assert "sync_threads_after_u32(generation)" in src
-    multi_rank = src.split("        else:\n", maxsplit=1)[1]
-    write_phase, read_phase = multi_rank.split("block_pair_barrier(", maxsplit=1)
+    push_src = inspect.getsource(kernels._AllGatherHeadsLaunch._gather_push_generic)
+    write_phase, read_phase = push_src.split("block_pair_barrier(", maxsplit=1)
     # world_size > 2 branch must iterate local_tiles (not batch * tiles_per_rank * world_size)
     # so 512-thread CTAs do not leave 75%-93.75% of warps idle on 512-byte rows.
     assert "local_tiles = batch * tiles_per_rank" in write_phase
@@ -26,7 +26,7 @@ def test_all_gather_heads_uses_all_warps_staggered_push_and_cg_receive() -> None
 
     compile_src = inspect.getsource(kernels._get_compiled_all_gather_heads)
     assert '"comm.pcie.dcp_a2a.all_gather_heads",' in compile_src
-    assert "\n            18,\n" in compile_src
+    assert "\n            21,\n" in compile_src
 
 
 @pytest.mark.parametrize("world", [4, 8, 9, 10, 12, 16])
@@ -318,3 +318,68 @@ def test_all_gather_heads_rejects_overlapping_input_and_output() -> None:
             threads=32,
             block_limit=1,
         )
+
+
+def test_dcp_query_from_runtime_respects_explicit_gather_pull_override() -> None:
+    from types import SimpleNamespace
+    import torch
+    from b12x.comm.pcie import _dcp_preparation as dcp_prep
+
+    def _make_owner(world_size: int):
+        return SimpleNamespace(
+            device=torch.device("cpu"),
+            world_size=world_size,
+            rank=0,
+            max_batch_size=8,
+            total_heads=world_size * 2,
+            heads_per_rank=2,
+            head_dim=128,
+            query_head_dim=128,
+            _slot_bytes=4096,
+            _signal_ptrs=(0,) * world_size,
+            _threads_override=0,
+            _block_limit_override=0,
+            _slab=torch.empty(4096, dtype=torch.uint8),
+            _lse_offset=0,
+            _exchange_offset=0,
+            _exchange_counter_offset=0,
+            _resolve_launch_config=lambda *, threads, block_limit, max_threads=512: (
+                threads,
+                block_limit,
+            ),
+        )
+
+    tp3 = _make_owner(3)
+    inp3 = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
+    out3 = torch.zeros((4, 6, 128), dtype=torch.bfloat16)
+
+    q_default = dcp_prep.query_from_runtime(
+        tp3,
+        surface="DcpAllToAll.all_gather_heads",
+        call={"local_input": inp3, "out": out3, "threads": 256},
+    )
+    assert q_default.call["gather_pull"] is True
+
+    q_push = dcp_prep.query_from_runtime(
+        tp3,
+        surface="DcpAllToAll.all_gather_heads",
+        call={"local_input": inp3, "out": out3, "threads": 256, "gather_pull": False},
+    )
+    assert q_push.call["gather_pull"] is False
+
+    tp4 = _make_owner(4)
+    inp4 = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
+    out4 = torch.zeros((4, 8, 128), dtype=torch.bfloat16)
+    q4_default = dcp_prep.query_from_runtime(
+        tp4,
+        surface="DcpAllToAll.all_gather_heads",
+        call={"local_input": inp4, "out": out4, "threads": 256},
+    )
+    assert q4_default.call["gather_pull"] is False
+
+    q4_pull = dcp_prep.query_from_runtime(
+        tp4,
+        surface="DcpAllToAll.all_gather_heads",
+        call={"local_input": inp4, "out": out4, "threads": 256, "gather_pull": True},
+    )
+    assert q4_pull.call["gather_pull"] is True

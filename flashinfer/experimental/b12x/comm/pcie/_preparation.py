@@ -63,6 +63,7 @@ def _selected_gather_query(query, transport, thread_counts):
     call, setup = query.call, query.setup
     if (
         call.get("has_gate", False)
+        or call.get("rank_major_out", False)
         or (
             query.world_size not in (8, 16)
             and not (
@@ -163,10 +164,12 @@ def plan(
         alternatives = {default: (query, runtime)}
         if not query.setup.get("threads_override", False):
             elems = prod(query.call["inp"]["shape"])
-            qcap = int(query.setup["quarter_capacity"])
+            qcap = query.setup.get("quarter_capacity")
             for name, (push, scattered, dma, cross_push) in ISLAND_VARIANTS.items():
+                if cross_push and qcap is None:
+                    continue
                 if name == "island_allpush_full" and (
-                    elems % 32 != 0 or elems > qcap * 2
+                    elems % 32 != 0 or elems > int(qcap) * 2
                 ):
                     continue
                 if name == "island_allpush_rsag" and elems % 128 != 0:
@@ -292,7 +295,8 @@ def plan(
                 alternatives[name] = (selected, runtime)
         if (
             query.surface.endswith(".all_gather_heads")
-            and query.world_size in (2, 4, 8)
+            and not query.call.get("rank_major_out", False)
+            and query.world_size in (2, 3, 4, 8)
             and query.setup.get("exchange_chunks", 0) > 0
             and query.call.get("word_aligned", False)
             and query.call.get("disjoint_output", False)
