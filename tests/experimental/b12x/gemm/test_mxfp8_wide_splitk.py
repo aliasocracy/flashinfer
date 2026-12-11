@@ -192,3 +192,135 @@ def test_splitk_nondivisible_raster_capture(rows, split_slices, atomic, large_m_
         split_slices=split_slices,
         large_m_unroll=large_m_unroll,
     )
+
+
+@pytest.mark.parametrize(
+    ("rows", "n", "k", "expected_tile"),
+    [
+        (48, 4096, 4096, (64, 128)),
+        (64, 5120, 5120, (64, 128)),
+        (96, 2560, 2560, (128, 64)),
+        (128, 1024, 4096, (128, 64)),
+    ],
+)
+def test_sm121_medium_m_default_single_tile_matches_baseline_under_graph_replay(
+    rows: int,
+    n: int,
+    k: int,
+    expected_tile: tuple[int, int],
+) -> None:
+    """Verify promoted SM121 medium-M MXFP8 defaults match prior 32x128/64x64 under CUDA-graph replay."""
+    from b12x.gemm._tuning import TUNING
+    from b12x.preparation import DeviceIdentity
+
+    device = require_b12x()
+    if torch.cuda.get_device_capability(device) != (12, 1):
+        pytest.skip("SM121 default-path verification requires an SM121 GPU")
+
+    torch.manual_seed(900 + rows + n)
+    lhs_w = gemm.blockscaled.pack_weight(
+        torch.randint(-2, 3, (rows, k), device=device).to(torch.float8_e4m3fn),
+        torch.randint(125, 128, (rows, k // 32), device=device, dtype=torch.uint8),
+    ).weight
+    rhs_w = gemm.blockscaled.pack_weight(
+        torch.randint(-2, 3, (n, k), device=device).to(torch.float8_e4m3fn),
+        torch.randint(125, 128, (n, k // 32), device=device, dtype=torch.uint8),
+    ).weight
+    lhs = (lhs_w.values.view(rows, k, 1), lhs_w.scale_mma)
+    rhs = (rhs_w.values.view(n, k, 1), rhs_w.scale_mma)
+    out = torch.full((rows, n, 1), float("nan"), device=device, dtype=torch.bfloat16)
+
+    query = gemm.DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=rows,
+        in_features=k,
+        out_features=n,
+        output_mode="provided",
+        alpha_mode="unit",
+        workspace_form="owned",
+        expected_m=rows,
+    )
+    props = torch.cuda.get_device_properties(device)
+    sm121 = DeviceIdentity("nvidia", (12, 1), props.multi_processor_count, "SM121")
+    selected = TUNING.default_config(query, sm121)
+    assert (selected.tile_m, selected.tile_n) == expected_tile
+    assert selected.evict_first is True
+
+    # Baseline (prior default: 32x128 for n>1536, 64x64 for n<=1536, evict_first=False).
+    base_tile = (32, 128) if n > 1536 else (64, 64)
+    base_cfg = gemm.DenseGemmConfig(
+        backend="cutedsl",
+        tile_m=base_tile[0],
+        tile_n=base_tile[1],
+        tile_k=128,
+        load_path="tma",
+        swap_ab=False,
+        split_k_slices=1,
+        large_m_unroll=False,
+        target_occupancy=None,
+        programmatic_serialization=False,
+        evict_first=False,
+    )
+    base_plan = gemm.plan(query, override=base_cfg)
+    with PreparationSession(device=device, autotune=False) as sess:
+        req = base_plan.request(
+            name="base",
+            prepare_call=lambda st: PreparedCall(
+                run=lambda: st.run(
+                    a=lhs[0],
+                    sfa=lhs[1],
+                    b=rhs[0],
+                    sfb=rhs[1],
+                    out=out,
+                    alpha=None,
+                    output_dtype=torch.bfloat16,
+                    workspace=None,
+                    stream=torch.cuda.current_stream(),
+                )
+            ),
+        )
+        sess.prepare((req,))
+        out.fill_(float("nan"))
+        gemm.mm(lhs, rhs, out=out, plan=base_plan)
+        torch.cuda.synchronize(device)
+        expected = out.clone()
+
+    # Default path (no override) under frozen CUDA-graph replay after NaN pre-fill.
+    default_plan = gemm.plan(query)
+    with PreparationSession(device=device, autotune=False) as sess:
+        req = default_plan.request(
+            name="default",
+            prepare_call=lambda st: PreparedCall(
+                run=lambda: st.run(
+                    a=lhs[0],
+                    sfa=lhs[1],
+                    b=rhs[0],
+                    sfb=rhs[1],
+                    out=out,
+                    alpha=None,
+                    output_dtype=torch.bfloat16,
+                    workspace=None,
+                    stream=torch.cuda.current_stream(),
+                )
+            ),
+        )
+        sess.prepare((req,))
+        out.fill_(float("nan"))
+        gemm.mm(lhs, rhs, out=out, plan=default_plan)
+        torch.cuda.synchronize(device)
+        eager = out.clone()
+        graph = torch.cuda.CUDAGraph()
+        with sess.capture(), torch.cuda.graph(graph):
+            gemm.mm(lhs, rhs, out=out, plan=default_plan)
+        sess.freeze()
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out).all()
+        assert torch.equal(out, eager)
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)
+        graph.reset()
