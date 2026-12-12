@@ -128,6 +128,7 @@ def _materialize_layout(caps: Caps, config: KdaPrefillConfig) -> _Layout:
         k_split=config.k_split,
         stages=config.stages,
         window_tiles=config.window_tiles,
+        workspace_windows=1 if config.window_tiles >= caps.tiles_capacity else 2,
     )
 
 

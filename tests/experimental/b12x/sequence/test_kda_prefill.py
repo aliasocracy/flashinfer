@@ -1632,19 +1632,18 @@ def test_sm121_kda_prefill_default_window_and_stages(
 
 
 @pytest.mark.parametrize(
-    ("heads", "lengths", "expected_stages"),
+    ("heads", "lengths"),
     [
-        (32, [2048], 3),
-        (48, [2048], 2),
-        (64, [2048], 2),
-        (96, [1024], 2),
-        (64, [512, 512, 512, 512], 3),
+        (32, [2048]),
+        (48, [2048]),
+        (64, [2048]),
+        (96, [1024]),
+        (64, [512, 512, 512, 512]),
     ],
 )
 def test_sm121_kda_prefill_default_matches_reference_under_frozen_graph_replay(
     heads: int,
     lengths: list[int],
-    expected_stages: int,
 ) -> None:
     from b12x.preparation import DeviceIdentity
     from b12x.sequence import kda_prefill
@@ -1685,7 +1684,10 @@ def test_sm121_kda_prefill_default_matches_reference_under_frozen_graph_replay(
     props = torch.cuda.get_device_properties(device)
     dev_id = DeviceIdentity("nvidia", (12, 1), props.multi_processor_count, props.name)
     selected = TUNING.default_config(plan.query, dev_id)
-    assert selected.stages == expected_stages
+    expected_stages_for_sku = (
+        2 if (max_seqs == 1 and heads >= props.multi_processor_count) else 3
+    )
+    assert selected.stages == expected_stages_for_sku
     expected_budget = 9 << 20 if (max_seqs * heads <= 64) else (112 << 20)
     assert selected.window_tiles == default_window_tiles(
         heads, tokens, max_seqs, window_bytes_budget=expected_budget
@@ -1760,11 +1762,14 @@ def test_sm121_kda_prefill_large_window_budget_respects_smem_limit_for_extreme_s
     None
 ):
     from b12x.preparation import DeviceIdentity
+    from b12x.sequence._shared.delta_prefill.workspace import WORKSPACE_RECORD_BYTES
+    from b12x.sequence import kda_prefill
+    from b12x.sequence.kda_prefill._impl import _materialize_layout
     from b12x.sequence.kda_prefill._tuning import TUNING, KdaPrefillQuery
 
     sm121 = DeviceIdentity("nvidia", (12, 1), 48, "SM121")
     for heads in (1, 4, 16, 32, 48, 64, 96, 128):
-        for max_seqs in (1, 2, 8):
+        for max_seqs in (1, 2, 8, 65):
             for max_tokens in (64, 1024, 8192, 131072):
                 q = KdaPrefillQuery(
                     heads=heads,
@@ -1780,5 +1785,40 @@ def test_sm121_kda_prefill_large_window_budget_respects_smem_limit_for_extreme_s
                 )
                 cfg = TUNING.default_config(q, sm121)
                 TUNING.validate_config(q, cfg, sm121)
-                # Double-buffered workspace stays bounded by <= 2 * 112 MiB.
-                assert cfg.window_tiles * heads * 14080 * 2 <= (224 << 20)
+                # Double-buffered workspace ring stays bounded by <= 2 * 112 MiB.
+                assert cfg.window_tiles * heads * WORKSPACE_RECORD_BYTES * 2 <= (
+                    224 << 20
+                )
+
+    # Single-window plans created by the 112 MiB budget allocate only 1 workspace ring slot
+    # instead of 2, avoiding 83.8-111.7 MiB of unused scratch per plan.
+    for heads, max_seqs, max_tokens, expected_ws_windows in (
+        (96, 1, 1024, 1),
+        (24, 4, 1024, 1),
+        (32, 4, 1024, 1),
+        (64, 4, 4096, 2),
+    ):
+        caps = kda_prefill.Caps(
+            device="cuda:0",
+            max_tokens=max_tokens,
+            max_seqs=max_seqs,
+            max_state_slots=2 * max_seqs + 1,
+            heads=heads,
+            null_state_index=None,
+            checkpoint_export=False,
+        )
+        q = KdaPrefillQuery(
+            heads=heads,
+            head_dim=128,
+            model_dtype="bfloat16",
+            state_dtype="float32",
+            qk_l2norm=True,
+            checkpoint_export=False,
+            max_tokens=max_tokens,
+            max_seqs=max_seqs,
+            max_state_slots=2 * max_seqs + 1,
+            null_state_index=None,
+        )
+        cfg = TUNING.default_config(q, sm121)
+        layout = _materialize_layout(caps, cfg)
+        assert layout.workspace_windows == expected_ws_windows
