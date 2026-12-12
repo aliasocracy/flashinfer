@@ -1615,7 +1615,6 @@ def test_parallel_scalar_gdn_fused_verify_cluster_parity_and_edge_cases(
     _run_and_assert(state_idx0=1, live_seqs=1, live_tokens=window, accepted=2, iters=20)
 
 
-
 @pytest.mark.parametrize("gate_activation", ["silu", "sigmoid"])
 @pytest.mark.parametrize("round_normalized", [True, False])
 def test_parallel_scalar_gdn_fused_verify_batched_bitwise_parity_and_cuda_graph(
@@ -1646,7 +1645,9 @@ def test_parallel_scalar_gdn_fused_verify_batched_bitwise_parity_and_cuda_graph(
     b = _randn((max_tokens, vh), device=device, scale=0.25)
     a_log = torch.randn((vh,), device=device, dtype=torch.float32) * 0.25
     dt_bias = torch.randn((vh,), device=device, dtype=torch.float32) * 0.25
-    rec_state = torch.randn((slots, vh, 128, 128), device=device, dtype=torch.float32) * 0.25
+    rec_state = (
+        torch.randn((slots, vh, 128, 128), device=device, dtype=torch.float32) * 0.25
+    )
     z = _randn((max_tokens, vh, 128), device=device, scale=0.25)
     norm_weight = _randn((128,), device=device, scale=0.5)
 
@@ -1681,13 +1682,23 @@ def test_parallel_scalar_gdn_fused_verify_batched_bitwise_parity_and_cuda_graph(
         state_indices_dtype="int64",
     )
 
-    def _build(forced_block_v: int):
+    def _build(forced_block_v: int | None):
         conv_state = conv_state_init.clone()
-        output = torch.full((max_tokens, vh, 128), float("nan"), device=device, dtype=torch.bfloat16)
-        delta_cache = torch.zeros((slots, vh, window, 128), device=device, dtype=torch.float32)
-        keys_cache = torch.zeros((slots, kh, window, 128), device=device, dtype=torch.float32)
-        decay_cache = torch.zeros((slots, vh, window), device=device, dtype=torch.float32)
-        q_norm = torch.zeros((batch, kh, window, 128), device=device, dtype=torch.float32)
+        output = torch.full(
+            (max_tokens, vh, 128), float("nan"), device=device, dtype=torch.bfloat16
+        )
+        delta_cache = torch.zeros(
+            (slots, vh, window, 128), device=device, dtype=torch.float32
+        )
+        keys_cache = torch.zeros(
+            (slots, kh, window, 128), device=device, dtype=torch.float32
+        )
+        decay_cache = torch.zeros(
+            (slots, vh, window), device=device, dtype=torch.float32
+        )
+        q_norm = torch.zeros(
+            (batch, kh, window, 128), device=device, dtype=torch.float32
+        )
         binding = SimpleNamespace(
             query=gdn_query,
             a=a,
@@ -1748,11 +1759,12 @@ def test_parallel_scalar_gdn_fused_verify_batched_bitwise_parity_and_cuda_graph(
             num_seqs=num_seqs,
             num_tokens=num_tokens,
         )
-        monkeypatch.setattr(
-            fused,
-            "_parallel_scalar_gdn_block_v",
-            lambda _q, _sms, *, cluster_supported=True, _bv=forced_block_v: _bv,
-        )
+        if forced_block_v is not None:
+            monkeypatch.setattr(
+                fused,
+                "_parallel_scalar_gdn_block_v",
+                lambda _q, _sms, *, cluster_supported=True, _bv=forced_block_v: _bv,
+            )
         session = PreparationSession(device=device, autotune=False, compile_workers=0)
         fused_plan = fused.plan_kda_fused_verify(
             gdn_query,
@@ -1784,7 +1796,7 @@ def test_parallel_scalar_gdn_fused_verify_batched_bitwise_parity_and_cuda_graph(
         )
         return prepared, binding, conv, session
 
-    prep_128, b128, c128, sess_128 = _build(128)
+    prep_128, b128, c128, sess_128 = _build(None)
     prep_32, b32, c32, sess_32 = _build(32)
     monkeypatch.undo()
     sess_128.freeze()

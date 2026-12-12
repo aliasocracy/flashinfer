@@ -1872,8 +1872,10 @@ class _ScalarGdnVRecurrenceNormPdl:
             # 4. Scalar-GDN recurrence (iterating rows_per_thread rows per thread).
             if source == Int64(self.null):
                 for r in cutlass.range_constexpr(self.rows_per_thread):
-                    row_r = tile * Int32(self.block_v) + local_row + Int32(
-                        r * self.active_rows
+                    row_r = (
+                        tile * Int32(self.block_v)
+                        + local_row
+                        + Int32(r * self.active_rows)
                     )
                     for pos in cutlass.range_constexpr(self.window):
                         if pos < count and key_lane == Int32(0):
@@ -1960,8 +1962,10 @@ class _ScalarGdnVRecurrenceNormPdl:
             for r in cutlass.range_constexpr(self.rows_per_thread):
                 gate_inputs[r] = Float32(0.0)
                 if norm_pos < count:
-                    row_r = tile * Int32(self.block_v) + local_row + Int32(
-                        r * self.active_rows
+                    row_r = (
+                        tile * Int32(self.block_v)
+                        + local_row
+                        + Int32(r * self.active_rows)
                     )
                     gate_inputs[r] = Float32(
                         z[
@@ -1998,8 +2002,10 @@ class _ScalarGdnVRecurrenceNormPdl:
                 token = Int64(start + norm_pos)
                 inv_r = Float32(inverse_rms[norm_pos])
                 for r in cutlass.range_constexpr(self.rows_per_thread):
-                    row_r = tile * Int32(self.block_v) + local_row + Int32(
-                        r * self.active_rows
+                    row_r = (
+                        tile * Int32(self.block_v)
+                        + local_row
+                        + Int32(r * self.active_rows)
                     )
                     norm_value = Float32(norm_weight[row_r])
                     normalized = _mul(inv_r, Float32(decoded_all[norm_pos, row_r]))
@@ -2021,6 +2027,7 @@ class _ScalarGdnVRecurrenceNormPdl:
                         + row_r.to(Int64)
                     )
                     output[off] = BFloat16(_mul(weighted, gate_act))
+
 
 @dataclass(frozen=True)
 class _ScalarGdnParallelLaunches:
@@ -2051,16 +2058,10 @@ def _parallel_scalar_gdn_block_v(
     *,
     cluster_supported: bool = True,
 ) -> int:
-    value_heads = getattr(query, "value_heads", None)
     if (
         cluster_supported
         and int(query.max_seqs) <= 1
         and (active_sms is None or active_sms >= 4)
-        and (
-            active_sms is None
-            or value_heads is None
-            or int(value_heads) * 2 < active_sms
-        )
     ):
         return 32
     return 128
