@@ -275,19 +275,21 @@ def _wave_balanced_num_splits(
             gap    = ceil_w - waves
             pick cpb minimizing gap (tie -> larger cpb, fewer launched blocks)
         num_splits = ceil(num_chunks / cpb*)       # == FlashInfer num_splits_eff
+
+    When unsplit execution itself already exceeds ``_CEIL_WAVES_MAX`` waves
+    (``ceil(per_token_head / sm_count) > _CEIL_WAVES_MAX``), no ``cpb``
+    satisfies the wave ceiling, so return ``1`` (unsplit direct output) instead
+    of letting the untouched ``chunks_per_block = 1`` fallback expand to
+    ``num_chunks`` splits.
     """
     num_chunks = max(int(num_chunks), 1)
     per_token_head = max(int(per_token_head), 1)
     sm_count = max(int(sm_count), 1)
 
-    # When even unsplit execution (eff == 1) already exceeds _CEIL_WAVES_MAX
-    # waves, no cpb passes the wave ceiling; keep the grid unsplit (num_splits=1,
-    # direct output without merge) rather than falling back to cpb=1 (num_chunks
-    # splits).
     if (per_token_head + sm_count - 1) // sm_count > _CEIL_WAVES_MAX:
         return 1
 
-    chunks_per_block = num_chunks
+    chunks_per_block = 1
     best_gap = 2.0
     for cpb in range(1, num_chunks + 1):
         eff = (num_chunks + cpb - 1) // cpb

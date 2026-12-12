@@ -15,6 +15,7 @@ from b12x.attention._shared.mla.compressed_reference import (
 )
 from b12x.attention._shared.mla.kernel import (
     _CEIL_WAVES_MAX,
+    _dsv4_h16_auto,
     _wave_balanced_num_splits,
     plan_unified_decode_splits,
 )
@@ -136,6 +137,47 @@ def test_plan_unified_decode_splits_unsplit_above_wave_ceiling(
         sm_count=sm_count,
     )
     assert (nc_f, ns_f, cps_f) == (want_chunks, 4, (want_chunks + 3) // 4)
+
+
+def test_dsv4_h16_auto_preplan_above_wave_ceiling() -> None:
+    # Above 3*sm_count on H8 pre-plan, h8_splits is now 1 instead of num_chunks.
+    # For num_chunks > 2 on SM121 (48 SMs) and any num_chunks on SM120 (188 SMs,
+    # where h8_ctas > 256), H16 selection remains True.
+    _, h8_splits_gb10, _ = plan_unified_decode_splits(
+        topk=512,
+        extra_topk=2048,
+        max_chunks=256,
+        num_tokens=37,
+        h_blocks=8,
+        sm_count=48,
+    )
+    assert h8_splits_gb10 == 1
+    assert _dsv4_h16_auto(
+        rows=37, heads=64, num_chunks=40, h8_num_splits=h8_splits_gb10, sm_count=48
+    )
+
+    _, h8_splits_sm120, _ = plan_unified_decode_splits(
+        topk=512,
+        extra_topk=2048,
+        max_chunks=256,
+        num_tokens=71,
+        h_blocks=16,
+        sm_count=188,
+    )
+    assert h8_splits_sm120 == 1
+    assert _dsv4_h16_auto(
+        rows=71, heads=128, num_chunks=40, h8_num_splits=h8_splits_sm120, sm_count=188
+    )
+
+    # For short 2-chunk gathers on GB10 where h8_ctas = rows * (heads // 8) <= 256,
+    # keeping h8_splits == 1 avoids inflating h8_ctas past _DSV4_H16_H8_CTA_LIMIT (256).
+    _, h8_splits_short, _ = plan_unified_decode_splits(
+        topk=128, extra_topk=0, max_chunks=256, num_tokens=37, h_blocks=4, sm_count=48
+    )
+    assert h8_splits_short == 1
+    assert not _dsv4_h16_auto(
+        rows=37, heads=32, num_chunks=2, h8_num_splits=h8_splits_short, sm_count=48
+    )
 
 
 def _prepare_and_bind(session, plan, bind_args, run_args, output):
