@@ -102,9 +102,16 @@ def _query_tile(query: DenseMlaQuery) -> int:
     return 2
 
 
-_SM121_L2_OVERFLOW_BYTES = 20 * 1024 * 1024
+_SM121_L2_OVERFLOW_BYTES = 16 * 1024 * 1024
+_SM121_L2_WAVE_ALIGNED_OVERFLOW_BYTES = 20 * 1024 * 1024
+_SM121_L2_SMALL_GRID_OVERFLOW_BYTES = 8 * 1024 * 1024
 _SM121_L2_SPLIT_BYTES = 12 * 1024 * 1024
-_SM121_L2_SCRATCH_CAP_BYTES = 128 * 1024 * 1024
+_SM121_L2_EXTEND_SPLIT_BYTES = 9 * 1024 * 1024
+_SM121_L2_SMALL_GRID_SPLIT_BYTES = 3 * 1024 * 1024
+_SM121_L2_MEDIUM_GRID_BOOST_CAP = 12
+_SM121_L2_TARGET_WAVES = 8
+_SM121_L2_EXTEND_BATCH_MAX_Q_PER_REQ = 64
+_SM121_L2_SCRATCH_CAP_BYTES = 512 * 1024 * 1024
 _SM121_MAX_L2_SPLITS = 24
 
 
@@ -114,36 +121,41 @@ def _sm121_l2_min_splits(
     max_attended_tokens: int,
     device: DeviceIdentity | None,
 ) -> int:
-    """Keep each split-K wave resident in SM121 L2 across batched head tiles.
+    """Keep each split-K wave resident in SM121 L2 across query and head tiles.
 
     The dense MLA forward grid launches `(query_tiles, head_tiles, splits)`, so
-    all head tiles of a split iterate over the union of active requests' KV
-    slices before advancing to the next split. On 48-SM GB10 (24 MiB L2), when
-    batched decode/verify active KV exceeds ~20 MiB and `choose_num_splits`
-    falls back to 1-3 splits, every head tile re-reads evicted KV from LPDDR5x.
-    Targeting <= 12 MiB of KV per split restores L2 reuse across head tiles
-    while bounding default partial-output scratch and honoring caller budgets.
+    all query and head tiles of a split iterate over the active KV slice before
+    advancing to the next split. On 48-SM SM121 (24 MiB L2):
+
+    - For batched `extend` with at most 64 query rows per request, head tiles
+      re-read the union of active requests' KV across waves; targeting <= 9 MiB
+      per split when active KV exceeds 16 MiB keeps each split L2-resident.
+      For longer `extend` queries (or single-request `extend` with
+      `query_tile <= 2`), a single request's KV exceeding 16 MiB overflows L2
+      within its own waves and targets <= 12 MiB per split.
+    - For `decode` and `verify`, grids whose `independent_tiles` divides or is
+      a multiple of `sm_count` align cleanly with SM waves and split above
+      20 MiB at <= 12 MiB per split. Unaligned grids overlap adjacent splits
+      across wave boundaries; splitting above 16 MiB (with a merge-cost guard
+      on borderline 16-20 MiB shapes), targeting <= 3 MiB per split on grids
+      smaller than `2 * sm_count` (capped at 12 splits above `sm_count`), and
+      holding at least `8 * sm_count // independent_tiles` splits above 8 MiB
+      eliminates cross-wave L2 eviction and wave-tail stalls.
+
+    Default partial-output scratch is capped at 512 MiB, and caller budgets and
+    cache chunk counts always clamp the returned split count.
     """
-    if (
-        getattr(device, "compute_capability", None) != (12, 1)
-        or device.sm_count <= 0
-        or query.mode == "extend"
-        or query.max_batch < 2
-    ):
+    if getattr(device, "compute_capability", None) != (12, 1) or device.sm_count <= 0:
         return 1
+    sm_count = device.sm_count
     kv_elem_bytes = 1 if query.kv_dtype == "float8_e4m3fn" else 2
-    effective_kv_tokens = min(
-        query.max_batch * max_attended_tokens,
-        query.num_cache_pages * query.page_size,
-    )
-    active_kv_bytes = (
-        effective_kv_tokens * query.physical_record_width * kv_elem_bytes
-    )
-    if active_kv_bytes <= _SM121_L2_OVERFLOW_BYTES:
-        return 1
-    l2_splits = (
-        active_kv_bytes + _SM121_L2_SPLIT_BYTES - 1
-    ) // _SM121_L2_SPLIT_BYTES
+    query_tile = _query_tile(query)
+    query_tiles = (max(query.query_rows, 1) + query_tile - 1) // query_tile
+    head_tiles = max(1, (query.num_q_heads + 7) // 8)
+    independent_tiles = query_tiles * head_tiles
+    pool_tokens = query.num_cache_pages * query.page_size
+    effective_kv_tokens = min(query.max_batch * max_attended_tokens, pool_tokens)
+    active_kv_bytes = effective_kv_tokens * query.physical_record_width * kv_elem_bytes
     partial_elem_bytes = 4 if query.partial_dtype == "float32" else 2
     bytes_per_split = max(
         1,
@@ -152,14 +164,90 @@ def _sm121_l2_min_splits(
         * (query.v_head_dim + 1)
         * partial_elem_bytes,
     )
+
+    if query.mode == "extend":
+        batch = max(1, query.max_batch)
+        avg_q_per_req = (max(query.query_rows, 1) + batch - 1) // batch
+        if (
+            query.max_batch >= 2
+            and avg_q_per_req <= _SM121_L2_EXTEND_BATCH_MAX_Q_PER_REQ
+        ):
+            if active_kv_bytes <= _SM121_L2_OVERFLOW_BYTES:
+                return 1
+            l2_splits = (
+                active_kv_bytes + _SM121_L2_EXTEND_SPLIT_BYTES - 1
+            ) // _SM121_L2_EXTEND_SPLIT_BYTES
+        elif query_tile <= 2 or avg_q_per_req <= _SM121_L2_EXTEND_BATCH_MAX_Q_PER_REQ:
+            req_kv_tokens = min(max_attended_tokens, pool_tokens)
+            req_kv_bytes = req_kv_tokens * query.physical_record_width * kv_elem_bytes
+            if req_kv_bytes <= _SM121_L2_OVERFLOW_BYTES:
+                return 1
+            l2_splits = (
+                req_kv_bytes + _SM121_L2_SPLIT_BYTES - 1
+            ) // _SM121_L2_SPLIT_BYTES
+        else:
+            return 1
+    else:
+        if query.max_batch < 2 and query.mode == "decode":
+            return 1
+        wave_aligned = (
+            independent_tiles % sm_count == 0 or sm_count % independent_tiles == 0
+        )
+        if wave_aligned:
+            if (
+                query.max_batch < 2
+                or active_kv_bytes <= _SM121_L2_WAVE_ALIGNED_OVERFLOW_BYTES
+            ):
+                return 1
+            l2_splits = (
+                active_kv_bytes + _SM121_L2_SPLIT_BYTES - 1
+            ) // _SM121_L2_SPLIT_BYTES
+        elif active_kv_bytes > _SM121_L2_OVERFLOW_BYTES:
+            # Skip borderline 16-20 MiB splits when 2-split partial merge
+            # traffic exceeds 75% of the active KV working set.
+            if (
+                active_kv_bytes <= _SM121_L2_WAVE_ALIGNED_OVERFLOW_BYTES
+                and bytes_per_split * 8 > active_kv_bytes * 3
+            ):
+                return 1
+            base_l2_splits = (
+                active_kv_bytes + _SM121_L2_SPLIT_BYTES - 1
+            ) // _SM121_L2_SPLIT_BYTES
+            if independent_tiles < sm_count:
+                l2_splits = (
+                    active_kv_bytes + _SM121_L2_SMALL_GRID_SPLIT_BYTES - 1
+                ) // _SM121_L2_SMALL_GRID_SPLIT_BYTES
+            elif independent_tiles < 2 * sm_count:
+                small_grid_splits = (
+                    active_kv_bytes + _SM121_L2_SMALL_GRID_SPLIT_BYTES - 1
+                ) // _SM121_L2_SMALL_GRID_SPLIT_BYTES
+                l2_splits = max(
+                    base_l2_splits,
+                    min(small_grid_splits, _SM121_L2_MEDIUM_GRID_BOOST_CAP),
+                )
+            else:
+                l2_splits = base_l2_splits
+            wave_floor = (_SM121_L2_TARGET_WAVES * sm_count) // independent_tiles
+            l2_splits = max(l2_splits, wave_floor)
+        elif (
+            active_kv_bytes > _SM121_L2_SMALL_GRID_OVERFLOW_BYTES
+            and independent_tiles < 2 * sm_count
+        ):
+            l2_splits = (_SM121_L2_TARGET_WAVES * sm_count) // independent_tiles
+        else:
+            return 1
+
     scratch_limited = max(1, _SM121_L2_SCRATCH_CAP_BYTES // bytes_per_split)
     max_attended_chunks = max(1, (max_attended_tokens + 63) // 64)
-    return min(
-        l2_splits,
-        _SM121_MAX_L2_SPLITS,
-        scratch_limited,
-        max_attended_chunks,
-        _split_capacity(query),
+    return max(
+        1,
+        min(
+            l2_splits,
+            _SM121_MAX_L2_SPLITS,
+            scratch_limited,
+            max_attended_chunks,
+            _split_capacity(query),
+        ),
     )
 
 
