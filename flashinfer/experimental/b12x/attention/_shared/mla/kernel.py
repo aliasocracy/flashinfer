@@ -280,7 +280,14 @@ def _wave_balanced_num_splits(
     per_token_head = max(int(per_token_head), 1)
     sm_count = max(int(sm_count), 1)
 
-    chunks_per_block = 1
+    # When even unsplit execution (eff == 1) already exceeds _CEIL_WAVES_MAX
+    # waves, no cpb passes the wave ceiling; keep the grid unsplit (num_splits=1,
+    # direct output without merge) rather than falling back to cpb=1 (num_chunks
+    # splits).
+    if (per_token_head + sm_count - 1) // sm_count > _CEIL_WAVES_MAX:
+        return 1
+
+    chunks_per_block = num_chunks
     best_gap = 2.0
     for cpb in range(1, num_chunks + 1):
         eff = (num_chunks + cpb - 1) // cpb
