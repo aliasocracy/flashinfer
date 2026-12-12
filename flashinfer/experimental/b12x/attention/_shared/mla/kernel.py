@@ -227,6 +227,12 @@ def _dsv4_h16_auto(
                 return True
     if num_chunks >= _DSV4_H16_MIN_BW_CHUNKS and rows >= _DSV4_H16_MIN_BW_ROWS:
         return True
+    if (
+        sm_count is not None
+        and num_chunks >= 2
+        and h8_ctas > _CEIL_WAVES_MAX * sm_count
+    ):
+        return True
     return h8_ctas > _DSV4_H16_H8_CTA_LIMIT
 
 
@@ -261,10 +267,10 @@ def _wave_balanced_num_splits(
     wave-balance the launch and computes ``num_splits_eff = ceil(num_splits /
     cpb)`` ACTIVE blocks. Our UnifiedDecodeKernel processes a contiguous
     chunk-RANGE per CTA, so OUR ``num_splits`` directly IS that active count: we
-    port the cpb tail-gap search VERBATIM over ``num_chunks`` chunks, then return
-    ``ceil(num_chunks / cpb*)``.
+    port the cpb tail-gap search VERBATIM within the 3-wave ceiling over
+    ``num_chunks`` chunks, then return ``ceil(num_chunks / cpb*)``.
 
-    Tail-gap formula (VERBATIM from the .cu):
+    Tail-gap formula (VERBATIM from the .cu within the 3-wave ceiling):
         per_token_head = num_tokens * H_BLOCKS
         for cpb in 1..num_chunks:                  # FlashInfer: 1..num_splits
             eff    = ceil(num_chunks / cpb)

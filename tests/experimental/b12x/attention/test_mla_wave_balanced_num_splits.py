@@ -140,10 +140,12 @@ def test_plan_unified_decode_splits_unsplit_above_wave_ceiling(
 
 
 def test_dsv4_h16_auto_preplan_above_wave_ceiling() -> None:
-    # Above 3*sm_count on H8 pre-plan, h8_splits is now 1 instead of num_chunks.
-    # For num_chunks > 2 on SM121 (48 SMs) and any num_chunks on SM120 (188 SMs,
-    # where h8_ctas > 256), H16 selection remains True.
-    _, h8_splits_gb10, _ = plan_unified_decode_splits(
+    # Above 3*sm_count on the H8 pre-plan, h8_splits is now 1 instead of num_chunks.
+    # Preserving H16 for num_chunks >= 2 when h8_ctas > 3*sm_count prevents an
+    # unintended H16 -> H8 downgrade on reachable 48-SM GB10 (num_chunks == 2)
+    # and 65-85-SM SM120 (2 <= num_chunks <= 23) shapes, while leaving num_chunks == 1
+    # and all in-ceiling shapes unchanged.
+    _, h8_splits_gb10_long, _ = plan_unified_decode_splits(
         topk=512,
         extra_topk=2048,
         max_chunks=256,
@@ -151,32 +153,44 @@ def test_dsv4_h16_auto_preplan_above_wave_ceiling() -> None:
         h_blocks=8,
         sm_count=48,
     )
-    assert h8_splits_gb10 == 1
+    assert h8_splits_gb10_long == 1
     assert _dsv4_h16_auto(
-        rows=37, heads=64, num_chunks=40, h8_num_splits=h8_splits_gb10, sm_count=48
+        rows=37, heads=64, num_chunks=40, h8_num_splits=h8_splits_gb10_long, sm_count=48
     )
 
+    # Reachable GB10 DSV4 num_chunks == 2 shape (H=64, M=24 -> 192 H8 CTAs > 144, <= 256).
+    _, h8_splits_gb10_short, _ = plan_unified_decode_splits(
+        topk=128, extra_topk=0, max_chunks=256, num_tokens=24, h_blocks=8, sm_count=48
+    )
+    assert h8_splits_gb10_short == 1
+    assert _dsv4_h16_auto(
+        rows=24, heads=64, num_chunks=2, h8_num_splits=h8_splits_gb10_short, sm_count=48
+    )
+
+    # 84-SM SM120 shape in (3*84=252, 256] with 2 <= num_chunks <= 23 stays H16.
+    _, h8_splits_84sm, _ = plan_unified_decode_splits(
+        topk=1024, extra_topk=0, max_chunks=256, num_tokens=32, h_blocks=8, sm_count=84
+    )
+    assert h8_splits_84sm == 1
+    assert _dsv4_h16_auto(
+        rows=32, heads=64, num_chunks=16, h8_num_splits=h8_splits_84sm, sm_count=84
+    )
+
+    # 188-SM SM120 shape with num_chunks == 2 exercises h8_ctas > 256 (not num_chunks >= 24).
     _, h8_splits_sm120, _ = plan_unified_decode_splits(
-        topk=512,
-        extra_topk=2048,
-        max_chunks=256,
-        num_tokens=71,
-        h_blocks=16,
-        sm_count=188,
+        topk=128, extra_topk=0, max_chunks=256, num_tokens=71, h_blocks=16, sm_count=188
     )
     assert h8_splits_sm120 == 1
     assert _dsv4_h16_auto(
-        rows=71, heads=128, num_chunks=40, h8_num_splits=h8_splits_sm120, sm_count=188
+        rows=71, heads=128, num_chunks=2, h8_num_splits=h8_splits_sm120, sm_count=188
     )
 
-    # For short 2-chunk gathers on GB10 where h8_ctas = rows * (heads // 8) <= 256,
-    # keeping h8_splits == 1 avoids inflating h8_ctas past _DSV4_H16_H8_CTA_LIMIT (256).
-    _, h8_splits_short, _ = plan_unified_decode_splits(
-        topk=128, extra_topk=0, max_chunks=256, num_tokens=37, h_blocks=4, sm_count=48
-    )
-    assert h8_splits_short == 1
+    # Single-chunk (num_chunks == 1) and in-ceiling shapes remain unchanged from main.
     assert not _dsv4_h16_auto(
-        rows=37, heads=32, num_chunks=2, h8_num_splits=h8_splits_short, sm_count=48
+        rows=24, heads=64, num_chunks=1, h8_num_splits=1, sm_count=48
+    )
+    assert not _dsv4_h16_auto(
+        rows=16, heads=64, num_chunks=2, h8_num_splits=1, sm_count=48
     )
 
 
@@ -231,10 +245,8 @@ def test_compressed_sparse_mla_above_wave_ceiling_direct_output_parity_and_cudag
 ) -> None:
     device = require_b12x()
     identity = detect_device(device).identity
-    if rows * (heads // 16) <= _CEIL_WAVES_MAX * identity.sm_count:
-        pytest.skip(
-            f"rows={rows} heads={heads} does not exceed 3*sm_count on {identity.sm_count}-SM GPU"
-        )
+    min_rows = (_CEIL_WAVES_MAX * identity.sm_count) // (heads // 16) + 1
+    rows = max(rows, min_rows)
 
     page_size = 64
     num_swa_pages = max(2, (max(swa_width, 64) + page_size - 1) // page_size + 2)
