@@ -253,31 +253,28 @@ def _sm121_wave_filling_default(query: TrellisQuery, device) -> TrellisConfig | 
         wide_block_rows = 64
         wide_m_tiles = 2
 
-    if query.weight_layout.endswith("_n"):
-        wide_tiles: tuple[tuple[int, int], ...] = ((64, 256),)
-    else:
-        prefer_n128 = query.out_features % 256 != 0 or _better_wave_utilization(
-            wide_m_tiles * (query.out_features // 128),
-            wide_m_tiles * (query.out_features // 256),
-            sms,
+    # Paired N-axis layouts require out_features == 256 and already return via
+    # the single-wave path above, so only unrestricted tile_n layouts reach here.
+    prefer_n128 = query.out_features % 256 != 0 or _better_wave_utilization(
+        wide_m_tiles * (query.out_features // 128),
+        wide_m_tiles * (query.out_features // 256),
+        sms,
+    )
+    if prefer_n128:
+        prefer_n64 = (
+            wide_m_tiles == 1
+            and wide_block_rows >= 32
+            and _better_wave_utilization(
+                query.out_features // 64,
+                query.out_features // 128,
+                sms,
+            )
         )
-        if prefer_n128:
-            prefer_n64 = (
-                wide_m_tiles == 1
-                and wide_block_rows >= 32
-                and _better_wave_utilization(
-                    query.out_features // 64,
-                    query.out_features // 128,
-                    sms,
-                )
-            )
-            wide_tiles = (
-                ((128, 64), (64, 128), (64, 256))
-                if prefer_n64
-                else ((64, 128), (64, 256))
-            )
-        else:
-            wide_tiles = ((64, 256), (64, 128))
+        wide_tiles: tuple[tuple[int, int], ...] = (
+            ((128, 64), (64, 128), (64, 256)) if prefer_n64 else ((64, 128), (64, 256))
+        )
+    else:
+        wide_tiles = ((64, 256), (64, 128))
     return _first_valid_trellis_config(query, device, wide_block_rows, wide_tiles)
 
 
@@ -342,7 +339,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_config,
     default_config=default_config,
-    candidate_contract_version=4,
+    candidate_contract_version=5,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(
