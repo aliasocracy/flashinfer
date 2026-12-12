@@ -267,8 +267,19 @@ def test_autotuner_knobs_reach_sm121_and_legacy_configs_across_efforts() -> None
                             q_in_smem=False,
                         )
                         assert ungrouped_q64 in cands
+                        if effort == "default":
+                            assert len(cands) <= 6
                         if effort == "audit":
                             assert any(c.num_stages == 4 for c in cands)
+                            q_default = _query(
+                                num_q_heads=hq,
+                                num_kv_heads=hkv,
+                                max_total_q=t,
+                                sm_count=sm,
+                                window_left=window_left,
+                                autotune_effort="default",
+                            )
+                            assert len(_iter_configs(q_default, dev)) < len(cands)
 
 
 def test_validate_config_rejects_split_kv_with_single_split() -> None:

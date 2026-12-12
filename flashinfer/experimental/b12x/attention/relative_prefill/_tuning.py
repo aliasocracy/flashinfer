@@ -259,9 +259,33 @@ def _tuning_parameters(
             "split_kv": (default.split_kv,),
         }
     can_split = query.window_left < 0 and _split_kv_mem_cap(query) >= 2
-    num_stages = (2, 3, 4) if effort == "audit" else (2, 3)
-    if default.num_stages not in num_stages:
-        num_stages = tuple(sorted({*num_stages, default.num_stages}))
+    if effort == "default":
+        # Keep default-effort compilation compact (2-6 valid configs) while
+        # ensuring both the active device default, the SM120 base default, and
+        # the ungrouped Q64 non-split candidate remain reachable on every GPU.
+        base = _base_default_config(query)
+        q_tiles = tuple(sorted({default.q_tile_tokens, base.q_tile_tokens, 64}))
+        grouped_vals = tuple(
+            sorted(
+                {
+                    default.grouped,
+                    base.grouped,
+                    False,
+                    *((True,) if query.group_size <= 6 else ()),
+                }
+            )
+        )
+        num_stages = tuple(sorted({default.num_stages, base.num_stages}))
+        q_in_smem = tuple(sorted({default.q_in_smem, base.q_in_smem, False}))
+        split_kv = (False, True) if can_split else (False,)
+        return {
+            "q_tile_tokens": q_tiles,
+            "grouped": grouped_vals,
+            "num_stages": num_stages,
+            "q_in_smem": q_in_smem,
+            "split_kv": split_kv,
+        }
+    num_stages = tuple(sorted({2, 3, 4, default.num_stages}))
     return {
         "q_tile_tokens": (16, 32, 64),
         "grouped": (False, True),
