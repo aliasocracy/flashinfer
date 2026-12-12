@@ -313,6 +313,7 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
     from ._mxfp4_tuning import (
         default_ctas,
         default_fused_config,
+        device_compute_capability,
         multiquery_ctas,
         multiquery_q_tile,
     )
@@ -336,6 +337,7 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
             sms=sms,
             num_requests=num_requests,
             request_aligned=req_aligned,
+            compute_capability=device_compute_capability(device),
         )
     )
     if fused.ctas_per_row == default_ctas(query.max_q_rows, width, sms):
@@ -370,7 +372,12 @@ def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = No
         query.max_q_rows * max_blocks > _MAX_MQ_HIER_BLOCK_ELEMENTS
     ):
         return None
-    from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
+    from ._mxfp4_tuning import (
+        default_ctas,
+        device_compute_capability,
+        multiquery_ctas,
+        multiquery_q_tile,
+    )
 
     if sms is None:
         sms = effective_device_sms(query, device)
@@ -388,6 +395,7 @@ def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = No
             sms=sms,
             num_requests=num_requests,
             request_aligned=req_aligned,
+            compute_capability=device_compute_capability(device),
         )
     )
     if fused.ctas_per_row == default_ctas(query.max_q_rows, width, sms):

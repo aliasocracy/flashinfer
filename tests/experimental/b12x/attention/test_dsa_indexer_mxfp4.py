@@ -213,3 +213,195 @@ def test_prepared_writer_requires_int64_physical_slot_mapping() -> None:
             dsa_indexer.quantize_write_index_k_mxfp4(
                 plan, keys, index_k_cache=pool, slot_mapping=slots.int()
             )
+
+
+@pytest.mark.parametrize(
+    ("rows", "width", "expected_qt", "candidate_topk_blocks"),
+    [
+        (896, 16384, 10, 0),
+        (1024, 32768, 11, 0),
+        (3072, 32768, 10, 0),
+        (1024, 131072, 11, 0),
+        (1024, 65536, 9, 2048),
+    ],
+)
+def test_sm121_multiwave_default_q_tile_parity_and_cuda_graph(
+    rows: int,
+    width: int,
+    expected_qt: int,
+    candidate_topk_blocks: int,
+) -> None:
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("SM121 multi-wave default q_tile parity check requires SM121")
+    from dataclasses import replace
+
+    from b12x.attention.dsa_indexer import _tuning as dt
+    from b12x.preparation.device import detect_device
+
+    device = torch.device("cuda", 0)
+    heads = 32
+    topk = 512
+    page_size = 64
+    num_pages = width // page_size
+    page_bytes = dsa_indexer.index_mxfp4_page_bytes(page_size)
+
+    gen = torch.Generator(device=device)
+    gen.manual_seed(1234 + rows + width + candidate_topk_blocks)
+    pool = torch.empty((num_pages, page_bytes), dtype=torch.uint8, device=device)
+    pool[:, : page_size * 64].random_(0, 256, generator=gen)
+    pool[:, page_size * 64 :].random_(120, 132, generator=gen)
+    packed = torch.randint(
+        0, 256, (rows, heads, 64), generator=gen, dtype=torch.uint8, device=device
+    )
+    scales = torch.randint(
+        120, 132, (rows, heads, 4), generator=gen, dtype=torch.uint8, device=device
+    )
+    weights = (
+        torch.randn((rows, heads), generator=gen, dtype=torch.bfloat16, device=device)
+        * 0.1
+    )
+    page_table = torch.arange(num_pages, dtype=torch.int32, device=device)[None]
+    lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+
+    caps = dsa_indexer.Caps(
+        device=device,
+        mode="prefill",
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=num_pages,
+        topk=topk,
+        cache_format="mxfp4",
+        candidate_topk_blocks=candidate_topk_blocks,
+    )
+    default_plan = dsa_indexer.plan(caps)
+    ident = detect_device(device).identity
+    default_cfg = dt.TUNING.default_config(default_plan.query, ident)
+    ref_cfg = replace(default_cfg, mxfp4=replace(default_cfg.mxfp4, mxfp4_mq_q_tile=9))
+    ref_plan = dsa_indexer.plan(caps, override=ref_cfg)
+
+    out_idx = torch.full((rows, topk), -1, dtype=torch.int32, device=device)
+    out_val = torch.full((rows, topk), float("nan"), dtype=torch.float32, device=device)
+    ref_idx = torch.full((rows, topk), -1, dtype=torch.int32, device=device)
+    ref_val = torch.full((rows, topk), float("nan"), dtype=torch.float32, device=device)
+    extra_def = {}
+    extra_ref = {}
+    if candidate_topk_blocks:
+        extra_def = {
+            "candidate_output": torch.full(
+                (rows, candidate_topk_blocks * 8), -1, dtype=torch.int32, device=device
+            ),
+            "candidate_output_lengths": torch.zeros(
+                (rows,), dtype=torch.int32, device=device
+            ),
+        }
+        extra_ref = {
+            "candidate_output": torch.full(
+                (rows, candidate_topk_blocks * 8), -1, dtype=torch.int32, device=device
+            ),
+            "candidate_output_lengths": torch.zeros(
+                (rows,), dtype=torch.int32, device=device
+            ),
+        }
+
+    owned = {}
+
+    def _make(st, idx, val, extra, tag):
+        (spec,) = st.layout.scratch_specs()
+        scr = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        b = st.bind(
+            scratch=scr,
+            q_mxfp4=packed,
+            q_scales=scales,
+            query_weights=weights,
+            index_k_cache=pool,
+            page_table=page_table,
+            cache_lengths=lengths,
+            active_width=active_width,
+            output_indices=idx,
+            output_scores=val,
+            **extra,
+        )
+        owned[tag] = (st, scr, b)
+        return PreparedCall(run=lambda st=st, b=b: st.run(b))
+
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        sess.prepare(
+            (
+                default_plan.request(
+                    name="def",
+                    prepare_call=lambda st: _make(
+                        st, out_idx, out_val, extra_def, "def"
+                    ),
+                ),
+                ref_plan.request(
+                    name="ref",
+                    prepare_call=lambda st: _make(
+                        st, ref_idx, ref_val, extra_ref, "ref"
+                    ),
+                ),
+            )
+        )
+        sess.freeze()
+        def_st, _, def_b = owned["def"]
+        ref_st, _, ref_b = owned["ref"]
+        active_spec = (
+            def_st.multiquery_hierarchical
+            if candidate_topk_blocks
+            else def_st.multiquery_dense
+        )
+        assert active_spec is not None and active_spec[0] == expected_qt
+
+        def _assert_parity() -> None:
+            if candidate_topk_blocks:
+                torch.testing.assert_close(
+                    extra_def["candidate_output_lengths"],
+                    extra_ref["candidate_output_lengths"],
+                )
+                torch.testing.assert_close(
+                    extra_def["candidate_output"].sort(dim=-1).values,
+                    extra_ref["candidate_output"].sort(dim=-1).values,
+                )
+                return
+            assert torch.all((out_idx >= 0) & (out_idx < width))
+            assert torch.all(out_idx[:, 1:] > out_idx[:, :-1])
+            got_sorted_v = out_val.sort(dim=-1).values
+            ref_sorted_v = ref_val.sort(dim=-1).values
+            assert torch.equal(
+                got_sorted_v.view(torch.int32), ref_sorted_v.view(torch.int32)
+            )
+            # Every strictly-above-cutoff index must match; ties only occur at the
+            # exact row minimum (BF16 cutoff score).
+            cutoff = ref_sorted_v[:, :1]
+            got_above = torch.where(out_val > cutoff, out_idx, -1)
+            ref_above = torch.where(ref_val > cutoff, ref_idx, -1)
+            torch.testing.assert_close(
+                got_above.sort(dim=-1).values, ref_above.sort(dim=-1).values
+            )
+
+        def_st.run(def_b)
+        ref_st.run(ref_b)
+        torch.cuda.synchronize()
+        _assert_parity()
+
+        # Capture, mutate live query weights, and replay under CUDAGraph.
+        graph = torch.cuda.CUDAGraph()
+        out_idx.fill_(-1)
+        out_val.fill_(float("nan"))
+        if candidate_topk_blocks:
+            extra_def["candidate_output"].fill_(-1)
+            extra_def["candidate_output_lengths"].zero_()
+        with torch.cuda.graph(graph):
+            def_st.run(def_b)
+        torch.cuda.synchronize()
+
+        weights.neg_()
+        out_idx.fill_(-1)
+        out_val.fill_(float("nan"))
+        if candidate_topk_blocks:
+            extra_def["candidate_output"].fill_(-1)
+            extra_def["candidate_output_lengths"].zero_()
+        graph.replay()
+        ref_st.run(ref_b)
+        torch.cuda.synchronize()
+        _assert_parity()

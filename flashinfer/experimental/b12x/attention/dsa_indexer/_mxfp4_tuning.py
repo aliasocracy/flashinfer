@@ -153,6 +153,43 @@ def default_ctas(rows: int, width: int, sms: int) -> int:
     return ctas
 
 
+def device_compute_capability(device) -> tuple[int, int] | None:
+    """Return ``(major, minor)`` compute capability when known on a device or identity."""
+    identity = getattr(device, "identity", device)
+    cap = getattr(identity, "compute_capability", None)
+    if cap is None:
+        return None
+    return (int(cap[0]), int(cap[1]))
+
+
+def is_sm121_device(device) -> bool:
+    return device_compute_capability(device) == (12, 1)
+
+
+def _sm121_multiwave_prefill_q_tile(rows: int, sms: int, width: int) -> int:
+    """Select the wave-cost-minimal multi-wave dense MXFP4 prefill q_tile on SM121 (H <= 32).
+
+    Beyond two 9-row waves (rows > 18 * sms), the generic cap stays at q_tile=9,
+    leaving severe tail waves (e.g. R=896 -> 100 CTAs = 3 waves on 48 SMs where
+    q_tile=10 fits in 2 waves, and R=1024 -> 114 CTAs = 3 waves where q_tile=11
+    fits in 2 waves) and missing the pack4b (32768 <= width <= 65536) and
+    carry5b (width > 65536) multi-wave throughput of q_tile=10 and q_tile=11.
+    """
+    if width < 32768:
+        weights = ((9, 100), (10, 116), (11, 135))
+    elif width <= 65536:
+        weights = ((9, 100), (10, 105), (11, 135))
+    else:
+        weights = ((9, 100), (10, 112), (11, 117))
+    return min(
+        weights,
+        key=lambda item: (
+            (((rows + item[0] - 1) // item[0] + sms - 1) // sms) * item[1],
+            item[0],
+        ),
+    )[0]
+
+
 def effective_device_sms(query, device) -> int:
     """Resolve the single authoritative cooperative SM budget for a DSA query."""
     identity = getattr(device, "identity", device)
@@ -245,10 +282,15 @@ def default_fused_config(query, device, *, ctas_per_row=None, sms: int | None = 
 
 
 def _single_wave_prefill_q_tile(
-    rows: int, sms: int, *, heads: int = 32, width: int = 0
+    rows: int,
+    sms: int,
+    *,
+    heads: int = 32,
+    width: int = 0,
+    hierarchical: bool = False,
+    compute_capability: tuple[int, int] | None = None,
 ) -> int:
     """Pick the best prefill q_tile balancing SM wave utilization and K-page reuse."""
-    del width
     if heads <= 32:
         # Wave 32 SM120 lock: unlock q_tile=11 ONLY for 1-wave ctas=1 shapes
         # (rows <= 11 * sms, e.g. rows=2048 -> grid=188, +6-8% faster).
@@ -270,6 +312,8 @@ def _single_wave_prefill_q_tile(
             if (rows + candidate - 1) // candidate <= 2 * sms:
                 return candidate
     if sms > 0 and rows > max_q * 2 * sms and heads <= 32:
+        if compute_capability == (12, 1) and not hierarchical and heads == 32:
+            return _sm121_multiwave_prefill_q_tile(rows, sms, width)
         return max_q
     return 8
 
@@ -283,6 +327,7 @@ def multiquery_q_tile(
     sms: int = 0,
     num_requests: int = 0,
     request_aligned: bool = False,
+    compute_capability: tuple[int, int] | None = None,
 ) -> int:
     """Choose grouped-query tile width balancing K reuse and SM utilization."""
     if request_aligned and num_requests > 0 and num_requests < rows <= num_requests * 6:
@@ -309,11 +354,24 @@ def multiquery_q_tile(
             or (num_requests > 0 and rows // num_requests < 6)
         ):
             return 4
-        return _single_wave_prefill_q_tile(rows, sms, heads=heads, width=width)
+        return _single_wave_prefill_q_tile(
+            rows,
+            sms,
+            heads=heads,
+            width=width,
+            hierarchical=True,
+            compute_capability=compute_capability,
+        )
     if rows == 64 and num_requests > 0 and rows // num_requests < 6:
         return 4
     if rows >= 64:
-        return _single_wave_prefill_q_tile(rows, sms, heads=heads, width=width)
+        return _single_wave_prefill_q_tile(
+            rows,
+            sms,
+            heads=heads,
+            width=width,
+            compute_capability=compute_capability,
+        )
     return 4
 
 
