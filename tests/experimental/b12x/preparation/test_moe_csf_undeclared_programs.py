@@ -385,11 +385,51 @@ def _patch_cpu_moe_session(monkeypatch, tmp_path):
             ),
         )
 
+    def fake_compile_csf_split_planes(first_geom, second_geom, ordinal):
+        return (
+            (register(_program("quant.csf_split_plane1", (first_geom, second_geom))),),
+            (register(_program("quant.csf_split_plane2", (first_geom, second_geom))),),
+            (
+                register(
+                    _program("quant.csf_mapped_split_plane1", (first_geom, second_geom))
+                ),
+            ),
+            (
+                register(
+                    _program("quant.csf_mapped_split_plane2", (first_geom, second_geom))
+                ),
+            ),
+        )
+
+    def fake_compile_fused_moe_split_phases(
+        query_payload, config_payload, weight_payload, ordinal
+    ):
+        return (
+            register(
+                _program(
+                    "moe.fused_split_phases",
+                    (
+                        query_payload["num_tokens"],
+                        config_payload["backend"],
+                        config_payload["dynamic_tile_m"],
+                    ),
+                )
+            ),
+        )
+
     monkeypatch.setattr(csf_blocks_tuning, "compile_expansion", fake_compile_expansion)
     monkeypatch.setattr(moe_prep, "compile_fused_moe", fake_compile_fused_moe)
     monkeypatch.setattr(moe_prep, "compile_route_topk", fake_compile_route_topk)
     monkeypatch.setattr(
         moe_prep, "compile_dynamic_route_plan", fake_compile_dynamic_route_plan
+    )
+    monkeypatch.setattr(
+        moe_prep, "compile_csf_split_planes", fake_compile_csf_split_planes
+    )
+    monkeypatch.setattr(
+        moe_prep,
+        "compile_fused_moe_split_phases",
+        fake_compile_fused_moe_split_phases,
     )
     monkeypatch.setattr(
         moe_prep,
@@ -407,6 +447,8 @@ def _patch_cpu_moe_session(monkeypatch, tmp_path):
         "b12x.moe.fused_moe._preparation:compile_fused_moe": fake_compile_fused_moe,
         "b12x.moe.fused_moe._preparation:compile_route_topk": fake_compile_route_topk,
         "b12x.moe.fused_moe._preparation:compile_dynamic_route_plan": fake_compile_dynamic_route_plan,
+        "b12x.moe.fused_moe._preparation:compile_csf_split_planes": fake_compile_csf_split_planes,
+        "b12x.moe.fused_moe._preparation:compile_fused_moe_split_phases": fake_compile_fused_moe_split_phases,
     }
 
     def _run_factory(job):

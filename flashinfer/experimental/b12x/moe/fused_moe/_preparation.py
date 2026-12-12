@@ -2163,7 +2163,6 @@ class _FusedMoeState:
     csf_inline_validation_cache: list[_CsfValidationCacheEntry] = field(
         default_factory=list, repr=False, compare=False, hash=False
     )
-    trellismx_programs: tuple = ()
 
     @property
     def __b12x_dependencies__(self):
@@ -2178,17 +2177,6 @@ class _FusedMoeState:
                 self.trellismx_programs,
             )
             if dep is not None
-        )
-
-    @property
-    def __b12x_dependencies__(self):
-        return (
-            self.launchers,
-            self.route_launcher,
-            self.w4a16_launches,
-            self.compact_launches,
-            self.nvfp4_decode_tc_launches,
-            self.trellismx_programs,
         )
 
     def _precision_choice(self, requested):
@@ -2914,7 +2902,9 @@ def plan(
                 query, config, experts.plan._impl, torch.device("cuda", device.ordinal)
             )
 
-        def packed_expansion_arguments(config, device, scale_config=None):
+        def packed_expansion_arguments(
+            config, device, scale_config=None, *, scratch=None
+        ):
             if (
                 lsc is None
                 or config.w4a16_route_mode != "packed"
@@ -2937,9 +2927,10 @@ def plan(
                     return None
                 first, second = decoder.first, decoder.second
                 direct_routes = decoder.direct_routes
-            scratch = plan_tp_moe_scratch(
-                caps_for(config, device), prewarm_launches=False
-            )
+            if scratch is None:
+                scratch = plan_tp_moe_scratch(
+                    caps_for(config, device), prewarm_launches=False
+                )
             if scratch.launch_plan.implementation != "w4a16" or scratch.full_rotation:
                 return None
             from b12x.moe._shared.kernels.w4a16.host import (
@@ -2976,7 +2967,7 @@ def plan(
                 (routes, block_m, max(slots, 1), max(blocks, 1)),
             )
 
-        def split_plane_arguments(config, device, scale_config=None):
+        def split_plane_arguments(config, device, scale_config=None, *, scratch=None):
             if (
                 lsc is None
                 or lsc.indexed_scales is not None
@@ -2984,7 +2975,9 @@ def plan(
             ):
                 return None
             caps = caps_for(config, device)
-            launch_plan = plan_tp_moe_scratch(caps, prewarm_launches=False).launch_plan
+            if scratch is None:
+                scratch = plan_tp_moe_scratch(caps, prewarm_launches=False)
+            launch_plan = scratch.launch_plan
             shares_sfb = _plan_shares_csf_sfb(launch_plan, caps)
             asym_p2 = _plan_uses_asym_csf_phase2(launch_plan, caps)
             if not (shares_sfb or asym_p2):
@@ -3015,10 +3008,15 @@ def plan(
         def compile_jobs(config, device):
             route_query = _route_query_from_moe(query, routing)
             caps = caps_for(config, device)
-            launch_plan = plan_tp_moe_scratch(caps, prewarm_launches=False).launch_plan
+            scratch = plan_tp_moe_scratch(caps, prewarm_launches=False)
+            launch_plan = scratch.launch_plan
             if expansion is None or expansion.prepared is not None:
-                packed_expansions = (packed_expansion_arguments(config, device),)
-                split_expansions = (split_plane_arguments(config, device),)
+                packed_expansions = (
+                    packed_expansion_arguments(config, device, scratch=scratch),
+                )
+                split_expansions = (
+                    split_plane_arguments(config, device, scratch=scratch),
+                )
             else:
                 scale_configs = (
                     (expansion.override,)
@@ -3032,13 +3030,17 @@ def plan(
                 )
                 packed_expansions = tuple(
                     dict.fromkeys(
-                        packed_expansion_arguments(config, device, scale_config)
+                        packed_expansion_arguments(
+                            config, device, scale_config, scratch=scratch
+                        )
                         for scale_config in scale_configs
                     )
                 )
                 split_expansions = tuple(
                     dict.fromkeys(
-                        split_plane_arguments(config, device, scale_config)
+                        split_plane_arguments(
+                            config, device, scale_config, scratch=scratch
+                        )
                         for scale_config in scale_configs
                     )
                 )
@@ -3251,7 +3253,6 @@ def plan(
                 trellismx_smallm_plan=_trellismx_smallm_arm(execution_experts, query),
                 trellismx_programs=programs.trellismx,
                 csf_inline_validation_cache=csf_inline_validation_cache,
-                trellismx_programs=programs.trellismx,
             )
 
         return Plan(
@@ -3260,6 +3261,7 @@ def plan(
             invocation=declaration_invocation,
             override=override,
             _compile_jobs=compile_jobs,
+            _active_compile_jobs=compile_jobs if expansion is not None else None,
             _memory_requirements=memory,
             _materialize=materialize,
             _device=experts.device,
