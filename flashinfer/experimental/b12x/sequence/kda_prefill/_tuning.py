@@ -67,22 +67,26 @@ class KdaPrefillConfig(PrefillConfig):
     """Launch configuration for lower-bounded KDA prefill."""
 
 
-SM121_LARGE_WINDOW_BYTES_BUDGET = 112 << 20
+_SM121_L2_STATE_BYTES_MAX = 4 << 20
+_SM121_LARGE_WINDOW_BYTES_BUDGET = 112 << 20
 
 
 def _window_bytes_budget(query: KdaPrefillQuery, device) -> int:
     if device is not None and device.compute_capability == (12, 1):
-        if query.max_seqs == 1 and query.heads < device.sm_count:
-            # GB10 (SM121) has a 24 MiB L2 cache; for single-sequence plans with
-            # fewer heads than SMs (e.g. H <= 32, <= 2 MiB recurrent state), keep
-            # two pipeline windows (~18 MiB) L2-resident.
+        # Each sequence head holds a 128x128 FP32 recurrent state (64 KiB).
+        # GB10 (SM121) has a 24 MiB L2 cache: when the recurrent state fits
+        # alongside two 9 MiB pipeline windows (state <= 4 MiB, i.e.,
+        # max_seqs * heads <= 64, total working set <= 22 MiB), the 9 MiB L2
+        # window budget wins under CUDAGraph replay for both single-sequence
+        # (H <= 64) and small multi-sequence (e.g. H=16 B=4, H=32 B=2) plans.
+        # Above 4 MiB of recurrent state (max_seqs * heads > 64), the state
+        # spills L2 across window boundaries; raising the window budget to
+        # 112 MiB (~224 MiB double-buffered scratch max) amortizes state DRAM
+        # traffic across 65-260 tiles on GB10's 273 GB/s LPDDR5X bus.
+        state_bytes = query.max_seqs * query.heads * query.head_dim * query.head_dim * 4
+        if state_bytes <= _SM121_L2_STATE_BYTES_MAX:
             return SM121_WINDOW_BYTES_BUDGET
-        # At heads >= sm_count (H >= 48) or max_seqs > 1, small windows cause
-        # excessive per-window FP32 recurrent-state DRAM round-trips and extra
-        # 4-phase kernel waves on GB10's 273 GB/s LPDDR5X bus; cap the window
-        # at 112 MiB (~224 MiB double-buffered scratch max) to amortize state
-        # traffic across 65-260 tiles while keeping scratch bounded.
-        return SM121_LARGE_WINDOW_BYTES_BUDGET
+        return _SM121_LARGE_WINDOW_BYTES_BUDGET
     return WINDOW_BYTES_BUDGET
 
 
@@ -224,7 +228,7 @@ TUNING = TuningContract(
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="window_tiles", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=4,
+    candidate_contract_version=3,
     parameters=_tuning_parameters,
 )
 
@@ -236,7 +240,6 @@ __all__ = [
     "KdaPrefillQuery",
     "STAGE_CHOICES",
     "V_SPLIT_CHOICES",
-    "SM121_LARGE_WINDOW_BYTES_BUDGET",
     "WINDOW_BYTES_BUDGET",
     "WORKSPACE_RECORD_BYTES",
     "WorkspaceRecord",

@@ -1545,14 +1545,19 @@ def test_op_zero_tokens_copies_states_only() -> None:
 @pytest.mark.parametrize(
     ("heads", "max_seqs", "expected_budget", "expected_stages"),
     [
+        # Recurrent state <= 4 MiB (max_seqs * heads <= 64) -> 9 MiB L2 window
         (16, 1, 9 << 20, 3),
         (24, 1, 9 << 20, 3),
         (32, 1, 9 << 20, 3),
-        (48, 1, 112 << 20, 2),
-        (64, 1, 112 << 20, 2),
+        (48, 1, 9 << 20, 2),
+        (64, 1, 9 << 20, 2),
+        (16, 4, 9 << 20, 3),
+        (32, 2, 9 << 20, 3),
+        # Recurrent state > 4 MiB (max_seqs * heads > 64) -> 112 MiB window
+        (80, 1, 112 << 20, 2),
         (96, 1, 112 << 20, 2),
-        (16, 4, 112 << 20, 3),
-        (32, 2, 112 << 20, 3),
+        (24, 4, 112 << 20, 3),
+        (48, 2, 112 << 20, 3),
         (32, 4, 112 << 20, 3),
         (48, 4, 112 << 20, 3),
         (64, 4, 112 << 20, 3),
@@ -1681,11 +1686,7 @@ def test_sm121_kda_prefill_default_matches_reference_under_frozen_graph_replay(
     dev_id = DeviceIdentity("nvidia", (12, 1), props.multi_processor_count, props.name)
     selected = TUNING.default_config(plan.query, dev_id)
     assert selected.stages == expected_stages
-    expected_budget = (
-        9 << 20
-        if (max_seqs == 1 and heads < props.multi_processor_count)
-        else (112 << 20)
-    )
+    expected_budget = 9 << 20 if (max_seqs * heads <= 64) else (112 << 20)
     assert selected.window_tiles == default_window_tiles(
         heads, tokens, max_seqs, window_bytes_budget=expected_budget
     )
@@ -1779,3 +1780,5 @@ def test_sm121_kda_prefill_large_window_budget_respects_smem_limit_for_extreme_s
                 )
                 cfg = TUNING.default_config(q, sm121)
                 TUNING.validate_config(q, cfg, sm121)
+                # Double-buffered workspace stays bounded by <= 2 * 112 MiB.
+                assert cfg.window_tiles * heads * 14080 * 2 <= (224 << 20)
