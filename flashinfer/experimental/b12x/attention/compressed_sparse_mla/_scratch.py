@@ -17,6 +17,7 @@ from b12x.attention._shared.mla.compressed_config import (
 from b12x.attention._shared.mla.compressed_reference import (
     COMPRESSED_SPARSE_MLA_HEAD_DIM,
 )
+from b12x.attention._shared.mla.traits import H24_BI, resolve_h24_prefill_splits
 from b12x.attention._shared.workspace import (
     _split_output_buffer_from_tmp,
     _split_tmp_output_stride,
@@ -71,6 +72,7 @@ class B12XCompressedSparseMLAScratchCaps:
     use_cuda_graph: bool = False
     compute_mode: Literal["auto", "bf16"] = "auto"
     fused_mxfp8_wo: bool = False
+    output_mode: Literal["internal", "provided"] = "internal"
 
     def __post_init__(self) -> None:
         device = torch.device(self.device)
@@ -92,6 +94,8 @@ class B12XCompressedSparseMLAScratchCaps:
             raise ValueError("compute_mode must be 'auto' or 'bf16'")
         if self.compute_mode != "auto" and self.cache_format != "deepseek_v41":
             raise ValueError("compute_mode='bf16' requires cache_format='deepseek_v41'")
+        if self.output_mode not in ("internal", "provided"):
+            raise ValueError("output_mode must be 'internal' or 'provided'")
         if self.mode not in ("decode", "extend", "verify", "draft_extend"):
             raise ValueError(f"unsupported compressed sparse MLA mode {self.mode!r}")
         legacy_shared_width = (
@@ -194,6 +198,9 @@ class _B12XCompressedSparseMLAScratchLayout:
     num_chunks_offset_bytes: int
     sm_scale_offset_bytes: int
     mapped_indices_offset_bytes: int
+    h24_prefill_splits: int = 1
+    h24_mid_out_offset_bytes: int = -1
+    h24_mid_lse_offset_bytes: int = -1
 
 
 @dataclass(kw_only=True)
@@ -226,6 +233,8 @@ class B12XCompressedSparseMLAScratch:
     fused_mxfp8_wo: bool = False
     tmp_output: torch.Tensor | None = None
     tmp_lse: torch.Tensor | None = None
+    h24_mid_out: torch.Tensor | None = None
+    h24_mid_lse: torch.Tensor | None = None
     output_buffer: torch.Tensor | None = None
     final_lse: torch.Tensor | None = None
     kv_chunk_size_ptr: torch.Tensor | None = None
@@ -268,6 +277,8 @@ class B12XCompressedSparseMLAScratch:
         indexed_indices: torch.Tensor | None = None,
         indexed_lengths: torch.Tensor | None = None,
         indexed_page_table: torch.Tensor | None = None,
+        indexed_request_ids: torch.Tensor | None = None,
+        q_angles: torch.Tensor | None = None,
     ) -> "B12XCompressedSparseMLABinding":
         return build_compressed_sparse_mla_binding(
             scratch=self,
@@ -277,6 +288,8 @@ class B12XCompressedSparseMLAScratch:
             indexed_indices=indexed_indices,
             indexed_lengths=indexed_lengths,
             indexed_page_table=indexed_page_table,
+            indexed_request_ids=indexed_request_ids,
+            q_angles=q_angles,
         )
 
 
@@ -291,6 +304,8 @@ class B12XCompressedSparseMLABinding:
     indexed_indices: torch.Tensor | None = None
     indexed_lengths: torch.Tensor | None = None
     indexed_page_table: torch.Tensor | None = None
+    indexed_request_ids: torch.Tensor | None = None
+    q_angles: torch.Tensor | None = None
     plan: Plan | None = None
 
 
@@ -303,6 +318,31 @@ def _mapped_index_width(caps, execution_config):
     ):
         return 0
     return int(caps.indexed_width)
+
+
+def _h24_prefill_splits(
+    caps: B12XCompressedSparseMLAScratchCaps,
+    execution_config: object | None,
+) -> int:
+    if (
+        execution_config is None
+        or not bool(getattr(execution_config, "single_pass", False))
+        or caps.cache_format != "deepseek_v41"
+        or getattr(execution_config, "v41_compute_mode", None) == "fp8"
+        or int(caps.num_q_heads) != 24
+        or int(caps.v_head_dim) != COMPRESSED_SPARSE_MLA_HEAD_DIM
+        or int(caps.head_dim) != COMPRESSED_SPARSE_MLA_HEAD_DIM
+        or caps.fused_mxfp8_wo
+    ):
+        return 1
+    num_main_tiles = (int(caps.swa_width) + H24_BI - 1) // H24_BI
+    num_extra_tiles = (
+        (int(caps.indexed_width) + H24_BI - 1) // H24_BI
+        if int(caps.indexed_width) > 0
+        else 0
+    )
+    num_tiles = num_main_tiles + num_extra_tiles
+    return int(resolve_h24_prefill_splits(int(caps.max_q_rows), num_tiles))
 
 
 def _compressed_sparse_mla_scratch_layout(
@@ -318,24 +358,33 @@ def _compressed_sparse_mla_scratch_layout(
         else max(int(caps.max_q_chunks), default_q_chunks)
     )
 
+    needs_split_buffers = (not caps.fused_mxfp8_wo) and max_chunks_per_row > 1
+    needs_output_buffer = (not caps.fused_mxfp8_wo) and (
+        needs_split_buffers or caps.output_mode != "provided"
+    )
+    h24_splits = _h24_prefill_splits(caps, execution_config)
+
     cursor = 0
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-    if caps.fused_mxfp8_wo:
-        tmp_output_offset_bytes = 0
-        tmp_lse_offset_bytes = 0
-    else:
+    if needs_output_buffer:
         tmp_output_offset_bytes = cursor
+        output_chunks = max_q_chunks if needs_split_buffers else max_total_q
         cursor += (
-            max_q_chunks
+            output_chunks
             * int(caps.num_q_heads)
             * int(caps.v_head_dim)
             * dtype_nbytes(caps.dtype)
         )
         cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    else:
+        tmp_output_offset_bytes = -1
 
+    if needs_split_buffers:
         tmp_lse_offset_bytes = cursor
         cursor += max_q_chunks * int(caps.num_q_heads) * dtype_nbytes(torch.float32)
         cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    else:
+        tmp_lse_offset_bytes = -1
 
     final_lse_offset_bytes = cursor
     cursor += max_total_q * int(caps.num_q_heads) * dtype_nbytes(torch.float32)
@@ -361,6 +410,28 @@ def _compressed_sparse_mla_scratch_layout(
     )
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
+    if h24_splits > 1:
+        h24_mid_out_offset_bytes = cursor
+        cursor += (
+            max_total_q
+            * int(caps.num_q_heads)
+            * h24_splits
+            * int(caps.v_head_dim)
+            * dtype_nbytes(torch.bfloat16)
+        )
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+        h24_mid_lse_offset_bytes = cursor
+        cursor += (
+            max_total_q
+            * int(caps.num_q_heads)
+            * h24_splits
+            * dtype_nbytes(torch.float32)
+        )
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    else:
+        h24_mid_out_offset_bytes = -1
+        h24_mid_lse_offset_bytes = -1
+
     return _B12XCompressedSparseMLAScratchLayout(
         nbytes=max(int(cursor), SCRATCH_ALIGN_BYTES),
         max_q_chunks=max_q_chunks,
@@ -371,6 +442,9 @@ def _compressed_sparse_mla_scratch_layout(
         num_chunks_offset_bytes=num_chunks_offset_bytes,
         sm_scale_offset_bytes=sm_scale_offset_bytes,
         mapped_indices_offset_bytes=mapped_indices_offset_bytes,
+        h24_prefill_splits=h24_splits,
+        h24_mid_out_offset_bytes=h24_mid_out_offset_bytes,
+        h24_mid_lse_offset_bytes=h24_mid_lse_offset_bytes,
     )
 
 
@@ -444,35 +518,47 @@ def _materialize_compressed_sparse_mla_scratch(
     execution_config: object | None,
 ) -> B12XCompressedSparseMLAScratch:
     max_total_q = max(int(caps.max_q_rows), 1)
-    if caps.fused_mxfp8_wo:
-        tmp_output = None
-        tmp_lse = None
-        output_buffer = None
+    max_chunks_per_row = max(int(caps.max_chunks_per_row), 1)
+    if (not caps.fused_mxfp8_wo) and layout.tmp_output_offset_bytes >= 0:
+        if max_chunks_per_row > 1:
+            tmp_output, _ = materialize_scratch_strided_view(
+                scratch_storage,
+                offset_bytes=layout.tmp_output_offset_bytes,
+                shape=(
+                    max_total_q,
+                    int(caps.num_q_heads),
+                    max_chunks_per_row,
+                    int(caps.v_head_dim),
+                ),
+                stride=_split_tmp_output_stride(
+                    max_total_q=max_total_q,
+                    num_q_heads=int(caps.num_q_heads),
+                    max_chunks_per_row=max_chunks_per_row,
+                    v_head_dim=int(caps.v_head_dim),
+                ),
+                dtype=caps.dtype,
+            )
+            output_buffer = _split_output_buffer_from_tmp(tmp_output)
+        else:
+            tmp_output = None
+            output_buffer, _ = materialize_scratch_view(
+                scratch_storage,
+                offset_bytes=layout.tmp_output_offset_bytes,
+                shape=(max_total_q, int(caps.num_q_heads), int(caps.v_head_dim)),
+                dtype=caps.dtype,
+            )
     else:
-        tmp_output, _ = materialize_scratch_strided_view(
-            scratch_storage,
-            offset_bytes=layout.tmp_output_offset_bytes,
-            shape=(
-                max_total_q,
-                int(caps.num_q_heads),
-                int(caps.max_chunks_per_row),
-                int(caps.v_head_dim),
-            ),
-            stride=_split_tmp_output_stride(
-                max_total_q=max_total_q,
-                num_q_heads=int(caps.num_q_heads),
-                max_chunks_per_row=int(caps.max_chunks_per_row),
-                v_head_dim=int(caps.v_head_dim),
-            ),
-            dtype=caps.dtype,
-        )
+        tmp_output = None
+        output_buffer = None
+    if (not caps.fused_mxfp8_wo) and layout.tmp_lse_offset_bytes >= 0:
         tmp_lse, _ = materialize_scratch_view(
             scratch_storage,
             offset_bytes=layout.tmp_lse_offset_bytes,
-            shape=(max_total_q, int(caps.num_q_heads), int(caps.max_chunks_per_row)),
+            shape=(max_total_q, int(caps.num_q_heads), max_chunks_per_row),
             dtype=torch.float32,
         )
-        output_buffer = _split_output_buffer_from_tmp(tmp_output)
+    else:
+        tmp_lse = None
     final_lse, _ = materialize_scratch_view(
         scratch_storage,
         offset_bytes=layout.final_lse_offset_bytes,
@@ -503,6 +589,35 @@ def _materialize_compressed_sparse_mla_scratch(
         shape=(1,),
         dtype=torch.float32,
     )
+    if (
+        layout.h24_prefill_splits > 1
+        and layout.h24_mid_out_offset_bytes >= 0
+        and layout.h24_mid_lse_offset_bytes >= 0
+    ):
+        h24_mid_out, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.h24_mid_out_offset_bytes,
+            shape=(
+                max_total_q,
+                int(caps.num_q_heads),
+                int(layout.h24_prefill_splits),
+                int(caps.v_head_dim),
+            ),
+            dtype=torch.bfloat16,
+        )
+        h24_mid_lse, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.h24_mid_lse_offset_bytes,
+            shape=(
+                max_total_q,
+                int(caps.num_q_heads),
+                int(layout.h24_prefill_splits),
+            ),
+            dtype=torch.float32,
+        )
+    else:
+        h24_mid_out = None
+        h24_mid_lse = None
     scratch = B12XCompressedSparseMLAScratch(
         shared_scratch=scratch_storage,
         device=caps.device,
@@ -530,6 +645,8 @@ def _materialize_compressed_sparse_mla_scratch(
         fused_mxfp8_wo=caps.fused_mxfp8_wo,
         tmp_output=tmp_output,
         tmp_lse=tmp_lse,
+        h24_mid_out=h24_mid_out,
+        h24_mid_lse=h24_mid_lse,
         output_buffer=output_buffer,
         final_lse=final_lse,
         kv_chunk_size_ptr=kv_chunk_size_ptr,
@@ -647,6 +764,8 @@ def build_compressed_sparse_mla_binding(
     indexed_indices: torch.Tensor | None = None,
     indexed_lengths: torch.Tensor | None = None,
     indexed_page_table: torch.Tensor | None = None,
+    indexed_request_ids: torch.Tensor | None = None,
+    q_angles: torch.Tensor | None = None,
 ) -> B12XCompressedSparseMLABinding:
     q = _normalize_q(q, scratch=scratch)
     rows = int(q.shape[0])
@@ -697,14 +816,44 @@ def build_compressed_sparse_mla_binding(
             rows=rows,
             name="indexed_lengths",
         )
-    if indexed_page_table is not None:
-        indexed_page_table = _normalize_i32_matrix(
-            indexed_page_table,
+    if indexed_request_ids is not None:
+        if indexed_page_table is None:
+            raise ValueError("indexed_request_ids requires indexed_page_table")
+        indexed_request_ids = _validate_i32_vector(
+            indexed_request_ids,
             scratch=scratch,
             rows=rows,
-            name="indexed_page_table",
-            allow_row_shared=True,
+            name="indexed_request_ids",
         )
+    if indexed_page_table is not None:
+        if indexed_request_ids is not None:
+            if indexed_page_table.ndim == 3 and indexed_page_table.shape[1] == 1:
+                indexed_page_table = indexed_page_table[:, 0]
+            if indexed_page_table.ndim != 2:
+                raise ValueError(
+                    "indexed_page_table must be rank-2 or [requests, 1, width], "
+                    f"got {tuple(indexed_page_table.shape)}"
+                )
+            if indexed_page_table.dtype != torch.int32:
+                raise TypeError(
+                    "indexed_page_table must have dtype torch.int32, "
+                    f"got {indexed_page_table.dtype}"
+                )
+            if not indexed_page_table.is_contiguous() and not _is_row_shared_i32_matrix(
+                indexed_page_table
+            ):
+                raise ValueError("indexed_page_table must be contiguous")
+            _validate_device(
+                indexed_page_table, scratch=scratch, name="indexed_page_table"
+            )
+        else:
+            indexed_page_table = _normalize_i32_matrix(
+                indexed_page_table,
+                scratch=scratch,
+                rows=rows,
+                name="indexed_page_table",
+                allow_row_shared=True,
+            )
         if int(indexed_page_table.shape[1]) > int(scratch.max_page_table_width):
             raise ValueError(
                 "indexed_page_table width "
@@ -715,6 +864,23 @@ def build_compressed_sparse_mla_binding(
         raise ValueError(
             f"compressed MLA width {total_width} exceeds scratch topk {scratch.topk}"
         )
+    if q_angles is not None:
+        if q_angles.ndim == 3 and tuple(q_angles.shape[1:]) == (2, 32):
+            q_angles = q_angles.reshape(int(q_angles.shape[0]), 64)
+        if q_angles.ndim != 2 or int(q_angles.shape[1]) != 64:
+            raise ValueError(
+                f"q_angles must have shape [rows, 64] or [rows, 2, 32], got {tuple(q_angles.shape)}"
+            )
+        if int(q_angles.shape[0]) != rows:
+            raise ValueError(
+                f"q_angles rows {int(q_angles.shape[0])} do not match q rows {rows}"
+            )
+        if q_angles.dtype != torch.float32:
+            raise TypeError(
+                f"q_angles must have dtype torch.float32, got {q_angles.dtype}"
+            )
+        _validate_device(q_angles, scratch=scratch, name="q_angles")
+        q_angles = q_angles.detach()
     return B12XCompressedSparseMLABinding(
         scratch=scratch,
         q=q,
@@ -723,6 +889,8 @@ def build_compressed_sparse_mla_binding(
         indexed_indices=indexed_indices,
         indexed_lengths=indexed_lengths,
         indexed_page_table=indexed_page_table,
+        indexed_request_ids=indexed_request_ids,
+        q_angles=q_angles,
     )
 
 
@@ -765,6 +933,8 @@ class B12XCompressedSparseMLAScratchPlan:
         indexed_indices: torch.Tensor | None = None,
         indexed_lengths: torch.Tensor | None = None,
         indexed_page_table: torch.Tensor | None = None,
+        indexed_request_ids: torch.Tensor | None = None,
+        q_angles: torch.Tensor | None = None,
     ) -> B12XCompressedSparseMLABinding:
         scratch_storage = scratch_tensor(
             scratch,
@@ -785,6 +955,8 @@ class B12XCompressedSparseMLAScratchPlan:
             indexed_indices=indexed_indices,
             indexed_lengths=indexed_lengths,
             indexed_page_table=indexed_page_table,
+            indexed_request_ids=indexed_request_ids,
+            q_angles=q_angles,
         )
 
 

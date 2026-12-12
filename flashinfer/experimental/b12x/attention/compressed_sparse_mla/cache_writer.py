@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 
 import torch
@@ -119,7 +120,35 @@ def _representative(query: CacheWriterQuery, ordinal: int):
     )
 
 
-@program_cache(scope="preparation")
+def _cache_writer_pdl_key(query_payload, ordinal):
+    from b12x.attention._shared.mla.kv_cache import (
+        _cache_writer_pdl_enabled,
+        cache_writer_uses_pdl,
+    )
+
+    snapshot_tokens = (
+        int(query_payload.get("snapshot_tokens", 0))
+        if isinstance(query_payload, Mapping)
+        else 0
+    )
+    cache_format = (
+        query_payload.get("cache_format", "deepseek_v41")
+        if isinstance(query_payload, Mapping)
+        else None
+    )
+    cache_kind = (
+        query_payload.get("cache_kind") if isinstance(query_payload, Mapping) else None
+    )
+    if not cache_writer_uses_pdl(
+        cache_format=cache_format,
+        cache_kind=cache_kind,
+        snapshot_tokens=snapshot_tokens,
+    ):
+        return (False,)
+    return (_cache_writer_pdl_enabled(ordinal),)
+
+
+@program_cache(scope="preparation", context_key=_cache_writer_pdl_key)
 def compile_cache_writer(query_payload, ordinal):
     """Compiler-pool factory; intentionally private to the public API."""
     query = CacheWriterQuery(**dict(query_payload))
