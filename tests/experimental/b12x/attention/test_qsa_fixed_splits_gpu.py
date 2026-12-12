@@ -388,6 +388,12 @@ def test_fixed_splits_draft_reuse_causal_tail_and_invalid_sources(splits):
         (2, 64),
         (1, 64),
         (1, 128),
+        (1, 4),
+        (2, 1),
+        (2, 3),
+        (2, 4),
+        (4, 1),
+        (4, 4),
     ],
 )
 def test_sm121_split_cta_cap_matches_legacy_splits_under_graph_replay(
@@ -436,12 +442,15 @@ def test_sm121_split_cta_cap_matches_legacy_splits_under_graph_replay(
     legacy_cfg = QsaConfig(
         backend="cutedsl", sparse_gqa_direct_kv_warps=2, sparse_gqa_split_cta_cap=0
     )
+    expected_cap = 96 if rows <= 4 else 256
     capped_cfg = QsaConfig(
-        backend="cutedsl", sparse_gqa_direct_kv_warps=2, sparse_gqa_split_cta_cap=256
+        backend="cutedsl",
+        sparse_gqa_direct_kv_warps=2,
+        sparse_gqa_split_cta_cap=expected_cap,
     )
     legacy_binding = _make_binding(override=legacy_cfg)
     capped_binding = _make_binding(override=None if is_sm121 else capped_cfg)
-    assert capped_binding.state.config.sparse_gqa_split_cta_cap == 256
+    assert capped_binding.state.config.sparse_gqa_split_cta_cap == expected_cap
     assert capped_binding.scratch.numel() < legacy_binding.scratch.numel()
 
     def _run_graph(binding):

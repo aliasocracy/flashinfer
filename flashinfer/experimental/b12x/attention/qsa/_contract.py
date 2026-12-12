@@ -909,16 +909,15 @@ class _KernelCaps:
         )
 
 
-def _qwen_row_splits(
-    rows: int, kv_heads: int, *, split_cta_cap: int = 0
-) -> int:
-    if rows == 1:
-        return 64
-    if rows <= 4:
-        return 32
+def _qwen_row_splits(rows: int, kv_heads: int, *, split_cta_cap: int = 0) -> int:
     if rows > split_row_limit(kv_heads):
         return 1
-    splits = 16
+    if rows == 1:
+        splits = 64
+    elif rows <= 4:
+        splits = 32
+    else:
+        splits = 16
     if split_cta_cap > 0:
         row_heads = rows * kv_heads
         while splits > 2 and row_heads * splits > split_cta_cap:
@@ -926,9 +925,7 @@ def _qwen_row_splits(
     return splits
 
 
-def _target_splits(
-    caps: Caps, rows: int, *, split_cta_cap: int = 0
-) -> tuple[int, int]:
+def _target_splits(caps: Caps, rows: int, *, split_cta_cap: int = 0) -> tuple[int, int]:
     from ._sparse_gqa_cute_config import (
         BLOCK_N as QWEN_CUTE_BLOCK_N,
         NUM_SPLITS as QWEN_CUTE_NUM_SPLITS,
@@ -1394,9 +1391,7 @@ def _materialize(
         num_score_chunks,
         max_split_row_product,
         workspace_q_rows,
-    ) = _scratch_layout(
-        caps, split_cta_cap=config.sparse_gqa_split_cta_cap
-    )
+    ) = _scratch_layout(caps, split_cta_cap=config.sparse_gqa_split_cta_cap)
     return _MaterializedPlan(
         caps=caps,
         abi=abi,

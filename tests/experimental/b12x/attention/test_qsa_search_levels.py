@@ -174,7 +174,44 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
                     assert {cfg.sparse_gqa_split_cta_cap for cfg in choices} == {0}
                     assert len(choices) == (1 if effort == "off" else 3)
 
-    for invalid in (-1, 128, 512, True):
+    # Small-row SM121 decode/verify plans (max_q_rows <= 4) default to the 96-CTA cap.
+    small_q = replace(base_q, max_q_rows=4)
+    assert TUNING.default_config(small_q, gb10) == QsaConfig(
+        backend="cutedsl",
+        sparse_gqa_direct_kv_warps=2,
+        sparse_gqa_split_cta_cap=96,
+    )
+    assert TUNING.default_config(small_q, rtx_5090) == sm120_cfg
+    assert TUNING.candidate_contract_version == 7
+
+    # Distinct cap deduplication prevents duplicate-schedule compiles on SM121.
+    for kv_heads, max_q_rows, expected_caps in (
+        (1, 1, {96}),
+        (1, 3, {96}),
+        (1, 4, {0, 96}),
+        (2, 1, {0, 96}),
+        (2, 3, {0, 96}),
+        (2, 4, {0, 96}),
+        (4, 1, {0, 96}),
+        (4, 2, {0, 96}),
+        (4, 3, {0, 96, 256}),
+        (4, 4, {0, 96, 256}),
+        (2, 16, {0, 256}),
+        (4, 8, {0, 256}),
+    ):
+        q_case = replace(
+            base_q,
+            q_heads=12 * kv_heads,
+            kv_heads=kv_heads,
+            max_q_rows=max_q_rows,
+            autotune_effort="default",
+        )
+        caps_seen = {
+            cfg.sparse_gqa_split_cta_cap for _, cfg in TUNING.choices(q_case, gb10)
+        }
+        assert caps_seen == expected_caps
+
+    for invalid in (-1, 64, 128, 512, True):
         with pytest.raises((TypeError, ValueError), match="sparse_gqa_split_cta_cap"):
             TUNING.validate_config(
                 base_q,
@@ -182,25 +219,84 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
                 gb10,
             )
 
-    # Verify _target_splits CTA cap math, explicit attention_splits override, and scratch reduction.
-    caps_kv2 = contract._caps_from_query(replace(base_q, max_q_rows=65, kv_heads=2), ordinal=0)
-    expected_kv2 = {1: 64, 4: 32, 8: 16, 12: 8, 16: 8, 24: 4, 32: 4, 48: 2, 64: 2, 65: 1}
+    # Verify _target_splits CTA cap math across cap=256 and cap=96, explicit override, and scratch reduction.
+    caps_kv2 = contract._caps_from_query(
+        replace(base_q, max_q_rows=65, kv_heads=2), ordinal=0
+    )
+    expected_kv2 = {
+        1: 64,
+        4: 32,
+        8: 16,
+        12: 8,
+        16: 8,
+        24: 4,
+        32: 4,
+        48: 2,
+        64: 2,
+        65: 1,
+    }
     for rows, splits in expected_kv2.items():
-        assert contract._target_splits(caps_kv2, rows, split_cta_cap=256) == (16, splits)
+        assert contract._target_splits(caps_kv2, rows, split_cta_cap=256) == (
+            16,
+            splits,
+        )
+    for rows, splits in ((1, 32), (2, 16), (3, 16), (4, 8)):
+        assert contract._target_splits(caps_kv2, rows, split_cta_cap=96) == (16, splits)
+
     caps_kv1 = contract._caps_from_query(
         replace(base_q, max_q_rows=129, q_heads=12, kv_heads=1), ordinal=0
     )
-    expected_kv1 = {1: 64, 4: 32, 16: 16, 24: 8, 32: 8, 48: 4, 64: 4, 96: 2, 128: 2, 129: 1}
+    expected_kv1 = {
+        1: 64,
+        4: 32,
+        16: 16,
+        24: 8,
+        32: 8,
+        48: 4,
+        64: 4,
+        96: 2,
+        128: 2,
+        129: 1,
+    }
     for rows, splits in expected_kv1.items():
-        assert contract._target_splits(caps_kv1, rows, split_cta_cap=256) == (16, splits)
+        assert contract._target_splits(caps_kv1, rows, split_cta_cap=256) == (
+            16,
+            splits,
+        )
+    for rows, splits in ((1, 64), (2, 32), (3, 32), (4, 16)):
+        assert contract._target_splits(caps_kv1, rows, split_cta_cap=96) == (16, splits)
+
+    caps_kv4 = contract._caps_from_query(
+        replace(base_q, max_q_rows=4, q_heads=32, kv_heads=4), ordinal=0
+    )
+    for rows, splits in ((1, 16), (2, 8), (3, 8), (4, 4)):
+        assert contract._target_splits(caps_kv4, rows, split_cta_cap=96) == (16, splits)
+    assert contract._target_splits(caps_kv4, 4, split_cta_cap=256) == (16, 16)
 
     # Explicit attention_splits always overrides automatic split policy.
     fixed_caps = replace(caps_kv2, attention_splits=16)
     assert contract._target_splits(fixed_caps, 64, split_cta_cap=256) == (16, 16)
+    assert contract._target_splits(fixed_caps, 4, split_cta_cap=96) == (16, 16)
 
-    # Scratch partial buffer shrinks 8x on kv_heads=2 (product 1024 -> 128).
+    # Scratch partial buffer shrinks 8x on kv_heads=2 (product 1024 -> 128) for cap=256
+    # and 8/3x on max_q_rows=4, kv_heads=2 (product 128 -> 48, peaked at rows=3, splits=16) for cap=96.
     legacy_layout = contract._scratch_layout(caps_kv2, split_cta_cap=0)
     capped_layout = contract._scratch_layout(caps_kv2, split_cta_cap=256)
     assert legacy_layout[4] == 1024
     assert capped_layout[4] == 128
-    assert capped_layout[0].partial_output_nbytes * 8 == legacy_layout[0].partial_output_nbytes
+    assert (
+        capped_layout[0].partial_output_nbytes * 8
+        == legacy_layout[0].partial_output_nbytes
+    )
+
+    caps_kv2_small = contract._caps_from_query(
+        replace(base_q, max_q_rows=4, kv_heads=2), ordinal=0
+    )
+    legacy_small = contract._scratch_layout(caps_kv2_small, split_cta_cap=0)
+    capped_small = contract._scratch_layout(caps_kv2_small, split_cta_cap=96)
+    assert legacy_small[4] == 128
+    assert capped_small[4] == 48
+    assert (
+        capped_small[0].partial_output_nbytes * 8
+        == legacy_small[0].partial_output_nbytes * 3
+    )

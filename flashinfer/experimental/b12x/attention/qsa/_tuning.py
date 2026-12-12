@@ -145,16 +145,22 @@ class QsaConfig:
         }
 
 
+_VALID_SPLIT_CTA_CAPS = (0, 96, 256)
+
+
 def _default_config(
-    _query: QsaQuery,
+    query: QsaQuery,
     device: DeviceIdentity | None,
 ) -> QsaConfig:
-    # On SM121 (GB10, 48 SMs), capping rows * kv_heads * splits <= 256 avoids
-    # 4x-16x oversplitting and FP32 partial-merge overhead for larger row counts
-    # while keeping decode (rows <= 4 or rows * kv_heads <= 16) unchanged.
-    split_cta_cap = (
-        256 if getattr(device, "compute_capability", None) == (12, 1) else 0
-    )
+    # On SM121 (GB10, 48 SMs), capping rows * kv_heads * splits <= 96 (two waves
+    # of 48 SMs) for small decode/verify batches (max_q_rows <= 4) eliminates
+    # 32/64-way oversplitting and FP32 partial-merge overhead across kv_heads=1/2/4
+    # without underfilling odd 3-row batches, while max_q_rows > 4 retains the
+    # 256-CTA cap.
+    if getattr(device, "compute_capability", None) == (12, 1):
+        split_cta_cap = 96 if query.max_q_rows <= 4 else 256
+    else:
+        split_cta_cap = 0
     return QsaConfig(
         backend="cutedsl",
         sparse_gqa_direct_kv_warps=2,
@@ -334,9 +340,9 @@ def _validate_config(
     if (
         not isinstance(config.sparse_gqa_split_cta_cap, int)
         or isinstance(config.sparse_gqa_split_cta_cap, bool)
-        or config.sparse_gqa_split_cta_cap not in (0, 256)
+        or config.sparse_gqa_split_cta_cap not in _VALID_SPLIT_CTA_CAPS
     ):
-        raise ValueError("QSA sparse_gqa_split_cta_cap must be 0 or 256")
+        raise ValueError("QSA sparse_gqa_split_cta_cap must be 0, 96, or 256")
 
 
 # The cache page counts size the caller's pools; they do not change which
@@ -353,17 +359,41 @@ def _encode_query(query: QsaQuery) -> dict[str, object]:
     }
 
 
+def _distinct_sm121_split_caps(
+    query: QsaQuery,
+    default_cap: int,
+) -> tuple[int, ...]:
+    from ._contract import _qwen_row_splits
+    from ._sparse_gqa_cute_config import split_row_limit
+
+    max_split_rows = min(query.max_q_rows, split_row_limit(query.kv_heads))
+    ordered_caps = (default_cap, 0, 256) if query.max_q_rows <= 4 else (default_cap, 0)
+    seen_schedules: set[tuple[int, ...]] = set()
+    distinct: list[int] = []
+    for cap in ordered_caps:
+        schedule = tuple(
+            _qwen_row_splits(rows, query.kv_heads, split_cta_cap=cap)
+            for rows in range(1, max_split_rows + 1)
+        )
+        if schedule in seen_schedules:
+            continue
+        seen_schedules.add(schedule)
+        distinct.append(cap)
+    return tuple(sorted(distinct))
+
+
 def _parameters(query: QsaQuery, device: DeviceIdentity | None) -> ParameterSpace:
     default_cap = _default_config(query, device).sparse_gqa_split_cta_cap
-    cap_active = (
+    if (
         getattr(device, "compute_capability", None) == (12, 1)
         and query.attention_splits == 0
-        and query.max_q_rows > 4
-        and query.max_q_rows * query.kv_heads > 16
-    )
+    ):
+        cap_values = _distinct_sm121_split_caps(query, default_cap)
+    else:
+        cap_values = (default_cap,)
     return ParameterSpace.create(
         TUNING.knobs,
-        values={"sparse_gqa_split_cta_cap": (0, 256) if cap_active else (default_cap,)},
+        values={"sparse_gqa_split_cta_cap": cap_values},
         autotune_effort=query.autotune_effort,
     )
 
@@ -389,12 +419,12 @@ TUNING = TuningContract(
         ),
         Knob(
             name="sparse_gqa_split_cta_cap",
-            values=(0, 256),
+            values=_VALID_SPLIT_CTA_CAPS,
             binding=ParameterBinding.COMPILE,
         ),
     ),
     parameters=_parameters,
-    candidate_contract_version=6,
+    candidate_contract_version=7,
 )
 
 
