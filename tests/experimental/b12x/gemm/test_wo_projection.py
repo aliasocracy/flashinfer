@@ -1263,3 +1263,250 @@ def test_wo_projection_run_prequantized_out_compiled_and_cuda_graph(
             )
         with pytest.raises(ValueError, match="quantize_a"):
             wo.quantize_input(o.view(m_rows, groups, group_width), plan=preq_plan)
+
+
+@pytest.mark.parametrize(
+    "operation,m_rows",
+    [
+        ("prequantized", 64),
+        ("prequantized", 1024),
+        ("inv_rope", 128),
+        ("plain", 64),
+    ],
+)
+def test_default_dense_prefill_parity_and_cuda_graph(
+    operation: str, m_rows: int
+) -> None:
+    """Unmocked dense prefill default_config matches baseline and replays in CUDAGraph."""
+    device = require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(20261212 + m_rows)
+    groups, group_width, rank, hidden = 2, 4096, 1024, 5120
+    heads_per_group, nope_dim, rope_dim = 8, 448, 64
+
+    wa = (
+        torch.randn((groups, rank, group_width), dtype=torch.bfloat16, device=device)
+        * 0.05
+    )
+    wb = (
+        torch.randn((hidden, groups * rank), dtype=torch.bfloat16, device=device) * 0.05
+    )
+    weights = quantize_wo_projection_weights_mxfp8_torch(wa, wb)
+
+    caps = wo.Caps(
+        device=device,
+        max_tokens=m_rows,
+        groups=groups,
+        group_width=group_width,
+        rank=rank,
+        hidden=hidden,
+    )
+    if operation == "prequantized":
+        inv = {"operation": "prequantized"}
+        val_shape, sr_shape, sm_shape = wo.input_storage_shapes(
+            m_rows, groups, group_width
+        )
+        vals = (torch.randn(val_shape, device=device) * 4).to(torch.float8_e4m3fn)
+        sr = torch.full(sr_shape, 127, dtype=torch.uint8, device=device)
+        sm = torch.full(sm_shape, 127, dtype=torch.uint8, device=device)
+        x_q = wo.input_rows_from_bases(vals, sr, sm, groups=groups)
+    elif operation == "inv_rope":
+        inv = {
+            "operation": "inv_rope",
+            "heads_per_group": heads_per_group,
+            "nope_dim": nope_dim,
+            "rope_dim": rope_dim,
+            "positions_dtype": "int64",
+            "cos_sin_dtype": "float32",
+        }
+        o_buf = (
+            torch.randn(
+                (m_rows, groups * heads_per_group, nope_dim + rope_dim),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            * 0.25
+        )
+        pos = torch.arange(m_rows, dtype=torch.int64, device=device)
+        cs = torch.randn((m_rows, rope_dim), dtype=torch.float32, device=device)
+    else:
+        inv = {}
+        x_buf = (
+            torch.randn(
+                (m_rows, groups, group_width), dtype=torch.bfloat16, device=device
+            )
+            * 0.25
+        )
+
+    plan_default = wo.plan(caps, invocation=inv)
+    plan_ref = wo.plan(caps, invocation=inv)
+
+    from b12x.preparation import detect_device, require_prepared
+
+    dev_id = detect_device(device).identity
+    default_cfg = plan_default.contract.default_config(plan_default.query, dev_id)
+    if dev_id.compute_capability == (12, 1):
+        if m_rows < 1024:
+            assert default_cfg.wo_a_evict_first is True
+            assert default_cfg.wo_b_evict_first is True
+            assert default_cfg.programmatic_serialization is True
+        else:
+            assert default_cfg.wo_a_mma_tiler_mn == (128, 128)
+            assert default_cfg.wo_b_mma_tiler_mn == (128, 128)
+            assert default_cfg.wo_a_tile_k == 64
+            assert default_cfg.wo_b_tile_k == 64
+
+    ref_cfg = wo.WoProjectionConfig(
+        wo_a_mma_tiler_mn=(64, 128),
+        wo_b_mma_tiler_mn=(64, 128),
+        wo_a_tile_k=128,
+        wo_b_tile_k=128,
+        wo_a_evict_first=False,
+        wo_b_evict_first=False,
+        wo_a_large_m_unroll=False,
+        wo_b_large_m_unroll=False,
+        wo_a_preserve_raster=False if m_rows >= 512 else None,
+        wo_b_preserve_raster=False if m_rows >= 512 else None,
+        programmatic_serialization=False,
+    )
+
+    out_def = torch.full(
+        (m_rows, hidden), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    out_ref = torch.full(
+        (m_rows, hidden), float("nan"), dtype=torch.bfloat16, device=device
+    )
+
+    def make_req(decl, out_t):
+        def prep(state):
+            sc = tuple(
+                torch.empty(s.shape, dtype=s.dtype, device=s.device)
+                for s in state.scratch_specs()
+            )
+            if operation == "prequantized":
+                return PreparedCall(
+                    run=lambda: state.run_prequantized(
+                        x_q=x_q, weights=weights, scratch=sc, out=out_t
+                    ),
+                    owners=sc,
+                )
+            if operation == "inv_rope":
+                b = state.bind_inv_rope(
+                    scratch=sc,
+                    o=o_buf,
+                    positions=pos,
+                    cos_sin_cache=cs,
+                    weights=weights,
+                    heads_per_group=heads_per_group,
+                    nope_dim=nope_dim,
+                    rope_dim=rope_dim,
+                )
+                return PreparedCall(run=lambda: state.run_inv_rope(b), owners=sc)
+            b = state.bind(scratch=sc, source_tgd=x_buf, weights=weights)
+            return PreparedCall(run=lambda: state.run(b), owners=sc)
+
+        return decl.request(name=f"wo-{operation}-{m_rows}", prepare_call=prep)
+
+    with ExitStack() as stack:
+        s_def = stack.enter_context(
+            PreparationSession(device=device, autotune=False, compile_workers=2)
+        )
+        stack.enter_context(s_def.prepare((make_req(plan_default, out_def),)))
+        st_def = require_prepared(plan_default, "gemm.wo_projection", device)
+
+        s_ref = stack.enter_context(
+            PreparationSession(device=device, autotune=False, compile_workers=2)
+        )
+        stack.enter_context(
+            s_ref.prepare(
+                (make_req(plan_ref, out_ref),), selected_configs={plan_ref: ref_cfg}
+            )
+        )
+        st_ref = require_prepared(plan_ref, "gemm.wo_projection", device)
+
+        sc_def = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=s.device)
+            for s in st_def.scratch_specs()
+        )
+        sc_ref = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=s.device)
+            for s in st_ref.scratch_specs()
+        )
+
+        if operation == "inv_rope":
+            b_def = st_def.bind_inv_rope(
+                scratch=sc_def,
+                o=o_buf,
+                positions=pos,
+                cos_sin_cache=cs,
+                weights=weights,
+                heads_per_group=heads_per_group,
+                nope_dim=nope_dim,
+                rope_dim=rope_dim,
+            )
+            b_ref = st_ref.bind_inv_rope(
+                scratch=sc_ref,
+                o=o_buf,
+                positions=pos,
+                cos_sin_cache=cs,
+                weights=weights,
+                heads_per_group=heads_per_group,
+                nope_dim=nope_dim,
+                rope_dim=rope_dim,
+            )
+        elif operation == "plain":
+            b_def = st_def.bind(scratch=sc_def, source_tgd=x_buf, weights=weights)
+            b_ref = st_ref.bind(scratch=sc_ref, source_tgd=x_buf, weights=weights)
+
+        def run_def() -> None:
+            if operation == "prequantized":
+                st_def.run_prequantized(
+                    x_q=x_q, weights=weights, scratch=sc_def, out=out_def
+                )
+            elif operation == "inv_rope":
+                out_def.copy_(st_def.run_inv_rope(b_def))
+            else:
+                out_def.copy_(st_def.run(b_def))
+
+        def run_ref() -> None:
+            if operation == "prequantized":
+                st_ref.run_prequantized(
+                    x_q=x_q, weights=weights, scratch=sc_ref, out=out_ref
+                )
+            elif operation == "inv_rope":
+                out_ref.copy_(st_ref.run_inv_rope(b_ref))
+            else:
+                out_ref.copy_(st_ref.run(b_ref))
+
+        run_def()
+        run_ref()
+        torch.cuda.synchronize(device)
+        assert not torch.isnan(out_def).any()
+        torch.testing.assert_close(out_def, out_ref, rtol=1e-2, atol=2e-2)
+
+        graph = torch.cuda.CUDAGraph()
+        try:
+            out_def.fill_(float("nan"))
+            with torch.cuda.graph(graph):
+                run_def()
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert not torch.isnan(out_def).any()
+            torch.testing.assert_close(out_def, out_ref, rtol=1e-2, atol=2e-2)
+
+            if operation == "prequantized":
+                vals.copy_(
+                    (torch.randn(val_shape, device=device) * 4).to(torch.float8_e4m3fn)
+                )
+            elif operation == "inv_rope":
+                o_buf.mul_(-0.75)
+            else:
+                x_buf.mul_(-0.75)
+            out_def.fill_(float("nan"))
+            run_ref()
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert not torch.isnan(out_def).any()
+            torch.testing.assert_close(out_def, out_ref, rtol=1e-2, atol=2e-2)
+        finally:
+            graph.reset()
