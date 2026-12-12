@@ -724,3 +724,326 @@ def test_compile_indexer_context_key_and_merge_splits_mismatch_guard(monkeypatch
     monkeypatch.setenv("B12X_DSA_MQ_MERGE_SPLIT", "0")
     with pytest.raises(ValueError, match="merge_splits"):
         mxfp4_prep.MXFP4PreparedState(caps, query, None, device, stale_programs)
+
+
+def test_sm121_multiwave_prefill_q_tile_defaults_and_invariance():
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_spec,
+        _multiquery_hierarchical_spec,
+    )
+    from b12x.attention.dsa_indexer._tuning import TUNING, DsaIndexerQuery
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    dev121 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA GB10",
+        compute_capability=(12, 1),
+        sm_count=48,
+    )
+    dev120 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="RTX PRO 6000",
+        compute_capability=(12, 0),
+        sm_count=188,
+    )
+    dev103 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="B300",
+        compute_capability=(10, 3),
+        sm_count=160,
+    )
+    dev48_unknown = SimpleNamespace(sm_count=48)
+
+    def make_query(
+        rows: int,
+        heads: int = 32,
+        width: int = 32768,
+        pt_rows: int = 1,
+        hier: bool = False,
+        active_sm_count: int = 0,
+        autotune_effort: str = "default",
+    ) -> DsaIndexerQuery:
+        return DsaIndexerQuery(
+            source_layout="paged",
+            mode="prefill",
+            dtype="bfloat16",
+            kv_dtype="mxfp4",
+            num_q_heads=heads,
+            num_idx_heads=heads,
+            max_q_rows=rows,
+            max_k_rows=width,
+            top_k=512,
+            page_size=64,
+            score_mode="relu",
+            shared_page_table=pt_rows == 1,
+            max_page_table_width=width // 64,
+            route="auto",
+            output_physical_slots=False,
+            supertile_k=0,
+            prefill_block_k=0,
+            reserve_paged_logits=False,
+            paged_logits_k_rows=0,
+            operands=FrozenMapping({"page_table": {"shape": (pt_rows, width // 64)}}),
+            cache_format="mxfp4",
+            max_candidates=0,
+            candidate_topk_blocks=2048 if hier else 0,
+            reserve_sms=0,
+            active_sm_count=active_sm_count,
+            autotune_effort=autotune_effort,
+        )
+
+    # Controls (<= 18 * 48 = 864) stay unchanged on SM121.
+    for rows, expected_qt in [(256, 6), (384, 8), (512, 11), (640, 7), (768, 8)]:
+        q = make_query(rows, width=32768)
+        cfg = TUNING.default_config(q, dev121)
+        assert (
+            _multiquery_dense_spec(q, cfg, SimpleNamespace(identity=dev121))[0]
+            == expected_qt
+        )
+
+    # Multi-wave short/medium width (< 32768): only low-wave cliffs move off q_tile=9.
+    for width in (4096, 8192, 16384):
+        for rows, expected_qt in [
+            (896, 10),
+            (1024, 11),
+            (1152, 9),
+            (1280, 9),
+            (1536, 9),
+            (1792, 10),
+            (2048, 9),
+            (3072, 9),
+            (4096, 9),
+            (6144, 9),
+        ]:
+            q = make_query(rows, width=width)
+            cfg = TUNING.default_config(q, dev121)
+            assert _multiquery_dense_spec(q, cfg, SimpleNamespace(identity=dev121)) == (
+                expected_qt,
+                1,
+            )
+
+    # Multi-wave pack4b regime (32768 <= width <= 65536) on 48-SM SM121.
+    for width in (32768, 65536):
+        for rows, expected_qt in [
+            (896, 10),
+            (1024, 11),
+            (1152, 9),
+            (1280, 9),
+            (1536, 9),
+            (1792, 10),
+            (2048, 9),
+            (3072, 10),
+            (4096, 10),
+            (6144, 10),
+            (8192, 10),
+        ]:
+            q = make_query(rows, width=width)
+            cfg = TUNING.default_config(q, dev121)
+            assert _multiquery_dense_spec(q, cfg, SimpleNamespace(identity=dev121)) == (
+                expected_qt,
+                1,
+            )
+
+    # Hierarchical defaults stay at q_tile=9 (no pack4b in hierarchical kernel).
+    for rows in (896, 1024, 3072, 4096):
+        qh = make_query(rows, width=65536, hier=True)
+        cfgh = TUNING.default_config(qh, dev121)
+        assert _multiquery_hierarchical_spec(
+            qh, cfgh, SimpleNamespace(identity=dev121)
+        )[:2] == (9, 1)
+
+    # Multi-wave carry5b regime (width > 65536) on 48-SM SM121.
+    for rows, expected_qt in [
+        (896, 10),
+        (1024, 11),
+        (1152, 9),
+        (1280, 9),
+        (1536, 11),
+        (1792, 10),
+        (2048, 11),
+        (3072, 11),
+        (4096, 11),
+        (6144, 11),
+        (8192, 11),
+    ]:
+        q = make_query(rows, width=131072)
+        cfg = TUNING.default_config(q, dev121)
+        assert _multiquery_dense_spec(q, cfg, SimpleNamespace(identity=dev121)) == (
+            expected_qt,
+            1,
+        )
+
+    # H=64 stays capped at q_tile=8 on SM121.
+    q_h64 = make_query(1024, heads=64, width=32768)
+    assert _multiquery_dense_spec(
+        q_h64, TUNING.default_config(q_h64, dev121), SimpleNamespace(identity=dev121)
+    ) == (8, 1)
+
+    # active_sm_count scales the 18 * eff_sms threshold consistently.
+    q_24 = make_query(512, width=32768, active_sm_count=24)
+    assert _multiquery_dense_spec(
+        q_24, TUNING.default_config(q_24, dev121), SimpleNamespace(identity=dev121)
+    ) == (11, 1)
+
+    # SM120, SM103, and capability-less 48-SM identities remain unchanged.
+    for rows, expected in [(2048, (11, 1)), (3072, (9, 1)), (6144, (9, 1))]:
+        q = make_query(rows, width=131072)
+        assert (
+            _multiquery_dense_spec(
+                q, TUNING.default_config(q, dev120), SimpleNamespace(identity=dev120)
+            )
+            == expected
+        )
+    q103 = make_query(4096, width=32768)
+    assert _multiquery_dense_spec(
+        q103, TUNING.default_config(q103, dev103), SimpleNamespace(identity=dev103)
+    ) == (9, 1)
+    q_unk = make_query(1024, width=32768)
+    assert _multiquery_dense_spec(
+        q_unk,
+        TUNING.default_config(q_unk, dev48_unknown),
+        SimpleNamespace(identity=dev48_unknown),
+    ) == (9, 1)
+
+
+def test_sm121_multiwave_q_tile_autotuner_reachability_and_validation():
+    from dataclasses import replace
+
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_spec,
+        _multiquery_hierarchical_spec,
+    )
+    from b12x.attention.dsa_indexer._tuning import TUNING, DsaIndexerQuery
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    dev121 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA GB10",
+        compute_capability=(12, 1),
+        sm_count=48,
+    )
+    dev120 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="RTX PRO 6000",
+        compute_capability=(12, 0),
+        sm_count=188,
+    )
+
+    def make_query(
+        rows: int,
+        *,
+        width: int = 32768,
+        pt_rows: int = 1,
+        hier: bool = False,
+        effort: str = "default",
+    ) -> DsaIndexerQuery:
+        return DsaIndexerQuery(
+            source_layout="paged",
+            mode="prefill",
+            dtype="bfloat16",
+            kv_dtype="mxfp4",
+            num_q_heads=32,
+            num_idx_heads=32,
+            max_q_rows=rows,
+            max_k_rows=width,
+            top_k=512,
+            page_size=64,
+            score_mode="relu",
+            shared_page_table=pt_rows == 1,
+            max_page_table_width=width // 64,
+            route="auto",
+            output_physical_slots=False,
+            supertile_k=0,
+            prefill_block_k=0,
+            reserve_paged_logits=False,
+            paged_logits_k_rows=0,
+            operands=FrozenMapping({"page_table": {"shape": (pt_rows, width // 64)}}),
+            cache_format="mxfp4",
+            max_candidates=0,
+            candidate_topk_blocks=2048 if hier else 0,
+            reserve_sms=0,
+            active_sm_count=0,
+            autotune_effort=effort,
+        )
+
+    for rows, width, pt_rows, hier in [
+        (896, 32768, 1, False),
+        (1024, 32768, 1, False),
+        (1024, 32768, 2, False),
+        (1024, 65536, 1, True),
+        (3072, 131072, 1, False),
+        (4096, 32768, 1, False),
+    ]:
+        q_off = make_query(rows, width=width, pt_rows=pt_rows, hier=hier, effort="off")
+        q_def = make_query(
+            rows, width=width, pt_rows=pt_rows, hier=hier, effort="default"
+        )
+        q_aud = make_query(
+            rows, width=width, pt_rows=pt_rows, hier=hier, effort="audit"
+        )
+        default_cfg = TUNING.default_config(q_def, dev121)
+        off_choices = [
+            item[-1] if isinstance(item, tuple) else item
+            for item in TUNING.choices(q_off, dev121)
+        ]
+        def_choices = [
+            item[-1] if isinstance(item, tuple) else item
+            for item in TUNING.choices(q_def, dev121)
+        ]
+        aud_choices = [
+            item[-1] if isinstance(item, tuple) else item
+            for item in TUNING.choices(q_aud, dev121)
+        ]
+        assert off_choices == [default_cfg]
+        assert default_cfg in def_choices
+        assert set(def_choices) <= set(aud_choices)
+        for cfg in aud_choices:
+            TUNING.validate_config(q_aud, cfg, dev121)
+
+        spec_fn = _multiquery_hierarchical_spec if hier else _multiquery_dense_spec
+        resolved_def = {
+            spec_fn(q_def, cfg, SimpleNamespace(identity=dev121))[0]
+            for cfg in def_choices
+            if spec_fn(q_def, cfg, SimpleNamespace(identity=dev121)) is not None
+        }
+        assert {8, 9, 10, 11}.issubset(resolved_def)
+
+    # Validation boundary on SM121: 864 (= 18 * 48) rejects override, 865 accepts.
+    q_864 = make_query(864, width=32768)
+    c_864 = TUNING.default_config(q_864, dev121)
+    with pytest.raises(ValueError, match="mxfp4_mq_q_tile override"):
+        TUNING.validate_config(
+            q_864,
+            replace(c_864, mxfp4=replace(c_864.mxfp4, mxfp4_mq_q_tile=10)),
+            dev121,
+        )
+    q_865 = make_query(865, width=32768)
+    c_865 = TUNING.default_config(q_865, dev121)
+    TUNING.validate_config(
+        q_865,
+        replace(c_865, mxfp4=replace(c_865.mxfp4, mxfp4_mq_q_tile=10)),
+        dev121,
+    )
+
+    # SM120 keeps the 3072-row validation floor and does not emit SM121 q_tile variants.
+    q_120_2048 = make_query(2048, width=32768)
+    c_120_2048 = TUNING.default_config(q_120_2048, dev120)
+    with pytest.raises(ValueError, match="mxfp4_mq_q_tile override"):
+        TUNING.validate_config(
+            q_120_2048,
+            replace(c_120_2048, mxfp4=replace(c_120_2048.mxfp4, mxfp4_mq_q_tile=10)),
+            dev120,
+        )
+    c_120_choices = [
+        item[-1] if isinstance(item, tuple) else item
+        for item in TUNING.choices(make_query(4096, width=32768), dev120)
+    ]
+    assert all(cfg.mxfp4.mxfp4_mq_q_tile == 0 for cfg in c_120_choices)
+
+    # Streaming-fallback hierarchical queries (> 134,217,728 elements) omit dead q_tile overrides.
+    q_huge_hier = make_query(16384, width=131072, hier=True)
+    huge_choices = [
+        item[-1] if isinstance(item, tuple) else item
+        for item in TUNING.choices(q_huge_hier, dev121)
+    ]
+    assert all(cfg.mxfp4.mxfp4_mq_q_tile == 0 for cfg in huge_choices)

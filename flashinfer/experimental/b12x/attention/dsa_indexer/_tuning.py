@@ -21,7 +21,9 @@ from ._mxfp4_tuning import (
     FusedMXFP4Config,
     configuration_values,
     default_fused_config,
+    device_compute_capability,
     effective_device_sms,
+    is_sm121_device,
     resolve_mxfp4_serial_merge,
     small_output_config,
 )
@@ -217,9 +219,10 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
             )
         width = query.max_candidates or query.max_page_table_width * query.page_size
         if fused.mxfp4_mq_q_tile != 0:
+            min_q_tile_rows = 18 * eff_sms + 1 if is_sm121_device(_device) else 3072
             if (
                 config.fused_merge != FUSED_MERGE_AUTO
-                or query.max_q_rows < 3072
+                or query.max_q_rows < min_q_tile_rows
                 or query.num_q_heads > 32
                 or query.max_candidates
                 or width <= 512
@@ -228,7 +231,7 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
             ):
                 raise ValueError(
                     "mxfp4_mq_q_tile override (8..14) requires wide prefill "
-                    "(max_q_rows >= 3072, num_q_heads <= 32, canonical multiquery config)"
+                    f"(max_q_rows >= {min_q_tile_rows}, num_q_heads <= 32, canonical multiquery config)"
                 )
         if fused.mxfp4_small_output and (
             config.fused_merge != FUSED_MERGE_AUTO
@@ -424,6 +427,7 @@ def _parameters(query, device):
                 sms=eff_sms,
                 num_requests=num_req,
                 request_aligned=req_aligned,
+                compute_capability=device_compute_capability(device),
             )
             mq_cap = multiquery_ctas(
                 query.max_q_rows,
@@ -445,6 +449,7 @@ def _parameters(query, device):
                 width=width,
                 hierarchical=bool(query.candidate_topk_blocks),
                 sms=eff_sms,
+                compute_capability=device_compute_capability(device),
             )
             mq_cap = multiquery_ctas(
                 query.max_q_rows,
@@ -581,6 +586,44 @@ def _parameters(query, device):
                         )
                     )
             configs.extend(FrozenMapping(config.to_dict()) for config in variants)
+        if (
+            is_sm121_device(device)
+            and query.num_q_heads <= 32
+            and not query.max_candidates
+            and width > 512
+            and query.max_q_rows > 18 * eff_sms
+        ):
+            from ._mxfp4_preparation import (
+                _MAX_MQ_HIER_BLOCK_ELEMENTS,
+                _MAX_MQ_HIER_BLOCKS,
+                _query_num_requests,
+                _query_request_aligned,
+            )
+
+            max_blocks = max(1, (width + 7) // 8)
+            hier_mq_eligible = not query.candidate_topk_blocks or (
+                max_blocks <= _MAX_MQ_HIER_BLOCKS
+                and query.max_q_rows * max_blocks <= _MAX_MQ_HIER_BLOCK_ELEMENTS
+            )
+            if hier_mq_eligible:
+                base = default_fused_config(query, device, sms=eff_sms)
+                default_qt = multiquery_q_tile(
+                    query.max_q_rows,
+                    query.num_q_heads,
+                    width=width,
+                    hierarchical=bool(query.candidate_topk_blocks),
+                    sms=eff_sms,
+                    num_requests=_query_num_requests(query),
+                    request_aligned=_query_request_aligned(query),
+                    compute_capability=(12, 1),
+                )
+                for q_tile in (8, 9, 10, 11):
+                    if q_tile != default_qt:
+                        configs.append(
+                            FrozenMapping(
+                                replace(base, mxfp4_mq_q_tile=q_tile).to_dict()
+                            )
+                        )
         choices = tuple(dict.fromkeys(configs))
 
     def proven_variants(p):
@@ -626,7 +669,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=16,
+    candidate_contract_version=17,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),

@@ -630,14 +630,15 @@ def test_multiquery_default_qtile8_request_mapped_h32(hierarchical: bool):
     state, _, _ = _prepare_and_run(
         caps, args, request_ids=request_ids, public_bind=True
     )
-    sm_count = detect_device(device).identity.sm_count
+    identity = detect_device(device).identity
     expected_qt = multiquery_q_tile(
         rows,
         heads,
         width=width,
         hierarchical=hierarchical,
-        sms=sm_count,
+        sms=identity.sm_count,
         num_requests=batch,
+        compute_capability=identity.compute_capability,
     )
     spec = state.multiquery_hierarchical if hierarchical else state.multiquery_dense
     assert spec is not None and spec[:2] == (expected_qt, 1)
