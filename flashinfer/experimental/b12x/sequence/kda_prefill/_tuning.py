@@ -67,17 +67,22 @@ class KdaPrefillConfig(PrefillConfig):
     """Launch configuration for lower-bounded KDA prefill."""
 
 
+SM121_LARGE_WINDOW_BYTES_BUDGET = 112 << 20
+
+
 def _window_bytes_budget(query: KdaPrefillQuery, device) -> int:
-    if (
-        device is not None
-        and device.compute_capability == (12, 1)
-        and query.max_seqs == 1
-    ):
-        # GB10 (SM121) has a 24 MiB L2 cache; keep two pipeline windows (~18 MiB)
-        # L2-resident for single-sequence prefill. Multi-sequence plans keep the
-        # larger budget so per-window recurrent-state reloads stay amortized across
-        # concurrent sequences.
-        return SM121_WINDOW_BYTES_BUDGET
+    if device is not None and device.compute_capability == (12, 1):
+        if query.max_seqs == 1 and query.heads < device.sm_count:
+            # GB10 (SM121) has a 24 MiB L2 cache; for single-sequence plans with
+            # fewer heads than SMs (e.g. H <= 32, <= 2 MiB recurrent state), keep
+            # two pipeline windows (~18 MiB) L2-resident.
+            return SM121_WINDOW_BYTES_BUDGET
+        # At heads >= sm_count (H >= 48) or max_seqs > 1, small windows cause
+        # excessive per-window FP32 recurrent-state DRAM round-trips and extra
+        # 4-phase kernel waves on GB10's 273 GB/s LPDDR5X bus; cap the window
+        # at 112 MiB (~224 MiB double-buffered scratch max) to amortize state
+        # traffic across 65-260 tiles while keeping scratch bounded.
+        return SM121_LARGE_WINDOW_BYTES_BUDGET
     return WINDOW_BYTES_BUDGET
 
 
@@ -170,6 +175,15 @@ def _tuning_parameters(query: KdaPrefillQuery, device):
             window_bytes_budget=_window_bytes_budget(query, device),
         ),
     }
+    if device is not None and device.compute_capability == (12, 1):
+        windows |= {
+            default_window_tiles(
+                query.heads,
+                query.max_tokens,
+                query.max_seqs,
+                window_bytes_budget=SM121_WINDOW_BYTES_BUDGET,
+            ),
+        }
     return ParameterSpace.create(
         TUNING.knobs,
         values={"window_tiles": range(1, capacity + 1)},
@@ -210,7 +224,7 @@ TUNING = TuningContract(
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="window_tiles", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=3,
+    candidate_contract_version=4,
     parameters=_tuning_parameters,
 )
 
@@ -222,6 +236,7 @@ __all__ = [
     "KdaPrefillQuery",
     "STAGE_CHOICES",
     "V_SPLIT_CHOICES",
+    "SM121_LARGE_WINDOW_BYTES_BUDGET",
     "WINDOW_BYTES_BUDGET",
     "WORKSPACE_RECORD_BYTES",
     "WorkspaceRecord",
