@@ -843,3 +843,86 @@ def test_prepare_scalar_gdn_rejects_non_parallel_cluster_without_hardware_suppor
     )
     with pytest.raises(ValueError, match="hardware cluster launch support"):
         fused._prepare_scalar_gdn(binding, conv, block_v=32)
+
+
+
+def test_parallel_scalar_gdn_block_v_sm_head_threshold():
+    q_tp1_b1 = SimpleNamespace(max_seqs=1, value_heads=32)
+    q_tp2_b1 = SimpleNamespace(max_seqs=1, value_heads=16)
+    q_tp4_b1 = SimpleNamespace(max_seqs=1, value_heads=8)
+    q_tp1_b2 = SimpleNamespace(max_seqs=2, value_heads=32)
+
+    # GB10 (48 SMs): TP1 B=1 (32 heads, 32*2 >= 48) avoids 4-CTA cluster overhead;
+    # TP2 (16 heads) and TP4 (8 heads) keep block_v=32 to fill SMs.
+    assert fused._parallel_scalar_gdn_block_v(q_tp1_b1, 48, cluster_supported=True) == 128
+    assert fused._parallel_scalar_gdn_block_v(q_tp2_b1, 48, cluster_supported=True) == 32
+    assert fused._parallel_scalar_gdn_block_v(q_tp4_b1, 48, cluster_supported=True) == 32
+    # Discrete SM120 (170 / 188 SMs): TP1 B=1 keeps block_v=32.
+    assert fused._parallel_scalar_gdn_block_v(q_tp1_b1, 170, cluster_supported=True) == 32
+    assert fused._parallel_scalar_gdn_block_v(q_tp1_b1, 188, cluster_supported=True) == 32
+    # Multi-sequence batches always use single-CTA block_v=128.
+    assert fused._parallel_scalar_gdn_block_v(q_tp1_b2, 48, cluster_supported=True) == 128
+    assert fused._parallel_scalar_gdn_block_v(q_tp1_b2, 188, cluster_supported=True) == 128
+
+
+def test_parallel_scalar_gdn_rows_per_thread_and_geometry_validation():
+    assert fused._parallel_scalar_gdn_rows_per_thread(128) == 4
+    assert fused._parallel_scalar_gdn_rows_per_thread(32) == 1
+    assert fused._parallel_scalar_gdn_rows_per_thread(64) == 1
+
+    query = GdnQuery(
+        gate_activation="silu",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=4,
+        value_heads=8,
+        max_seqs=2,
+        max_tokens=12,
+        state_index_columns=6,
+        max_state_slots=4,
+        null_state_index=0,
+        a_log_dtype="float32",
+        dt_bias_dtype="float32",
+        norm_weight_dtype="bfloat16",
+        state_indices_dtype="int64",
+    )
+    cq = ShortConvQuery(
+        mode="decode",
+        channels=16 * 128,
+        kernel_size=4,
+        dilation=1,
+        max_tokens=12,
+        max_seqs=2,
+        max_state_slots=4,
+        max_speculative_tokens=5,
+    )
+    k128 = fused._ScalarGdnVRecurrenceNormPdl(
+        query,
+        cq,
+        128,
+        (8, 1),
+        fused.BFloat16,
+        fused.BFloat16,
+        round_normalized=True,
+        record_width=6,
+        use_pdl=True,
+        rows_per_thread=4,
+    )
+    assert k128.active_rows == 32
+    assert k128.threads == 256
+    assert k128.tiles == 1
+
+    for bad_rpt in (0, 3, 16):
+        with pytest.raises(ValueError):
+            fused._ScalarGdnVRecurrenceNormPdl(
+                query,
+                cq,
+                128,
+                (8, 1),
+                fused.BFloat16,
+                fused.BFloat16,
+                round_normalized=True,
+                record_width=6,
+                use_pdl=True,
+                rows_per_thread=bad_rpt,
+            )
