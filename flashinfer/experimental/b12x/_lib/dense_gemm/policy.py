@@ -322,38 +322,42 @@ def _use_low_sm_mxfp8_large_prefill_bk64(
     sm_count: int,
     *,
     batch: int = 1,
+    plain_fp8: bool = False,
 ) -> bool:
-    """Select (128, 128) BK64 for low-SM Blackwell single-batch MXFP8 prefill.
+    """Select (128, 128) BK64 for low-SM Blackwell MXFP8 prefill.
 
-    On low-SM Blackwell GPUs (48 SMs, 24 MiB L2), (128, 128) BK64 avoids the
-    BK128 prefill throughput cliffs across explicit expected_m >= 1024 and
-    k >= 2048 shapes. When the activation footprint exceeds L2 capacity
-    (expected_m >= 4096 or expected_m * k > 16 MiB), L2 swizzling depends on
-    the largest power-of-two divisor of ceil(N / 128): odd N-tile counts drop
-    to swizzle_size=1 and regress for N < 3072, while deep K (8192 < k <= 17408)
-    requires at least 4-way swizzling (ceil(N / 128) % 4 == 0).
+    Preserves the existing expected_m >= 4096, n >= 3072, 2048 <= k <= 6144
+    window across all batches and FP8 recipes, and broadens single-batch
+    block-scaled MXFP8 (batch == 1, plain_fp8=False) across explicit
+    expected_m >= 1024 and k >= 2048 shapes. When the activation footprint
+    exceeds low-SM L2 capacity (expected_m >= 4096 or expected_m * k > 16 MiB),
+    L2 swizzling depends on the largest power-of-two divisor of ceil(N / 128):
+    odd N-tile counts drop to swizzle_size=1 and regress for N < 3072, while
+    deep K (8192 < k <= 17408) requires at least 4-way swizzling
+    (ceil(N / 128) % 4 == 0).
     """
     if (
         expected_m is None
         or expected_m < 1024
         or k is None
         or k < 2048
-        or batch != 1
         or not _use_low_sm_dense_tactics(sm_count)
     ):
         return False
-    n_tiles = (n + 127) // 128
     if expected_m >= 4096 and n >= 3072 and k <= 6144:
         return True
+    if batch != 1 or plain_fp8:
+        return False
+    n_tiles = (n + 127) // 128
     if k > 8192:
         max_k = 17408 if expected_m >= 2048 else 10240
         if k > max_k or n < 1536 or n_tiles % 4 != 0:
             return False
     if expected_m >= 4096:
         return n >= 512 and n_tiles % 2 == 0
+    if expected_m * k > 16 * 1024 * 1024 and n_tiles % 2 != 0:
+        return False
     if expected_m >= 3072:
-        if expected_m * k > 16 * 1024 * 1024 and n_tiles % 2 != 0:
-            return False
         return n >= 512
     if expected_m >= 1536:
         return n >= 1024
@@ -368,13 +372,16 @@ def _select_mxfp8_tile_k(
     sm_count: int,
     *,
     batch: int = 1,
+    plain_fp8: bool = False,
 ) -> int:
     if k % 128 != 0 and k % 64 == 0:
         return 64
     plan_m = expected_m if expected_m is not None else m
     if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count, batch=batch):
         return 64
-    if _use_low_sm_mxfp8_large_prefill_bk64(expected_m, n, k, sm_count, batch=batch):
+    if _use_low_sm_mxfp8_large_prefill_bk64(
+        expected_m, n, k, sm_count, batch=batch, plain_fp8=plain_fp8
+    ):
         return 64
     if (
         expected_m is not None
@@ -458,6 +465,7 @@ def _select_default_dense_gemm_plan(
     is_mxfp8: bool,
     is_mxfp6: bool = False,
     block_fp8: bool = False,
+    plain_fp8: bool = False,
     expected_m: Optional[int] = None,
     select_swapped_output_storage: bool = False,
     allow_fp4_swap: bool = True,
@@ -536,7 +544,7 @@ def _select_default_dense_gemm_plan(
         is_mxfp8
         and not block_fp8
         and _use_low_sm_mxfp8_large_prefill_bk64(
-            expected_m, n, k, sm_count, batch=batch
+            expected_m, n, k, sm_count, batch=batch, plain_fp8=plain_fp8
         )
     ):
         tile = (128, 128)

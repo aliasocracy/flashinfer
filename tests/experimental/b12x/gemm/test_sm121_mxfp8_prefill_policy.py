@@ -166,18 +166,19 @@ def test_low_sm_mxfp8_prefill_bk64_defaults_and_unroll_policy(
         (4096, 264, 4608, 1),
         (4096, 384, 4096, 1),
         # Odd N-tile count (swizzle_size=1) at L2-exceeding M >= 4096 or M*K > 16 MiB.
+        (2560, 2176, 7168, 1),
+        (3072, 2176, 8192, 1),
         (4096, 2176, 5120, 1),
         (8192, 2176, 5120, 1),
-        (3072, 2176, 8192, 1),
         # Deep K > 8192 requires 4-way N-tile swizzling (ceil(N/128) % 4 == 0) and K <= max_k.
         (4096, 3792, 10240, 1),
         (4096, 3280, 10240, 1),
         (4096, 1024, 10240, 1),
         (1024, 4096, 12288, 1),
         (4096, 4096, 18432, 1),
-        # Grouped batch > 1 stays excluded.
+        # Newly broadened bands stay excluded for grouped batch > 1.
         (4096, 1024, 4096, 4),
-        (4096, 4096, 4096, 4),
+        (4096, 4096, 8192, 4),
     ],
 )
 def test_low_sm_mxfp8_prefill_bk64_excludes_unqualified_boundaries(
@@ -215,6 +216,48 @@ def test_high_sm_and_sm103_defaults_remain_unchanged(
     q = _mxfp8_query(expected_m, n, k, expected_m=expected_m)
     cfg = DENSE_TUNING.default_config(q, device)
     assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (*want_tile, want_tk)
+
+
+def test_grouped_batch_and_tensor_fp8_preserve_legacy_window_only() -> None:
+    # Existing expected_m >= 4096, n >= 3072, 2048 <= k <= 6144 window stays active
+    # for grouped batch > 1 and tensor_fp8 (plain_fp8=True).
+    assert _use_low_sm_mxfp8_large_prefill_bk64(
+        4096, 4096, 4096, GB10.sm_count, batch=4
+    )
+    assert _use_low_sm_mxfp8_large_prefill_bk64(
+        4096, 4096, 4096, GB10.sm_count, plain_fp8=True
+    )
+    q_legacy_tfp8 = _mxfp8_query(4096, 4096, 4096, expected_m=4096, recipe="tensor_fp8")
+    cfg_legacy_tfp8 = _assert_dense_contract(q_legacy_tfp8, GB10)
+    assert (cfg_legacy_tfp8.tile_m, cfg_legacy_tfp8.tile_n, cfg_legacy_tfp8.tile_k) == (
+        128,
+        128,
+        64,
+    )
+
+    # Newly broadened single-batch MXFP8 bands do not alter tensor_fp8 defaults.
+    for expected_m, n, k, want_tile, want_tk in (
+        (2048, 2048, 8192, (128, 128), 128),
+        (4096, 2048, 6144, (64, 128), 128),
+        (4096, 4096, 8192, (128, 128), 128),
+    ):
+        assert not _use_low_sm_mxfp8_large_prefill_bk64(
+            expected_m, n, k, GB10.sm_count, plain_fp8=True
+        )
+        assert (
+            _select_mxfp8_tile_k(
+                expected_m, n, k, expected_m, GB10.sm_count, plain_fp8=True
+            )
+            == want_tk
+        )
+        q_tfp8 = _mxfp8_query(
+            expected_m, n, k, expected_m=expected_m, recipe="tensor_fp8"
+        )
+        cfg_tfp8 = _assert_dense_contract(q_tfp8, GB10)
+        assert (cfg_tfp8.tile_m, cfg_tfp8.tile_n, cfg_tfp8.tile_k) == (
+            *want_tile,
+            want_tk,
+        )
 
 
 def test_expected_m_none_and_block_fp8_remain_unchanged_on_low_sm() -> None:

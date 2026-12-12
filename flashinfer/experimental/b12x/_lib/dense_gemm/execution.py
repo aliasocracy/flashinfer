@@ -387,7 +387,9 @@ def dense_gemm(
         tile_k = (
             128
             if block_fp8
-            else _select_mxfp8_tile_k(m, n, k, expected_m, sm_count, batch=l)
+            else _select_mxfp8_tile_k(
+                m, n, k, expected_m, sm_count, batch=l, plain_fp8=plain_fp8
+            )
         )
     elif ab_dtype in ("float6_e3m2fn", "float6_e2m3fn"):
         is_mxfp8 = False
@@ -616,6 +618,7 @@ def dense_gemm(
             is_mxfp8=is_mxfp8,
             is_mxfp6=is_mxfp6,
             block_fp8=block_fp8,
+            plain_fp8=plain_fp8,
             allow_fp4_swap=ab_dtype != "float4_e2m1fn" or sf_vec_size == 16,
             expected_m=expected_m,
             select_swapped_output_storage=(
