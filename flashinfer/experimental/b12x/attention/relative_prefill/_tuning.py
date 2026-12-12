@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, fields
 
 from b12x.preparation import (
+    DeviceIdentity,
     FrozenMapping,
     Knob,
     ParameterBinding,
@@ -83,9 +84,35 @@ def validate_query(query: RelativePrefillQuery) -> None:
         raise ValueError("window_left must be -1 (full) or non-negative")
     if query.max_batch <= 0 or query.max_total_q <= 0 or query.sm_count <= 0:
         raise ValueError("max_batch, max_total_q and sm_count must be positive")
+    if query.autotune_effort not in ("off", "default", "audit"):
+        raise ValueError(
+            f"autotune_effort must be 'off', 'default', or 'audit', got {query.autotune_effort!r}"
+        )
 
 
-def _default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
+def _split_kv_mem_cap(query: RelativePrefillQuery) -> int:
+    row_bytes = query.max_total_q * query.num_q_heads * query.head_dim * 4
+    if row_bytes <= 0:
+        return MAX_SPLITS
+    return min(MAX_SPLITS, max(1, (256 << 20) // row_bytes))
+
+
+def _default_split_count(
+    query: RelativePrefillQuery, *, q_tile_tokens: int, grouped: bool
+) -> int:
+    q_tiles = max(1, (query.max_total_q + q_tile_tokens - 1) // q_tile_tokens)
+    head_ctas = query.num_kv_heads if grouped else query.num_q_heads
+    single_req_ctas = q_tiles * head_ctas
+    if single_req_ctas < query.sm_count:
+        splits = min(MAX_SPLITS, max(1, query.sm_count // max(single_req_ctas, 1)))
+    elif query.max_total_q >= 2048 and grouped and q_tile_tokens == 64:
+        splits = 2
+    else:
+        splits = 1
+    return min(splits, _split_kv_mem_cap(query))
+
+
+def _base_default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
     group_size = query.group_size
     is_window = query.window_left >= 0
     if is_window:
@@ -129,27 +156,14 @@ def _default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
         q_tile_tokens = 64 if query.max_total_q >= 64 else 16
         grouped = False
         bn_sub = 64
-    stage_rows = 64
-    num_stages = 3
-    q_tiles = max(1, (query.max_total_q + q_tile_tokens - 1) // q_tile_tokens)
-    head_ctas = query.num_kv_heads if grouped else query.num_q_heads
-    single_req_ctas = q_tiles * head_ctas
-    if single_req_ctas < query.sm_count:
-        splits = min(MAX_SPLITS, max(1, query.sm_count // max(single_req_ctas, 1)))
-    elif query.max_total_q >= 2048 and grouped and q_tile_tokens == 64:
-        splits = 2
-    else:
-        splits = 1
-    row_bytes = query.max_total_q * query.num_q_heads * query.head_dim * 4
-    if row_bytes > 0:
-        splits = min(splits, max(1, (256 << 20) // row_bytes))
+    splits = _default_split_count(query, q_tile_tokens=q_tile_tokens, grouped=grouped)
     split_kv = splits > 1
     return RelativePrefillConfig(
         q_tile_tokens=q_tile_tokens,
         grouped=grouped,
-        stage_rows=stage_rows,
+        stage_rows=64,
         bn_sub=bn_sub,
-        num_stages=num_stages,
+        num_stages=3,
         split_kv=split_kv,
         max_splits=splits if split_kv else 1,
         min_stages_per_split=16 if query.max_total_q >= 2048 else 4,
@@ -157,7 +171,51 @@ def _default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
     )
 
 
-def _validate_config(query: RelativePrefillQuery, config: RelativePrefillConfig) -> None:
+def _default_config(
+    query: RelativePrefillQuery, device: DeviceIdentity | None = None
+) -> RelativePrefillConfig:
+    base = _base_default_config(query)
+    if device is None or device.compute_capability != (12, 1):
+        return base
+    # On SM121 (GB10, 48 SMs, 273 GB/s LPDDR5X), ungrouped 64-token Q tiles use
+    # 4 compute warps per CTA (high occupancy) and expose num_q_heads CTAs per Q
+    # tile, saturating 48 SMs without split-KV partial DRAM round-trips.
+    if query.window_left >= 0:
+        if query.max_total_q >= 128:
+            return RelativePrefillConfig(
+                q_tile_tokens=64,
+                grouped=False,
+                stage_rows=64,
+                bn_sub=64,
+                num_stages=3,
+                split_kv=False,
+                max_splits=1,
+                min_stages_per_split=16,
+                q_in_smem=False,
+            )
+        return base
+    # Preserve split-KV for short-Q chunked prefills where legacy splits >= 3
+    # are needed to parallelize long cached KV lengths across 48 SMs.
+    if (query.max_total_q >= 512 and base.max_splits <= 2) or (
+        query.max_total_q >= 256 and base.max_splits == 1
+    ):
+        return RelativePrefillConfig(
+            q_tile_tokens=64,
+            grouped=False,
+            stage_rows=64,
+            bn_sub=64,
+            num_stages=3,
+            split_kv=False,
+            max_splits=1,
+            min_stages_per_split=16 if query.max_total_q >= 2048 else 4,
+            q_in_smem=False,
+        )
+    return base
+
+
+def _validate_config(
+    query: RelativePrefillQuery, config: RelativePrefillConfig
+) -> None:
     if config.q_tile_tokens < 16 or config.q_tile_tokens % 16 != 0:
         raise ValueError("q_tile_tokens must be a positive multiple of 16")
     if config.stage_rows != 64 or query.page_size % config.stage_rows != 0:
@@ -174,13 +232,76 @@ def _validate_config(query: RelativePrefillQuery, config: RelativePrefillConfig)
         raise ValueError(f"max_splits must be in [1, {MAX_SPLITS}]")
     if not config.split_kv and config.max_splits != 1:
         raise ValueError("non-split relative_prefill requires max_splits == 1")
+    if config.split_kv and config.max_splits < 2:
+        raise ValueError("split_kv relative_prefill requires max_splits >= 2")
     warps_per_head = config.q_tile_tokens // 16
     ncw = (query.group_size * warps_per_head) if config.grouped else warps_per_head
     if ncw > 12:
         raise ValueError(f"compute warp count {ncw} exceeds 12")
-    smem = 2 * config.num_stages * config.stage_rows * 128 + (ncw * 4096 if config.q_in_smem else 0)
+    smem = 2 * config.num_stages * config.stage_rows * 128 + (
+        ncw * 4096 if config.q_in_smem else 0
+    )
     if smem + 2048 > SMEM_LIMIT:
         raise ValueError("config exceeds SM120 shared-memory limit")
+
+
+def _tuning_parameters(
+    query: RelativePrefillQuery, device: DeviceIdentity | None
+) -> dict[str, tuple[object, ...]]:
+    effort = query.autotune_effort
+    default = _default_config(query, device)
+    if effort == "off":
+        return {
+            "q_tile_tokens": (default.q_tile_tokens,),
+            "grouped": (default.grouped,),
+            "num_stages": (default.num_stages,),
+            "q_in_smem": (default.q_in_smem,),
+            "split_kv": (default.split_kv,),
+        }
+    can_split = query.window_left < 0 and _split_kv_mem_cap(query) >= 2
+    num_stages = (2, 3, 4) if effort == "audit" else (2, 3)
+    if default.num_stages not in num_stages:
+        num_stages = tuple(sorted({*num_stages, default.num_stages}))
+    return {
+        "q_tile_tokens": (16, 32, 64),
+        "grouped": (False, True),
+        "num_stages": num_stages,
+        "q_in_smem": (False, True),
+        "split_kv": (False, True) if can_split else (False,),
+    }
+
+
+def _materialize_config(
+    query: RelativePrefillQuery,
+    device: DeviceIdentity | None,
+    choice: FrozenMapping,
+) -> RelativePrefillConfig:
+    del device
+    q_tile_tokens = int(choice["q_tile_tokens"])
+    grouped = bool(choice["grouped"])
+    num_stages = int(choice["num_stages"])
+    q_in_smem = bool(choice["q_in_smem"])
+    split_kv = bool(choice["split_kv"])
+    if split_kv:
+        mem_cap = _split_kv_mem_cap(query)
+        splits = _default_split_count(
+            query, q_tile_tokens=q_tile_tokens, grouped=grouped
+        )
+        max_splits = splits if splits >= 2 else min(2, mem_cap)
+    else:
+        max_splits = 1
+    min_stages = 16 if (query.window_left >= 0 or query.max_total_q >= 2048) else 4
+    return RelativePrefillConfig(
+        q_tile_tokens=q_tile_tokens,
+        grouped=grouped,
+        stage_rows=64,
+        bn_sub=64,
+        num_stages=num_stages,
+        split_kv=split_kv,
+        max_splits=max_splits,
+        min_stages_per_split=min_stages,
+        q_in_smem=q_in_smem,
+    )
 
 
 TUNING = TuningContract(
@@ -194,12 +315,37 @@ TUNING = TuningContract(
     decode_config=lambda payload: RelativePrefillConfig(**dict(payload)),
     validate_query=lambda query, _device=None: validate_query(query),
     validate_config=lambda query, config, _device=None: _validate_config(query, config),
-    default_config=lambda query, _device=None: _default_config(query),
+    default_config=lambda query, device=None: _default_config(query, device),
     knobs=(
-        Knob(name="implementation", values=("default",), binding=ParameterBinding.COMPILE),
+        Knob(
+            name="q_tile_tokens",
+            values=(16, 32, 64),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="grouped",
+            values=(False, True),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="num_stages",
+            values=(2, 3, 4),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="q_in_smem",
+            values=(False, True),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="split_kv",
+            values=(False, True),
+            binding=ParameterBinding.COMPILE,
+        ),
     ),
-    candidate_contract_version=1,
-    materialize=lambda query, _device, _choice: _default_config(query),
+    candidate_contract_version=2,
+    parameters=_tuning_parameters,
+    materialize=_materialize_config,
 )
 
 __all__ = [
