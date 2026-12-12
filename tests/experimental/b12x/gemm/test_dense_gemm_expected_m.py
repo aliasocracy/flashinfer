@@ -382,7 +382,7 @@ def test_low_sm_mxfp8_bk64_large_prefill_retains_swizzle() -> None:
 
 @pytest.mark.parametrize(
     "expected_m,k",
-    ((512, 5120), (512, 1536), (1536, 1536), (2048, 1536), (3072, 1536)),
+    ((512, 5120), (3072, 5120), (512, 1536), (1536, 1536), (2048, 1536), (3072, 1536)),
 )
 def test_low_sm_narrow_wide_mxfp8_prefill_uses_128x64(
     expected_m: int,

@@ -36,6 +36,7 @@ from b12x._lib.dense_gemm.config import (
     _FP6_PREFILL_TILE,
     _select_block_fp8_decode_slices,
     _use_low_sm_dense_tactics,
+    _use_low_sm_mxfp8_bk64_large_m_unroll,
 )
 
 
@@ -353,9 +354,9 @@ def _use_low_sm_mxfp8_large_prefill_bk64(
         max_k = 17408 if expected_m >= 2048 else 10240
         if k > max_k or n < 1536 or n_tiles % 4 != 0:
             return False
-    if expected_m >= 4096:
-        return n >= 512 and n_tiles % 2 == 0
-    if expected_m * k > 16 * 1024 * 1024 and n_tiles % 2 != 0:
+    if _use_low_sm_mxfp8_bk64_large_m_unroll(expected_m, n, k):
+        return True
+    if n_tiles % 2 != 0:
         return False
     if expected_m >= 3072:
         return n >= 512
@@ -398,6 +399,7 @@ def _select_mxfp8_tile_k(
         and n >= 4096
         and k >= 2048
         and _use_low_sm_dense_tactics(sm_count)
+        and (expected_m is None or batch != 1 or plain_fp8)
     ):
         return 64
     # Keep tile M and K tied for the short-K, wide-output prefill plan.
@@ -555,6 +557,7 @@ def _select_default_dense_gemm_plan(
         and n >= 4096
         and k >= 2048
         and _use_low_sm_dense_tactics(sm_count)
+        and (expected_m is None or batch != 1 or plain_fp8)
     ):
         # Across Qwen TP=1/2/4/8 and the N=4096 K-boundary corpus, the
         # 128x128/BK64 plan is the bounded medium-prefill winner. The M bounds

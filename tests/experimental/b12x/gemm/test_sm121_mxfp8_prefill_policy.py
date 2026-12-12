@@ -103,7 +103,6 @@ def _assert_dense_contract(
         (3072, 2048, 4096, False, False),
         (3072, 2048, 6144, False, False),
         (3072, 2048, 8192, False, False),
-        (3072, 2176, 5120, False, False),
         (3072, 4096, 6144, False, False),
         (3072, 5120, 8192, False, False),
         # expected_m >= 4096: swizzled BK64 (u1r1 for K < 4096, u0r0 for K >= 4096).
@@ -165,12 +164,17 @@ def test_low_sm_mxfp8_prefill_bk64_defaults_and_unroll_policy(
         # Narrow N < 512 at M >= 3072.
         (4096, 264, 4608, 1),
         (4096, 384, 4096, 1),
-        # Odd N-tile count (swizzle_size=1) at L2-exceeding M >= 4096 or M*K > 16 MiB.
+        # Odd N-tile count (swizzle_size=1) on all u0r0-swizzled bands (M > 2048 or M*K > 16 MiB).
+        (2048, 4224, 10240, 1),
+        (2560, 2176, 4096, 1),
         (2560, 2176, 7168, 1),
+        (3072, 2176, 5120, 1),
         (3072, 2176, 8192, 1),
         (4096, 2176, 5120, 1),
         (8192, 2176, 5120, 1),
         # Deep K > 8192 requires 4-way N-tile swizzling (ceil(N/128) % 4 == 0) and K <= max_k.
+        (2048, 4352, 10240, 1),
+        (2048, 4096, 18432, 1),
         (4096, 3792, 10240, 1),
         (4096, 3280, 10240, 1),
         (4096, 1024, 10240, 1),
@@ -190,6 +194,10 @@ def test_low_sm_mxfp8_prefill_bk64_excludes_unqualified_boundaries(
     assert not _use_low_sm_mxfp8_large_prefill_bk64(
         expected_m, n, k, GB10.sm_count, batch=batch
     )
+    if batch == 1 and k >= 2048:
+        q = _mxfp8_query(expected_m, n, k, expected_m=expected_m)
+        cfg = _assert_dense_contract(q, GB10)
+        assert cfg.tile_k == 128
 
 
 @pytest.mark.parametrize("device", (SM120_170, SM120_188, SM103))
@@ -224,6 +232,26 @@ def test_grouped_batch_and_tensor_fp8_preserve_legacy_window_only() -> None:
     assert _use_low_sm_mxfp8_large_prefill_bk64(
         4096, 4096, 4096, GB10.sm_count, batch=4
     )
+    q_legacy_grouped = _mxfp8_query(4096, 4096, 4096, expected_m=4096, batch=4)
+    cfg_legacy_grouped = _assert_dense_contract(q_legacy_grouped, GB10)
+    assert (
+        cfg_legacy_grouped.tile_m,
+        cfg_legacy_grouped.tile_n,
+        cfg_legacy_grouped.tile_k,
+    ) == (128, 128, 64)
+    assert not cfg_legacy_grouped.large_m_unroll
+
+    for expected_m, n, k, want_tile, want_tk in (
+        (2048, 2048, 8192, (128, 128), 128),
+        (4096, 2048, 6144, (64, 128), 128),
+    ):
+        q_grouped = _mxfp8_query(expected_m, n, k, expected_m=expected_m, batch=4)
+        cfg_grouped = _assert_dense_contract(q_grouped, GB10)
+        assert (cfg_grouped.tile_m, cfg_grouped.tile_n, cfg_grouped.tile_k) == (
+            *want_tile,
+            want_tk,
+        )
+        assert not cfg_grouped.large_m_unroll
     assert _use_low_sm_mxfp8_large_prefill_bk64(
         4096, 4096, 4096, GB10.sm_count, plain_fp8=True
     )

@@ -375,6 +375,24 @@ def _use_direct_m1_wo_a_inputs(
     )
 
 
+_LOW_SM_MXFP8_L2_UNROLL_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _use_low_sm_mxfp8_bk64_large_m_unroll(
+    expected_m: Optional[int],
+    n: int,
+    k: int,
+) -> bool:
+    """Return whether low-SM MXFP8 (128, 128) BK64 should use 4-way unswizzled unroll."""
+    return (
+        expected_m is not None
+        and 1024 <= expected_m <= 2048
+        and k >= 2048
+        and expected_m * k <= _LOW_SM_MXFP8_L2_UNROLL_MAX_BYTES
+        and (n >= 2048 if expected_m < 1536 else n >= 1024)
+    )
+
+
 def _dense_gemm_policy_for(
     *,
     m: int,
@@ -501,12 +519,7 @@ def _dense_gemm_policy_for(
         and tile_k == 64
         and expected_m is not None
     ):
-        if (
-            1024 <= expected_m <= 2048
-            and k >= 2048
-            and expected_m * k <= 16 * 1024 * 1024
-            and (n >= 2048 if expected_m < 1536 else n >= 1024)
-        ):
+        if _use_low_sm_mxfp8_bk64_large_m_unroll(expected_m, n, k):
             # While the activation footprint fits in low-SM L2 (<= 16 MiB),
             # four-way mainloop unrolling with the unswizzled persistent
             # scheduler outperforms swizzled two-way traversal.
