@@ -501,14 +501,19 @@ def _dense_gemm_policy_for(
         and tile_k == 64
         and expected_m is not None
     ):
-        if 1536 <= expected_m <= 2048 and n >= 4096 and k >= 2048:
-            # The bounded medium-prefill BK64 plan needs four-way mainloop
-            # unrolling and the unswizzled persistent scheduler.
+        if (
+            1024 <= expected_m <= 2048
+            and k >= 2048
+            and expected_m * k <= 16 * 1024 * 1024
+            and (n >= 2048 if expected_m < 1536 else n >= 1024)
+        ):
+            # While the activation footprint fits in low-SM L2 (<= 16 MiB),
+            # four-way mainloop unrolling with the unswizzled persistent
+            # scheduler outperforms swizzled two-way traversal.
             use_large_m_unroll = True
         elif expected_m >= 4096 and k >= 4096:
-            # Keep two-way unroll as the large-M default. The prepared
-            # raster policy lets tuning compare four-way unroll without
-            # dropping persistent tile reuse.
+            # Keep two-way unroll and persistent L2 swizzling when large-M
+            # activations exceed low-SM L2 capacity.
             use_large_m_unroll = False
     if (
         generalize_block_fp8_split_k
