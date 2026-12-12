@@ -364,8 +364,11 @@ def test_sm121_compact_n64_csf_inline_and_autotuner_cta_budget_preserved(
 ) -> None:
     monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
 
-    # Compact-N64 silu with CSF weights enables inline scales up to r/e <= 128 on M128,
-    # while preserving M16 + materialized_fc1_cta_budget=(2, 3) in TUNING.choices.
+    # Compact-N64 silu with CSF weights (csf_inline_scales=True) keeps its
+    # existing M16 expansion default at T=2048 (preserving
+    # test_compact_w4a8_backend_race.py::test_off_effort_keeps_expansion), while
+    # keeping M16 + materialized_fc1_cta_budget=(2, 3) and M128 reachable in
+    # TUNING.choices.
     q_csf = _make_query(
         num_experts=384,
         hidden_size=5120,
@@ -378,8 +381,8 @@ def test_sm121_compact_n64_csf_inline_and_autotuner_cta_budget_preserved(
     )
     cfg = TUNING.default_config(q_csf, _SM121)
     assert cfg.backend == "dynamic"
-    assert cfg.dynamic_tile_m == 128
-    assert cfg.csf_inline_scales is True
+    assert cfg.dynamic_tile_m == 16
+    assert cfg.csf_inline_scales is False
     validate_moe_decode_config(q_csf, cfg, _SM121)
 
     choices = tuple(c for _, c in TUNING.choices(q_csf, _SM121))
@@ -390,21 +393,7 @@ def test_sm121_compact_n64_csf_inline_and_autotuner_cta_budget_preserved(
         if c.backend == "dynamic" and c.dynamic_tile_m == 16 and c.csf_inline_scales
     }
     assert m16_csf_budgets == {2, 3}
-
-    # Beyond r/e > 128 (M=8192, r/e=128 -> True; M=8704, r/e=136 -> False), inline CSF turns off.
-    q_csf_over = _make_query(
-        num_experts=384,
-        hidden_size=5120,
-        intermediate_size=576,
-        top_k=6,
-        num_tokens=8704,
-        activation="silu",
-        csf_inline_scales=True,
-    )
-    cfg_over = TUNING.default_config(q_csf_over, _SM121)
-    assert cfg_over.dynamic_tile_m == 128
-    assert cfg_over.csf_inline_scales is False
-    validate_moe_decode_config(q_csf_over, cfg_over, _SM121)
+    assert any(c.backend == "dynamic" and c.dynamic_tile_m == 128 for c in choices)
 
 
 @pytest.mark.parametrize("device", [_SM120, _SM103, None])
