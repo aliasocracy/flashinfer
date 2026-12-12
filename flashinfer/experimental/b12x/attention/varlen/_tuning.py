@@ -40,6 +40,8 @@ class VarlenAttentionQuery:
     per_segment_tiles: bool = False
     block_tile_m: int = 0
     block_tile_n: int = 0
+    window_size_left: int = -1
+    window_size_right: int = -1
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
 
@@ -73,9 +75,8 @@ _ACCUM_BUDGET_ELEMS = _FP32_ACCUM_REGS_PER_THREAD * _COMPUTE_THREADS
 
 
 def _within_accum_budget(tile_m: int, tile_n: int, v_width: int) -> bool:
-    return (
-        tile_m * (tile_n + v_width) <= _ACCUM_BUDGET_ELEMS
-        or (tile_m == 64 and tile_n == 16)
+    return tile_m * (tile_n + v_width) <= _ACCUM_BUDGET_ELEMS or (
+        tile_m == 64 and tile_n == 16
     )
 
 
@@ -91,6 +92,10 @@ def _clamp_default_to_accum_budget(
     return 64, 16
 
 
+def _is_sm121_device(device: DeviceIdentity | None) -> bool:
+    return device is not None and device.compute_capability == (12, 1)
+
+
 def _default_config(
     query: VarlenAttentionQuery,
     _device: DeviceIdentity | None,
@@ -99,14 +104,54 @@ def _default_config(
         return VarlenAttentionConfig(
             tile_m=query.block_tile_m, tile_n=query.block_tile_n
         )
+    is_sm121 = _is_sm121_device(_device)
     if query.q_head_dim <= 64:
         tile_m, tile_n = 128, 128
-    elif query.q_head_dim <= 128 or (
-        query.q_head_dim == 192 and query.v_head_dim <= 128
-    ):
+    elif query.q_head_dim <= 128:
         tile_m, tile_n = 128, 64
+    elif query.q_head_dim == 192 and query.v_head_dim <= 128:
+        # On SM121 (GB10, 48 SMs), shrinking tile_n from 64 to 48 for BF16
+        # causal MLA prefill (max_seqlen_k >= 512) lowers K-stage SMEM and
+        # diagonal waste without losing 128-row Q reuse; FP16 and short
+        # contexts (< 512) retain (128, 64).
+        if (
+            is_sm121
+            and query.v_head_dim == 128
+            and not query.block_sparse
+            and query.causal
+            and query.dtype == "bfloat16"
+            and query.max_seqlen_k >= 512
+        ):
+            tile_m, tile_n = 128, 48
+        else:
+            tile_m, tile_n = 128, 64
     elif query.q_head_dim == 256:
-        tile_m, tile_n = 64, 32 if query.causal else 48
+        # On SM121, full-context causal D=256 prefill (max_seqlen_k >= 1024,
+        # window_size_left < 0) benefits from wider K/V tiles ((64, 64) for
+        # BF16 with max_seqlen_k >= 1536 and >= 16 active head-batch groups,
+        # (64, 48) otherwise) that amortize inner-loop overhead over fewer K
+        # blocks while staying inside the 256-register FP32 accumulator budget.
+        # Sliding-window layers (window_size_left >= 0) and short contexts
+        # (< 1024) retain (64, 32) to avoid edge waste.
+        if (
+            is_sm121
+            and query.v_head_dim == 256
+            and not query.block_sparse
+            and query.causal
+            and query.window_size_left < 0
+            and query.window_size_right < 0
+            and query.max_seqlen_k >= 1024
+        ):
+            if (
+                query.dtype == "bfloat16"
+                and query.max_seqlen_k >= 1536
+                and query.batch_size * query.q_heads >= 16
+            ):
+                tile_m, tile_n = 64, 64
+            else:
+                tile_m, tile_n = 64, 48
+        else:
+            tile_m, tile_n = 64, 32 if query.causal else 48
     else:
         raise ValueError(f"unsupported contiguous head_dim={query.q_head_dim}")
     v_width = (query.v_head_dim + 15) // 16 * 16
@@ -144,6 +189,10 @@ def _validate_query(
         raise ValueError("q_heads must be divisible by kv_heads")
     if query.q_head_dim <= 0 or query.v_head_dim <= 0:
         raise ValueError("attention head dimensions must be positive")
+    if type(query.window_size_left) is not int or query.window_size_left < -1:
+        raise ValueError("attention window_size_left must be an integer >= -1")
+    if type(query.window_size_right) is not int or query.window_size_right < -1:
+        raise ValueError("attention window_size_right must be an integer >= -1")
 
 
 def _validate_config(
@@ -236,7 +285,7 @@ def _materialize_tuning(
 
 TUNING = TuningContract(
     component_id="attention.varlen",
-    query_schema_version=24,
+    query_schema_version=25,
     config_schema_version=22,
     query_fields=frozenset(VarlenAttentionQuery.__dataclass_fields__),
     config_fields=frozenset(VarlenAttentionConfig.__dataclass_fields__),
