@@ -470,11 +470,93 @@ def _default_config(query, device):
     return BlockscaledConfig(mode="quantized")
 
 
+def _sm121_block_codec_default_config(query, device):
+    """SM121 (48 SMs, unified LPDDR5X) defaults for Q8_0 and IQ2_XS/IQ2_XXS.
+
+    Baseline `_a16_default_config` over-splits narrow projections (N < 4096),
+    uses tile_n=128 on wide Q8_0 (causing wave tails and register pressure),
+    and forces tile_k=128 or SIMT tile_n=4 on small-M IQ2_XS/IQ2_XXS (halving
+    the 256-weight super-block). Every tile returned here uses split_k=1 (zero
+    caller workspace) and satisfies `row_padding` (`tile_m <= max(16, m)`).
+    """
+    if (
+        device is None
+        or device.compute_capability != (12, 1)
+        or query.recipe not in BLOCK_CODECS
+    ):
+        return None
+    m, n, k = query.num_tokens, query.out_features, query.in_features
+    if n % 128 or n < 1024 or k < 1024:
+        return None
+    if query.recipe == "q8_0":
+        if m > 96:
+            return None
+        if n >= 4096 and k >= 1536:
+            if m <= 32:
+                return BlockscaledConfig(
+                    mode="a16", tile_m=16, tile_n=32, tile_k=256, split_k=1
+                )
+            if m <= 64:
+                return BlockscaledConfig(
+                    mode="a16", tile_m=16, tile_n=64, tile_k=64, split_k=1
+                )
+            return BlockscaledConfig(
+                mode="a16", tile_m=32, tile_n=64, tile_k=64, split_k=1
+            )
+        if n < 4096:
+            if m < 32:
+                tile_m = 16
+            elif m <= 64 or n < 3072:
+                tile_m = 32
+            else:
+                tile_m = 64
+            return BlockscaledConfig(
+                mode="a16", tile_m=tile_m, tile_n=64, tile_k=64, split_k=1
+            )
+        return None
+    if m > 64:
+        return None
+    sms = device.sm_count
+    if n >= 128 * sms:
+        if m <= 8:
+            return BlockscaledConfig(
+                mode="a16", tile_m=8, tile_n=64, tile_k=256, split_k=1
+            )
+        if m <= 16:
+            return BlockscaledConfig(
+                mode="a16", tile_m=16, tile_n=64, tile_k=256, split_k=1
+            )
+        return None
+    if m <= 16:
+        tile_n = 128 if (n == 4096 and k >= 2048) else 64
+        return BlockscaledConfig(
+            mode="a16", tile_m=16, tile_n=tile_n, tile_k=256, split_k=1
+        )
+    if m <= 32:
+        if n <= 1536 or n == 4096:
+            return BlockscaledConfig(
+                mode="a16", tile_m=16, tile_n=64, tile_k=256, split_k=1
+            )
+        if n == 2048:
+            return BlockscaledConfig(
+                mode="a16", tile_m=16, tile_n=128, tile_k=256, split_k=1
+            )
+        return None
+    if n == 1024:
+        return BlockscaledConfig(
+            mode="a16", tile_m=16, tile_n=128, tile_k=256, split_k=1
+        )
+    return None
+
+
 def _a16_default_config(query, device):
     if query.recipe == "mxfp8" or device is None:
         if _automatic_a16(query, device):
             return BlockscaledConfig(mode="a16", tile_n=128, tile_k=64, split_k=4)
         return BlockscaledConfig(mode="a16", tile_n=64, tile_k=64, split_k=1)
+    sm121_block_codec = _sm121_block_codec_default_config(query, device)
+    if sm121_block_codec is not None:
+        return sm121_block_codec
     m, n, k = query.num_tokens, query.out_features, query.in_features
     sms = device.sm_count
     iq2 = query.recipe in ("iq2_xs", "iq2_xxs")
