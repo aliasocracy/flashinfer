@@ -9,6 +9,7 @@ from b12x.preparation import (
     FrozenMapping,
     Knob,
     ParameterBinding,
+    ParameterSpace,
     TuningContract,
 )
 from b12x.preparation._efficiency import capture_autotune_effort
@@ -171,6 +172,22 @@ def _base_default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
     )
 
 
+def _ungrouped_q64_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
+    return RelativePrefillConfig(
+        q_tile_tokens=64,
+        grouped=False,
+        stage_rows=64,
+        bn_sub=64,
+        num_stages=3,
+        split_kv=False,
+        max_splits=1,
+        min_stages_per_split=(
+            16 if (query.window_left >= 0 or query.max_total_q >= 2048) else 4
+        ),
+        q_in_smem=False,
+    )
+
+
 def _default_config(
     query: RelativePrefillQuery, device: DeviceIdentity | None = None
 ) -> RelativePrefillConfig:
@@ -179,37 +196,20 @@ def _default_config(
         return base
     # On SM121 (GB10, 48 SMs, 273 GB/s LPDDR5X), ungrouped 64-token Q tiles use
     # 4 compute warps per CTA (high occupancy) and expose num_q_heads CTAs per Q
-    # tile, saturating 48 SMs without split-KV partial DRAM round-trips.
-    if query.window_left >= 0:
-        if query.max_total_q >= 128:
-            return RelativePrefillConfig(
-                q_tile_tokens=64,
-                grouped=False,
-                stage_rows=64,
-                bn_sub=64,
-                num_stages=3,
-                split_kv=False,
-                max_splits=1,
-                min_stages_per_split=16,
-                q_in_smem=False,
-            )
+    # tile, saturating 48 SMs without split-KV partial DRAM round-trips. Require
+    # at least one full SM wave of ungrouped Q64 CTAs so small-head windowed
+    # shapes and group_size == 1 wave-fill shapes do not underfill SMs.
+    ungrouped_q64_ctas = ((query.max_total_q + 63) // 64) * query.num_q_heads
+    if ungrouped_q64_ctas < query.sm_count:
         return base
+    if query.window_left >= 0:
+        return _ungrouped_q64_config(query) if query.max_total_q >= 128 else base
     # Preserve split-KV for short-Q chunked prefills where legacy splits >= 3
     # are needed to parallelize long cached KV lengths across 48 SMs.
     if (query.max_total_q >= 512 and base.max_splits <= 2) or (
         query.max_total_q >= 256 and base.max_splits == 1
     ):
-        return RelativePrefillConfig(
-            q_tile_tokens=64,
-            grouped=False,
-            stage_rows=64,
-            bn_sub=64,
-            num_stages=3,
-            split_kv=False,
-            max_splits=1,
-            min_stages_per_split=16 if query.max_total_q >= 2048 else 4,
-            q_in_smem=False,
-        )
+        return _ungrouped_q64_config(query)
     return base
 
 
@@ -247,52 +247,61 @@ def _validate_config(
 
 def _tuning_parameters(
     query: RelativePrefillQuery, device: DeviceIdentity | None
-) -> dict[str, tuple[object, ...]]:
-    effort = query.autotune_effort
+) -> ParameterSpace:
     default = _default_config(query, device)
-    if effort == "off":
-        return {
-            "q_tile_tokens": (default.q_tile_tokens,),
-            "grouped": (default.grouped,),
-            "num_stages": (default.num_stages,),
-            "q_in_smem": (default.q_in_smem,),
-            "split_kv": (default.split_kv,),
-        }
+    base = _base_default_config(query)
     can_split = query.window_left < 0 and _split_kv_mem_cap(query) >= 2
-    if effort == "default":
-        # Keep default-effort compilation compact (2-6 valid configs) while
-        # ensuring both the active device default, the SM120 base default, and
-        # the ungrouped Q64 non-split candidate remain reachable on every GPU.
-        base = _base_default_config(query)
-        q_tiles = tuple(sorted({default.q_tile_tokens, base.q_tile_tokens, 64}))
-        grouped_vals = tuple(
-            sorted(
-                {
-                    default.grouped,
-                    base.grouped,
-                    False,
-                    *((True,) if query.group_size <= 6 else ()),
-                }
-            )
-        )
-        num_stages = tuple(sorted({default.num_stages, base.num_stages}))
-        q_in_smem = tuple(sorted({default.q_in_smem, base.q_in_smem, False}))
-        split_kv = (False, True) if can_split else (False,)
-        return {
-            "q_tile_tokens": q_tiles,
-            "grouped": grouped_vals,
-            "num_stages": num_stages,
-            "q_in_smem": q_in_smem,
-            "split_kv": split_kv,
+
+    default_q_tiles = frozenset(
+        {
+            default.q_tile_tokens,
+            base.q_tile_tokens,
+            *((64,) if query.max_total_q >= 64 else ()),
         }
+    )
+    default_grouped = frozenset(
+        {
+            default.grouped,
+            base.grouped,
+            False,
+            *((True,) if query.group_size <= 6 else ()),
+        }
+    )
+    default_stages = frozenset({default.num_stages, base.num_stages})
+    default_q_in_smem = frozenset({default.q_in_smem, base.q_in_smem, False})
+
+    def _is_legal(p) -> bool:
+        warps_per_head = int(p["q_tile_tokens"]) // 16
+        ncw = (query.group_size * warps_per_head) if p["grouped"] else warps_per_head
+        if ncw > 12:
+            return False
+        smem = 2 * int(p["num_stages"]) * 64 * 128 + (
+            ncw * 4096 if p["q_in_smem"] else 0
+        )
+        return smem + 2048 <= SMEM_LIMIT
+
+    def _default_effort(p) -> bool:
+        return (
+            p["q_tile_tokens"] in default_q_tiles
+            and p["grouped"] in default_grouped
+            and p["num_stages"] in default_stages
+            and p["q_in_smem"] in default_q_in_smem
+        )
+
     num_stages = tuple(sorted({2, 3, 4, default.num_stages}))
-    return {
-        "q_tile_tokens": (16, 32, 64),
-        "grouped": (False, True),
-        "num_stages": num_stages,
-        "q_in_smem": (False, True),
-        "split_kv": (False, True) if can_split else (False,),
-    }
+    return ParameterSpace.create(
+        TUNING.knobs,
+        values={
+            "q_tile_tokens": (16, 32, 64),
+            "grouped": (False, True),
+            "num_stages": num_stages,
+            "q_in_smem": (False, True),
+            "split_kv": (False, True) if can_split else (False,),
+        },
+        predicates=(_is_legal,),
+        efficiency_predicates=(_default_effort,),
+        autotune_effort=query.autotune_effort,
+    )
 
 
 def _materialize_config(

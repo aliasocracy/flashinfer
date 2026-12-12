@@ -40,16 +40,7 @@ SM103 = DeviceIdentity(
 def _iter_configs(
     query: RelativePrefillQuery, device: DeviceIdentity | None
 ) -> list[RelativePrefillConfig]:
-    out: list[RelativePrefillConfig] = []
-    for item in TUNING.iterate(TUNING.configure(query, device=device)):
-        if isinstance(item, RelativePrefillConfig):
-            out.append(item)
-        elif isinstance(item, tuple):
-            for elem in item:
-                if isinstance(elem, RelativePrefillConfig):
-                    out.append(elem)
-                    break
-    return out
+    return [cfg for _, cfg in TUNING.iterate(TUNING.configure(query, device=device))]
 
 
 def _query(
@@ -279,7 +270,96 @@ def test_autotuner_knobs_reach_sm121_and_legacy_configs_across_efforts() -> None
                                 window_left=window_left,
                                 autotune_effort="default",
                             )
-                            assert len(_iter_configs(q_default, dev)) < len(cands)
+                            assert set(_iter_configs(q_default, dev)) < set(cands)
+
+
+def test_parameter_space_propagates_effort_admission_levels_and_small_t_cap() -> None:
+    from b12x.preparation._efficiency import AutotuneEffort
+    from b12x.preparation._ledger import admission_levels
+
+    for effort in (AutotuneEffort.OFF, AutotuneEffort.DEFAULT, AutotuneEffort.AUDIT):
+        q = _query(
+            num_q_heads=24,
+            num_kv_heads=8,
+            max_total_q=2048,
+            sm_count=48,
+            window_left=-1,
+            autotune_effort=effort.value,
+        )
+        space = TUNING.parameter_space(q, GB10)
+        assert space.autotune_effort is effort
+
+    # admission_levels must distinguish default-tier from audit-only candidates.
+    q_audit = _query(
+        num_q_heads=24,
+        num_kv_heads=8,
+        max_total_q=2048,
+        sm_count=48,
+        window_left=-1,
+        autotune_effort="audit",
+    )
+    space_audit = TUNING.parameter_space(q_audit, GB10)
+    default_entries = list(
+        TUNING.iterate(
+            TUNING.configure(
+                _query(
+                    num_q_heads=24,
+                    num_kv_heads=8,
+                    max_total_q=2048,
+                    sm_count=48,
+                    window_left=-1,
+                    autotune_effort="default",
+                ),
+                device=GB10,
+            )
+        )
+    )
+    audit_entries = list(TUNING.iterate(TUNING.configure(q_audit, device=GB10)))
+    levels, legal_by_effort = admission_levels(space_audit, audit_entries)
+    assert "default" in levels
+    assert "audit" in levels
+    assert sum(1 for lv in levels if lv == "default") == len(default_entries)
+    assert legal_by_effort["default"] < legal_by_effort["audit"]
+
+    # Small-T (max_total_q=32 < 64) must stay compact (<= 6 configs) under DEFAULT effort.
+    q_small = _query(
+        num_q_heads=6,
+        num_kv_heads=2,
+        max_total_q=32,
+        sm_count=48,
+        window_left=-1,
+        autotune_effort="default",
+    )
+    small_cands = _iter_configs(q_small, GB10)
+    assert TUNING.default_config(q_small, GB10) in small_cands
+    assert len(small_cands) <= 6
+
+
+@pytest.mark.parametrize(
+    ("hq", "hkv", "max_total_q", "window_left"),
+    [
+        # Windowed small-head T=128: ceil(128/64) * Hq = 12..24 < 48 SMs -> keep base.
+        (6, 2, 128, 1023),
+        (8, 2, 128, 1023),
+        (12, 2, 128, 1023),
+        (12, 4, 128, 1023),
+        # Full MHA (group_size == 1) wave-fill max_splits == 2: ceil(512/64)*3 = 24 < 48 SMs -> keep base.
+        (3, 3, 512, -1),
+        (2, 2, 768, -1),
+    ],
+)
+def test_sm121_wave_saturation_guard_preserves_base_when_ungrouped_q64_underfills_sms(
+    hq: int, hkv: int, max_total_q: int, window_left: int
+) -> None:
+    q = _query(
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        max_total_q=max_total_q,
+        sm_count=48,
+        window_left=window_left,
+    )
+    assert ((max_total_q + 63) // 64) * hq < q.sm_count
+    assert TUNING.default_config(q, GB10) == _base_default_config(q)
 
 
 def test_validate_config_rejects_split_kv_with_single_split() -> None:
