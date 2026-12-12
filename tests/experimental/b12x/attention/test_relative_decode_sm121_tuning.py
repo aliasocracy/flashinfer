@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import math
 
 import pytest
@@ -224,6 +226,33 @@ def test_tuning_space_effort_nesting_validity_and_reachability(
     assert min(MAX_SPLITS, default_cfg.max_splits * 2) in def_splits
 
 
+def test_audit_pins_dead_min_tiles_per_split_when_unsplit() -> None:
+    """min_tiles_per_split is compile-dead at max_splits=1 and must not duplicate AUDIT compiles."""
+    for is_window in (True, False):
+        q = _make_query(is_window=is_window, autotune_effort="audit")
+        base = TUNING.default_config(q, _SM121)
+        configs = [cfg for _, cfg in TUNING.choices(q, _SM121)]
+        unsplit = [cfg for cfg in configs if cfg.max_splits == 1]
+        assert unsplit, "expected max_splits=1 candidates in AUDIT"
+        assert all(not cfg.split_kv for cfg in unsplit)
+        assert {cfg.min_tiles_per_split for cfg in unsplit} == {
+            base.min_tiles_per_split
+        }
+        split = [cfg for cfg in configs if cfg.max_splits > 1]
+        assert {cfg.min_tiles_per_split for cfg in split} == {
+            1,
+            base.min_tiles_per_split,
+        }
+
+
+def test_source_fingerprint_is_stable_hex_digest() -> None:
+    """Verify contract source fingerprinting directly since relative_decode is outside TUNING_COMPONENTS."""
+    fp = TUNING.source_fingerprint
+    assert isinstance(fp, str) and len(fp) == 64
+    int(fp, 16)
+    assert replace(TUNING).source_fingerprint == fp
+
+
 def _reference_window_relative_decode(
     q: torch.Tensor,
     new_k: torch.Tensor,
@@ -257,26 +286,27 @@ def _reference_window_relative_decode(
             continue
         start = int(starts[b].item())
         srow = int(state_rows[b].item())
-        # Ring before write, then append new_k/new_v quantized to FP8 E4M3.
-        k_ring = (
-            k_cache_before[srow].view(torch.float8_e4m3fn).to(torch.float32).clone()
-        )
-        v_ring = (
-            v_cache_before[srow].view(torch.float8_e4m3fn).to(torch.float32).clone()
-        )
-        for off in range(q1 - q0):
-            pos = start + off
-            slot = pos % w_cap
-            k_ring[slot] = new_k[q0 + off].to(torch.float8_e4m3fn).to(torch.float32)
-            v_ring[slot] = new_v[q0 + off].to(torch.float8_e4m3fn).to(torch.float32)
+        # Read historical positions (< start) from k_cache_before/v_cache_before
+        # without clobbering slots that future tokens (pos >= start) would alias
+        # on uncommitted multi-token verify (window_left + q_per_req > w_cap).
+        k_before = k_cache_before[srow].view(torch.float8_e4m3fn).to(torch.float32)
+        v_before = v_cache_before[srow].view(torch.float8_e4m3fn).to(torch.float32)
+        new_k_fp8 = new_k[q0:q1].to(torch.float8_e4m3fn).to(torch.float32)
+        new_v_fp8 = new_v[q0:q1].to(torch.float8_e4m3fn).to(torch.float32)
         for off in range(q1 - q0):
             row = q0 + off
             pos = start + off
             k_lo = max(0, pos - window_left)
             positions = torch.arange(k_lo, pos + 1, device=q.device, dtype=torch.int64)
+            is_hist = positions < start
             slots = positions % w_cap
-            k_mat = k_ring[slots]  # [L, Hkv, D]
-            v_mat = v_ring[slots]
+            new_idx = (positions - start).clamp(min=0, max=q1 - q0 - 1)
+            k_mat = torch.where(
+                is_hist[:, None, None], k_before[slots], new_k_fp8[new_idx]
+            )
+            v_mat = torch.where(
+                is_hist[:, None, None], v_before[slots], new_v_fp8[new_idx]
+            )
             dist = (pos - positions).to(torch.int64)
             for h in range(hq):
                 kv_h = h // group
@@ -458,95 +488,103 @@ def test_sm121_windowed_default_parity_and_override(
         device=dev,
     )
     plan_default = relative_decode.plan(caps)
-    PreparationSession(device=dev, autotune=False, cache_dir=None).prepare(
-        (
-            plan_default.request(
-                name="reldec_default",
-                prepare_call=lambda s: PreparedCall(run=lambda: None),
-            ),
+    with PreparationSession(device=dev, autotune=False, cache_dir=None) as session:
+        session.prepare(
+            (
+                plan_default.request(
+                    name="reldec_default",
+                    prepare_call=lambda s: PreparedCall(run=lambda: None),
+                ),
+            )
         )
-    )
-    assert plan_default.selection.config.num_consumer_warps == 2
-    assert plan_default.selection.config.num_stages == 4
+        assert plan_default.selection.config.num_consumer_warps == 2
+        assert plan_default.selection.config.num_stages == 4
 
-    k_def = inp["k_cache"].clone()
-    v_def = inp["v_cache"].clone()
-    out_def = torch.full_like(inp["q"], float("nan"))
-    scratch_def = [
-        torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
-        for sp in plan_default.scratch_specs()
-    ]
-    bind_def = relative_decode.bind(
-        plan_default,
-        q=inp["q"],
-        new_k=inp["new_k"],
-        new_v=inp["new_v"],
-        k_cache=k_def,
-        v_cache=v_def,
-        staged_k=inp["staged_k"],
-        staged_v=inp["staged_v"],
-        state_rows=inp["state_rows"],
-        starts=inp["starts"],
-        cu_seqlens_q=inp["cu_seqlens_q"],
-        bias=inp["bias"],
-        gate=inp["gate"],
-        sink=inp["sink"],
-        gated=out_def,
-        scratch=scratch_def,
-        softmax_scale=scale,
-    )
-    relative_decode.run(bind_def)
-    torch.cuda.synchronize()
-    assert torch.isfinite(out_def).all()
-    torch.testing.assert_close(out_def, ref, atol=2e-2, rtol=2e-2)
-
-    # Explicit 1-warp legacy override must also remain executable and numerically match.
-    legacy_cfg = RelativeDecodeConfig(
-        split_kv=plan_default.selection.config.split_kv,
-        max_splits=plan_default.selection.config.max_splits,
-        stage_rows=16,
-        num_stages=4,
-        num_consumer_warps=1,
-        min_tiles_per_split=2,
-    )
-    plan_legacy = relative_decode.plan(caps, override=legacy_cfg)
-    PreparationSession(device=dev, autotune=False, cache_dir=None).prepare(
-        (
-            plan_legacy.request(
-                name="reldec_legacy",
-                prepare_call=lambda s: PreparedCall(run=lambda: None),
-            ),
+        k_def = inp["k_cache"].clone()
+        v_def = inp["v_cache"].clone()
+        out_def = torch.full_like(inp["q"], float("nan"))
+        scratch_def = [
+            torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
+            for sp in plan_default.scratch_specs()
+        ]
+        bind_def = relative_decode.bind(
+            plan_default,
+            q=inp["q"],
+            new_k=inp["new_k"],
+            new_v=inp["new_v"],
+            k_cache=k_def,
+            v_cache=v_def,
+            staged_k=inp["staged_k"],
+            staged_v=inp["staged_v"],
+            state_rows=inp["state_rows"],
+            starts=inp["starts"],
+            cu_seqlens_q=inp["cu_seqlens_q"],
+            bias=inp["bias"],
+            gate=inp["gate"],
+            sink=inp["sink"],
+            gated=out_def,
+            scratch=scratch_def,
+            softmax_scale=scale,
         )
-    )
-    k_leg = inp["k_cache"].clone()
-    v_leg = inp["v_cache"].clone()
-    out_leg = torch.full_like(inp["q"], float("nan"))
-    scratch_leg = [
-        torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
-        for sp in plan_legacy.scratch_specs()
-    ]
-    bind_leg = relative_decode.bind(
-        plan_legacy,
-        q=inp["q"],
-        new_k=inp["new_k"],
-        new_v=inp["new_v"],
-        k_cache=k_leg,
-        v_cache=v_leg,
-        staged_k=inp["staged_k"].clone() if inp["staged_k"] is not None else None,
-        staged_v=inp["staged_v"].clone() if inp["staged_v"] is not None else None,
-        state_rows=inp["state_rows"],
-        starts=inp["starts"],
-        cu_seqlens_q=inp["cu_seqlens_q"],
-        bias=inp["bias"],
-        gate=inp["gate"],
-        sink=inp["sink"],
-        gated=out_leg,
-        scratch=scratch_leg,
-        softmax_scale=scale,
-    )
-    relative_decode.run(bind_leg)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(out_def, out_leg, atol=1e-2, rtol=1e-2)
+        relative_decode.run(bind_def)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_def).all()
+        torch.testing.assert_close(out_def, ref, atol=2e-2, rtol=2e-2)
+
+        # Explicit 1-warp legacy override must also remain executable and numerically match.
+        legacy_cfg = RelativeDecodeConfig(
+            split_kv=plan_default.selection.config.split_kv,
+            max_splits=plan_default.selection.config.max_splits,
+            stage_rows=16,
+            num_stages=4,
+            num_consumer_warps=1,
+            min_tiles_per_split=2,
+        )
+        plan_legacy = relative_decode.plan(caps, override=legacy_cfg)
+        session.prepare(
+            (
+                plan_legacy.request(
+                    name="reldec_legacy",
+                    prepare_call=lambda s: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        k_leg = inp["k_cache"].clone()
+        v_leg = inp["v_cache"].clone()
+        out_leg = torch.full_like(inp["q"], float("nan"))
+        scratch_leg = [
+            torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
+            for sp in plan_legacy.scratch_specs()
+        ]
+        bind_leg = relative_decode.bind(
+            plan_legacy,
+            q=inp["q"],
+            new_k=inp["new_k"],
+            new_v=inp["new_v"],
+            k_cache=k_leg,
+            v_cache=v_leg,
+            staged_k=inp["staged_k"],
+            staged_v=inp["staged_v"],
+            state_rows=inp["state_rows"],
+            starts=inp["starts"],
+            cu_seqlens_q=inp["cu_seqlens_q"],
+            bias=inp["bias"],
+            gate=inp["gate"],
+            sink=inp["sink"],
+            gated=out_leg,
+            scratch=scratch_leg,
+            softmax_scale=scale,
+        )
+        relative_decode.run(bind_leg)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_leg).all()
+        torch.testing.assert_close(out_def, out_leg, atol=1e-2, rtol=1e-2)
+        if commit_ring:
+            assert torch.equal(k_def, k_leg)
+            assert torch.equal(v_def, v_leg)
+        else:
+            assert torch.equal(k_def, inp["k_cache"])
+            assert torch.equal(v_def, inp["v_cache"])
 
 
 @_requires_sm121
@@ -590,79 +628,85 @@ def test_sm121_windowed_cudagraph_replay_and_autotune(tmp_path) -> None:
 
     # 1. CUDAGraph capture + live-mutated replay on SM121 default (ncw=2).
     plan = relative_decode.plan(caps)
-    PreparationSession(device=dev, autotune=False, cache_dir=None).prepare(
-        (
-            plan.request(
-                name="reldec_graph",
-                prepare_call=lambda s: PreparedCall(run=lambda: None),
-            ),
+    with PreparationSession(device=dev, autotune=False, cache_dir=None) as session:
+        session.prepare(
+            (
+                plan.request(
+                    name="reldec_graph",
+                    prepare_call=lambda s: PreparedCall(run=lambda: None),
+                ),
+            )
         )
-    )
-    assert plan.selection.config.num_consumer_warps == 2
-    scratch = [
-        torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
-        for sp in plan.scratch_specs()
-    ]
-    out_graph = torch.full_like(inp1["q"], float("nan"))
-    k_graph = inp1["k_cache"].clone()
-    v_graph = inp1["v_cache"].clone()
-    bind_graph = relative_decode.bind(
-        plan,
-        q=inp1["q"],
-        new_k=inp1["new_k"],
-        new_v=inp1["new_v"],
-        k_cache=k_graph,
-        v_cache=v_graph,
-        state_rows=inp1["state_rows"],
-        starts=inp1["starts"],
-        cu_seqlens_q=inp1["cu_seqlens_q"],
-        bias=inp1["bias"],
-        gate=inp1["gate"],
-        sink=inp1["sink"],
-        gated=out_graph,
-        scratch=scratch,
-        softmax_scale=scale,
-    )
-    relative_decode.run(bind_graph)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+        assert plan.selection.config.num_consumer_warps == 2
+        scratch = [
+            torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
+            for sp in plan.scratch_specs()
+        ]
+        k_graph = inp1["k_cache"].clone()
+        v_graph = inp1["v_cache"].clone()
+        out_graph = torch.full_like(inp1["q"], float("nan"))
+        bind_graph = relative_decode.bind(
+            plan,
+            q=inp1["q"],
+            new_k=inp1["new_k"],
+            new_v=inp1["new_v"],
+            k_cache=k_graph,
+            v_cache=v_graph,
+            state_rows=inp1["state_rows"],
+            starts=inp1["starts"],
+            cu_seqlens_q=inp1["cu_seqlens_q"],
+            bias=inp1["bias"],
+            gate=inp1["gate"],
+            sink=inp1["sink"],
+            gated=out_graph,
+            scratch=scratch,
+            softmax_scale=scale,
+        )
         relative_decode.run(bind_graph)
-    # Mutate all live buffers in place to inp2 and replay graph.
-    inp1["q"].copy_(inp2["q"])
-    inp1["new_k"].copy_(inp2["new_k"])
-    inp1["new_v"].copy_(inp2["new_v"])
-    k_graph.copy_(inp2["k_cache"])
-    v_graph.copy_(inp2["v_cache"])
-    inp1["starts"].copy_(inp2["starts"])
-    inp1["bias"].copy_(inp2["bias"])
-    inp1["gate"].copy_(inp2["gate"])
-    inp1["sink"].copy_(inp2["sink"])
-    out_graph.fill_(float("nan"))
-    graph.replay()
-    torch.cuda.synchronize()
+        torch.cuda.synchronize()
 
-    out_eager = torch.full_like(inp2["q"], float("nan"))
-    bind_eager = relative_decode.bind(
-        plan,
-        q=inp2["q"],
-        new_k=inp2["new_k"],
-        new_v=inp2["new_v"],
-        k_cache=inp2["k_cache"].clone(),
-        v_cache=inp2["v_cache"].clone(),
-        state_rows=inp2["state_rows"],
-        starts=inp2["starts"],
-        cu_seqlens_q=inp2["cu_seqlens_q"],
-        bias=inp2["bias"],
-        gate=inp2["gate"],
-        sink=inp2["sink"],
-        gated=out_eager,
-        scratch=scratch,
-        softmax_scale=scale,
-    )
-    relative_decode.run(bind_eager)
-    torch.cuda.synchronize()
-    assert torch.equal(out_graph, out_eager)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                relative_decode.run(bind_graph)
+            torch.cuda.synchronize()
+
+            inp1["q"].copy_(inp2["q"])
+            inp1["new_k"].copy_(inp2["new_k"])
+            inp1["new_v"].copy_(inp2["new_v"])
+            k_graph.copy_(inp2["k_cache"])
+            v_graph.copy_(inp2["v_cache"])
+            inp1["starts"].copy_(inp2["starts"])
+            inp1["bias"].copy_(inp2["bias"])
+            inp1["gate"].copy_(inp2["gate"])
+            inp1["sink"].copy_(inp2["sink"])
+            out_graph.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+        finally:
+            graph.reset()
+
+        out_eager = torch.full_like(inp2["q"], float("nan"))
+        bind_eager = relative_decode.bind(
+            plan,
+            q=inp2["q"],
+            new_k=inp2["new_k"],
+            new_v=inp2["new_v"],
+            k_cache=inp2["k_cache"].clone(),
+            v_cache=inp2["v_cache"].clone(),
+            state_rows=inp2["state_rows"],
+            starts=inp2["starts"],
+            cu_seqlens_q=inp2["cu_seqlens_q"],
+            bias=inp2["bias"],
+            gate=inp2["gate"],
+            sink=inp2["sink"],
+            gated=out_eager,
+            scratch=scratch,
+            softmax_scale=scale,
+        )
+        relative_decode.run(bind_eager)
+        torch.cuda.synchronize()
+        assert torch.equal(out_graph, out_eager)
 
     # 2. Live PreparationSession(autotune=True) selects a valid DEFAULT config and matches FP32 ref.
     plan_tune = relative_decode.plan(caps)
@@ -707,41 +751,42 @@ def test_sm121_windowed_cudagraph_replay_and_autotune(tmp_path) -> None:
             owners=(k_tmp, v_tmp, out_tmp, *sc),
         )
 
-    PreparationSession(device=dev, autotune=True, cache_dir=tmp_path).prepare(
-        (
-            plan_tune.request(
-                name="reldec_autotune",
-                prepare_call=_bench_call,
-                benchmark_call=_bench_call,
-            ),
+    with PreparationSession(device=dev, autotune=True, cache_dir=tmp_path) as session:
+        session.prepare(
+            (
+                plan_tune.request(
+                    name="reldec_autotune",
+                    prepare_call=_bench_call,
+                    benchmark_call=_bench_call,
+                ),
+            )
         )
-    )
-    assert plan_tune.selection.config in [
-        cfg for _, cfg in TUNING.eligible_plan(plan_tune.query, _SM121).candidates
-    ]
-    sc_tune = [
-        torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
-        for sp in plan_tune.scratch_specs()
-    ]
-    bind_tune = relative_decode.bind(
-        plan_tune,
-        q=inp2["q"],
-        new_k=inp2["new_k"],
-        new_v=inp2["new_v"],
-        k_cache=k_tune,
-        v_cache=v_tune,
-        state_rows=inp2["state_rows"],
-        starts=inp2["starts"],
-        cu_seqlens_q=inp2["cu_seqlens_q"],
-        bias=inp2["bias"],
-        gate=inp2["gate"],
-        sink=inp2["sink"],
-        gated=out_tune,
-        scratch=sc_tune,
-        softmax_scale=scale,
-    )
-    relative_decode.run(bind_tune)
-    torch.cuda.synchronize()
+        assert plan_tune.selection.config in [
+            cfg for _, cfg in TUNING.eligible_plan(plan_tune.query, _SM121).candidates
+        ]
+        sc_tune = [
+            torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
+            for sp in plan_tune.scratch_specs()
+        ]
+        bind_tune = relative_decode.bind(
+            plan_tune,
+            q=inp2["q"],
+            new_k=inp2["new_k"],
+            new_v=inp2["new_v"],
+            k_cache=k_tune,
+            v_cache=v_tune,
+            state_rows=inp2["state_rows"],
+            starts=inp2["starts"],
+            cu_seqlens_q=inp2["cu_seqlens_q"],
+            bias=inp2["bias"],
+            gate=inp2["gate"],
+            sink=inp2["sink"],
+            gated=out_tune,
+            scratch=sc_tune,
+            softmax_scale=scale,
+        )
+        relative_decode.run(bind_tune)
+        torch.cuda.synchronize()
     ref2 = _reference_window_relative_decode(
         inp2["q"],
         inp2["new_k"],

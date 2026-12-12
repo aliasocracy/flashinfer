@@ -164,31 +164,19 @@ def _parameters(query: RelativeDecodeQuery, device=None) -> ParameterSpace:
     row_groups = max(1, (query.group_size * query.max_q_per_req + 15) // 16)
     warp_values = tuple(
         dict.fromkeys(
-            w
-            for w in (
+            (
                 base.num_consumer_warps,
                 row_groups,
                 max(2, row_groups),
                 max(4, row_groups),
             )
-            if row_groups <= w <= 8
         )
     )
     stage_values = tuple(dict.fromkeys((base.num_stages, 4, 6)))
     default_splits = tuple(
-        dict.fromkeys(
-            s
-            for s in (base.max_splits, 1, min(MAX_SPLITS, base.max_splits * 2))
-            if 1 <= s <= MAX_SPLITS
-        )
+        dict.fromkeys((base.max_splits, 1, min(MAX_SPLITS, base.max_splits * 2)))
     )
-    split_values = tuple(
-        dict.fromkeys(
-            s
-            for s in (*default_splits, max(1, base.max_splits // 2))
-            if 1 <= s <= MAX_SPLITS
-        )
-    )
+    split_values = tuple(dict.fromkeys((*default_splits, max(1, base.max_splits // 2))))
     min_tiles_values = tuple(dict.fromkeys((base.min_tiles_per_split, 1)))
 
     def _default_effort(p) -> bool:
@@ -216,6 +204,10 @@ def _parameters(query: RelativeDecodeQuery, device=None) -> ParameterSpace:
             "max_splits": split_values,
             "min_tiles_per_split": min_tiles_values,
         },
+        predicates=(
+            lambda p: p["max_splits"] > 1
+            or p["min_tiles_per_split"] == base.min_tiles_per_split,
+        ),
         efficiency_predicates=(_default_effort,),
         autotune_effort=query.autotune_effort,
     )
