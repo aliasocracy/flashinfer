@@ -16,7 +16,7 @@ from b12x.moe.situ_moe._tuning import (
     default_config,
 )
 from b12x.preparation import DeviceIdentity, PreparationSession, PreparedCall
-from b12x.preparation._efficiency import AutotuneEffort
+from b12x.preparation._efficiency import AutotuneEffort, autotune_effort
 
 _SM121 = DeviceIdentity(
     vendor="nvidia",
@@ -144,7 +144,7 @@ def test_default_effort_races_decode_and_all_fitting_tiles(
     deterministic_output: bool,
     device: DeviceIdentity | None,
 ) -> None:
-    assert TUNING.candidate_contract_version >= 4
+    assert TUNING.candidate_contract_version == 4
     kwargs = dict(
         weight_format=weight_format,
         max_tokens=max_tokens,
@@ -164,8 +164,8 @@ def test_default_effort_races_decode_and_all_fitting_tiles(
     assert base in def_cfgs
     assert set(off_cfgs) <= set(def_cfgs) <= set(aud_cfgs)
 
-    expected_max = 5 if max_tokens <= 16 else 4
-    assert len(def_cfgs) == expected_max
+    expected_def = 2 if max_tokens <= 16 else 4
+    assert len(def_cfgs) == expected_def
     assert len(aud_cfgs) <= 9
 
     for cfg in aud_cfgs:
@@ -174,11 +174,17 @@ def test_default_effort_races_decode_and_all_fitting_tiles(
         if deterministic_output:
             assert cfg.fused_route_sum is False
 
-    # DEFAULT must expose decode (when M <= 16) and all fitting prefill tiles (16, 32, 64, 128).
+    # DEFAULT races decode + BM=16 at M <= 16 (pruning padded BM=32/64/128) and
+    # all fitting prefill tiles (16, 32, 64, 128) at M > 16; AUDIT exposes all 4 tiles at every M.
     prefill_tiles = {
         cfg.prefill_tile_m for cfg in def_cfgs if not cfg.use_decode_kernel
     }
-    assert prefill_tiles == {16, 32, 64, 128}
+    expected_tiles = {16} if max_tokens <= 16 else {16, 32, 64, 128}
+    assert prefill_tiles == expected_tiles
+    audit_prefill_tiles = {
+        cfg.prefill_tile_m for cfg in aud_cfgs if not cfg.use_decode_kernel
+    }
+    assert audit_prefill_tiles == {16, 32, 64, 128}
     has_decode = any(cfg.use_decode_kernel for cfg in def_cfgs)
     assert has_decode is (max_tokens <= 16)
     for cfg in def_cfgs:
@@ -253,44 +259,51 @@ def test_sm121_nvfp4_default_parity_and_legacy_override(
         has_csf=False,
     )
     plan_def = situ_moe.plan(caps)
-    PreparationSession(device=dev, autotune=False, cache_dir=None).prepare(
-        (
-            plan_def.request(
-                name="situ_def", prepare_call=lambda s: PreparedCall(run=lambda: None)
-            ),
+    with PreparationSession(device=dev, autotune=False, cache_dir=None) as session:
+        session.prepare(
+            (
+                plan_def.request(
+                    name="situ_def",
+                    prepare_call=lambda s: PreparedCall(run=lambda: None),
+                ),
+            )
         )
-    )
-    assert plan_def.selection.config.use_decode_kernel is exp_decode
-    assert plan_def.selection.config.prefill_tile_m == exp_bm
-
-    sc_def = [
-        torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
-        for sp in plan_def.scratch_specs()
-    ]
-    out_def = torch.full((tokens, h), float("nan"), dtype=torch.bfloat16, device=dev)
-    situ_moe.run(situ_moe.bind(plan_def, scratch=sc_def, output=out_def, **t))
-    torch.cuda.synchronize()
-    assert torch.isfinite(out_def).all()
-
-    # Legacy SM120 default (prefill_tile_m=16, fused_route_sum=True) must match numerically.
-    legacy = SituMoeConfig(
-        use_decode_kernel=False, prefill_tile_m=16, fused_route_sum=True
-    )
-    plan_leg = situ_moe.plan(caps, override=legacy)
-    PreparationSession(device=dev, autotune=False, cache_dir=None).prepare(
-        (
-            plan_leg.request(
-                name="situ_leg", prepare_call=lambda s: PreparedCall(run=lambda: None)
-            ),
+        assert plan_def.selection.config.use_decode_kernel is exp_decode
+        if exp_bm:
+            assert plan_def.selection.config.prefill_tile_m == exp_bm
+        sc_def = [
+            torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
+            for sp in plan_def.scratch_specs()
+        ]
+        out_def = torch.full(
+            (tokens, h), float("nan"), dtype=torch.bfloat16, device=dev
         )
-    )
-    sc_leg = [
-        torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
-        for sp in plan_leg.scratch_specs()
-    ]
-    out_leg = torch.full((tokens, h), float("nan"), dtype=torch.bfloat16, device=dev)
-    situ_moe.run(situ_moe.bind(plan_leg, scratch=sc_leg, output=out_leg, **t))
-    torch.cuda.synchronize()
+        situ_moe.run(situ_moe.bind(plan_def, scratch=sc_def, output=out_def, **t))
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_def).all()
+
+        # Compare against legacy BM=16 override on the exact same tensors.
+        leg_cfg = SituMoeConfig(
+            use_decode_kernel=False, prefill_tile_m=16, fused_route_sum=True
+        )
+        plan_leg = situ_moe.plan(caps, override=leg_cfg)
+        session.prepare(
+            (
+                plan_leg.request(
+                    name="situ_leg",
+                    prepare_call=lambda s: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        sc_leg = [
+            torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
+            for sp in plan_leg.scratch_specs()
+        ]
+        out_leg = torch.full(
+            (tokens, h), float("nan"), dtype=torch.bfloat16, device=dev
+        )
+        situ_moe.run(situ_moe.bind(plan_leg, scratch=sc_leg, output=out_leg, **t))
+        torch.cuda.synchronize()
     cos = torch.nn.functional.cosine_similarity(
         out_def.float().reshape(-1), out_leg.float().reshape(-1), dim=0
     ).item()
@@ -316,93 +329,103 @@ def test_sm121_cudagraph_replay_and_live_autotune(tmp_path) -> None:
     )
     # 1. CUDAGraph capture & live-mutated replay on SM121 default (M=16 decode kernel).
     plan = situ_moe.plan(caps)
-    PreparationSession(device=dev, autotune=False, cache_dir=None).prepare(
-        (
-            plan.request(
-                name="situ_graph", prepare_call=lambda s: PreparedCall(run=lambda: None)
-            ),
+    with PreparationSession(device=dev, autotune=False, cache_dir=None) as session:
+        session.prepare(
+            (
+                plan.request(
+                    name="situ_graph",
+                    prepare_call=lambda s: PreparedCall(run=lambda: None),
+                ),
+            )
         )
-    )
-    assert plan.selection.config.use_decode_kernel is True
-    sc = [
-        torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
-        for sp in plan.scratch_specs()
-    ]
-    out_g = torch.full((tokens, h), float("nan"), dtype=torch.bfloat16, device=dev)
-    b_g = situ_moe.bind(plan, scratch=sc, output=out_g, **t1)
-    situ_moe.run(b_g)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        situ_moe.run(b_g)
-    t1["x"].copy_(t2["x"])
-    t1["ids"].copy_(t2["ids"])
-    t1["weights"].copy_(t2["weights"])
-    out_g.fill_(float("nan"))
-    graph.replay()
-    torch.cuda.synchronize()
-
-    out_e = torch.full((tokens, h), float("nan"), dtype=torch.bfloat16, device=dev)
-    situ_moe.run(
-        situ_moe.bind(
-            plan,
-            scratch=sc,
-            output=out_e,
-            x=t2["x"],
-            ids=t2["ids"],
-            weights=t2["weights"],
-            w13=t1["w13"],
-            s13=t1["s13"],
-            g13=t1["g13"],
-            w2=t1["w2"],
-            s2=t1["s2"],
-            g2=t1["g2"],
-        )
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(out_g, out_e)
-
-    # 2. Live fresh-cache PreparationSession(autotune=True) races all 5 DEFAULT candidates.
-    plan_tune = situ_moe.plan(caps)
-
-    def _bench_call(state):
-        sc_t = [
+        assert plan.selection.config.use_decode_kernel is True
+        sc = [
             torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
-            for sp in state.scratch_specs()
+            for sp in plan.scratch_specs()
         ]
-        xt = t1["x"].clone()
-        ot = torch.empty((tokens, h), dtype=torch.bfloat16, device=dev)
-        bd = state.bind(
-            plan=plan_tune,
-            scratch=sc_t,
-            output=ot,
-            x=xt,
-            ids=t1["ids"],
-            weights=t1["weights"],
-            w13=t1["w13"],
-            s13=t1["s13"],
-            g13=t1["g13"],
-            w2=t1["w2"],
-            s2=t1["s2"],
-            g2=t1["g2"],
-        )
-        return PreparedCall(
-            run=lambda b=bd: state.run(b),
-            output=ot,
-            produce=lambda: xt.copy_(t1["x"]),
-            owners=(xt, ot, *sc_t),
-        )
+        out_g = torch.full((tokens, h), float("nan"), dtype=torch.bfloat16, device=dev)
+        b_g = situ_moe.bind(plan, scratch=sc, output=out_g, **t1)
+        situ_moe.run(b_g)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                situ_moe.run(b_g)
+            t1["x"].copy_(t2["x"])
+            t1["ids"].copy_(t2["ids"])
+            t1["weights"].copy_(t2["weights"])
+            out_g.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+        finally:
+            graph.reset()
 
-    PreparationSession(device=dev, autotune=True, cache_dir=tmp_path).prepare(
-        (
-            plan_tune.request(
-                name="situ_autotune",
-                prepare_call=_bench_call,
-                benchmark_call=_bench_call,
-            ),
+        out_e = torch.full((tokens, h), float("nan"), dtype=torch.bfloat16, device=dev)
+        situ_moe.run(
+            situ_moe.bind(
+                plan,
+                scratch=sc,
+                output=out_e,
+                x=t2["x"],
+                ids=t2["ids"],
+                weights=t2["weights"],
+                w13=t1["w13"],
+                s13=t1["s13"],
+                g13=t1["g13"],
+                w2=t1["w2"],
+                s2=t1["s2"],
+                g2=t1["g2"],
+            )
         )
-    )
-    assert plan_tune.selection.source == "tuned"
-    assert plan_tune.selection.config in [
-        cfg for _, cfg in TUNING.eligible_plan(plan_tune.query, _SM121).candidates
-    ]
+        torch.cuda.synchronize()
+        assert torch.equal(out_g, out_e)
+
+    # 2. Live fresh-cache PreparationSession(autotune=True) races DEFAULT candidates.
+    with autotune_effort(AutotuneEffort.DEFAULT):
+        plan_tune = situ_moe.plan(caps)
+
+        def _bench_call(state):
+            sc_t = [
+                torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
+                for sp in state.scratch_specs()
+            ]
+            xt = t1["x"].clone()
+            ot = torch.empty((tokens, h), dtype=torch.bfloat16, device=dev)
+            bd = state.bind(
+                plan=plan_tune,
+                scratch=sc_t,
+                output=ot,
+                x=xt,
+                ids=t1["ids"],
+                weights=t1["weights"],
+                w13=t1["w13"],
+                s13=t1["s13"],
+                g13=t1["g13"],
+                w2=t1["w2"],
+                s2=t1["s2"],
+                g2=t1["g2"],
+            )
+            return PreparedCall(
+                run=lambda b=bd: state.run(b),
+                output=ot,
+                produce=lambda: xt.copy_(t1["x"]),
+                owners=(xt, ot, *sc_t),
+            )
+
+        with PreparationSession(
+            device=dev, autotune=True, cache_dir=tmp_path
+        ) as session:
+            session.prepare(
+                (
+                    plan_tune.request(
+                        name="situ_autotune",
+                        prepare_call=_bench_call,
+                        benchmark_call=_bench_call,
+                    ),
+                )
+            )
+            assert plan_tune.selection.source == "tuned"
+            assert plan_tune.selection.config in [
+                cfg
+                for _, cfg in TUNING.eligible_plan(plan_tune.query, _SM121).candidates
+            ]

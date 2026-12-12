@@ -451,7 +451,15 @@ def _parameters(query: SituMoeQuery, device):
         },
         efficiency_predicates=(
             lambda p: (
-                p["use_decode_kernel"] or p["fused_route_sum"] == default_prefill_fused
+                p["use_decode_kernel"]
+                or (
+                    p["fused_route_sum"] == default_prefill_fused
+                    and (
+                        query.max_tokens > DECODE_MAX_TOKENS
+                        or not fitting_tiles
+                        or p["prefill_tile_m"] == fitting_tiles[0]
+                    )
+                )
             ),
         ),
         autotune_effort=query.autotune_effort,
