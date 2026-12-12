@@ -91,10 +91,10 @@ def _decode_wo_config(payload) -> WoProjectionConfig:
 
 
 def _dense_autotune_geometry(query, device):
-    """Return dense autotuning metadata for SM120 prefill WO, or None if ineligible."""
+    """Return dense autotuning metadata for SM120/SM121 prefill WO, or None if ineligible."""
     if not (
         device is not None
-        and device.compute_capability == (12, 0)
+        and device.compute_capability in ((12, 0), (12, 1))
         and query.dtype == "bfloat16"
         and query.max_tokens >= 64
         and not query.wo_a_tiled
@@ -668,6 +668,65 @@ def _is_sm121(device) -> bool:
     )
 
 
+def _sm121_dense_default_config(query, device, dense_geo):
+    """Select SM121 (GB10, 48 SMs, 24 MiB L2) prefill WO defaults."""
+    m = query.max_tokens
+    sm_count = int(device.sm_count)
+    a_128_ctas = query.groups * ((m + 127) // 128) * ((query.rank + 127) // 128)
+    b_128_ctas = ((m + 127) // 128) * ((query.hidden + 127) // 128)
+    if (
+        m >= 1024
+        and sm_count > 0
+        and a_128_ctas >= 2 * sm_count
+        and b_128_ctas >= 2 * sm_count
+        and (128, 128) in dense_geo["a_tiles"]
+        and (128, 128) in dense_geo["b_tiles"]
+        and 64 in dense_geo["a_tile_ks"]
+        and 64 in dense_geo["b_tile_ks"]
+    ):
+        return WoProjectionConfig(
+            wo_a_mma_tiler_mn=(128, 128),
+            wo_b_mma_tiler_mn=(128, 128),
+            wo_a_tile_k=64,
+            wo_b_tile_k=64,
+            wo_a_swap_ab=False,
+            wo_b_swap_ab=False,
+            wo_a_evict_first=False,
+            wo_b_evict_first=False,
+            wo_a_large_m_unroll=True,
+            wo_b_large_m_unroll=True,
+            wo_a_preserve_raster=True,
+            wo_b_preserve_raster=True,
+            programmatic_serialization=False,
+        )
+    def_a_tile = dense_geo["def_a_tile"]
+    def_b_tile = dense_geo["def_b_tile"]
+    def_a_tk = dense_geo["def_a_tk"]
+    def_b_tk = dense_geo["def_b_tk"]
+    can_evict = m <= 1024 and def_a_tile != (128, 256) and def_b_tile != (128, 256)
+    can_pdl = (
+        def_a_tk == 128
+        and def_b_tk == 128
+        and def_a_tile != (128, 256)
+        and def_b_tile != (128, 256)
+    )
+    return WoProjectionConfig(
+        wo_a_mma_tiler_mn=def_a_tile,
+        wo_b_mma_tiler_mn=def_b_tile,
+        wo_a_tile_k=def_a_tk,
+        wo_b_tile_k=def_b_tk,
+        wo_a_swap_ab=False,
+        wo_b_swap_ab=False,
+        wo_a_evict_first=can_evict,
+        wo_b_evict_first=can_evict,
+        wo_a_large_m_unroll=dense_geo["def_a_unroll"],
+        wo_b_large_m_unroll=dense_geo["def_b_unroll"],
+        wo_a_preserve_raster=dense_geo["def_a_preserve_raster"],
+        wo_b_preserve_raster=dense_geo["def_b_preserve_raster"],
+        programmatic_serialization=can_pdl,
+    )
+
+
 def _default(query, device):
     if (
         _a16_tc_gemv_eligible(query, device)
@@ -698,6 +757,8 @@ def _default(query, device):
         )
     dense_geo = _dense_autotune_geometry(query, device)
     if dense_geo is not None:
+        if _is_sm121(device):
+            return _sm121_dense_default_config(query, device, dense_geo)
         return WoProjectionConfig(
             wo_a_mma_tiler_mn=dense_geo["def_a_tile"],
             wo_b_mma_tiler_mn=dense_geo["def_b_tile"],
@@ -1151,7 +1212,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=14,
+    candidate_contract_version=15,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
 )

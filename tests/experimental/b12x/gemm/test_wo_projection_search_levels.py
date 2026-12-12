@@ -287,7 +287,11 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
     # M <= 8 stays (16, 1, 8, 8) on both SM121 and SM120.
     q8 = inv_q(2, 1024, 5120, 8)
     assert TUNING.default_config(q8, gb10) == WoProjectionConfig(
-        backend="a16_tc_gemv", decode_tile_n=16, wo_a_split_k=1, wo_a_warps=8, wo_b_warps=8
+        backend="a16_tc_gemv",
+        decode_tile_n=16,
+        wo_a_split_k=1,
+        wo_a_warps=8,
+        wo_b_warps=8,
     )
 
     # M = 9..24 keeps wo_a_warps=8 and wo_b_warps=4 on SM121; SM120 uses (4, 4).
@@ -348,9 +352,176 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
             q_b = inv_q(groups, rank, hidden, tokens, group_width=width)
             default = TUNING.default_config(q_b, gb10)
             TUNING.validate_config(q_b, default, gb10)
-            off_set = {c for _, c in TUNING.choices(replace(q_b, autotune_effort="off"), gb10)}
+            off_set = {
+                c for _, c in TUNING.choices(replace(q_b, autotune_effort="off"), gb10)
+            }
             def_set = {c for _, c in TUNING.choices(q_b, gb10)}
-            audit_set = {c for _, c in TUNING.choices(replace(q_b, autotune_effort="audit"), gb10)}
+            audit_set = {
+                c
+                for _, c in TUNING.choices(replace(q_b, autotune_effort="audit"), gb10)
+            }
             assert off_set == {default}
             assert default in def_set
             assert def_set <= audit_set
+
+
+def test_sm121_dense_prefill_tuning_defaults_reachability_and_non_sm121_invariance():
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx_5080 = DeviceIdentity("nvidia", (12, 0), 84, "NVIDIA GeForce RTX 5080")
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "Synthetic SM103")
+
+    def prefill_q(
+        *,
+        groups: int,
+        rank: int,
+        hidden: int,
+        max_tokens: int,
+        group_width: int = 4096,
+        operation: str = "prequantized",
+        dynamic_tokens: bool = False,
+    ) -> WoProjectionQuery:
+        inv_kw = (
+            dict(
+                heads_per_group=group_width // 512,
+                nope_dim=448,
+                rope_dim=64,
+                cos_sin_dtype="float32",
+            )
+            if operation == "inv_rope"
+            else {}
+        )
+        return WoProjectionQuery(
+            dtype="bfloat16",
+            max_tokens=max_tokens,
+            dynamic_tokens=dynamic_tokens,
+            groups=groups,
+            group_width=group_width,
+            rank=rank,
+            hidden=hidden,
+            operation=operation,
+            autotune_effort="default",
+            **inv_kw,
+        )
+
+    # Streaming regime (64 <= M < 1024): SM121 enables evict_first + PDL on
+    # default tile_k=128 plans across plain, inv_rope, and prequantized ops,
+    # while keeping the non-evict/non-PDL baseline reachable in default search.
+    for operation in ("plain", "inv_rope", "prequantized"):
+        for tokens in (64, 128, 256, 512):
+            q = prefill_q(
+                groups=2,
+                rank=1024,
+                hidden=5120,
+                max_tokens=tokens,
+                operation=operation,
+            )
+            cfg = TUNING.default_config(q, gb10)
+            assert cfg.backend == "mxfp8"
+            assert cfg.wo_a_mma_tiler_mn is not None
+            assert cfg.wo_b_mma_tiler_mn is not None
+            assert cfg.wo_a_tile_k == 128
+            assert cfg.wo_b_tile_k == 128
+            assert cfg.wo_a_evict_first is True
+            assert cfg.wo_b_evict_first is True
+            assert cfg.programmatic_serialization is True
+            TUNING.validate_config(q, cfg, gb10)
+
+            off_set = {
+                c for _, c in TUNING.choices(replace(q, autotune_effort="off"), gb10)
+            }
+            def_set = {c for _, c in TUNING.choices(q, gb10)}
+            audit_set = {
+                c for _, c in TUNING.choices(replace(q, autotune_effort="audit"), gb10)
+            }
+            assert off_set == {cfg}
+            assert len(def_set) > 1
+            assert cfg in def_set
+            assert def_set <= audit_set
+            baseline = replace(
+                cfg,
+                wo_a_evict_first=False,
+                wo_b_evict_first=False,
+                programmatic_serialization=False,
+            )
+            assert baseline in def_set
+
+    # Low-CTA M=1024 (groups=1, rank=1024 -> 64 < 96 CTAs) and M=2048
+    # (groups=1, rank=512 -> 64 < 96 CTAs) stay off (128, 128)/k64, while
+    # keeping (128, 128)/k64 reachable for autotuning.
+    q_tp4_1024 = prefill_q(groups=1, rank=1024, hidden=5120, max_tokens=1024)
+    cfg_tp4_1024 = TUNING.default_config(q_tp4_1024, gb10)
+    assert cfg_tp4_1024.wo_a_mma_tiler_mn == (64, 128)
+    assert cfg_tp4_1024.wo_a_evict_first is True
+    assert cfg_tp4_1024.wo_b_evict_first is True
+    assert cfg_tp4_1024.programmatic_serialization is True
+    def_tp4_1024 = {c for _, c in TUNING.choices(q_tp4_1024, gb10)}
+    assert cfg_tp4_1024 in def_tp4_1024
+    assert any(
+        c.wo_a_mma_tiler_mn == (128, 128)
+        and c.wo_b_mma_tiler_mn == (128, 128)
+        and c.wo_a_tile_k == 64
+        and c.wo_b_tile_k == 64
+        for c in def_tp4_1024
+    )
+
+    q_small_2048 = prefill_q(
+        groups=1,
+        rank=512,
+        hidden=2560,
+        group_width=2048,
+        max_tokens=2048,
+        operation="plain",
+    )
+    cfg_small_2048 = TUNING.default_config(q_small_2048, gb10)
+    assert cfg_small_2048.wo_a_mma_tiler_mn != (128, 128)
+    assert cfg_small_2048.wo_a_evict_first is False
+    assert cfg_small_2048.wo_b_evict_first is False
+    assert cfg_small_2048.programmatic_serialization is True
+
+    # Compute-bound regime (M >= 1024 with >= 2 waves of 128x128 CTAs on both
+    # WO-A and WO-B): SM121 selects (128, 128)/k64 + unroll + preserve_raster.
+    for groups, rank, hidden, width, tokens in (
+        (2, 1024, 5120, 4096, 1024),
+        (2, 1024, 5120, 4096, 2048),
+        (2, 1024, 5120, 4096, 4096),
+        (1, 1024, 5120, 4096, 2048),
+        (1, 512, 2560, 2048, 4096),
+    ):
+        q_big = prefill_q(
+            groups=groups,
+            rank=rank,
+            hidden=hidden,
+            group_width=width,
+            max_tokens=tokens,
+        )
+        cfg_big = TUNING.default_config(q_big, gb10)
+        assert cfg_big.wo_a_mma_tiler_mn == (128, 128)
+        assert cfg_big.wo_b_mma_tiler_mn == (128, 128)
+        assert cfg_big.wo_a_tile_k == 64
+        assert cfg_big.wo_b_tile_k == 64
+        assert cfg_big.wo_a_evict_first is False
+        assert cfg_big.wo_b_evict_first is False
+        assert cfg_big.wo_a_large_m_unroll is True
+        assert cfg_big.wo_b_large_m_unroll is True
+        assert cfg_big.wo_a_preserve_raster is True
+        assert cfg_big.wo_b_preserve_raster is True
+        assert cfg_big.programmatic_serialization is False
+        TUNING.validate_config(q_big, cfg_big, gb10)
+        def_big = {c for _, c in TUNING.choices(q_big, gb10)}
+        assert cfg_big in def_big
+        assert any(c.wo_a_mma_tiler_mn == (64, 128) for c in def_big)
+
+    # Non-SM121 invariance: SM120 keeps evict_first=False, PDL=False defaults;
+    # SM103 and device=None stay on the unmodified singleton default.
+    for tokens in (64, 256, 1024, 2048):
+        q_inv = prefill_q(groups=2, rank=1024, hidden=5120, max_tokens=tokens)
+        for sm120 in (DEVICE, rtx_5080):
+            cfg_120 = TUNING.default_config(q_inv, sm120)
+            assert cfg_120.wo_a_evict_first is False
+            assert cfg_120.wo_b_evict_first is False
+            assert cfg_120.programmatic_serialization is False
+        for non_sm12x in (sm103, None):
+            assert TUNING.default_config(q_inv, non_sm12x) == WoProjectionConfig()
+            assert {c for _, c in TUNING.choices(q_inv, non_sm12x)} == {
+                WoProjectionConfig()
+            }
