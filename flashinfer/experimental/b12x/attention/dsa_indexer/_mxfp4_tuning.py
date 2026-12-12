@@ -312,7 +312,7 @@ def _single_wave_prefill_q_tile(
             if (rows + candidate - 1) // candidate <= 2 * sms:
                 return candidate
     if sms > 0 and rows > max_q * 2 * sms and heads <= 32:
-        if compute_capability == (12, 1) and not hierarchical:
+        if compute_capability == (12, 1) and not hierarchical and heads == 32:
             return _sm121_multiwave_prefill_q_tile(rows, sms, width)
         return max_q
     return 8

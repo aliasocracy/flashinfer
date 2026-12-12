@@ -219,7 +219,11 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
             )
         width = query.max_candidates or query.max_page_table_width * query.page_size
         if fused.mxfp4_mq_q_tile != 0:
-            min_q_tile_rows = 18 * eff_sms + 1 if is_sm121_device(_device) else 3072
+            min_q_tile_rows = (
+                18 * eff_sms + 1
+                if is_sm121_device(_device) and fused.mxfp4_mq_q_tile in (8, 9, 10, 11)
+                else 3072
+            )
             if (
                 config.fused_merge != FUSED_MERGE_AUTO
                 or query.max_q_rows < min_q_tile_rows
@@ -594,29 +598,34 @@ def _parameters(query, device):
             and query.max_q_rows > 18 * eff_sms
         ):
             from ._mxfp4_preparation import (
-                _MAX_MQ_HIER_BLOCK_ELEMENTS,
-                _MAX_MQ_HIER_BLOCKS,
+                _multiquery_hierarchical_spec,
                 _query_num_requests,
                 _query_request_aligned,
             )
 
-            max_blocks = max(1, (width + 7) // 8)
-            hier_mq_eligible = not query.candidate_topk_blocks or (
-                max_blocks <= _MAX_MQ_HIER_BLOCKS
-                and query.max_q_rows * max_blocks <= _MAX_MQ_HIER_BLOCK_ELEMENTS
-            )
-            if hier_mq_eligible:
-                base = default_fused_config(query, device, sms=eff_sms)
+            base = default_fused_config(query, device, sms=eff_sms)
+            if query.candidate_topk_blocks:
+                hier_spec = _multiquery_hierarchical_spec(
+                    query,
+                    DsaIndexerConfig(
+                        backend=_BACKEND, fused_merge=FUSED_MERGE_AUTO, mxfp4=base
+                    ),
+                    device,
+                    sms=eff_sms,
+                )
+                default_qt = None if hier_spec is None else hier_spec[0]
+            else:
                 default_qt = multiquery_q_tile(
                     query.max_q_rows,
                     query.num_q_heads,
                     width=width,
-                    hierarchical=bool(query.candidate_topk_blocks),
+                    hierarchical=False,
                     sms=eff_sms,
                     num_requests=_query_num_requests(query),
                     request_aligned=_query_request_aligned(query),
-                    compute_capability=(12, 1),
+                    compute_capability=device_compute_capability(device),
                 )
+            if default_qt is not None:
                 for q_tile in (8, 9, 10, 11):
                     if q_tile != default_qt:
                         configs.append(

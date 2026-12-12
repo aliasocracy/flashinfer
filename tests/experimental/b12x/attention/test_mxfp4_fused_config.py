@@ -1024,6 +1024,21 @@ def test_sm121_multiwave_q_tile_autotuner_reachability_and_validation():
         replace(c_865, mxfp4=replace(c_865.mxfp4, mxfp4_mq_q_tile=10)),
         dev121,
     )
+    # Higher overrides (12..14) keep the 3072-row floor on SM121.
+    for q_hi in (12, 13, 14):
+        with pytest.raises(ValueError, match="mxfp4_mq_q_tile override"):
+            TUNING.validate_config(
+                q_865,
+                replace(c_865, mxfp4=replace(c_865.mxfp4, mxfp4_mq_q_tile=q_hi)),
+                dev121,
+            )
+    q_3072 = make_query(3072, width=32768)
+    c_3072 = TUNING.default_config(q_3072, dev121)
+    TUNING.validate_config(
+        q_3072,
+        replace(c_3072, mxfp4=replace(c_3072.mxfp4, mxfp4_mq_q_tile=12)),
+        dev121,
+    )
 
     # SM120 keeps the 3072-row validation floor and does not emit SM121 q_tile variants.
     q_120_2048 = make_query(2048, width=32768)
@@ -1039,6 +1054,14 @@ def test_sm121_multiwave_q_tile_autotuner_reachability_and_validation():
         for item in TUNING.choices(make_query(4096, width=32768), dev120)
     ]
     assert all(cfg.mxfp4.mxfp4_mq_q_tile == 0 for cfg in c_120_choices)
+
+    # Non-32 head counts (e.g. H=16) keep default q_tile=9 on SM121 while staying autotunable.
+    from b12x.attention.dsa_indexer._mxfp4_tuning import multiquery_q_tile
+
+    assert (
+        multiquery_q_tile(4096, 16, width=32768, sms=48, compute_capability=(12, 1))
+        == 9
+    )
 
     # Streaming-fallback hierarchical queries (> 134,217,728 elements) omit dead q_tile overrides.
     q_huge_hier = make_query(16384, width=131072, hier=True)
