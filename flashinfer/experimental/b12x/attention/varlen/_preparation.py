@@ -400,6 +400,7 @@ def _batched_invocation(q, k, v, *, causal, window_size, attention_sink_bias):
         max_seqlen_q=seqlen_q,
         max_seqlen_k=seqlen_k,
         window_size_left=left,
+        window_size_right=right,
     )
     return query, FrozenMapping(
         {
@@ -482,6 +483,7 @@ def _varlen_invocation(
         k_row_stride=k.stride(0),
         v_row_stride=v.stride(0),
         window_size_left=left,
+        window_size_right=right,
     )
     TUNING.validate_query(query, None)
     if math_mode == "eager_bf16" and (left != -1 or right != -1 or sink is not None):

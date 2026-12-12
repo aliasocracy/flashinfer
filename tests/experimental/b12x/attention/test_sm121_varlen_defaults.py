@@ -41,6 +41,7 @@ def _query(
     max_seqlen_q: int = 2048,
     max_seqlen_k: int = 2048,
     window_size_left: int = -1,
+    window_size_right: int = -1,
     block_sparse: bool = False,
     block_tile_m: int = 0,
     block_tile_n: int = 0,
@@ -60,6 +61,7 @@ def _query(
         max_seqlen_q=max_seqlen_q,
         max_seqlen_k=max_seqlen_k,
         window_size_left=window_size_left,
+        window_size_right=window_size_right,
         block_sparse=block_sparse,
         block_tile_m=block_tile_m,
         block_tile_n=block_tile_n,
@@ -293,6 +295,39 @@ def test_sm121_varlen_causal_defaults_and_autotuner_reachability(
             ),
             (64, 32),
         ),
+        # Asymmetric v_head_dim and right-only local windows stay unchanged on SM121.
+        (
+            dict(
+                q_head_dim=192,
+                v_head_dim=64,
+                max_seqlen_q=2048,
+                max_seqlen_k=2048,
+            ),
+            (128, 64),
+        ),
+        (
+            dict(
+                q_head_dim=256,
+                v_head_dim=128,
+                q_heads=16,
+                kv_heads=4,
+                max_seqlen_q=4096,
+                max_seqlen_k=4096,
+            ),
+            (64, 32),
+        ),
+        (
+            dict(
+                q_head_dim=256,
+                v_head_dim=256,
+                q_heads=16,
+                kv_heads=4,
+                max_seqlen_q=4096,
+                max_seqlen_k=4096,
+                window_size_right=512,
+            ),
+            (64, 32),
+        ),
         # D=128 and D=64 stay unchanged on SM121.
         (
             dict(q_head_dim=128, v_head_dim=128, max_seqlen_q=2048, max_seqlen_k=2048),
@@ -350,6 +385,12 @@ def test_window_size_left_key_separation_and_validation() -> None:
         TUNING.validate_query(replace(full, window_size_left=-2), SM121)
     with pytest.raises(ValueError, match="window_size_left"):
         TUNING.validate_query(replace(full, window_size_left=True), SM121)
+    swa_right = replace(full, window_size_right=512)
+    assert TUNING.encode_query(full) != TUNING.encode_query(swa_right)
+    with pytest.raises(ValueError, match="window_size_right"):
+        TUNING.validate_query(replace(full, window_size_right=-2), SM121)
+    with pytest.raises(ValueError, match="window_size_right"):
+        TUNING.validate_query(replace(full, window_size_right=True), SM121)
 
 
 @pytest.mark.parametrize(

@@ -41,6 +41,7 @@ class VarlenAttentionQuery:
     block_tile_m: int = 0
     block_tile_n: int = 0
     window_size_left: int = -1
+    window_size_right: int = -1
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
 
@@ -115,6 +116,7 @@ def _default_config(
         # contexts (< 512) retain (128, 64).
         if (
             is_sm121
+            and query.v_head_dim == 128
             and not query.block_sparse
             and query.causal
             and query.dtype == "bfloat16"
@@ -133,9 +135,11 @@ def _default_config(
         # (< 1024) retain (64, 32) to avoid edge waste.
         if (
             is_sm121
+            and query.v_head_dim == 256
             and not query.block_sparse
             and query.causal
             and query.window_size_left < 0
+            and query.window_size_right < 0
             and query.max_seqlen_k >= 1024
         ):
             if (
@@ -187,6 +191,8 @@ def _validate_query(
         raise ValueError("attention head dimensions must be positive")
     if type(query.window_size_left) is not int or query.window_size_left < -1:
         raise ValueError("attention window_size_left must be an integer >= -1")
+    if type(query.window_size_right) is not int or query.window_size_right < -1:
+        raise ValueError("attention window_size_right must be an integer >= -1")
 
 
 def _validate_config(
