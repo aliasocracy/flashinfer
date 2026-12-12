@@ -1545,12 +1545,23 @@ def test_op_zero_tokens_copies_states_only() -> None:
 @pytest.mark.parametrize(
     ("heads", "max_seqs", "expected_budget", "expected_stages"),
     [
+        # Recurrent state <= 4 MiB (max_seqs * heads <= 64) -> 9 MiB L2 window
         (16, 1, 9 << 20, 3),
+        (24, 1, 9 << 20, 3),
         (32, 1, 9 << 20, 3),
         (48, 1, 9 << 20, 2),
         (64, 1, 9 << 20, 2),
-        (32, 4, 36 << 20, 3),
-        (64, 4, 36 << 20, 3),
+        (16, 4, 9 << 20, 3),
+        (32, 2, 9 << 20, 3),
+        # Recurrent state > 4 MiB (max_seqs * heads > 64) -> 112 MiB window
+        (80, 1, 112 << 20, 2),
+        (96, 1, 112 << 20, 2),
+        (24, 4, 112 << 20, 3),
+        (48, 2, 112 << 20, 3),
+        (32, 4, 112 << 20, 3),
+        (48, 4, 112 << 20, 3),
+        (64, 4, 112 << 20, 3),
+        (96, 4, 112 << 20, 3),
     ],
 )
 def test_sm121_kda_prefill_default_window_and_stages(
@@ -1595,19 +1606,44 @@ def test_sm121_kda_prefill_default_window_and_stages(
         active = replace(query, autotune_effort=effort)
         choices = {cfg for _, cfg in TUNING.choices(active, sm121)}
         assert cfg_121 in choices
+        if effort == "off":
+            assert choices == {cfg_121}
+        else:
+            w_choices = {cfg.window_tiles for cfg in choices}
+            assert (
+                default_window_tiles(heads, 4096, max_seqs, window_bytes_budget=9 << 20)
+                in w_choices
+            )
+            assert (
+                default_window_tiles(
+                    heads, 4096, max_seqs, window_bytes_budget=WINDOW_BYTES_BUDGET
+                )
+                in w_choices
+            )
 
-    # SM120 defaults remain unchanged (36 MiB budget, stages=3).
-    cfg_120 = TUNING.default_config(query, sm120)
-    assert cfg_120.stages == 3
-    assert cfg_120.window_tiles == default_window_tiles(
-        heads, 4096, max_seqs, window_bytes_budget=WINDOW_BYTES_BUDGET
-    )
+    # SM120, SM103, and device=None defaults remain unchanged (36 MiB budget, stages=3).
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "SM103")
+    for other_dev in (sm120, sm103, None):
+        cfg_other = TUNING.default_config(query, other_dev)
+        assert cfg_other.stages == 3
+        assert cfg_other.window_tiles == default_window_tiles(
+            heads, 4096, max_seqs, window_bytes_budget=WINDOW_BYTES_BUDGET
+        )
 
 
-@pytest.mark.parametrize("heads,expected_stages", [(32, 3), (48, 2), (64, 2)])
+@pytest.mark.parametrize(
+    ("heads", "lengths"),
+    [
+        (32, [2048]),
+        (48, [2048]),
+        (64, [2048]),
+        (96, [1024]),
+        (64, [512, 512, 512, 512]),
+    ],
+)
 def test_sm121_kda_prefill_default_matches_reference_under_frozen_graph_replay(
     heads: int,
-    expected_stages: int,
+    lengths: list[int],
 ) -> None:
     from b12x.preparation import DeviceIdentity
     from b12x.sequence import kda_prefill
@@ -1619,16 +1655,21 @@ def test_sm121_kda_prefill_default_matches_reference_under_frozen_graph_replay(
     if torch.cuda.get_device_capability(device) != (12, 1):
         pytest.skip("SM121 default-path verification requires an SM121 GPU")
 
-    tokens = 2048
-    inputs = make_inputs(lengths=[tokens], heads=heads, device=device, seed=31 + heads)
+    tokens = sum(lengths)
+    max_seqs = len(lengths)
+    inputs = make_inputs(
+        lengths=lengths, heads=heads, device=device, seed=31 + heads + max_seqs
+    )
     ref_out, ref_pool = run_oracle(inputs)
 
     state = inputs["pool"].clone()
-    out = torch.full((tokens, heads, HEAD_DIM), float("nan"), dtype=torch.bfloat16, device=device)
+    out = torch.full(
+        (tokens, heads, HEAD_DIM), float("nan"), dtype=torch.bfloat16, device=device
+    )
     caps = kda_prefill.Caps(
         device=device,
         max_tokens=tokens,
-        max_seqs=1,
+        max_seqs=max_seqs,
         max_state_slots=state.shape[0],
         heads=heads,
         null_state_index=None,
@@ -1643,18 +1684,30 @@ def test_sm121_kda_prefill_default_matches_reference_under_frozen_graph_replay(
     props = torch.cuda.get_device_properties(device)
     dev_id = DeviceIdentity("nvidia", (12, 1), props.multi_processor_count, props.name)
     selected = TUNING.default_config(plan.query, dev_id)
-    assert selected.stages == (2 if heads >= props.multi_processor_count else 3)
+    expected_stages_for_sku = (
+        2 if (max_seqs == 1 and heads >= props.multi_processor_count) else 3
+    )
+    assert selected.stages == expected_stages_for_sku
+    expected_budget = 9 << 20 if (max_seqs * heads <= 64) else (112 << 20)
     assert selected.window_tiles == default_window_tiles(
-        heads, tokens, 1, window_bytes_budget=9 << 20
+        heads, tokens, max_seqs, window_bytes_budget=expected_budget
     )
 
     with PreparationSession(device=device, autotune=False) as sess:
-        sess.prepare((plan.request(name="kda", prepare_call=lambda st: PreparedCall(run=lambda: None)),))
+        sess.prepare(
+            (
+                plan.request(
+                    name="kda", prepare_call=lambda st: PreparedCall(run=lambda: None)
+                ),
+            )
+        )
         assert plan.selection.config == selected
         scratch = torch.empty(
-            plan.memory_requirements().scratch[0].nbytes, dtype=torch.uint8, device=device
+            plan.memory_requirements().scratch[0].nbytes,
+            dtype=torch.uint8,
+            device=device,
         )
-        num_seqs = torch.tensor([1], dtype=torch.int32, device=device)
+        num_seqs = torch.tensor([max_seqs], dtype=torch.int32, device=device)
         num_tokens = torch.tensor([tokens], dtype=torch.int32, device=device)
         binding = kda_prefill.bind(
             plan,
@@ -1697,6 +1750,75 @@ def test_sm121_kda_prefill_default_matches_reference_under_frozen_graph_replay(
         assert torch.equal(state[inputs["final"]], eager_state)
         assert_kda_close("sm121_default_output", ref_out, out, ratio=2e-2)
         assert_kda_close(
-            "sm121_default_state", ref_pool[inputs["final"]], state[inputs["final"]], ratio=2e-2
+            "sm121_default_state",
+            ref_pool[inputs["final"]],
+            state[inputs["final"]],
+            ratio=2e-2,
         )
         graph.reset()
+
+
+def test_sm121_kda_prefill_large_window_budget_respects_smem_limit_for_extreme_shapes() -> (
+    None
+):
+    from b12x.preparation import DeviceIdentity
+    from b12x.sequence._shared.delta_prefill.workspace import WORKSPACE_RECORD_BYTES
+    from b12x.sequence import kda_prefill
+    from b12x.sequence.kda_prefill._impl import _materialize_layout
+    from b12x.sequence.kda_prefill._tuning import TUNING, KdaPrefillQuery
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "SM121")
+    for heads in (1, 4, 16, 32, 48, 64, 96, 128):
+        for max_seqs in (1, 2, 8, 65):
+            for max_tokens in (64, 1024, 8192, 131072):
+                q = KdaPrefillQuery(
+                    heads=heads,
+                    head_dim=128,
+                    model_dtype="bfloat16",
+                    state_dtype="float32",
+                    qk_l2norm=True,
+                    checkpoint_export=False,
+                    max_tokens=max_tokens,
+                    max_seqs=max_seqs,
+                    max_state_slots=2 * max_seqs + 1,
+                    null_state_index=0,
+                )
+                cfg = TUNING.default_config(q, sm121)
+                TUNING.validate_config(q, cfg, sm121)
+                # Double-buffered workspace ring stays bounded by <= 2 * 112 MiB.
+                assert cfg.window_tiles * heads * WORKSPACE_RECORD_BYTES * 2 <= (
+                    224 << 20
+                )
+
+    # Single-window plans created by the 112 MiB budget allocate only 1 workspace ring slot
+    # instead of 2, avoiding 83.8-111.7 MiB of unused scratch per plan.
+    for heads, max_seqs, max_tokens, expected_ws_windows in (
+        (96, 1, 1024, 1),
+        (24, 4, 1024, 1),
+        (32, 4, 1024, 1),
+        (64, 4, 4096, 2),
+    ):
+        caps = kda_prefill.Caps(
+            device="cuda:0",
+            max_tokens=max_tokens,
+            max_seqs=max_seqs,
+            max_state_slots=2 * max_seqs + 1,
+            heads=heads,
+            null_state_index=None,
+            checkpoint_export=False,
+        )
+        q = KdaPrefillQuery(
+            heads=heads,
+            head_dim=128,
+            model_dtype="bfloat16",
+            state_dtype="float32",
+            qk_l2norm=True,
+            checkpoint_export=False,
+            max_tokens=max_tokens,
+            max_seqs=max_seqs,
+            max_state_slots=2 * max_seqs + 1,
+            null_state_index=None,
+        )
+        cfg = TUNING.default_config(q, sm121)
+        layout = _materialize_layout(caps, cfg)
+        assert layout.workspace_windows == expected_ws_windows

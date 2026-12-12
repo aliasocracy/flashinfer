@@ -67,17 +67,26 @@ class KdaPrefillConfig(PrefillConfig):
     """Launch configuration for lower-bounded KDA prefill."""
 
 
+_SM121_L2_STATE_BYTES_MAX = 4 << 20
+_SM121_LARGE_WINDOW_BYTES_BUDGET = 112 << 20
+
+
 def _window_bytes_budget(query: KdaPrefillQuery, device) -> int:
-    if (
-        device is not None
-        and device.compute_capability == (12, 1)
-        and query.max_seqs == 1
-    ):
-        # GB10 (SM121) has a 24 MiB L2 cache; keep two pipeline windows (~18 MiB)
-        # L2-resident for single-sequence prefill. Multi-sequence plans keep the
-        # larger budget so per-window recurrent-state reloads stay amortized across
-        # concurrent sequences.
-        return SM121_WINDOW_BYTES_BUDGET
+    if device is not None and device.compute_capability == (12, 1):
+        # Each sequence head holds a 128x128 FP32 recurrent state (64 KiB).
+        # GB10 (SM121) has a 24 MiB L2 cache: when the recurrent state fits
+        # alongside two 9 MiB pipeline windows (state <= 4 MiB, i.e.,
+        # max_seqs * heads <= 64, total working set <= 22 MiB), the 9 MiB L2
+        # window budget wins under CUDAGraph replay for both single-sequence
+        # (H <= 64) and small multi-sequence (e.g. H=16 B=4, H=32 B=2) plans.
+        # Above 4 MiB of recurrent state (max_seqs * heads > 64), the state
+        # spills L2 across window boundaries; raising the window budget to
+        # 112 MiB (~224 MiB double-buffered scratch max) amortizes state DRAM
+        # traffic across 65-260 tiles on GB10's 273 GB/s LPDDR5X bus.
+        state_bytes = query.max_seqs * query.heads * query.head_dim * query.head_dim * 4
+        if state_bytes <= _SM121_L2_STATE_BYTES_MAX:
+            return SM121_WINDOW_BYTES_BUDGET
+        return _SM121_LARGE_WINDOW_BYTES_BUDGET
     return WINDOW_BYTES_BUDGET
 
 
@@ -170,6 +179,15 @@ def _tuning_parameters(query: KdaPrefillQuery, device):
             window_bytes_budget=_window_bytes_budget(query, device),
         ),
     }
+    if device is not None and device.compute_capability == (12, 1):
+        windows |= {
+            default_window_tiles(
+                query.heads,
+                query.max_tokens,
+                query.max_seqs,
+                window_bytes_budget=SM121_WINDOW_BYTES_BUDGET,
+            ),
+        }
     return ParameterSpace.create(
         TUNING.knobs,
         values={"window_tiles": range(1, capacity + 1)},
