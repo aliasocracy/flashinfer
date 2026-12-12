@@ -163,14 +163,47 @@ def validate_config(query, config, device):
     )
 
 
+def _better_wave_utilization(tasks_a: int, tasks_b: int, sms: int) -> bool:
+    """Return whether tasks_a fills SM waves strictly better than tasks_b."""
+    waves_a = (tasks_a + sms - 1) // sms
+    waves_b = (tasks_b + sms - 1) // sms
+    return tasks_a * waves_b > tasks_b * waves_a
+
+
+def _first_valid_trellis_config(
+    query: TrellisQuery,
+    device,
+    block_rows: int,
+    tile_candidates: tuple[tuple[int, int], ...],
+) -> TrellisConfig | None:
+    for tile_k, tile_n in tile_candidates:
+        if query.out_features % tile_n != 0 or query.in_features % tile_k != 0:
+            continue
+        candidate = TrellisConfig(
+            backend="cutedsl",
+            block_rows=block_rows,
+            tile_k=tile_k,
+            tile_n=tile_n,
+        )
+        try:
+            validate_config(query, candidate, device)
+        except ValueError:
+            continue
+        return candidate
+    return None
+
+
 def _sm121_wave_filling_default(query: TrellisQuery, device) -> TrellisConfig | None:
-    """Select a single-wave decode or small-batch tile for SM121 (48-SM GB10).
+    """Select a decode or small-batch tile for SM121 (48-SM GB10).
 
     The generic M64/K64/N256 dense launch underfills SM121 on narrow-to-medium
     projections (4-16 CTAs for N=1024-4096) and runs 64-row MMA tiles even when
-    max_rows <= 48. Pick the smallest legal block_rows covering max_rows (up to
-    64) and the narrowest legal (tile_k, tile_n) whose CTA grid fits within one
-    SM wave (m_tiles * (out_features // tile_n) <= device.sm_count).
+    max_rows <= 48 or 65 <= max_rows <= 96. First pick the smallest legal
+    block_rows covering max_rows (up to 64) and the narrowest legal (tile_k,
+    tile_n) whose CTA grid fits within one SM wave. When the projection spans
+    more than one SM121 wave (out_features > sm_count * 256), keep a tight
+    row tile (16/32/48/64 for M <= 64, 48 for 65 <= M <= 96, 64 for 97 <= M <= 128)
+    and narrow tile_n only when doing so strictly improves SM wave utilization.
     """
     if (
         getattr(device, "compute_capability", None) != (12, 1)
@@ -178,6 +211,7 @@ def _sm121_wave_filling_default(query: TrellisQuery, device) -> TrellisConfig | 
         or query.max_rows > 128
     ):
         return None
+    sms = device.sm_count
     block_rows = next(
         (rows for rows in (8, 16, 32, 48, 64) if query.max_rows <= rows),
         64,
@@ -188,24 +222,60 @@ def _sm121_wave_filling_default(query: TrellisQuery, device) -> TrellisConfig | 
         if query.weight_layout.endswith("_n")
         else ((128, 64), (64, 128), (64, 256))
     )
-    for tile_k, tile_n in tile_candidates:
-        if (
-            query.out_features % tile_n == 0
-            and query.in_features % tile_k == 0
-            and m_tiles * (query.out_features // tile_n) <= device.sm_count
-        ):
-            candidate = TrellisConfig(
-                backend="cutedsl",
-                block_rows=block_rows,
-                tile_k=tile_k,
-                tile_n=tile_n,
+    single_wave_tiles = tuple(
+        (tile_k, tile_n)
+        for tile_k, tile_n in tile_candidates
+        if query.out_features % tile_n == 0
+        and query.in_features % tile_k == 0
+        and m_tiles * (query.out_features // tile_n) <= sms
+    )
+    single_wave = _first_valid_trellis_config(
+        query, device, block_rows, single_wave_tiles
+    )
+    if single_wave is not None:
+        return single_wave
+
+    if query.out_features <= sms * 256:
+        return None
+
+    # Multi-wave wide projections (N > sms * 256): native m16n8k16 (block_rows>=16)
+    # outperforms uses_m_block_8 once all SMs are saturated, and two M48 tiles cover
+    # 65..96 rows with 25% fewer MMA rows than two M64 tiles.
+    if query.max_rows <= 64:
+        wide_block_rows = next(
+            rows for rows in (16, 32, 48, 64) if query.max_rows <= rows
+        )
+        wide_m_tiles = 1
+    elif query.max_rows <= 96:
+        wide_block_rows = 48
+        wide_m_tiles = 2
+    else:
+        wide_block_rows = 64
+        wide_m_tiles = 2
+
+    # Paired N-axis layouts require out_features == 256 and already return via
+    # the single-wave path above, so only unrestricted tile_n layouts reach here.
+    prefer_n128 = query.out_features % 256 != 0 or _better_wave_utilization(
+        wide_m_tiles * (query.out_features // 128),
+        wide_m_tiles * (query.out_features // 256),
+        sms,
+    )
+    if prefer_n128:
+        prefer_n64 = (
+            wide_m_tiles == 1
+            and wide_block_rows >= 32
+            and _better_wave_utilization(
+                query.out_features // 64,
+                query.out_features // 128,
+                sms,
             )
-            try:
-                validate_config(query, candidate, device)
-            except ValueError:
-                continue
-            return candidate
-    return None
+        )
+        wide_tiles: tuple[tuple[int, int], ...] = (
+            ((128, 64), (64, 128), (64, 256)) if prefer_n64 else ((64, 128), (64, 256))
+        )
+    else:
+        wide_tiles = ((64, 256), (64, 128))
+    return _first_valid_trellis_config(query, device, wide_block_rows, wide_tiles)
 
 
 def default_config(query, device):
@@ -269,7 +339,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_config,
     default_config=default_config,
-    candidate_contract_version=4,
+    candidate_contract_version=5,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(
