@@ -165,9 +165,51 @@ SM103_DEVICE = DeviceIdentity("nvidia", (10, 3), 148, "SM103")
         (128, 3072, (64, 64, 128)),
         (128, 4096, (64, 64, 256)),
         (128, 6144, (64, 64, 256)),
-        # Exceeds one SM121 wave or max_rows > 128 -> generic heuristic fallback.
-        (1, 16384, (64, 64, 128)),
+        # Multi-wave wide projections (N > 48 * 256 = 12288) keep tight row
+        # tiles and narrow tile_n only when SM wave utilization strictly improves.
+        (1, 12800, (16, 64, 128)),
+        (16, 12800, (16, 64, 128)),
+        (32, 12800, (32, 128, 64)),
+        (48, 12800, (48, 128, 64)),
+        (64, 12800, (64, 128, 64)),
+        (65, 12800, (48, 64, 128)),
+        (96, 12800, (48, 64, 128)),
+        (128, 12800, (64, 64, 128)),
+        (1, 12928, (16, 64, 128)),
+        (32, 12928, (32, 128, 64)),
+        (128, 12928, (64, 64, 128)),
+        (1, 14336, (16, 64, 128)),
+        (32, 14336, (32, 128, 64)),
+        (96, 14336, (48, 64, 128)),
+        (128, 14336, (64, 64, 128)),
+        (1, 15360, (16, 64, 128)),
+        (48, 15360, (48, 128, 64)),
+        (65, 15360, (48, 64, 128)),
+        (128, 15360, (64, 64, 128)),
+        (1, 16384, (16, 64, 128)),
+        (32, 16384, (32, 64, 128)),
+        (64, 16384, (64, 64, 128)),
+        (96, 16384, (48, 64, 256)),
+        (128, 16384, (64, 64, 256)),
+        (1, 18432, (16, 64, 128)),
+        (32, 18432, (32, 64, 128)),
+        (64, 18432, (64, 64, 128)),
+        (96, 18432, (48, 64, 256)),
+        (128, 18432, (64, 64, 256)),
+        (1, 20480, (16, 64, 256)),
+        (32, 20480, (32, 64, 256)),
+        (64, 20480, (64, 64, 256)),
+        (96, 20480, (48, 64, 128)),
+        (128, 20480, (64, 64, 128)),
+        (1, 24576, (16, 64, 256)),
+        (64, 24576, (64, 64, 256)),
+        (96, 24576, (48, 64, 256)),
+        (128, 24576, (64, 64, 256)),
+        (1, 36864, (16, 64, 256)),
+        (128, 36864, (64, 64, 256)),
+        # max_rows > 128 or multi-wave narrow N -> generic heuristic fallback.
         (129, 1024, (64, 64, 256)),
+        (129, 18432, (64, 64, 256)),
         (256, 4096, (48, 64, 128)),
         (512, 4096, (64, 64, 256)),
     ],
@@ -196,8 +238,27 @@ def test_sm121_defaults_valid_and_in_choices_across_rates(layout, rows):
                 assert choices == {default}
 
 
+@pytest.mark.parametrize(
+    "out_features", (12800, 12928, 14336, 15360, 16384, 18432, 20480, 24576)
+)
+@pytest.mark.parametrize("rows", (1, 16, 32, 48, 64, 65, 96, 128))
+def test_sm121_wide_multiwave_defaults_valid_and_in_choices_across_rates(
+    out_features, rows
+):
+    for bits in (2, 3, 4, 5, 6):
+        q = query(max_rows=rows, in_features=4096, out_features=out_features, bits=bits)
+        default = TUNING.default_config(q, SM121_DEVICE)
+        TUNING.validate_config(q, default, SM121_DEVICE)
+        for effort in ("off", "default", "audit"):
+            active = replace(q, autotune_effort=effort)
+            choices = {cfg for _, cfg in TUNING.choices(active, SM121_DEVICE)}
+            assert default in choices
+            if effort == "off":
+                assert choices == {default}
+
+
 @pytest.mark.parametrize("non_sm121", (DEVICE, SM120_84_DEVICE, SM103_DEVICE))
-@pytest.mark.parametrize("out_features", (1024, 2048, 4096, 6144, 8192))
+@pytest.mark.parametrize("out_features", (1024, 2048, 4096, 6144, 8192, 14336, 18432))
 @pytest.mark.parametrize("rows", (1, 16, 64, 128))
 def test_non_sm121_defaults_preserved(non_sm121, out_features, rows):
     q = query(max_rows=rows, in_features=4096, out_features=out_features, bits=4)

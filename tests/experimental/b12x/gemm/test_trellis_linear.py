@@ -613,6 +613,11 @@ def test_prepare_pair_weight_rejects_wrong_tp12_payload_length() -> None:
         (4, 1, 512, 4096, (8, 64, 128)),
         (5, 64, 512, 4096, (64, 64, 128)),
         (4, 1, 512, 8192, (8, 64, 256)),
+        (3, 1, 512, 14336, (16, 64, 128)),
+        (3, 32, 512, 14336, (32, 128, 64)),
+        (3, 96, 512, 14336, (48, 64, 128)),
+        (3, 16, 512, 18432, (16, 64, 128)),
+        (3, 16, 512, 20480, (16, 64, 256)),
     ],
 )
 def test_sm121_wave_filling_defaults_match_baseline_and_graph_replay(
@@ -719,12 +724,14 @@ def test_sm121_wave_filling_defaults_match_baseline_and_graph_replay(
         eager = trellis_linear.run(x, plan=plan, **kwargs).clone()
         torch.cuda.synchronize(device)
         graph = torch.cuda.CUDAGraph()
-        with session.capture(), torch.cuda.graph(graph):
-            captured = trellis_linear.run(x, plan=plan, **kwargs)
-        output.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize(device)
-        assert torch.isfinite(captured).all()
-        assert torch.equal(captured, eager)
-        torch.testing.assert_close(captured, baseline, rtol=1e-2, atol=1e-2)
-        graph.reset()
+        try:
+            with session.capture(), torch.cuda.graph(graph):
+                captured = trellis_linear.run(x, plan=plan, **kwargs)
+            output.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(captured).all()
+            assert torch.equal(captured, eager)
+            torch.testing.assert_close(captured, baseline, rtol=1e-2, atol=1e-2)
+        finally:
+            graph.reset()
