@@ -341,7 +341,7 @@ def test_sm121_exclusions_and_explicit_overrides(
     )
     assert TUNING.default_config(q_arw_n64, _SM121).dynamic_tile_m == 16
 
-    # Explicit control and env-var overrides remain authoritative.
+    # Explicit query.controls overrides remain authoritative.
     q_ctrl_tile = _make_query(num_tokens=1024, controls={"dynamic_tile_mn": (64, 128)})
     assert TUNING.default_config(q_ctrl_tile, _SM121).dynamic_tile_m == 64
 
@@ -394,6 +394,32 @@ def test_sm121_compact_n64_csf_inline_and_autotuner_cta_budget_preserved(
     }
     assert m16_csf_budgets == {2, 3}
     assert any(c.backend == "dynamic" and c.dynamic_tile_m == 128 for c in choices)
+
+    # Non-compact W4A8-MX CSF (in its M64->M128 band, e.g. T=4096 -> r/e=64)
+    # and compact-N64 situ CSF (T=2048 -> r/e=32 >= 16) never use inline CSF,
+    # so both keep the SM121 M128 prefill default with csf_inline_scales=False.
+    for intermediate_size, activation, num_tokens in (
+        (512, "silu", 4096),
+        (512, SITU, 4096),
+        (576, SITU, 2048),
+    ):
+        q_m128_csf = _make_query(
+            num_experts=384,
+            hidden_size=5120,
+            intermediate_size=intermediate_size,
+            top_k=6,
+            num_tokens=num_tokens,
+            activation=activation,
+            csf_inline_scales=True,
+            autotune_effort="default",
+        )
+        cfg_m128 = TUNING.default_config(q_m128_csf, _SM121)
+        assert cfg_m128.backend == "dynamic"
+        assert cfg_m128.dynamic_tile_m == 128
+        assert cfg_m128.csf_inline_scales is False
+        validate_moe_decode_config(q_m128_csf, cfg_m128, _SM121)
+        m128_choices = tuple(c for _, c in TUNING.choices(q_m128_csf, _SM121))
+        assert cfg_m128 in m128_choices
 
 
 @pytest.mark.parametrize("device", [_SM120, _SM103, None])
@@ -540,46 +566,15 @@ def _require_sm121() -> torch.device:
     return device
 
 
-@pytest.mark.parametrize(
-    (
-        "num_experts",
-        "hidden_size",
-        "intermediate_size",
-        "num_tokens",
-        "top_k",
-        "activation",
-        "prequant",
-        "deterministic",
-        "baseline_tile",
-    ),
-    [
-        (8, 512, 256, 128, 4, "silu", False, False, 64),
-        (8, 512, 256, 128, 4, SITU, False, False, 64),
-        (8, 512, 352, 128, 4, "silu", False, False, 64),
-        (8, 512, 256, 128, 4, "silu", True, False, 64),
-        (8, 512, 256, 128, 4, "silu", False, True, 64),
-        (8, 512, 320, 160, 4, "silu", False, False, 16),
-        (8, 512, 320, 160, 4, SITU, False, False, 16),
-        (8, 512, 320, 160, 4, "silu", True, False, 64),
-    ],
-)
-def test_sm121_w4a8_mx_m128_default_gpu_parity(
+def _prepare_w4a8_experts(
+    *,
     num_experts: int,
     hidden_size: int,
     intermediate_size: int,
-    num_tokens: int,
-    top_k: int,
     activation: str,
-    prequant: bool,
-    deterministic: bool,
-    baseline_tile: int,
-) -> None:
-    """Unmocked default SM121 path selects M128 and matches FP32 reference & baseline tile."""
-    device = _require_sm121()
-    gen = torch.Generator(device="cpu").manual_seed(
-        1210 + intermediate_size + num_tokens
-    )
-
+    gen: torch.Generator,
+    device: torch.device,
+):
     w13 = torch.randint(
         0,
         256,
@@ -609,7 +604,6 @@ def test_sm121_w4a8_mx_m128_default_gpu_parity(
         dtype=torch.uint8,
     ).to(device)
     ones = torch.ones(num_experts, dtype=torch.float32, device=device)
-
     wplan = fused_moe.plan_weights(
         source=fused_moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
         activation=fused_moe.ActivationSpec(
@@ -631,6 +625,57 @@ def test_sm121_w4a8_mx_m128_default_gpu_parity(
             w13_global_scales=ones,
             w2_global_scales=ones.clone(),
         ),
+    )
+    return w13, s13, w2, s2, experts
+
+
+@pytest.mark.parametrize(
+    (
+        "num_experts",
+        "hidden_size",
+        "intermediate_size",
+        "num_tokens",
+        "top_k",
+        "activation",
+        "prequant",
+        "deterministic",
+        "baseline_tile",
+    ),
+    [
+        (8, 512, 256, 128, 4, "silu", False, False, 64),
+        (8, 512, 256, 128, 4, SITU, False, False, 64),
+        (8, 512, 352, 128, 4, "silu", False, False, 64),
+        (8, 512, 256, 128, 4, "silu", True, False, 64),
+        (8, 512, 256, 128, 4, "silu", False, True, 64),
+        (8, 512, 320, 160, 4, "silu", False, False, 16),
+        (8, 512, 320, 160, 4, SITU, False, False, 16),
+        (16, 512, 320, 160, 4, "silu", True, False, 64),
+    ],
+)
+def test_sm121_w4a8_mx_m128_default_gpu_parity(
+    num_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    num_tokens: int,
+    top_k: int,
+    activation: str,
+    prequant: bool,
+    deterministic: bool,
+    baseline_tile: int,
+) -> None:
+    """Unmocked default SM121 path selects M128 and matches FP32 reference & baseline tile."""
+    device = _require_sm121()
+    gen = torch.Generator(device="cpu").manual_seed(
+        1210 + intermediate_size + num_tokens
+    )
+
+    w13, s13, w2, s2, experts = _prepare_w4a8_experts(
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        activation=activation,
+        gen=gen,
+        device=device,
     )
 
     x_bf16 = (torch.randn((num_tokens, hidden_size), generator=gen) * 0.25).to(
@@ -774,39 +819,13 @@ def test_sm121_w4a8_mx_m128_cudagraph_live_mutation(intermediate_size: int) -> N
     E, H, I, M, K = 8, 512, intermediate_size, 160, 4
     gen = torch.Generator(device="cpu").manual_seed(7700 + I)
 
-    w13 = torch.randint(
-        0, 256, (E, 2 * I, H // 2), generator=gen, dtype=torch.uint8
-    ).to(device)
-    s13 = torch.randint(
-        124, 129, (E, 2 * I, H // 32), generator=gen, dtype=torch.uint8
-    ).to(device)
-    w2 = torch.randint(0, 256, (E, H, I // 2), generator=gen, dtype=torch.uint8).to(
-        device
-    )
-    s2 = torch.randint(124, 129, (E, H, I // 32), generator=gen, dtype=torch.uint8).to(
-        device
-    )
-    ones = torch.ones(E, dtype=torch.float32, device=device)
-
-    wplan = fused_moe.plan_weights(
-        source=fused_moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
-        activation=fused_moe.ActivationSpec(
-            mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16
-        ),
-        geometry=fused_moe.MoEGeometry(
-            num_experts=E, hidden_size=H, intermediate_size=I
-        ),
-    )
-    experts = fused_moe.prepare_weights(
-        plan=wplan,
-        weights=fused_moe.PackedWeights(
-            w13=w13.clone(),
-            w2=w2.clone(),
-            w13_block_scales=s13.clone(),
-            w2_block_scales=s2.clone(),
-            w13_global_scales=ones,
-            w2_global_scales=ones.clone(),
-        ),
+    _, _, _, _, experts = _prepare_w4a8_experts(
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size=I,
+        activation="silu",
+        gen=gen,
+        device=device,
     )
 
     x_buf = (torch.randn((M, H), generator=gen) * 0.25).to(

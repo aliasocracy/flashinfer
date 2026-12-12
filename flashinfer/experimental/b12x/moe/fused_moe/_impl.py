@@ -3446,7 +3446,11 @@ def _heuristic_moe_decode_config(
             and query.activation in {"silu", SITU}
             and query.output_layout == "token"
             and not query.apply_router_weight_on_input
-            and not query.csf_inline_scales
+            and not (
+                query.csf_inline_scales
+                and compact_n64_pipeline
+                and query.activation == "silu"
+            )
             and query.hidden_size % 256 == 0
             and query.intermediate_size % 32 == 0
             and query.controls.get("dynamic_tile_mn") is None
