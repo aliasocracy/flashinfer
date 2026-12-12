@@ -3449,11 +3449,7 @@ def _heuristic_moe_decode_config(
             and query.hidden_size % 256 == 0
             and query.intermediate_size % 32 == 0
             and query.controls.get("dynamic_tile_mn") is None
-            and _dynamic_tile_mn_override() is None
             and query.controls.get("dynamic_work_source") != "ready_queue"
-            and _dynamic_work_source() != "ready_queue"
-            and _env_flag(_DYNAMIC_W4A8_MATERIALIZED_ENV, default=True)
-            and _env_flag(_DYNAMIC_W4A8_SHARE_INPUT_ENV, default=True)
         )
         if compact_n64_pipeline:
             # Larger compact launches use the split-materialized M16 kernels

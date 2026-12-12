@@ -350,22 +350,61 @@ def test_sm121_exclusions_and_explicit_overrides(
     )
     assert TUNING.default_config(q_ready_queue, _SM121).dynamic_tile_m == 64
 
-    monkeypatch.setenv("B12X_DYNAMIC_TILE_MN", "64x128")
-    assert (
-        TUNING.default_config(_make_query(num_tokens=1024), _SM121).dynamic_tile_m == 64
-    )
-    monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
-
+    # Heuristic depends purely on query.controls (no ambient env-var leakage).
     monkeypatch.setenv("B12X_DYNAMIC_W4A8_MATERIALIZED", "0")
-    assert (
-        TUNING.default_config(_make_query(num_tokens=1024), _SM121).dynamic_tile_m == 64
-    )
-    monkeypatch.delenv("B12X_DYNAMIC_W4A8_MATERIALIZED", raising=False)
-
     monkeypatch.setenv("B12X_DYNAMIC_W4A8_SHARE_INPUT", "0")
     assert (
-        TUNING.default_config(_make_query(num_tokens=1024), _SM121).dynamic_tile_m == 64
+        TUNING.default_config(_make_query(num_tokens=1024), _SM121).dynamic_tile_m
+        == 128
     )
+
+
+def test_sm121_compact_n64_csf_inline_and_autotuner_cta_budget_preserved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
+
+    # Compact-N64 silu with CSF weights enables inline scales up to r/e <= 128 on M128,
+    # while preserving M16 + materialized_fc1_cta_budget=(2, 3) in TUNING.choices.
+    q_csf = _make_query(
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=576,
+        top_k=6,
+        num_tokens=2048,
+        activation="silu",
+        csf_inline_scales=True,
+        autotune_effort="default",
+    )
+    cfg = TUNING.default_config(q_csf, _SM121)
+    assert cfg.backend == "dynamic"
+    assert cfg.dynamic_tile_m == 128
+    assert cfg.csf_inline_scales is True
+    validate_moe_decode_config(q_csf, cfg, _SM121)
+
+    choices = tuple(c for _, c in TUNING.choices(q_csf, _SM121))
+    assert cfg in choices
+    m16_csf_budgets = {
+        c.materialized_fc1_cta_budget
+        for c in choices
+        if c.backend == "dynamic" and c.dynamic_tile_m == 16 and c.csf_inline_scales
+    }
+    assert m16_csf_budgets == {2, 3}
+
+    # Beyond r/e > 128 (M=8192, r/e=128 -> True; M=8704, r/e=136 -> False), inline CSF turns off.
+    q_csf_over = _make_query(
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=576,
+        top_k=6,
+        num_tokens=8704,
+        activation="silu",
+        csf_inline_scales=True,
+    )
+    cfg_over = TUNING.default_config(q_csf_over, _SM121)
+    assert cfg_over.dynamic_tile_m == 128
+    assert cfg_over.csf_inline_scales is False
+    validate_moe_decode_config(q_csf_over, cfg_over, _SM121)
 
 
 @pytest.mark.parametrize("device", [_SM120, _SM103, None])
