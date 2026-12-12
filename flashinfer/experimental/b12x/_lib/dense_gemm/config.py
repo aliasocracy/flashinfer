@@ -375,6 +375,24 @@ def _use_direct_m1_wo_a_inputs(
     )
 
 
+_LOW_SM_MXFP8_L2_UNROLL_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _use_low_sm_mxfp8_bk64_large_m_unroll(
+    expected_m: Optional[int],
+    n: int,
+    k: int,
+) -> bool:
+    """Return whether low-SM MXFP8 (128, 128) BK64 should use 4-way unswizzled unroll."""
+    return (
+        expected_m is not None
+        and 1024 <= expected_m <= 2048
+        and k >= 2048
+        and expected_m * k <= _LOW_SM_MXFP8_L2_UNROLL_MAX_BYTES
+        and (n >= 2048 if expected_m < 1536 else n >= 1024)
+    )
+
+
 def _dense_gemm_policy_for(
     *,
     m: int,
@@ -501,14 +519,14 @@ def _dense_gemm_policy_for(
         and tile_k == 64
         and expected_m is not None
     ):
-        if 1536 <= expected_m <= 2048 and n >= 4096 and k >= 2048:
-            # The bounded medium-prefill BK64 plan needs four-way mainloop
-            # unrolling and the unswizzled persistent scheduler.
+        if _use_low_sm_mxfp8_bk64_large_m_unroll(expected_m, n, k):
+            # While the activation footprint fits in low-SM L2 (<= 16 MiB),
+            # four-way mainloop unrolling with the unswizzled persistent
+            # scheduler outperforms swizzled two-way traversal.
             use_large_m_unroll = True
         elif expected_m >= 4096 and k >= 4096:
-            # Keep two-way unroll as the large-M default. The prepared
-            # raster policy lets tuning compare four-way unroll without
-            # dropping persistent tile reuse.
+            # Keep two-way unroll and persistent L2 swizzling when large-M
+            # activations exceed low-SM L2 capacity.
             use_large_m_unroll = False
     if (
         generalize_block_fp8_split_k

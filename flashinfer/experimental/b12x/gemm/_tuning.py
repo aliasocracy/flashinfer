@@ -762,6 +762,7 @@ def validate_config(query, config, device):
                 query.expected_m,
                 query.sm_count if query.sm_count is not None else device.sm_count,
                 batch=query.batch,
+                plain_fp8=True,
             )
         )
         if config.tile_k != tile_k:

@@ -1,0 +1,472 @@
+"""CPU contract and CUDA-graph parity tests for low-SM MXFP8 prefill defaults."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+import torch
+
+from b12x import gemm
+from b12x._lib.dense_gemm.policy import (
+    _select_default_dense_gemm_plan,
+    _select_mxfp8_tile_k,
+    _use_low_sm_mxfp8_large_prefill_bk64,
+)
+from b12x.gemm.mxfp8_linear._kernel import pack_mxfp8_linear_weight
+from b12x.gemm._tuning import TUNING as DENSE_TUNING
+from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING as BS_TUNING
+from b12x.preparation import (
+    DeviceIdentity,
+    PreparationSession,
+    PreparedCall,
+    detect_device,
+)
+
+from ..conftest import require_b12x
+
+GB10 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
+SM120_170 = DeviceIdentity("nvidia", (12, 0), 170, "RTX 5090")
+SM120_188 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+SM103 = DeviceIdentity("nvidia", (10, 3), 148, "SM103")
+
+
+def _mxfp8_query(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    expected_m: int | None = None,
+    batch: int = 1,
+    recipe: str = "mxfp8",
+    autotune_effort: str = "off",
+) -> gemm.DenseGemmQuery:
+    return gemm.DenseGemmQuery(
+        recipe=recipe,
+        entry_point="gemm.blockscaled.mm" if recipe == "mxfp8" else "gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=batch,
+        max_rows=m,
+        in_features=k,
+        out_features=n,
+        output_mode="provided",
+        alpha_mode="tensor" if recipe == "tensor_fp8" else "unit",
+        expected_m=expected_m,
+        workspace_form="provided",
+        workspace_nbytes=0,
+        autotune_effort=autotune_effort,
+    )
+
+
+def _assert_dense_contract(
+    query: gemm.DenseGemmQuery,
+    device: DeviceIdentity,
+) -> gemm.DenseGemmConfig:
+    cfg = DENSE_TUNING.default_config(query, device)
+    DENSE_TUNING.validate_config(query, cfg, device)
+    DENSE_TUNING.parameter_space(query, device).validate(
+        DENSE_TUNING.config_payload(cfg)
+    )
+    for effort in ("off", "default", "audit"):
+        active = replace(query, autotune_effort=effort)
+        choices = {cand for _, cand in DENSE_TUNING.choices(active, device)}
+        assert cfg in choices, (effort, device, query, cfg)
+        if effort == "off":
+            assert choices == {cfg}
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("expected_m", "n", "k", "want_unroll", "want_raster"),
+    [
+        # 1024 <= expected_m < 1536, n >= 2048: (128, 128) BK64 unswizzled (M*K <= 16 MiB).
+        (1024, 2048, 2048, True, False),
+        (1024, 2048, 4096, True, False),
+        (1024, 4096, 4096, True, False),
+        (1024, 6144, 2048, True, False),
+        (1024, 8192, 4096, True, False),
+        (1024, 8192, 10240, True, False),
+        # 1536 <= expected_m <= 2048, n >= 1024: unswizzled for M*K <= 16 MiB, swizzled above.
+        (1536, 1024, 2048, True, False),
+        (1536, 1536, 4096, True, False),
+        (1536, 2048, 5120, True, False),
+        (2048, 1024, 4096, True, False),
+        (2048, 1536, 4096, True, False),
+        (2048, 2048, 8192, True, False),
+        (2048, 4096, 8192, True, False),
+        (2048, 4096, 10240, False, False),
+        (2048, 5120, 12288, False, False),
+        # 3072 <= expected_m < 4096, n >= 512: swizzled two-way unroll avoids the L2 cliff.
+        (3072, 512, 4096, False, False),
+        (3072, 1536, 2560, False, False),
+        (3072, 2048, 4096, False, False),
+        (3072, 2048, 6144, False, False),
+        (3072, 2048, 8192, False, False),
+        (3072, 4096, 6144, False, False),
+        (3072, 5120, 8192, False, False),
+        # expected_m >= 4096: swizzled BK64 (u1r1 for K < 4096, u0r0 for K >= 4096).
+        (4096, 512, 4096, False, False),
+        (4096, 1024, 2048, True, True),
+        (4096, 1536, 4096, False, False),
+        (4096, 2048, 2048, True, True),
+        (4096, 2048, 4096, False, False),
+        (4096, 2048, 6144, False, False),
+        (4096, 2048, 8192, False, False),
+        (4096, 2048, 12288, False, False),
+        (4096, 3792, 8192, False, False),
+        (4096, 4096, 8192, False, False),
+        (4096, 4096, 16384, False, False),
+        (4096, 5120, 17408, False, False),
+        (8192, 2048, 4096, False, False),
+        (8192, 2048, 6144, False, False),
+        (8192, 2048, 8192, False, False),
+        (8192, 5120, 8192, False, False),
+    ],
+)
+def test_low_sm_mxfp8_prefill_bk64_defaults_and_unroll_policy(
+    expected_m: int,
+    n: int,
+    k: int,
+    want_unroll: bool,
+    want_raster: bool,
+) -> None:
+    assert _use_low_sm_mxfp8_large_prefill_bk64(expected_m, n, k, GB10.sm_count)
+    q = _mxfp8_query(expected_m, n, k, expected_m=expected_m)
+    cfg = _assert_dense_contract(q, GB10)
+    assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (128, 128, 64)
+    assert cfg.large_m_unroll is want_unroll
+    assert cfg.preserve_raster is want_raster
+
+    # M-independence within a fixed expected_m regime.
+    for live_m in (128, 512, expected_m):
+        plan = _select_default_dense_gemm_plan(
+            live_m, n, k, GB10.sm_count, is_mxfp8=True, expected_m=expected_m
+        )
+        assert plan.mma_tiler_mn == (128, 128)
+        assert _select_mxfp8_tile_k(live_m, n, k, expected_m, GB10.sm_count) == 64
+
+
+@pytest.mark.parametrize(
+    ("expected_m", "n", "k", "batch"),
+    [
+        # Below expected_m=1024 lower bound.
+        (512, 2048, 4096, 1),
+        (768, 4096, 4096, 1),
+        # Below k=2048 lower bound.
+        (1024, 4096, 1024, 1),
+        (4096, 4096, 1536, 1),
+        (4096, 4096, 1984, 1),
+        # N bounds at M=1024 (N < 2048) and M=2048 (N < 1024).
+        (1024, 1024, 4096, 1),
+        (1024, 1792, 4096, 1),
+        (2048, 512, 4096, 1),
+        # Narrow N < 512 at M >= 3072.
+        (4096, 264, 4608, 1),
+        (4096, 384, 4096, 1),
+        # Odd N-tile count (swizzle_size=1) on all u0r0-swizzled bands (M > 2048 or M*K > 16 MiB).
+        (2048, 4224, 10240, 1),
+        (2560, 2176, 4096, 1),
+        (2560, 2176, 7168, 1),
+        (3072, 2176, 5120, 1),
+        (3072, 2176, 8192, 1),
+        (4096, 2176, 5120, 1),
+        (8192, 2176, 5120, 1),
+        # Deep K > 8192 requires 4-way N-tile swizzling (ceil(N/128) % 4 == 0) and K <= max_k.
+        (2048, 4352, 10240, 1),
+        (2048, 4096, 18432, 1),
+        (4096, 3792, 10240, 1),
+        (4096, 3280, 10240, 1),
+        (4096, 1024, 10240, 1),
+        (1024, 4096, 12288, 1),
+        (4096, 4096, 18432, 1),
+        # Newly broadened bands stay excluded for grouped batch > 1.
+        (4096, 1024, 4096, 4),
+        (4096, 4096, 8192, 4),
+    ],
+)
+def test_low_sm_mxfp8_prefill_bk64_excludes_unqualified_boundaries(
+    expected_m: int,
+    n: int,
+    k: int,
+    batch: int,
+) -> None:
+    assert not _use_low_sm_mxfp8_large_prefill_bk64(
+        expected_m, n, k, GB10.sm_count, batch=batch
+    )
+    if batch == 1 and k >= 2048:
+        q = _mxfp8_query(expected_m, n, k, expected_m=expected_m)
+        cfg = _assert_dense_contract(q, GB10)
+        assert cfg.tile_k == 128
+
+
+@pytest.mark.parametrize("device", (SM120_170, SM120_188, SM103))
+@pytest.mark.parametrize(
+    ("expected_m", "n", "k", "want_tile", "want_tk"),
+    [
+        (1024, 2048, 4096, (64, 128), 128),
+        (2048, 1536, 4096, (128, 64), 128),
+        (4096, 2048, 4096, (128, 64), 128),
+        (4096, 2048, 8192, (128, 64), 128),
+        (4096, 4096, 8192, (128, 64), 128),
+        (8192, 2048, 6144, (128, 64), 128),
+    ],
+)
+def test_high_sm_and_sm103_defaults_remain_unchanged(
+    device: DeviceIdentity,
+    expected_m: int,
+    n: int,
+    k: int,
+    want_tile: tuple[int, int],
+    want_tk: int,
+) -> None:
+    assert not _use_low_sm_mxfp8_large_prefill_bk64(expected_m, n, k, device.sm_count)
+    q = _mxfp8_query(expected_m, n, k, expected_m=expected_m)
+    cfg = DENSE_TUNING.default_config(q, device)
+    assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (*want_tile, want_tk)
+
+
+def test_grouped_batch_and_tensor_fp8_preserve_legacy_window_only() -> None:
+    # Existing expected_m >= 4096, n >= 3072, 2048 <= k <= 6144 window stays active
+    # for grouped batch > 1 and tensor_fp8 (plain_fp8=True).
+    assert _use_low_sm_mxfp8_large_prefill_bk64(
+        4096, 4096, 4096, GB10.sm_count, batch=4
+    )
+    q_legacy_grouped = _mxfp8_query(4096, 4096, 4096, expected_m=4096, batch=4)
+    cfg_legacy_grouped = _assert_dense_contract(q_legacy_grouped, GB10)
+    assert (
+        cfg_legacy_grouped.tile_m,
+        cfg_legacy_grouped.tile_n,
+        cfg_legacy_grouped.tile_k,
+    ) == (128, 128, 64)
+    assert not cfg_legacy_grouped.large_m_unroll
+
+    for expected_m, n, k, want_tile, want_tk in (
+        (2048, 2048, 8192, (128, 128), 128),
+        (4096, 2048, 6144, (64, 128), 128),
+    ):
+        q_grouped = _mxfp8_query(expected_m, n, k, expected_m=expected_m, batch=4)
+        cfg_grouped = _assert_dense_contract(q_grouped, GB10)
+        assert (cfg_grouped.tile_m, cfg_grouped.tile_n, cfg_grouped.tile_k) == (
+            *want_tile,
+            want_tk,
+        )
+        assert not cfg_grouped.large_m_unroll
+    assert _use_low_sm_mxfp8_large_prefill_bk64(
+        4096, 4096, 4096, GB10.sm_count, plain_fp8=True
+    )
+    q_legacy_tfp8 = _mxfp8_query(4096, 4096, 4096, expected_m=4096, recipe="tensor_fp8")
+    cfg_legacy_tfp8 = _assert_dense_contract(q_legacy_tfp8, GB10)
+    assert (cfg_legacy_tfp8.tile_m, cfg_legacy_tfp8.tile_n, cfg_legacy_tfp8.tile_k) == (
+        128,
+        128,
+        64,
+    )
+
+    # Newly broadened single-batch MXFP8 bands do not alter tensor_fp8 defaults.
+    for expected_m, n, k, want_tile, want_tk in (
+        (2048, 2048, 8192, (128, 128), 128),
+        (4096, 2048, 6144, (64, 128), 128),
+        (4096, 4096, 8192, (128, 128), 128),
+    ):
+        assert not _use_low_sm_mxfp8_large_prefill_bk64(
+            expected_m, n, k, GB10.sm_count, plain_fp8=True
+        )
+        assert (
+            _select_mxfp8_tile_k(
+                expected_m, n, k, expected_m, GB10.sm_count, plain_fp8=True
+            )
+            == want_tk
+        )
+        q_tfp8 = _mxfp8_query(
+            expected_m, n, k, expected_m=expected_m, recipe="tensor_fp8"
+        )
+        cfg_tfp8 = _assert_dense_contract(q_tfp8, GB10)
+        assert (cfg_tfp8.tile_m, cfg_tfp8.tile_n, cfg_tfp8.tile_k) == (
+            *want_tile,
+            want_tk,
+        )
+
+
+def test_expected_m_none_and_block_fp8_remain_unchanged_on_low_sm() -> None:
+    for live_m in (1024, 4096, 8192):
+        assert not _use_low_sm_mxfp8_large_prefill_bk64(None, 2048, 8192, GB10.sm_count)
+        assert _select_mxfp8_tile_k(live_m, 2048, 8192, None, GB10.sm_count) == 128
+        plan_bfp8 = _select_default_dense_gemm_plan(
+            live_m,
+            2048,
+            8192,
+            GB10.sm_count,
+            is_mxfp8=True,
+            block_fp8=True,
+            expected_m=live_m,
+        )
+        assert plan_bfp8.mma_tiler_mn == (64, 128)
+
+
+def test_default_config_membership_with_mismatched_max_rows_and_blockscaled() -> None:
+    for max_rows, expected_m, n, k in (
+        (128, 4096, 2048, 2048),
+        (128, 4096, 2048, 8192),
+        (256, 2048, 1536, 4096),
+        (4096, 1024, 2048, 4096),
+        (4096, 2048, 4096, 10240),
+    ):
+        q = _mxfp8_query(max_rows, n, k, expected_m=expected_m)
+        _assert_dense_contract(q, GB10)
+
+    for num_tokens, n, k in (
+        (1024, 2048, 4096),
+        (2048, 1536, 4096),
+        (2048, 4096, 10240),
+        (3072, 2048, 6144),
+        (4096, 2048, 8192),
+        (4096, 2176, 5120),
+    ):
+        for effort in ("off", "default", "audit"):
+            bq = BlockscaledQuery(
+                recipe="mxfp8",
+                num_tokens=num_tokens,
+                in_features=k,
+                padded_in_features=k,
+                out_features=n,
+                expected_m=num_tokens,
+                autotune_effort=effort,
+            )
+            bcfg = BS_TUNING.default_config(bq, GB10)
+            BS_TUNING.validate_config(bq, bcfg, GB10)
+            bchoices = {cand for _, cand in BS_TUNING.choices(bq, GB10)}
+            assert bcfg in bchoices
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k", "want_unroll", "want_raster"),
+    [
+        (1024, 2048, 4096, True, False),
+        (2048, 1536, 4096, True, False),
+        (2048, 4096, 10240, False, False),
+        (3072, 2048, 6144, False, False),
+        (4096, 2048, 2048, True, True),
+        (4096, 2048, 8192, False, False),
+        (8192, 2048, 6144, False, False),
+    ],
+)
+def test_sm121_mxfp8_prefill_default_cudagraph_and_fp32_parity(
+    m: int,
+    n: int,
+    k: int,
+    want_unroll: bool,
+    want_raster: bool,
+) -> None:
+    device = require_b12x()
+    identity = detect_device(device).identity
+    if identity.sm_count > 64:
+        pytest.skip("low-SM SM121 MXFP8 prefill default test requires sm_count <= 64")
+
+    query = _mxfp8_query(m, n, k, expected_m=m, autotune_effort="off")
+    default_cfg = DENSE_TUNING.default_config(query, identity)
+    assert (default_cfg.tile_m, default_cfg.tile_n, default_cfg.tile_k) == (
+        128,
+        128,
+        64,
+    )
+    assert default_cfg.large_m_unroll is want_unroll
+    assert default_cfg.preserve_raster is want_raster
+
+    gen = torch.Generator(device=device)
+    gen.manual_seed(20261212 + m + n + k)
+    a_vals = (torch.randn((m, k), device=device, generator=gen) * 0.25).to(
+        torch.float8_e4m3fn
+    )
+    b_vals = (torch.randn((n, k), device=device, generator=gen) * 0.25).to(
+        torch.float8_e4m3fn
+    )
+    a_scales = torch.randint(
+        125, 130, (m, k // 32), device=device, generator=gen, dtype=torch.uint8
+    )
+    b_scales = torch.randint(
+        125, 130, (n, k // 32), device=device, generator=gen, dtype=torch.uint8
+    )
+    a = pack_mxfp8_linear_weight(a_vals, a_scales).weight
+    b = pack_mxfp8_linear_weight(b_vals, b_scales).weight
+
+    out_eager = torch.full((m, n, 1), float("nan"), dtype=torch.bfloat16, device=device)
+    out_graph = torch.full((m, n, 1), float("nan"), dtype=torch.bfloat16, device=device)
+    workspace = torch.empty((0,), dtype=torch.float32, device=device)
+
+    plan = gemm.plan(query)
+    with PreparationSession(device=device, autotune=False) as session:
+        session.prepare(
+            (
+                plan.request(
+                    name="default_sm121_prefill",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            a.values.view(m, k, 1),
+                            a.scale_mma,
+                            b.values.view(n, k, 1),
+                            b.scale_mma,
+                            None,
+                            out_eager,
+                            workspace,
+                            torch.bfloat16,
+                            None,
+                        ),
+                        owners=(
+                            a.values,
+                            a.scale_mma,
+                            b.values,
+                            b.scale_mma,
+                            out_eager,
+                            workspace,
+                        ),
+                    ),
+                ),
+            )
+        )
+
+        gemm.mm(
+            (a.values.view(m, k, 1), a.scale_mma),
+            (b.values.view(n, k, 1), b.scale_mma),
+            out=out_eager,
+            workspace=workspace,
+            plan=plan,
+        )
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_eager).all()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gemm.mm(
+                (a.values.view(m, k, 1), a.scale_mma),
+                (b.values.view(n, k, 1), b.scale_mma),
+                out=out_graph,
+                workspace=workspace,
+                plan=plan,
+            )
+        out_graph.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_graph).all()
+        torch.testing.assert_close(out_graph, out_eager, atol=0.0, rtol=0.0)
+
+    sample_rows = torch.tensor(
+        [0, 1, 63, 127, 128, m // 2, m - 2, m - 1], device=device
+    )
+
+    def _deq(values_2d: torch.Tensor, scales_u8: torch.Tensor) -> torch.Tensor:
+        rows_cnt = values_2d.shape[0]
+        scale_f32 = scales_u8.view(torch.float8_e8m0fnu).to(torch.float32)
+        return (
+            values_2d.to(torch.float32).reshape(rows_cnt, k // 32, 32)
+            * scale_f32.unsqueeze(-1)
+        ).reshape(rows_cnt, k)
+
+    a_deq = _deq(
+        a.values.reshape(m, k).index_select(0, sample_rows),
+        a_scales.index_select(0, sample_rows),
+    )
+    b_deq = _deq(b.values.reshape(n, k), b_scales)
+    ref = (a_deq @ b_deq.T).to(torch.bfloat16)
+    actual = out_graph.squeeze(-1).index_select(0, sample_rows)
+    torch.testing.assert_close(actual, ref, atol=2.0, rtol=2e-2)

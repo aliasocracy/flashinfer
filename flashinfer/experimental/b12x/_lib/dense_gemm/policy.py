@@ -36,6 +36,7 @@ from b12x._lib.dense_gemm.config import (
     _FP6_PREFILL_TILE,
     _select_block_fp8_decode_slices,
     _use_low_sm_dense_tactics,
+    _use_low_sm_mxfp8_bk64_large_m_unroll,
 )
 
 
@@ -320,20 +321,48 @@ def _use_low_sm_mxfp8_large_prefill_bk64(
     n: int,
     k: Optional[int],
     sm_count: int,
+    *,
+    batch: int = 1,
+    plain_fp8: bool = False,
 ) -> bool:
-    """On low-SM Blackwell parts (e.g. GB10 SM121, 48 SMs), large prefill
-    (expected_m >= 4096) with wide output (n >= 3072) and medium-deep K
-    (2048 <= k <= 6144) avoids the (64, 128) BK128 M=8192 throughput cliff
-    (2.25x faster on Inkling 2 attention QKV) by using (128, 128) BK64.
+    """Select (128, 128) BK64 for low-SM Blackwell MXFP8 prefill.
+
+    Preserves the existing expected_m >= 4096, n >= 3072, 2048 <= k <= 6144
+    window across all batches and FP8 recipes, and broadens single-batch
+    block-scaled MXFP8 (batch == 1, plain_fp8=False) across explicit
+    expected_m >= 1024 and k >= 2048 shapes. When the activation footprint
+    exceeds low-SM L2 capacity (expected_m >= 4096 or expected_m * k > 16 MiB),
+    L2 swizzling depends on the largest power-of-two divisor of ceil(N / 128):
+    odd N-tile counts drop to swizzle_size=1 and regress for N < 3072, while
+    deep K (8192 < k <= 17408) requires at least 4-way swizzling
+    (ceil(N / 128) % 4 == 0).
     """
-    return (
-        expected_m is not None
-        and expected_m >= 4096
-        and k is not None
-        and 2048 <= k <= 6144
-        and n >= 3072
-        and _use_low_sm_dense_tactics(sm_count)
-    )
+    if (
+        expected_m is None
+        or expected_m < 1024
+        or k is None
+        or k < 2048
+        or not _use_low_sm_dense_tactics(sm_count)
+    ):
+        return False
+    if expected_m >= 4096 and n >= 3072 and k <= 6144:
+        return True
+    if batch != 1 or plain_fp8:
+        return False
+    n_tiles = (n + 127) // 128
+    if k > 8192:
+        max_k = 17408 if expected_m >= 2048 else 10240
+        if k > max_k or n < 1536 or n_tiles % 4 != 0:
+            return False
+    if _use_low_sm_mxfp8_bk64_large_m_unroll(expected_m, n, k):
+        return True
+    if n_tiles % 2 != 0:
+        return False
+    if expected_m >= 3072:
+        return n >= 512
+    if expected_m >= 1536:
+        return n >= 1024
+    return n >= 2048
 
 
 def _select_mxfp8_tile_k(
@@ -344,13 +373,16 @@ def _select_mxfp8_tile_k(
     sm_count: int,
     *,
     batch: int = 1,
+    plain_fp8: bool = False,
 ) -> int:
     if k % 128 != 0 and k % 64 == 0:
         return 64
     plan_m = expected_m if expected_m is not None else m
     if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count, batch=batch):
         return 64
-    if _use_low_sm_mxfp8_large_prefill_bk64(expected_m, n, k, sm_count):
+    if _use_low_sm_mxfp8_large_prefill_bk64(
+        expected_m, n, k, sm_count, batch=batch, plain_fp8=plain_fp8
+    ):
         return 64
     if (
         expected_m is not None
@@ -367,6 +399,7 @@ def _select_mxfp8_tile_k(
         and n >= 4096
         and k >= 2048
         and _use_low_sm_dense_tactics(sm_count)
+        and (expected_m is None or batch != 1 or plain_fp8)
     ):
         return 64
     # Keep tile M and K tied for the short-K, wide-output prefill plan.
@@ -434,6 +467,7 @@ def _select_default_dense_gemm_plan(
     is_mxfp8: bool,
     is_mxfp6: bool = False,
     block_fp8: bool = False,
+    plain_fp8: bool = False,
     expected_m: Optional[int] = None,
     select_swapped_output_storage: bool = False,
     allow_fp4_swap: bool = True,
@@ -511,7 +545,9 @@ def _select_default_dense_gemm_plan(
     elif (
         is_mxfp8
         and not block_fp8
-        and _use_low_sm_mxfp8_large_prefill_bk64(expected_m, n, k, sm_count)
+        and _use_low_sm_mxfp8_large_prefill_bk64(
+            expected_m, n, k, sm_count, batch=batch, plain_fp8=plain_fp8
+        )
     ):
         tile = (128, 128)
     elif (
@@ -521,6 +557,7 @@ def _select_default_dense_gemm_plan(
         and n >= 4096
         and k >= 2048
         and _use_low_sm_dense_tactics(sm_count)
+        and (expected_m is None or batch != 1 or plain_fp8)
     ):
         # Across Qwen TP=1/2/4/8 and the N=4096 K-boundary corpus, the
         # 128x128/BK64 plan is the bounded medium-prefill winner. The M bounds

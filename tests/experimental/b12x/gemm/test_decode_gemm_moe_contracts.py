@@ -149,14 +149,10 @@ def test_high_sm_mxfp8_bk64_prefill_shapes_and_plan_guard(sm_count, expected_m):
         assert (default.tile_m, default.tile_n, default.tile_k) == (128, 128, 64)
         assert any(cfg == default for _, cfg in DENSE_TUNING.choices(query, device))
 
-        # Low-SM (GB10, 48 SMs) remains unaffected by high-SM BK64 additions;
-        # only its existing 1536..2048 wide-N medium-prefill rule uses BK64.
+        # Low-SM (GB10, 48 SMs) stays excluded from the high-SM predicate and
+        # selects BK64 on these shapes through _use_low_sm_mxfp8_large_prefill_bk64.
         assert not _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, GB10.sm_count)
-        expected_gb10_tk = 64 if (expected_m == 2048 and n >= 4096) else 128
-        assert (
-            _select_mxfp8_tile_k(expected_m, n, k, expected_m, GB10.sm_count)
-            == expected_gb10_tk
-        )
+        assert _select_mxfp8_tile_k(expected_m, n, k, expected_m, GB10.sm_count) == 64
 
     # (1792, 5120) uses (128, 128) / BK64 at expected_m >= 4096 and retains (128, 64) / BK128 below.
     want_1792_bk64 = expected_m >= 4096

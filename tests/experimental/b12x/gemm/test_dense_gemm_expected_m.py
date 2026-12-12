@@ -380,21 +380,25 @@ def test_low_sm_mxfp8_bk64_large_prefill_retains_swizzle() -> None:
     assert not policy.large_m_unroll
 
 
-@pytest.mark.parametrize("expected_m", (512, 1536, 2048, 3072))
+@pytest.mark.parametrize(
+    "expected_m,k",
+    ((512, 5120), (3072, 5120), (512, 1536), (1536, 1536), (2048, 1536), (3072, 1536)),
+)
 def test_low_sm_narrow_wide_mxfp8_prefill_uses_128x64(
     expected_m: int,
+    k: int,
 ) -> None:
     plan = _select_default_dense_gemm_plan(
         expected_m,
         2176,
-        5120,
+        k,
         48,
         is_mxfp8=True,
         expected_m=expected_m,
     )
 
     assert plan.mma_tiler_mn == (128, 64)
-    assert _select_mxfp8_tile_k(expected_m, 2176, 5120, expected_m, 48) == 128
+    assert _select_mxfp8_tile_k(expected_m, 2176, k, expected_m, 48) == 128
 
 
 @pytest.mark.parametrize(
@@ -471,10 +475,12 @@ def test_low_sm_short_k_large_prefill_returns_bk128(n: int) -> None:
 @pytest.mark.parametrize(
     "expected_m,n,k",
     (
-        (1024, 4096, 4096),
-        (3072, 4352, 4096),
-        (2048, 3968, 4096),
+        (768, 4096, 4096),
+        (1024, 1792, 4096),
+        (2048, 512, 4096),
         (2048, 4096, 1984),
+        (4096, 2176, 5120),
+        (4096, 3792, 10240),
     ),
 )
 def test_low_sm_mxfp8_medium_prefill_preserves_boundaries(
