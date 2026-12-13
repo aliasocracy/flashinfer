@@ -356,9 +356,14 @@ def test_sm121_autotuner_reachability_and_cpu_fuzz_sweep():
                                     knobs = {k.name: set(k.values) for k in space.knobs}
                                     assert "tf32_fused" in knobs["backend"]
                                     assert knobs["fused_tile_m"] == {16, 32, 64}
-                                    assert (
-                                        expected_g4[hidden] <= knobs["fused_k_splits"]
-                                    )
+                                    if tokens < 1024:
+                                        assert (
+                                            expected_g4[hidden]
+                                            <= knobs["fused_k_splits"]
+                                        )
+                                    else:
+                                        assert 8 in knobs["fused_k_splits"]
+                                        assert 4 not in knobs["fused_k_splits"]
                                     if tokens < 1024:
                                         assert total_steps in knobs["fused_k_splits"]
                                 if (

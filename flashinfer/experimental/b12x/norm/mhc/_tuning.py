@@ -253,7 +253,7 @@ def _sm121_fused_default_config(
     g4_splits = _sm121_fused_g4_k_splits(total_steps)
     raw_sms = None if device is None else getattr(device, "sm_count", None)
     sms = raw_sms if type(raw_sms) is int and raw_sms > 0 else 0
-    if sms > 0 and g4_splits:
+    if sms > 0 and g4_splits and query.max_tokens < 1024:
         m_tiles = (query.max_tokens + 63) // 64
         budget = sms // m_tiles
         fitting = [ks for ks in g4_splits if ks <= budget]
@@ -458,23 +458,13 @@ def _fused_k_splits_legal(
 
 def _fused_k_splits_candidates(query, device=None):
     total_steps = query.hidden_size // 32
-    if _is_sm121(device):
+    if _is_sm121(device) and query.max_tokens < 1024:
         g4_splits = _sm121_fused_g4_k_splits(total_steps)
-        if query.max_tokens < 512:
-            base = (ks for ks in (8, 10, 16, 20) if total_steps % ks == 0)
-            cands = tuple(sorted(set(g4_splits).union(base)))
-            return (*cands, total_steps) if cands else (total_steps,)
-        if query.max_tokens >= 1024 and mhc_wave_align_enabled(query, device):
-            pool = (8, 10, 16, 20)
-        else:
-            pool = (8, 10, 16, 20, 40, 80)
-        cands_set = {ks for ks in pool if total_steps % ks == 0}.union(g4_splits)
-        if query.max_tokens >= 1024 and total_steps == 160:
-            cands_set.add(15)
-        cands = tuple(sorted(cands_set))
-        if query.max_tokens < 1024:
-            return (*cands, total_steps) if cands else (total_steps,)
-        return cands if cands else (total_steps,)
+        pool = (8, 10, 16, 20) if query.max_tokens < 512 else (8, 10, 16, 20, 40, 80)
+        cands = tuple(
+            sorted({ks for ks in pool if total_steps % ks == 0}.union(g4_splits))
+        )
+        return (*cands, total_steps) if cands else (total_steps,)
     if query.max_tokens < 512:
         return (total_steps,)
     # At M >= 1024 on >=128-SM GPUs, cap k_splits <= 20 so hot-L2 Stage 1 never picks ks=40/80
