@@ -155,8 +155,10 @@ def _use_sm121_recovery_block_v16(
     # (sequence, head) with block_v * 8 threads (4 warps for block_v=16 vs
     # 8 warps for block_v=32). For 1-2 token windows within the measured SM121
     # bounds, block_v=16 prepares the window in one pass with fewer idle warps
-    # and doubles CTA parallelism across SM121's 48 SMs in both verify and
-    # grouped commit. Wider windows and Triton KDA keep block_v=32.
+    # and doubles CTA parallelism across SM121's 48 SMs in standalone
+    # _recovery._Verify/_Commit (run_kda/run_kda_commit); prepare_kda_fused_verify
+    # intentionally retains 4-CTA clusters (block_v=32). Wider windows and
+    # Triton KDA keep block_v=32.
     return (
         device is not None
         and device.compute_capability == (12, 1)

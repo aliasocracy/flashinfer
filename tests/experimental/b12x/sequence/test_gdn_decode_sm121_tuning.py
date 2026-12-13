@@ -314,14 +314,17 @@ def test_default_kda_recovery_selection_and_cudagraph_parity(heads: int, columns
     s_def, r_def, st_def, b_def, c_def, a_def, src_def, dst_def = _make_recovery_case(
         device=device, heads=heads, max_seqs=4, columns=columns, override=None
     )
-    s_ref, r_ref, st_ref, b_ref, c_ref, a_ref, src_ref, dst_ref = _make_recovery_case(
-        device=device,
-        heads=heads,
-        max_seqs=4,
-        columns=columns,
-        override=GdnConfig(backend="cutedsl", recurrent_block_v=32),
-    )
+    s_ref = r_ref = None
     try:
+        s_ref, r_ref, st_ref, b_ref, c_ref, a_ref, src_ref, dst_ref = (
+            _make_recovery_case(
+                device=device,
+                heads=heads,
+                max_seqs=4,
+                columns=columns,
+                override=GdnConfig(backend="cutedsl", recurrent_block_v=32),
+            )
+        )
         assert st_def.layout.recurrent_block_v == expected_block_v
         assert st_ref.layout.recurrent_block_v == 32
 
@@ -407,10 +410,12 @@ def test_default_kda_recovery_selection_and_cudagraph_parity(heads: int, columns
             rtol=2e-3,
         )
     finally:
+        if r_ref is not None:
+            r_ref.close()
+        if s_ref is not None:
+            s_ref.close()
         r_def.close()
         s_def.close()
-        r_ref.close()
-        s_ref.close()
         gc.collect()
 
 
