@@ -2168,12 +2168,27 @@ def _mac_ladder(sm_count: int) -> tuple[int, ...]:
     return tuple(sorted({0, *(rung for rung in rungs if rung <= sm_count)}))
 
 
-def _p8_default_config(query: TrellisMxP8Query, device) -> P8LaunchConfig:
-    """Serving P8 launch configuration with a legal RP2 carrier stride for ``query``."""
+# Measured SM121 (GB10, 48 SMs) direct-arm and grouped-arm default bounds.
+_SM121_DIRECT_CSF_MAX_TOKENS = 24
+_SM121_DIRECT_CSF_MIN_EXPERTS = 256
+_SM121_DIRECT_CSF_MAX_EXPERTS = 384
+_SM121_DIRECT_CSF_MIN_HIDDEN = 2048
+_SM121_DIRECT_CSF_MAX_HIDDEN = 7168
+_SM121_DIRECT_CSF_MIN_INTERMEDIATE = 512
+_SM121_DIRECT_CSF_MAX_INTERMEDIATE = 2048
 
-    del device
-    routed = min(int(query.num_tokens), int(query.direct_tokens)) * int(query.top_k)
-    return P8LaunchConfig(rp2_stride=default_rp2_stride(routed))
+_SM121_GROUPED_M64_MAX_TOKENS = 256
+_SM121_GROUPED_M64_MIN_EXPERTS = 64
+_SM121_GROUPED_M64_MAX_EXPERTS = 128
+_SM121_GROUPED_M64_MIN_HIDDEN = 4096
+_SM121_GROUPED_M64_MAX_HIDDEN = 7168
+_SM121_GROUPED_M64_MIN_INTERMEDIATE = 512
+_SM121_GROUPED_M64_MAX_INTERMEDIATE = 2048
+_SM121_GROUPED_M64_MIN_ROUTES_PER_EXPERT = 20
+
+
+def _is_sm121(device) -> bool:
+    return getattr(device, "compute_capability", None) == (12, 1)
 
 
 def _query_grouped_m32_supported(query: TrellisMxP8Query) -> bool:
@@ -2190,6 +2205,61 @@ def _query_grouped_m32_supported(query: TrellisMxP8Query) -> bool:
         per_expert_rates=len(query.rate_set) > 1,
         intermediate=int(query.intermediate_size),
     )
+
+
+def _sm121_direct_csf_prefers_8_warps(query: TrellisMxP8Query) -> bool:
+    """Whether SM121 direct inline-CSF decode prefers 8-warp FC1 over 4-warp compact 1-bit."""
+
+    tokens = int(query.num_tokens)
+    direct_tokens = int(query.direct_tokens)
+    experts = int(query.num_experts)
+    hidden = int(query.hidden_size)
+    intermediate = int(query.intermediate_size)
+    return bool(
+        query.csf_inline_scales
+        and len(query.rate_set) > 1
+        and 0 < tokens <= min(direct_tokens, _SM121_DIRECT_CSF_MAX_TOKENS)
+        and _SM121_DIRECT_CSF_MIN_EXPERTS <= experts <= _SM121_DIRECT_CSF_MAX_EXPERTS
+        and _SM121_DIRECT_CSF_MIN_HIDDEN <= hidden <= _SM121_DIRECT_CSF_MAX_HIDDEN
+        and _SM121_DIRECT_CSF_MIN_INTERMEDIATE
+        <= intermediate
+        <= _SM121_DIRECT_CSF_MAX_INTERMEDIATE
+    )
+
+
+def _sm121_grouped_prefers_m64(query: TrellisMxP8Query) -> bool:
+    """Whether SM121 grouped execution at M <= 256 prefers tile M=64 over policy M=32."""
+
+    tokens = int(query.num_tokens)
+    direct_tokens = int(query.direct_tokens)
+    experts = int(query.num_experts)
+    hidden = int(query.hidden_size)
+    intermediate = int(query.intermediate_size)
+    top_k = int(query.top_k)
+    return bool(
+        tokens > 0
+        and direct_tokens < tokens <= _SM121_GROUPED_M64_MAX_TOKENS
+        and _query_grouped_m32_supported(query)
+        and _SM121_GROUPED_M64_MIN_EXPERTS <= experts <= _SM121_GROUPED_M64_MAX_EXPERTS
+        and _SM121_GROUPED_M64_MIN_HIDDEN <= hidden <= _SM121_GROUPED_M64_MAX_HIDDEN
+        and _SM121_GROUPED_M64_MIN_INTERMEDIATE
+        <= intermediate
+        <= _SM121_GROUPED_M64_MAX_INTERMEDIATE
+        and tokens * top_k >= _SM121_GROUPED_M64_MIN_ROUTES_PER_EXPERT * experts
+    )
+
+
+def _p8_default_config(query: TrellisMxP8Query, device) -> P8LaunchConfig:
+    """Serving P8 launch configuration with a legal RP2 carrier stride for ``query``."""
+
+    routed = min(int(query.num_tokens), int(query.direct_tokens)) * int(query.top_k)
+    rp2_stride = default_rp2_stride(routed)
+    if _is_sm121(device):
+        if _sm121_direct_csf_prefers_8_warps(query):
+            return P8LaunchConfig(fc1_warps=8, rp2_stride=rp2_stride)
+        if _sm121_grouped_prefers_m64(query):
+            return P8LaunchConfig(grouped_tile_m=64, rp2_stride=rp2_stride)
+    return P8LaunchConfig(rp2_stride=rp2_stride)
 
 
 def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
