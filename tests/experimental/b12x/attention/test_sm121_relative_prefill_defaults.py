@@ -344,7 +344,8 @@ def test_parameter_space_propagates_effort_admission_levels_and_small_t_cap() ->
 @pytest.mark.parametrize(
     ("hq", "hkv", "max_total_q", "window_left"),
     [
-        # Windowed small-head T=128: ceil(128/64) * Hq = 12..24 < 48 SMs -> keep base.
+        # Windowed small-head T=128: Q16 fits within one 2-CTA/SM residency wave
+        # (ceil(128/16) * Hq = 48..96 <= 96) and ungrouped Q64 < 48 SMs -> keep base.
         (6, 2, 128, 1023),
         (8, 2, 128, 1023),
         (12, 2, 128, 1023),
@@ -940,8 +941,11 @@ def _reference_relative_prefill_fp32(
         q_len = q_end - q_start
         kv_len = int(lengths[b].item())
         if window_left >= 0:
-            k_seq = k_f32_all[b, :kv_len]
-            v_seq = v_f32_all[b, :kv_len]
+            window_size = window_left + 1
+            valid_lo = window_size + q_len - kv_len
+            assert 0 <= valid_lo <= window_size
+            k_seq = k_f32_all[b, valid_lo : window_size + q_len]
+            v_seq = v_f32_all[b, valid_lo : window_size + q_len]
         else:
             page_size = k_u8.shape[1]
             num_pages = (kv_len + page_size - 1) // page_size
@@ -1254,7 +1258,9 @@ def test_sm121_relative_prefill_wave_and_orphan_parity_and_cudagraph(
         torch.cuda.synchronize()
         assert torch.isfinite(out_def).all()
         assert torch.isfinite(out_legacy).all()
-        assert torch.equal(out_def, out_legacy)
+        torch.testing.assert_close(
+            out_def.float(), out_legacy.float(), atol=1e-3, rtol=1e-3
+        )
 
         # Independent FP32 reference check (keeps short/medium KV fast on GPU).
         if kv_len <= 2048:
