@@ -103,11 +103,16 @@ def _caps(
         ("verify", torch.float8_e4m3fn, 64, 4, 4, 16384, 6, 4, 1, 1, 1),
         ("verify", torch.bfloat16, 128, 2, 4, 16384, 6, 4, 1, 1, 1),
         ("verify", torch.bfloat16, 64, 4, 4, 16384, 12, 4, 1, 1, 1),
-        # Single-request FP8 verify (query_tile=4): wave-align without over-splitting.
+        # Single-request FP8 verify (query_tile=4) <= 16 MiB active KV: wave-align without over-splitting.
         ("verify", torch.float8_e4m3fn, 128, 1, 8, 16384, 3, 11, 3, 5, 4),
-        ("verify", torch.float8_e4m3fn, 128, 1, 8, 32768, 3, 17, 3, 5, 4),
         ("verify", torch.float8_e4m3fn, 128, 1, 16, 4096, 3, 8, 2, 5, 2),
         ("verify", torch.float8_e4m3fn, 128, 1, 16, 16384, 3, 8, 2, 5, 2),
+        # Single-request FP8 verify > 16 MiB active KV preserves L2-overflow splitting (including wave_align > 6).
+        ("verify", torch.float8_e4m3fn, 128, 1, 8, 32768, 12, 17, 3, 5, 4),
+        ("verify", torch.float8_e4m3fn, 128, 1, 8, 131072, 24, 17, 3, 5, 4),
+        ("verify", torch.float8_e4m3fn, 128, 1, 16, 131072, 12, 8, 2, 5, 2),
+        ("verify", torch.float8_e4m3fn, 32, 1, 20, 131072, 24, 28, 7, 8, 19),
+        ("verify", torch.float8_e4m3fn, 32, 1, 100, 65536, 6, 5, 1, 3, 1),
         # Admitted unaligned decode shapes <= 16 MiB active KV (including odd batches).
         ("decode", torch.float8_e4m3fn, 128, 4, 1, 2048, 3, 8, 2, 5, 2),
         ("decode", torch.float8_e4m3fn, 128, 8, 1, 2048, 3, 4, 1, 1, 1),
