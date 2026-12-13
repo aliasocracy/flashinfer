@@ -587,12 +587,18 @@ _SWIGLU_DOWN_TACTIC_SPECS: dict[str, tuple[tuple[int, int], int]] = {
     "cutedsl_128x128_k64_raster": ((128, 128), 64),
     "cutedsl_128x256_k64": ((128, 256), 64),
     "cutedsl_128x256_k64_raster": ((128, 256), 64),
+    "cutedsl_128x256_k64_raster_dp": ((128, 256), 64),
     "cutedsl_128x64_k128": ((128, 64), 128),
     "cutedsl_64x128_k128": ((64, 128), 128),
 }
 _SWIGLU_DOWN_RASTER_TACTICS: frozenset[str] = frozenset(
-    {"cutedsl_128x128_k64_raster", "cutedsl_128x256_k64_raster"}
+    {
+        "cutedsl_128x128_k64_raster",
+        "cutedsl_128x256_k64_raster",
+        "cutedsl_128x256_k64_raster_dp",
+    }
 )
+_SWIGLU_DOWN_DP_TACTICS: frozenset[str] = frozenset({"cutedsl_128x256_k64_raster_dp"})
 _SWIGLU_DOWN_ALL_TACTICS: tuple[str, ...] = (
     "cutedsl",
     *_SWIGLU_DOWN_TACTIC_SPECS.keys(),
@@ -630,7 +636,9 @@ def swiglu_down_streamk_bytes(
     tactic: str = "cutedsl_128x256_k64",
 ) -> int:
     """Return extra Stream-K workspace bytes required when ``tactic`` uses 128x256."""
-    if not _swiglu_down_uses_128x256(rows, out_features, padded_k, sm_count, tactic):
+    if tactic in _SWIGLU_DOWN_DP_TACTICS or not _swiglu_down_uses_128x256(
+        rows, out_features, padded_k, sm_count, tactic
+    ):
         return 0
     try:
         from ..._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
@@ -782,18 +790,23 @@ def _is_sm121(device) -> bool:
 def _default_swiglu_down_config(query: SwiGLUDownQuery, device=None) -> BackendConfig:
     if (
         _is_sm121(device)
+        and not query.residual_capable
         and 1536 <= query.rows <= 8192
         and 12288 <= query.padded_k <= 24576
         and 2048 <= query.out_features <= 8192
         and query.padded_k % 128 == 0
     ):
-        # On SM121 (48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), large dense MLP
-        # down-projections (12288 <= padded_k <= 24576, 2048 <= out_features <= 8192,
-        # 1536 <= rows <= 8192) exceed L2 capacity and reload activations under
-        # the default 64x128/128x128 plans. Selecting the rasterized 128x256
-        # BK64 tactic halves A-tile reloads across N and improves L2 reuse for
-        # both plain and residual-addend execution.
-        return BackendConfig(backend="cutedsl_128x256_k64_raster")
+        # On SM121 (48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), large non-residual
+        # dense MLP down-projections (12288 <= padded_k <= 24576,
+        # 2048 <= out_features <= 8192, 1536 <= rows <= 8192) exceed L2
+        # capacity and reload activations under the default 64x128/128x128
+        # plans. Selecting the data-parallel rasterized 128x256 BK64 tactic
+        # halves A-tile reloads across N with 0 B Stream-K scratch, avoiding
+        # LPDDR5X partial-write regressions on high-remainder 48-SM tile grids.
+        # Keep residual_capable=True on "cutedsl" so compile_swiglu_down
+        # builds fused dense_residual and preserves in-place output/residual
+        # aliasing.
+        return BackendConfig(backend="cutedsl_128x256_k64_raster_dp")
     return BackendConfig(backend="cutedsl")
 
 
@@ -816,7 +829,7 @@ SWIGLU_DOWN_CONTRACT = TuningContract(
     default_config=_default_swiglu_down_config,
     validate_query=_validate_swiglu_down_query,
     validate_config=_validate_swiglu_down_config,
-    candidate_contract_version=2,
+    candidate_contract_version=3,
     knobs=(
         Knob(
             name="backend",
@@ -841,6 +854,31 @@ def _can_fuse_residual(residual: torch.Tensor, output: torch.Tensor) -> bool:
         and residual.shape == output.shape
         and residual.device == output.device
     )
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    if a is b:
+        return True
+
+    def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+        min_off = 0
+        max_off = 0
+        for size, stride in zip(tensor.shape, tensor.stride()):
+            if size > 1:
+                delta = (size - 1) * stride
+                if delta < 0:
+                    min_off += delta
+                else:
+                    max_off += delta
+        elem = tensor.element_size()
+        ptr = tensor.data_ptr()
+        return ptr + min_off * elem, ptr + (max_off + 1) * elem
+
+    a_start, a_end = _byte_span(a)
+    b_start, b_end = _byte_span(b)
+    return a_start < b_end and b_start < a_end
 
 
 @dataclass(frozen=True)
@@ -896,6 +934,17 @@ class SwiGLUDownState:
                 scale_mma
                 if scale_rows is None or scale_rows.shape == (1, 1)
                 else scale_rows
+            )
+        if (
+            residual is not None
+            and (
+                self.dense_residual is None or not _can_fuse_residual(residual, output)
+            )
+            and _tensors_overlap(output, residual)
+        ):
+            raise ValueError(
+                "SwiGLUDown in-place residual requires a fused dense_residual "
+                "kernel; pass a distinct output buffer or a non-128x256 backend"
             )
         dense_sk_kwargs = (
             {"streamk_workspace_gpu": streamk_workspace}
@@ -1014,6 +1063,7 @@ def compile_swiglu_down(
             "b_tile_major": False,
             "alpha_is_one": True,
             "device_ordinal": ordinal,
+            "prefill_streamk": False if tactic in _SWIGLU_DOWN_DP_TACTICS else None,
         }
         dense = _get_compiled_dense_gemm(**common)
         dense_residual = None
