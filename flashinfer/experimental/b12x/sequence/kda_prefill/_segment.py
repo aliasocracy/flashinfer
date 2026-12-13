@@ -51,7 +51,10 @@ _LOG2E = 1.0 / math.log(2.0)
 from .._shared.delta_prefill.workspace import (
     BACKEND,
     CHUNK_TOKENS,
+    SM121_WINDOW_BYTES_BUDGET,
     STAGE_CHOICES,
+    WORKSPACE_RECORD_BYTES,
+    default_window_tiles,
     validate_shared_memory,
 )
 from . import _impl
@@ -65,6 +68,9 @@ __b12x_source_dependencies__ = (
 
 _SEGMENT_V_SPLIT_CHOICES = (16, 32, 64, 128)
 _SEGMENT_WINDOW_CANDIDATES = (32, 40, 64)
+_SM121_SEGMENT_WINDOW_CANDIDATES = (16, 20, 128)
+_SM121_L2_STATE_BYTES_MAX = 4 << 20
+_SM121_L2_CAPACITY_BYTES = 24 << 20
 _PARAMETER_FIELDS = frozenset(("a_log_dtype", "dt_bias_dtype", "state_indices_dtype"))
 
 _SEGMENT_INPUTS = (
@@ -83,20 +89,44 @@ _SEGMENT_INPUTS = (
 )
 
 
-def _default_segment_window(query: KdaPrefillQuery) -> int:
+def _default_segment_window(query: KdaPrefillQuery, device=None) -> int:
     total = tiles_capacity(query.max_tokens, query.max_seqs)
-    target = max(int(query.max_seqs), 32)
-    return min(total, target)
+    base_window = min(total, max(int(query.max_seqs), 32))
+    if device is not None and device.compute_capability == (12, 1):
+        # Segment prefill allocates a linear workspace across all tiles so
+        # segment_finalize can reuse prepared records, so widening window_tiles
+        # to the full segment adds no scratch memory. On SM121 (24 MiB L2),
+        # once either the FP32 recurrent state exceeds 4 MiB or one 32-tile
+        # window already exceeds 24 MiB L2, multi-window streaming cannot keep
+        # prepared tiles and state L2-resident and adds cross-window state
+        # traffic plus side-stream event overhead.
+        state_bytes = query.max_seqs * query.heads * query.head_dim * query.head_dim * 4
+        base_window_bytes = base_window * query.heads * WORKSPACE_RECORD_BYTES
+        if (
+            state_bytes > _SM121_L2_STATE_BYTES_MAX
+            or base_window_bytes > _SM121_L2_CAPACITY_BYTES
+        ):
+            return total
+    return base_window
+
+
+def _segment_default_v_split(device) -> int:
+    if device is not None and device.compute_capability == (12, 1):
+        # With stages=2 and a dedicated value staging buffer
+        # (reuse_value_buffer=False), v_split=32 fits 3 CTAs/SM in SM121 99 KiB
+        # shared memory and launches 4*max_seqs*heads CTAs instead of
+        # 2*max_seqs*heads (2 CTAs/SM at v_split=64).
+        return 32
+    return 64
 
 
 def _segment_default_config(query: KdaPrefillQuery, device) -> KdaPrefillConfig:
-    del device
     return KdaPrefillConfig(
         backend=BACKEND,
-        v_split=64,
+        v_split=_segment_default_v_split(device),
         k_split=1,
         stages=2,
-        window_tiles=_default_segment_window(query),
+        window_tiles=_default_segment_window(query, device),
     )
 
 
@@ -150,17 +180,26 @@ def _segment_validate_config(
 
 
 def _segment_tuning_parameters(query: KdaPrefillQuery, device):
-    del device
     full_window = tiles_capacity(query.max_tokens, query.max_seqs)
     min_window = int(query.max_seqs)
-    default_window = _default_segment_window(query)
-    windows = tuple(
-        dict.fromkeys(
-            [default_window]
-            + [w for w in _SEGMENT_WINDOW_CANDIDATES if min_window <= w <= full_window]
-            + [full_window]
+    default_window = _default_segment_window(query, device)
+    candidates = [default_window] + [
+        w for w in _SEGMENT_WINDOW_CANDIDATES if min_window <= w <= full_window
+    ]
+    if device is not None and device.compute_capability == (12, 1):
+        l2_window = default_window_tiles(
+            query.heads,
+            query.max_tokens,
+            query.max_seqs,
+            window_bytes_budget=SM121_WINDOW_BYTES_BUDGET,
         )
-    )
+        candidates.extend(
+            w
+            for w in (l2_window, *_SM121_SEGMENT_WINDOW_CANDIDATES)
+            if min_window <= w <= full_window
+        )
+    candidates.append(full_window)
+    windows = tuple(dict.fromkeys(candidates))
     return ParameterSpace.create(
         SEGMENT_TUNING.knobs,
         values={"window_tiles": windows},
@@ -202,7 +241,7 @@ SEGMENT_TUNING = TuningContract(
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="window_tiles", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=2,
+    candidate_contract_version=3,
     parameters=_segment_tuning_parameters,
 )
 
