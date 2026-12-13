@@ -262,7 +262,7 @@ def test_direct_route_expansion_preserves_bytes_and_poisoned_graph(dtype, quanti
 
 
 @pytest.mark.parametrize("quantization", ["nvfp4", "mxfp4"])
-@pytest.mark.parametrize("routes", [10, 64])
+@pytest.mark.parametrize("routes", [10, 64, 80])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_default_expansion_sm121_selection_and_graph_parity(
     quantization, routes, dtype
@@ -300,11 +300,12 @@ def test_default_expansion_sm121_selection_and_graph_parity(
         selected = plan.selection.config
         is_sm121 = torch.cuda.get_device_capability(device) == (12, 1)
         if is_sm121:
+            direct = 64 <= routes <= experts // 2
             assert selected == CsfExpansionConfig(
                 groups_per_task=8,
                 shared_exceptions=(quantization == "nvfp4"),
-                bitmap_routes=False,
-                direct_routes=(routes >= 64),
+                bitmap_routes=(routes >= 64 and not direct),
+                direct_routes=direct,
             )
         else:
             assert selected == CsfExpansionConfig(

@@ -122,6 +122,9 @@ def _is_sm121(device) -> bool:
 
 
 def _active_output_bytes(query: CsfExpansionQuery) -> int:
+    # Worst-case expanded scale output bytes (1 byte per expanded scale element).
+    # Compressed exception and prefix record pages are excluded from this
+    # empirical 24 MiB threshold.
     experts = query.first[6]
     active_experts = min(query.routes, experts)
     bytes_per_expert = (
@@ -140,7 +143,9 @@ def _default_config(query: CsfExpansionQuery, device) -> CsfExpansionConfig:
     experts = query.first[6]
     # On SM121 (48 SMs, 24 MiB L2), presence-routed batches up to half the
     # expert count and at most 192 routes avoid the extra presence-marking
-    # kernel and empty-slot CTA drain by scanning routes directly.
+    # kernel and empty-slot CTA drain by scanning routes directly. For packed
+    # W4A16 plans using expanded scales, direct_routes=True also enables fused
+    # route packing (csf_route_pack) inside the expansion launch.
     direct_routes = (
         uses_presence
         and query.routes * 2 <= experts
