@@ -1486,6 +1486,102 @@ def _sm121_nvfp4_prefill_tile_m(
     return None
 
 
+def _sm121_w4a8_mx_default_config(
+    query: MoeDecodeQuery,
+    config: MoeDecodeConfig,
+    device: DeviceIdentity | None,
+) -> MoeDecodeConfig:
+    """Promote eligible SM121 non-CSF gated W4A8-MX plans to split-materialized M128.
+
+    On GB10 (SM121, 48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), the three-stage
+    split-materialized W4A8-MX M128 kernels dynamically narrow active-row
+    execution across 16..128 rows while streaming repacked weights once per
+    expert tile:
+
+    - Non-compact gated W4A8-MX BF16 decode (``1 <= num_tokens <= 4``,
+      ``intermediate_size >= 256``, ``hidden_size >= 1024``,
+      ``intermediate_size % 128 != 64``): promotes non-compact ``micro`` and
+      monolithic ``dynamic`` M16/M32 decode to grouped ``dynamic`` M128 while
+      leaving ``intermediate_size == 128`` on ``micro`` and compact-N64
+      (``intermediate_size % 128 == 64``) on compact ``micro``.
+    - Non-compact gated W4A8-MX prefill (``num_tokens >= 128``,
+      ``routed_rows >= 12 * num_experts``, ``intermediate_size >= 128``,
+      ``hidden_size >= 1024``, ``intermediate_size % 128 != 64``): promotes
+      grouped ``dynamic`` M16/M32/M64 to M128 across BF16 and pre-quantized
+      MXFP8 inputs, including ``num_experts == 256, intermediate_size == 1024``.
+    - Compact-N64 gated W4A8-MX prefill (``intermediate_size % 128 == 64``,
+      ``num_tokens > 128``, ``routed_rows >= 8 * num_experts``,
+      ``hidden_size >= 1024``): promotes grouped ``dynamic`` M16/M64 to M128
+      across BF16 and pre-quantized MXFP8 inputs.
+    """
+    if (
+        device is None
+        or device.compute_capability != (12, 1)
+        or query.quant_mode != "w4a8_mx"
+        or query.source_format != "fp4_e8m0_k32"
+        or query.csf_inline_scales
+        or query.activation not in {"silu", "situ"}
+        or query.io_dtype != "bfloat16"
+        or query.output_layout != "token"
+        or query.apply_router_weight_on_input
+        or query.split_fc1_scales
+        or query.collect_activation_amax
+        or query.hidden_size % 256 != 0
+        or query.hidden_size < 1024
+        or query.intermediate_size % 32 != 0
+        or query.intermediate_size < 128
+        or query.controls.get("dynamic_tile_mn") is not None
+        or query.controls.get("dynamic_work_source") == "ready_queue"
+        or query.controls.get("dynamic_w4a8_materialized") is False
+        or query.controls.get("dynamic_w4a8_repacked") is False
+        or query.controls.get("dynamic_w4a8_share_input") is False
+    ):
+        return config
+
+    is_compact_n64 = query.intermediate_size % 128 == 64
+    if is_compact_n64:
+        promote = bool(
+            config.backend == "dynamic"
+            and config.dynamic_tile_m in {16, 64}
+            and query.num_tokens > 128
+            and query.routed_rows >= 8 * query.num_experts
+        )
+    else:
+        non_compact_decode = bool(
+            1 <= query.num_tokens <= 4
+            and query.intermediate_size >= 256
+            and not query.prequantized_input
+            and (
+                config.backend == "micro"
+                or (config.backend == "dynamic" and config.dynamic_tile_m in {16, 32})
+            )
+        )
+        non_compact_prefill = bool(
+            config.backend == "dynamic"
+            and config.dynamic_tile_m in {16, 32, 64}
+            and query.num_tokens >= 128
+            and query.routed_rows >= 12 * query.num_experts
+        )
+        promote = non_compact_decode or non_compact_prefill
+
+    if not promote:
+        return config
+
+    route_planner = config.route_planner if query.prequantized_input else "internal"
+    return replace(
+        config,
+        backend="dynamic",
+        route_planner=route_planner,
+        max_active_clusters=None,
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+        micro_fc1_tile_n=128,
+        micro_fc1_max_copy_groups=2,
+        micro_fc1_pipeline_stages=2,
+        compact_fuse_input_quantization=False,
+    )
+
+
 def _default_config(
     query: MoeDecodeQuery, device: DeviceIdentity | None
 ) -> MoeDecodeConfig:
@@ -1524,6 +1620,7 @@ def _default_config(
     sm121_tile_m = _sm121_nvfp4_prefill_tile_m(query, config, device)
     if sm121_tile_m is not None:
         config = replace(config, dynamic_tile_m=sm121_tile_m)
+    config = _sm121_w4a8_mx_default_config(query, config, device)
     config = _csf_default_config(query, config, device)
     # On SM121 (GB10, 273 GB/s LPDDR5X), split-intermediate materialization adds
     # a full FP4 DRAM round-trip that regresses NVFP4 M128 by 2.0x-2.7x; default

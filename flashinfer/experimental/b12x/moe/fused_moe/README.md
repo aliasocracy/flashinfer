@@ -125,6 +125,16 @@ expanded scale output footprint (`min(routes, num_experts)` experts) is at most
 `64 <= routes <= min(num_experts // 2, 192)` default to `direct_routes=True`
 (with `bitmap_routes=False`), which also enables fused route packing
 (`csf_route_pack`) on packed W4A16 plans with `csf_inline_scales=False`.
+For non-CSF gated `w4a8_mx` (`fp4_e8m0_k32`, `silu`/`situ`, BF16 token layout,
+`hidden_size >= 1024`, `hidden_size % 256 == 0`, `intermediate_size % 32 == 0`,
+without explicit tile/work-source/materialization overrides) on SM121, untuned
+defaults select grouped `dynamic` `dynamic_tile_m=128` (`max_active_clusters=None`)
+for non-compact BF16 decode (`1 <= num_tokens <= 4`, `intermediate_size >= 256`,
+`intermediate_size % 128 != 64`), non-compact prefill (`num_tokens >= 128`,
+`routed_rows >= 12 * num_experts`, `intermediate_size >= 128`), and compact-N64
+prefill (`intermediate_size % 128 == 64`, `num_tokens > 128`,
+`routed_rows >= 8 * num_experts`), keeping `micro`, `M16`, `M32`, and `M64`
+reachable in `TUNING.choices`.
 
 M16/M32 inline candidates at routing densities above one tile per expert are
 searched only at `B12X_AUTOTUNE_EFFORT=audit`; the default effort omits them.
