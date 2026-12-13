@@ -782,7 +782,11 @@ def test_sm121_direct_csf_default_nan_init_parity_cuda() -> None:
 
     for cfg in (base_cfg, sm121_cfg):
         rt.install_compiled_programs(
-            compile_p8_programs(rt.launch_spec(cfg), tokens, 0), tokens, cfg
+            compile_p8_programs(
+                rt.launch_spec(cfg), tokens, torch.cuda.current_device()
+            ),
+            tokens,
+            cfg,
         )
     torch.manual_seed(2026)
     x = torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.25
@@ -879,7 +883,11 @@ def test_sm121_grouped_m64_default_nan_init_parity_cuda() -> None:
 
     for cfg in (base_cfg, sm121_cfg):
         rt.install_compiled_programs(
-            compile_p8_programs(rt.launch_spec(cfg), tokens, 0), tokens, cfg
+            compile_p8_programs(
+                rt.launch_spec(cfg), tokens, torch.cuda.current_device()
+            ),
+            tokens,
+            cfg,
         )
     torch.manual_seed(2027)
     x = torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.25
@@ -919,3 +927,189 @@ def test_sm121_grouped_m64_default_nan_init_parity_cuda() -> None:
     rms = float(out_base.float().pow(2).mean().sqrt().item())
     assert rms > 0.05
     assert float((out_base.float() - out_sm121.float()).abs().max().item()) == 0.0
+
+
+def test_plan_p8_execution_none_config_fallback_uses_device_identity() -> None:
+    """plan_p8_execution resolves None-config fallbacks from the callback's device."""
+    from types import SimpleNamespace
+
+    from b12x.moe import fused_moe as moe
+    from b12x.moe._shared.p8.plan import P8ProgramSpec, launch_spec
+    from b12x.moe.fused_moe.trellismx_p8 import (
+        TrellisMxP8Backend,
+        TrellisMxP8Contract,
+        TrellisMxP8Descriptor,
+        TrellisMxP8Options,
+        plan_p8_execution,
+    )
+    from b12x.preparation import DetectedDevice
+    from b12x.preparation.types import plan_compile_jobs, plan_memory_requirements
+
+    backend = TrellisMxP8Backend(
+        package="b12x",
+        files=(("moe/_shared/p8/p8_native_kernel.py", "0" * 64),),
+        upstream=None,
+    )
+    options = TrellisMxP8Options(values=())
+
+    def _make_descriptor_bundle(
+        *,
+        experts: int,
+        hidden: int,
+        intermediate: int,
+        top_k: int,
+        rates: tuple[str, ...],
+        csf: bool,
+        alphabet: str,
+    ):
+        contract = TrellisMxP8Contract(
+            device=torch.device("cpu"),
+            num_experts=experts,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            top_k=top_k,
+            bits=3,
+            rate_set=rates,
+            io_dtype="bfloat16",
+            activation="silu",
+            swiglu_limit=10.0,
+            swiglu_clamp_after_silu=False,
+            codebook="trellis",
+            alphabet=alphabet,
+            scale_format="ue8m0-k32",
+        )
+        spec = P8ProgramSpec(
+            rate_set=rates,
+            trellis_bits=3,
+            alphabet=alphabet,
+            experts=experts,
+            hidden=hidden,
+            intermediate=intermediate,
+            topk=top_k,
+            swiglu_limit=10.0,
+            full_coupled=True,
+            scale_sandwich=False,
+            mac_override=None,
+            deterministic_output=True,
+            small_m_scheduler=True,
+            force_materialized=None,
+            rp2_direct_max_tokens=16,
+            rp2_skip_input_clear=True,
+            prefill_chunk_tokens=0,
+            compact_input_storage=True,
+            csf_inline_scales=csf,
+            p8_down_remainder=False,
+            dx2_phases="both",
+            p8_dx2_rowpack=True,
+            p8_input_rowpack=True,
+            p8_epi_par=True,
+            fc1_tile_n=128,
+            rp2_direct_tile_m=0,
+            grouped_tile_m=0,
+            rp2_stride=192,
+            fc1_warps=4,
+            fc1_pipeline_stages=2,
+            fc1_broadcast_a=True,
+        )
+        desc = TrellisMxP8Descriptor(
+            backend=backend,
+            contract=contract,
+            options=options,
+            _geometry=(),
+            _fields=(),
+            resident_nbytes=1024,
+            token="tok-test",
+            programs=("b12x.moe._shared.p8.p8_native_kernel:compile_p8_programs", spec),
+        )
+        activation = SimpleNamespace(
+            nonlinearity="silu",
+            swiglu_limit=10.0,
+            swiglu_clamp_after_silu=False,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+            io_dtype="bfloat16",
+        )
+        bundle = SimpleNamespace(
+            device=torch.device("cpu"),
+            representation=SimpleNamespace(value=SimpleNamespace(p8=desc)),
+            plan=SimpleNamespace(activation=activation),
+        )
+        return bundle, spec
+
+    sm121_dev = DetectedDevice(0, _SM121)
+    sm120_dev = DetectedDevice(0, _SM120)
+    bare_dev = SimpleNamespace(ordinal=0)
+
+    # 1. Direct inline-CSF arm: SM121 resolves fc1_warps=8; SM120 / bare / None keep fc1_warps=4.
+    direct_bundle, direct_spec = _make_descriptor_bundle(
+        experts=384,
+        hidden=5120,
+        intermediate=1152,
+        top_k=6,
+        rates=("k2", "k3", "k4"),
+        csf=True,
+        alphabet="e2m1",
+    )
+    direct_plan = plan_p8_execution(
+        experts=direct_bundle,
+        capacity=moe.ExecutionCapacity(max_tokens=8, top_k=6),
+        routing=None,
+        invocation={},
+        override=None,
+        scale_expansion=None,
+    )
+    (job_sm121,) = plan_compile_jobs(direct_plan, None, sm121_dev)
+    (job_sm120,) = plan_compile_jobs(direct_plan, None, sm120_dev)
+    (job_bare,) = plan_compile_jobs(direct_plan, None, bare_dev)
+    (job_none,) = plan_compile_jobs(direct_plan, None, None)
+
+    expected_sm121_cfg = P8_TUNING.default_config(direct_plan.query, _SM121)
+    expected_base_cfg = P8_TUNING.default_config(direct_plan.query, None)
+    assert expected_sm121_cfg.fc1_warps == 8
+    assert expected_base_cfg.fc1_warps == 4
+    assert job_sm121.args[0] == launch_spec(direct_spec, expected_sm121_cfg)
+    assert job_sm120.args[0] == launch_spec(direct_spec, expected_base_cfg)
+    assert job_bare == job_none
+    assert job_none.args[0] == launch_spec(direct_spec, expected_base_cfg)
+
+    # 2. Grouped M<=256 high-density arm: SM121 resolves grouped_tile_m=64 and sizes scratch accordingly.
+    grouped_bundle, grouped_spec = _make_descriptor_bundle(
+        experts=64,
+        hidden=7168,
+        intermediate=2048,
+        top_k=8,
+        rates=("k2", "k3", "k4"),
+        csf=True,
+        alphabet="e2m1",
+    )
+    grouped_plan = plan_p8_execution(
+        experts=grouped_bundle,
+        capacity=moe.ExecutionCapacity(max_tokens=256, top_k=8),
+        routing=None,
+        invocation={},
+        override=None,
+        scale_expansion=None,
+    )
+    (gjob_sm121,) = plan_compile_jobs(grouped_plan, None, sm121_dev)
+    (gjob_sm120,) = plan_compile_jobs(grouped_plan, None, sm120_dev)
+    gmem_sm121 = plan_memory_requirements(grouped_plan, None, sm121_dev)
+    gmem_sm120 = plan_memory_requirements(grouped_plan, None, sm120_dev)
+    gmem_bare = plan_memory_requirements(grouped_plan, None, bare_dev)
+    gmem_none = plan_memory_requirements(grouped_plan, None, None)
+
+    g_expected_sm121 = P8_TUNING.default_config(grouped_plan.query, _SM121)
+    g_expected_base = P8_TUNING.default_config(grouped_plan.query, None)
+    assert g_expected_sm121.grouped_tile_m == 64
+    assert g_expected_base.grouped_tile_m == 0
+    assert gjob_sm121.args[0] == launch_spec(grouped_spec, g_expected_sm121)
+    assert gjob_sm120.args[0] == launch_spec(grouped_spec, g_expected_base)
+    assert (
+        gmem_sm121.scratch
+        == plan_memory_requirements(grouped_plan, g_expected_sm121, sm121_dev).scratch
+    )
+    assert (
+        gmem_sm120.scratch
+        == plan_memory_requirements(grouped_plan, g_expected_base, sm120_dev).scratch
+    )
+    assert gmem_bare.scratch == gmem_none.scratch == gmem_sm120.scratch
+    assert gmem_sm121.scratch_nbytes > gmem_sm120.scratch_nbytes

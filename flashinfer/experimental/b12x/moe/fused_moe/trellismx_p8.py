@@ -2128,7 +2128,7 @@ class TrellisMxP8Query:
     )
 
 
-#: The launch axes a P8 capacity races, at their serving values. ``parameters``
+#: The launch axes a P8 capacity races, at their policy values. ``parameters``
 #: widens the axes that can change the call a capacity is measured at.
 _P8_KNOBS = (
     Knob(name="backend", values=(P8_BACKEND,)),
@@ -2673,15 +2673,17 @@ def plan_p8_execution(
             alphabet=contract.alphabet,
         )
 
-        default_cfg = _p8_default_config(query, None)
+        def default_for(device) -> P8LaunchConfig:
+            return _p8_default_config(query, getattr(device, "identity", device))
 
         def jobs(config, device):
-            del device
-            return entry.compile_jobs(tokens, default_cfg if config is None else config)
+            return entry.compile_jobs(
+                tokens, default_for(device) if config is None else config
+            )
 
         def memory(config, device):
             resident = entry.resident_nbytes
-            resolved_cfg = default_cfg if config is None else config
+            resolved_cfg = default_for(device) if config is None else config
             return MemoryRequirements(
                 # The arena lives where the runtime executes: on the bundle's
                 # device, which is the one the attachment verified.
@@ -2698,7 +2700,7 @@ def plan_p8_execution(
             )
 
         def materialize(selection, device):
-            config = default_cfg if selection is None else selection.config
+            config = default_for(device) if selection is None else selection.config
             if not isinstance(config, P8LaunchConfig):
                 raise TypeError("a P8 plan materializes a P8LaunchConfig")
             attachment = entry.require_live()
