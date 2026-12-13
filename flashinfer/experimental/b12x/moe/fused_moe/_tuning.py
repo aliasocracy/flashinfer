@@ -1507,8 +1507,9 @@ def _sm121_w4a8_mx_default_config(
     - Non-compact gated W4A8-MX prefill (``num_tokens >= 128``,
       ``routed_rows >= 12 * num_experts``, ``intermediate_size >= 128``,
       ``hidden_size >= 1024``, ``intermediate_size % 128 != 64``): promotes
-      grouped ``dynamic`` M16/M32/M64 to M128 across BF16 and pre-quantized
-      MXFP8 inputs, including ``num_experts == 256, intermediate_size == 1024``.
+      grouped ``dynamic`` M16/M32 to M128 across BF16 and pre-quantized MXFP8
+      inputs (capping ``num_experts == 256, intermediate_size == 1024, silu``
+      to ``num_tokens <= 2048`` to preserve M32 above the measured band).
     - Compact-N64 gated W4A8-MX prefill (``intermediate_size % 128 == 64``,
       ``num_tokens > 128``, ``routed_rows >= 8 * num_experts``,
       ``hidden_size >= 1024``): promotes grouped ``dynamic`` M16/M64 to M128
@@ -1556,29 +1557,30 @@ def _sm121_w4a8_mx_default_config(
                 or (config.backend == "dynamic" and config.dynamic_tile_m in {16, 32})
             )
         )
+        dsv4_tp2_large_prefill = (
+            query.activation == "silu"
+            and query.num_experts == 256
+            and query.intermediate_size == 1024
+            and query.num_tokens > 2048
+        )
         non_compact_prefill = bool(
             config.backend == "dynamic"
-            and config.dynamic_tile_m in {16, 32, 64}
+            and config.dynamic_tile_m in {16, 32}
             and query.num_tokens >= 128
             and query.routed_rows >= 12 * query.num_experts
+            and not dsv4_tp2_large_prefill
         )
         promote = non_compact_decode or non_compact_prefill
 
     if not promote:
         return config
 
-    route_planner = config.route_planner if query.prequantized_input else "internal"
     return replace(
         config,
         backend="dynamic",
-        route_planner=route_planner,
         max_active_clusters=None,
         dynamic_tile_m=128,
         dynamic_route_mode="grouped",
-        micro_fc1_tile_n=128,
-        micro_fc1_max_copy_groups=2,
-        micro_fc1_pipeline_stages=2,
-        compact_fuse_input_quantization=False,
     )
 
 

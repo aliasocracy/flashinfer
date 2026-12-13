@@ -107,7 +107,7 @@ def _make_query(
         swiglu_alpha=1.702,
         swiglu_beta=1.0,
         w13_layout="w13",
-        weight_layouts=("w13",),
+        weight_layouts=("qmma_repacked",),
         w4a16_weight_layout=None,
         w4a16_scale_format=None,
         w4a16_block_size_m=None,
@@ -205,14 +205,18 @@ def test_sm121_non_compact_w4a8_mx_below_12_rows_per_expert_preserves_m16_and_cs
     assert cfg_csf_m32.dynamic_tile_m == 32
 
 
-@pytest.mark.parametrize("num_tokens", [1024, 2048, 4096, 8192])
+@pytest.mark.parametrize(
+    ("num_tokens", "expected_noncsf_tile_m"),
+    [(1024, 128), (2048, 128), (4096, 32), (8192, 32)],
+)
 @pytest.mark.parametrize("prequantized_input", [False, True])
 def test_sm121_dsv4_tp2_noncsf_promotes_m128_and_csf_preserves_m32(
     monkeypatch: pytest.MonkeyPatch,
     num_tokens: int,
+    expected_noncsf_tile_m: int,
     prequantized_input: bool,
 ) -> None:
-    """DSV4 TP2 (E=256, I=1024, silu) promotes non-CSF prefill to M128 on SM121 while CSF preserves M32."""
+    """DSV4 TP2 (E=256, I=1024, silu) promotes non-CSF prefill through M=2048 to M128 while M>2048 and CSF preserve M32."""
     monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
     query = _make_query(
         num_experts=256,
@@ -225,7 +229,7 @@ def test_sm121_dsv4_tp2_noncsf_promotes_m128_and_csf_preserves_m32(
     )
     cfg = TUNING.default_config(query, _SM121)
     assert cfg.backend == "dynamic"
-    assert cfg.dynamic_tile_m == 128
+    assert cfg.dynamic_tile_m == expected_noncsf_tile_m
     validate_moe_decode_config(query, cfg, _SM121)
 
     q_csf = replace(query, csf_inline_scales=True)

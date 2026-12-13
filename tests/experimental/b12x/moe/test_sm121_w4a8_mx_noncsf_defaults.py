@@ -569,6 +569,54 @@ def test_non_sm121_dsv4_tp2_m2048_stays_m64(device: DeviceIdentity) -> None:
     validate_moe_decode_config(query, cfg, device)
 
 
+@pytest.mark.parametrize(
+    "override_kwargs",
+    [
+        {"io_dtype": "float16"},
+        {"split_fc1_scales": True},
+        {"collect_activation_amax": True},
+        {"controls": {"dynamic_w4a8_materialized": False}},
+        {"controls": {"dynamic_w4a8_repacked": False}},
+        {"controls": {"dynamic_w4a8_share_input": False}},
+    ],
+)
+def test_sm121_non_dsv4_high_density_exclusions_block_m128_in_both_gates(
+    override_kwargs: dict[str, object],
+) -> None:
+    # Non-DSV4 r/e=64 (>= 36) hits _impl.py:sm121_w4a8_mx_m128_eligible directly;
+    # explicit opt-outs must block M128 promotion across both _impl.py and _tuning.py.
+    query = _make_query(
+        num_experts=128,
+        hidden_size=4096,
+        intermediate_size=768,
+        top_k=8,
+        num_tokens=1024,
+        **override_kwargs,
+    )
+    cfg = _assert_default_valid_and_reachable(query, _SM121)
+    assert cfg.backend == "dynamic"
+    assert cfg.dynamic_tile_m == 64
+
+
+@pytest.mark.parametrize("num_tokens", [2049, 4096, 8192])
+@pytest.mark.parametrize("prequantized_input", [False, True])
+def test_sm121_dsv4_tp2_above_2048_preserves_m32(
+    num_tokens: int,
+    prequantized_input: bool,
+) -> None:
+    query = _make_query(
+        num_experts=256,
+        hidden_size=7168,
+        intermediate_size=1024,
+        top_k=8,
+        num_tokens=num_tokens,
+        prequantized_input=prequantized_input,
+    )
+    cfg = _assert_default_valid_and_reachable(query, _SM121)
+    assert cfg.backend == "dynamic"
+    assert cfg.dynamic_tile_m == 32
+
+
 def test_sm121_autotuner_retains_competing_micro_and_tiles() -> None:
     # Decode M=2 retains micro and dynamic M16/M32/M64/M128 in TUNING.choices.
     q_dec = _make_query(
