@@ -718,11 +718,7 @@ def test_sm121_kda_segment_default_config_and_choices(
     from dataclasses import replace
 
     from b12x.preparation import DeviceIdentity
-    from b12x.sequence._shared.delta_prefill.workspace import (
-        SM121_WINDOW_BYTES_BUDGET,
-        default_window_tiles,
-        tiles_capacity,
-    )
+    from b12x.sequence._shared.delta_prefill.workspace import tiles_capacity
     from b12x.sequence.kda_prefill._segment import SEGMENT_TUNING
     from b12x.sequence.kda_prefill._tuning import KdaPrefillQuery
 
@@ -749,6 +745,8 @@ def test_sm121_kda_segment_default_config_and_choices(
     base_window = min(full_window, max(max_seqs, 32))
     expected_window = full_window if expect_full_window else base_window
 
+    assert SEGMENT_TUNING.candidate_contract_version == 2
+
     cfg_121 = SEGMENT_TUNING.default_config(query, sm121)
     assert cfg_121.v_split == 32
     assert cfg_121.k_split == 1
@@ -756,9 +754,6 @@ def test_sm121_kda_segment_default_config_and_choices(
     assert cfg_121.window_tiles == expected_window
     SEGMENT_TUNING.validate_config(query, cfg_121, sm121)
 
-    l2_window = default_window_tiles(
-        heads, max_tokens, max_seqs, window_bytes_budget=SM121_WINDOW_BYTES_BUDGET
-    )
     for effort in ("off", "default", "audit"):
         active = replace(query, autotune_effort=effort)
         choices = {cfg for _, cfg in SEGMENT_TUNING.choices(active, sm121)}
@@ -772,9 +767,7 @@ def test_sm121_kda_segment_default_config_and_choices(
             for w in (32, 40, 64, full_window):
                 if max_seqs <= w <= full_window:
                     assert w in w_choices
-            for w in (l2_window, 16, 20, 128):
-                if max_seqs <= w <= full_window:
-                    assert w in w_choices
+            assert choices == {cfg for _, cfg in SEGMENT_TUNING.choices(active, None)}
 
     # Non-SM121 defaults and candidate sets stay unchanged.
     none_choices = {cfg for _, cfg in SEGMENT_TUNING.choices(query, None)}

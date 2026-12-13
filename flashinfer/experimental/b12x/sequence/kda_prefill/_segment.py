@@ -51,14 +51,17 @@ _LOG2E = 1.0 / math.log(2.0)
 from .._shared.delta_prefill.workspace import (
     BACKEND,
     CHUNK_TOKENS,
-    SM121_WINDOW_BYTES_BUDGET,
     STAGE_CHOICES,
     WORKSPACE_RECORD_BYTES,
-    default_window_tiles,
     validate_shared_memory,
 )
 from . import _impl
-from ._tuning import KdaPrefillConfig, KdaPrefillQuery, tiles_capacity
+from ._tuning import (
+    _SM121_L2_STATE_BYTES_MAX,
+    KdaPrefillConfig,
+    KdaPrefillQuery,
+    tiles_capacity,
+)
 
 __b12x_source_dependencies__ = (
     "b12x.sequence.kda_prefill._impl",
@@ -68,8 +71,6 @@ __b12x_source_dependencies__ = (
 
 _SEGMENT_V_SPLIT_CHOICES = (16, 32, 64, 128)
 _SEGMENT_WINDOW_CANDIDATES = (32, 40, 64)
-_SM121_SEGMENT_WINDOW_CANDIDATES = (16, 20, 128)
-_SM121_L2_STATE_BYTES_MAX = 4 << 20
 _SM121_L2_CAPACITY_BYTES = 24 << 20
 _PARAMETER_FIELDS = frozenset(("a_log_dtype", "dt_bias_dtype", "state_indices_dtype"))
 
@@ -89,7 +90,7 @@ _SEGMENT_INPUTS = (
 )
 
 
-def _default_segment_window(query: KdaPrefillQuery, device=None) -> int:
+def _default_segment_window(query: KdaPrefillQuery, device) -> int:
     total = tiles_capacity(query.max_tokens, query.max_seqs)
     base_window = min(total, max(int(query.max_seqs), 32))
     if device is not None and device.compute_capability == (12, 1):
@@ -183,23 +184,13 @@ def _segment_tuning_parameters(query: KdaPrefillQuery, device):
     full_window = tiles_capacity(query.max_tokens, query.max_seqs)
     min_window = int(query.max_seqs)
     default_window = _default_segment_window(query, device)
-    candidates = [default_window] + [
-        w for w in _SEGMENT_WINDOW_CANDIDATES if min_window <= w <= full_window
-    ]
-    if device is not None and device.compute_capability == (12, 1):
-        l2_window = default_window_tiles(
-            query.heads,
-            query.max_tokens,
-            query.max_seqs,
-            window_bytes_budget=SM121_WINDOW_BYTES_BUDGET,
+    windows = tuple(
+        dict.fromkeys(
+            [default_window]
+            + [w for w in _SEGMENT_WINDOW_CANDIDATES if min_window <= w <= full_window]
+            + [full_window]
         )
-        candidates.extend(
-            w
-            for w in (l2_window, *_SM121_SEGMENT_WINDOW_CANDIDATES)
-            if min_window <= w <= full_window
-        )
-    candidates.append(full_window)
-    windows = tuple(dict.fromkeys(candidates))
+    )
     return ParameterSpace.create(
         SEGMENT_TUNING.knobs,
         values={"window_tiles": windows},
@@ -241,7 +232,7 @@ SEGMENT_TUNING = TuningContract(
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="window_tiles", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=3,
+    candidate_contract_version=2,
     parameters=_segment_tuning_parameters,
 )
 
