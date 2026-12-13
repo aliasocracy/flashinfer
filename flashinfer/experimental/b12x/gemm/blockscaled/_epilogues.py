@@ -770,6 +770,33 @@ def _validate_swiglu_down_query(query, _device) -> None:
         raise TypeError("SwiGLUDownQuery.write_scale_rows must be a bool")
 
 
+def _is_sm121(device) -> bool:
+    if device is None:
+        return False
+    cap = getattr(device, "compute_capability", None)
+    if cap is None:
+        cap = getattr(getattr(device, "identity", None), "compute_capability", None)
+    return cap == (12, 1)
+
+
+def _default_swiglu_down_config(query: SwiGLUDownQuery, device=None) -> BackendConfig:
+    if (
+        _is_sm121(device)
+        and 1536 <= query.rows <= 8192
+        and 12288 <= query.padded_k <= 24576
+        and 2048 <= query.out_features <= 8192
+        and query.padded_k % 128 == 0
+    ):
+        # On SM121 (48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), large dense MLP
+        # down-projections (12288 <= padded_k <= 24576, 2048 <= out_features <= 8192,
+        # 1536 <= rows <= 8192) exceed L2 capacity and reload activations under
+        # the default 64x128/128x128 plans. Selecting the rasterized 128x256
+        # BK64 tactic halves A-tile reloads across N and improves L2 reuse for
+        # both plain and residual-addend execution.
+        return BackendConfig(backend="cutedsl_128x256_k64_raster")
+    return BackendConfig(backend="cutedsl")
+
+
 def _validate_swiglu_down_config(query, config, _device) -> None:
     if not isinstance(
         config, BackendConfig
@@ -786,7 +813,7 @@ SWIGLU_DOWN_CONTRACT = TuningContract(
     encode_query=lambda query: {f.name: getattr(query, f.name) for f in fields(query)},
     encode_config=asdict,
     decode_config=lambda payload: BackendConfig(**dict(payload)),
-    default_config=lambda _query, _device: BackendConfig(backend="cutedsl"),
+    default_config=_default_swiglu_down_config,
     validate_query=_validate_swiglu_down_query,
     validate_config=_validate_swiglu_down_config,
     candidate_contract_version=2,
