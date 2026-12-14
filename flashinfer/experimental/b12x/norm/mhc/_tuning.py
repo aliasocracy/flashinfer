@@ -525,22 +525,28 @@ def _has_sm121_default_decode_splits(
     return _is_sm121(device) and query.hidden_size == 4096 and query.max_tokens >= 8
 
 
+def _parse_int_control(raw, message: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(message)
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise ValueError(message) from exc
+    raise ValueError(message)
+
+
 def _parse_decode_splits(controls: FrozenMapping, hidden_size: int) -> int | None:
     raw = controls.get("B12X_MHC_DECODE_SPLITS")
     if raw in (None, ""):
         return None
-    if isinstance(raw, bool):
-        raise ValueError(
-            "decode source splits must be 0 or divide hidden size with "
-            "256-aligned slices in [1, 32]"
-        )
-    try:
-        splits = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            "decode source splits must be 0 or divide hidden size with "
-            "256-aligned slices in [1, 32]"
-        ) from exc
+    message = (
+        "decode source splits must be 0 or divide hidden size with "
+        "256-aligned slices in [1, 32]"
+    )
+    splits = _parse_int_control(raw, message)
     if splits == 0:
         return 0
     if (
@@ -549,10 +555,7 @@ def _parse_decode_splits(controls: FrozenMapping, hidden_size: int) -> int | Non
         or hidden_size % splits != 0
         or (hidden_size // splits) % _DECODE_SPLIT_THREADS != 0
     ):
-        raise ValueError(
-            "decode source splits must be 0 or divide hidden size with "
-            "256-aligned slices in [1, 32]"
-        )
+        raise ValueError(message)
     return splits
 
 
@@ -560,15 +563,78 @@ def _parse_decode_tile_n(controls: FrozenMapping) -> int | None:
     raw = controls.get("B12X_MHC_DECODE_TILE_N")
     if raw in (None, ""):
         return None
-    if isinstance(raw, bool):
-        raise ValueError("decode tile_n must divide 24")
-    try:
-        tile_n = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("decode tile_n must divide 24") from exc
+    tile_n = _parse_int_control(raw, "decode tile_n must divide 24")
     if tile_n <= 0 or _MIXES % tile_n:
         raise ValueError("decode tile_n must divide 24")
     return tile_n
+
+
+def _default_decode_finalize_groups(
+    hidden_size: int, threads: int, max_tokens: int
+) -> int:
+    if threads == 128 and max_tokens >= 10:
+        for groups in (8, 4, 2, 1):
+            if hidden_size % (2 * threads * groups) == 0:
+                return groups
+    return 1
+
+
+def _resolve_decode_finalize_geometry(
+    controls: FrozenMapping,
+    *,
+    hidden_size: int,
+    max_tokens: int,
+    has_norm_weight: bool,
+    capability: tuple[int, int] | None,
+) -> tuple[int, int]:
+    raw_threads = controls.get("B12X_MHC_DECODE_FINALIZE_THREADS")
+    if raw_threads not in (None, ""):
+        threads = _parse_int_control(
+            raw_threads,
+            "finalizer threads must evenly vectorize hidden size",
+        )
+    elif capability == (12, 1) and hidden_size == 4096:
+        threads = (
+            128
+            if max_tokens >= 16
+            else 512
+            if max_tokens >= 13
+            else 128
+            if max_tokens >= 10
+            else 512
+            if max_tokens >= 8
+            else 0
+        )
+    else:
+        threads = 0
+    if threads and (
+        threads <= 0 or threads > 1024 or threads % 32 or hidden_size % (2 * threads)
+    ):
+        raise ValueError("finalizer threads must evenly vectorize hidden size")
+    if threads and has_norm_weight and threads < 64:
+        raise ValueError("normalized single-CTA finalizer requires at least 64 threads")
+    raw_groups = controls.get("B12X_MHC_DECODE_FINALIZE_CTAS")
+    if not threads:
+        if raw_groups not in (None, ""):
+            groups = _parse_int_control(
+                raw_groups, "finalizer CTA groups must be a positive integer"
+            )
+            if groups <= 0:
+                raise ValueError("finalizer CTA groups must be a positive integer")
+        return 0, 1
+    if raw_groups not in (None, ""):
+        groups = _parse_int_control(
+            raw_groups, "finalizer CTA groups must be a positive integer"
+        )
+        if groups <= 0:
+            raise ValueError("finalizer CTA groups must be a positive integer")
+        if hidden_size % (2 * threads * groups) != 0:
+            raise ValueError(
+                f"hidden_size={hidden_size} must be divisible by "
+                f"2 * finalizer threads * groups={2 * threads * groups}"
+            )
+        return threads, groups
+    return threads, _default_decode_finalize_groups(hidden_size, threads, max_tokens)
 
 
 def _native_decode_pinned(query: MhcQuery, device: DeviceIdentity | None) -> bool:
@@ -665,6 +731,14 @@ def _validate_query(query, device):
             raise ValueError(
                 "decode bf16x2 requires hidden_size/source_splits divisible by 512"
             )
+    if query.operation in ("pre", "post_pre") and not query.lagged_mix:
+        _resolve_decode_finalize_geometry(
+            query.controls,
+            hidden_size=query.hidden_size,
+            max_tokens=query.max_tokens,
+            has_norm_weight=query.has_norm_weight,
+            capability=None if device is None else device.compute_capability,
+        )
 
 
 def _autotune_effort(query: MhcQuery) -> AutotuneEffort:

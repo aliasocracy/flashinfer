@@ -28,6 +28,7 @@ from ._tuning import (
     _native_decode_pinned,
     _parse_decode_splits,
     _parse_decode_tile_n,
+    _resolve_decode_finalize_geometry,
 )
 
 _CONTROL_NAMES = (
@@ -182,35 +183,14 @@ def _lower_native(query, config, device):
         from ._kernels import _validate_post_pre_partials_per_cta
 
         partials = _validate_post_pre_partials_per_cta(partials)
-    if route in ("pre", "decode"):
-        raw = controls.get("B12X_MHC_DECODE_FINALIZE_THREADS")
-        if raw is not None and raw != "":
-            threads = int(raw)
-        elif capability == (12, 1) and hidden == 4096:
-            threads = (
-                128
-                if tokens >= 16
-                else 512
-                if tokens >= 13
-                else 128
-                if tokens >= 10
-                else 512
-                if tokens >= 8
-                else 0
-            )
-        if threads and (
-            threads <= 0 or threads > 1024 or threads % 32 or hidden % (2 * threads)
-        ):
-            raise ValueError("finalizer threads must evenly vectorize hidden size")
-        if threads:
-            raw = controls.get("B12X_MHC_DECODE_FINALIZE_CTAS")
-            groups = (
-                int(raw)
-                if raw is not None
-                else 8
-                if threads == 128 and tokens >= 10
-                else 1
-            )
+    if route in ("pre", "decode") and not query.lagged_mix:
+        threads, groups = _resolve_decode_finalize_geometry(
+            controls,
+            hidden_size=hidden,
+            max_tokens=tokens,
+            has_norm_weight=query.has_norm_weight,
+            capability=capability,
+        )
     return _NativeLaunch(
         route,
         source_splits,
