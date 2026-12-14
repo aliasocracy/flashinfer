@@ -14,6 +14,8 @@ from b12x.gemm.blockscaled._epilogues import (
     SWIGLU_DOWN_COMPONENT,
     SWIGLU_DOWN_CONTRACT,
     SwiGLUDownQuery,
+    SwiGLUDownState,
+    _is_exact_inplace_alias,
     _tensors_overlap,
     swiglu_down_streamk_bytes,
 )
@@ -294,16 +296,156 @@ def test_tensors_overlap_handles_views_slices_and_disjoint_storage() -> None:
     b_disjoint = buf[8:]
     b_overlap = buf[4:12]
     b_view = a.view(8, 32)
+    b_same_slice = buf[:8]
     b_broadcast = a[:1].expand(8, 32)
     b_other = torch.empty((8, 32), dtype=torch.bfloat16)
 
     assert _tensors_overlap(a, a) is True
     assert _tensors_overlap(a, b_view) is True
+    assert _tensors_overlap(a, b_same_slice) is True
     assert _tensors_overlap(a, b_overlap) is True
     assert _tensors_overlap(a, b_broadcast) is True
     assert _tensors_overlap(a, b_disjoint) is False
     assert _tensors_overlap(a, b_other) is False
     assert _tensors_overlap(a[:0], a) is False
+
+    # Exact element-for-element alias checks.
+    assert _is_exact_inplace_alias(a, a) is True
+    assert _is_exact_inplace_alias(a, b_view) is True
+    assert _is_exact_inplace_alias(a, b_same_slice) is True
+    assert _is_exact_inplace_alias(a, b_overlap) is False
+    assert _is_exact_inplace_alias(a, b_disjoint) is False
+    assert _is_exact_inplace_alias(a, b_broadcast) is False
+    assert _is_exact_inplace_alias(a, a.view(torch.int16)) is False
+    sq = torch.empty((8, 8), dtype=torch.bfloat16)
+    assert _is_exact_inplace_alias(sq, sq.t()) is False
+
+    # Exact 2D row-strided disjointness: buf[::513] occupies rows {0, 513},
+    # disjoint from buf[1:513] (rows 1..512), but overlaps buf[1:514] (row 513),
+    # buf[0:512] (row 0), and interleaved buf[::2] vs buf[1:513].
+    big = torch.empty((1026, 32), dtype=torch.bfloat16)
+    assert _tensors_overlap(big[1:513], big[::513]) is False
+    assert _tensors_overlap(big[::513], big[1:513]) is False
+    assert _tensors_overlap(big[1:514], big[::513]) is True
+    assert _tensors_overlap(big[0:512], big[::513]) is True
+    assert _tensors_overlap(big[1:513], big[::2]) is True
+
+
+def test_swiglu_down_state_run_overlap_rules_fused_and_unfused_cpu() -> None:
+    """Shifted overlap raises on both fused and unfused paths; exact in-place succeeds only when fused."""
+    rows, width, padded_k, out_features = 1536, 128, 128, 128
+    query = _query(
+        rows=rows,
+        width=width,
+        padded_k=padded_k,
+        out_features=out_features,
+        residual_capable=True,
+        write_scale_rows=False,
+    )
+    gate_up = torch.empty((rows, 2 * width), dtype=torch.bfloat16)
+    vals = torch.empty((rows, padded_k), dtype=torch.float8_e4m3fn)
+    smma = torch.empty(
+        (1, (rows + 127) // 128, padded_k // 128, 32, 4, 4), dtype=torch.uint8
+    )
+    w_vals = torch.empty((out_features, padded_k), dtype=torch.float8_e4m3fn)
+    w_mma = torch.empty(
+        (1, out_features // 128, padded_k // 128, 32, 4, 4), dtype=torch.uint8
+    )
+    alpha_one = torch.ones((1,), dtype=torch.float32)
+
+    def _make_state(*, has_fused: bool):
+        calls: list[str] = []
+
+        def _quant(*_args, **_kwargs):
+            calls.append("quant")
+
+        def _dense(*_args, **_kwargs):
+            calls.append("dense")
+
+        def _dense_res(*_args, **_kwargs):
+            calls.append("dense_residual")
+
+        state = SwiGLUDownState(
+            query=query,
+            device=torch.device("cpu"),
+            swiglu_quant=_quant,
+            dense=_dense,
+            dense_residual=_dense_res if has_fused else None,
+            alpha_one=alpha_one,
+            writes_scale_rows=False,
+            uses_128x256=not has_fused,
+        )
+        return state, calls
+
+    # 1. Shifted overlap buf[:1536] vs buf[128:] must raise on BOTH fused and unfused paths
+    # before invoking any kernel or modifying storage.
+    shifted_buf = torch.randn((1664, out_features), dtype=torch.bfloat16)
+    shifted_before = shifted_buf.clone()
+    for has_fused in (True, False):
+        state, calls = _make_state(has_fused=has_fused)
+        with pytest.raises(
+            ValueError, match="exact element-for-element in-place aliases"
+        ):
+            state.run(
+                gate_up,
+                vals,
+                None,
+                smma,
+                w_vals,
+                w_mma,
+                shifted_buf[128:],
+                residual=shifted_buf[:1536],
+            )
+        assert calls == []
+        assert torch.equal(shifted_buf, shifted_before)
+
+    # 2. Exact in-place alias (same object and distinct identical-slice view) succeeds when fused
+    # and raises on unfused.
+    inplace_buf = torch.randn((rows, out_features), dtype=torch.bfloat16)
+    for out_view, res_view in (
+        (inplace_buf, inplace_buf),
+        (inplace_buf[:rows], inplace_buf[:rows]),
+    ):
+        fused_state, fused_calls = _make_state(has_fused=True)
+        fused_state.run(
+            gate_up, vals, None, smma, w_vals, w_mma, out_view, residual=res_view
+        )
+        assert fused_calls == ["quant", "dense_residual"]
+
+        unfused_state, unfused_calls = _make_state(has_fused=False)
+        with pytest.raises(ValueError, match="SwiGLUDown in-place residual requires"):
+            unfused_state.run(
+                gate_up, vals, None, smma, w_vals, w_mma, out_view, residual=res_view
+            )
+        assert unfused_calls == []
+
+    # 3. Disjoint slices succeed on both fused and unfused paths.
+    disjoint_buf = torch.zeros((2 * rows, out_features), dtype=torch.bfloat16)
+    fused_state, fused_calls = _make_state(has_fused=True)
+    fused_state.run(
+        gate_up,
+        vals,
+        None,
+        smma,
+        w_vals,
+        w_mma,
+        disjoint_buf[:rows],
+        residual=disjoint_buf[rows:],
+    )
+    assert fused_calls == ["quant", "dense_residual"]
+
+    unfused_state, unfused_calls = _make_state(has_fused=False)
+    unfused_state.run(
+        gate_up,
+        vals,
+        None,
+        smma,
+        w_vals,
+        w_mma,
+        disjoint_buf[:rows],
+        residual=disjoint_buf[rows:],
+    )
+    assert unfused_calls == ["quant", "dense"]
 
 
 def _make_swiglu_down_inputs(
@@ -610,8 +752,81 @@ def test_gpu_residual_capable_inplace_default_and_128x256_overlap_rejection() ->
         assert torch.equal(out_inplace, out_oop)
         graph.reset()
 
-        # Explicit 128x256 overrides skip dense_residual and must reject aliasing
-        # before modifying output/residual.
+        # Identical-view in-place alias (two distinct Tensor views over the exact same
+        # contiguous slice) must also succeed on default fused dense_residual.
+        alias_backing = torch.empty(
+            rows + 128, out_features, device="cuda", dtype=torch.bfloat16
+        )
+        alias_backing[:rows].copy_(residual_next)
+        out_alias_a = alias_backing[:rows]
+        res_alias_b = alias_backing[:rows]
+        assert out_alias_a is not res_alias_b
+        blockscaled.run_swiglu_down(
+            default_plan,
+            gate_up,
+            vals,
+            None,
+            smma,
+            w_vals,
+            w_mma_phys,
+            out_alias_a,
+            residual=res_alias_b,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(out_alias_a, out_oop)
+
+        # Shifted overlap (buf[:1536] vs buf[128:]) must raise on BOTH fused
+        # dense_residual (default_plan) and unfused 128x256 plans without mutating storage.
+        shifted_buf = torch.randn(
+            rows + 128, out_features, device="cuda", dtype=torch.bfloat16
+        )
+        shifted_before = shifted_buf.clone()
+        for plan in (default_plan, override_sk_plan, override_dp_plan):
+            with pytest.raises(
+                ValueError, match="exact element-for-element in-place aliases"
+            ):
+                blockscaled.run_swiglu_down(
+                    plan,
+                    gate_up,
+                    vals,
+                    None,
+                    smma,
+                    w_vals,
+                    w_mma_phys,
+                    shifted_buf[128:],
+                    residual=shifted_buf[:rows],
+                )
+            assert torch.equal(shifted_buf, shifted_before)
+
+        # Disjoint slices of the same base buffer must succeed on both fused and unfused plans.
+        disjoint_buf = torch.empty(
+            2 * rows, out_features, device="cuda", dtype=torch.bfloat16
+        )
+        disjoint_buf[rows:].copy_(residual_next)
+        for plan in (default_plan, override_dp_plan):
+            disjoint_buf[:rows].fill_(float("nan"))
+            blockscaled.run_swiglu_down(
+                plan,
+                gate_up,
+                vals,
+                None,
+                smma,
+                w_vals,
+                w_mma_phys,
+                disjoint_buf[:rows],
+                residual=disjoint_buf[rows:],
+            )
+            torch.cuda.synchronize()
+            assert torch.isfinite(disjoint_buf[:rows]).all()
+            cos_disjoint = F.cosine_similarity(
+                disjoint_buf[:rows].float().flatten(),
+                out_oop.float().flatten(),
+                dim=0,
+            ).item()
+            assert cos_disjoint >= 0.999
+
+        # Explicit 128x256 overrides skip dense_residual and must reject exact in-place
+        # aliasing before modifying output/residual.
         for plan in (override_sk_plan, override_dp_plan):
             buf = residual_init.clone()
             before = buf.clone()
@@ -630,27 +845,6 @@ def test_gpu_residual_capable_inplace_default_and_128x256_overlap_rejection() ->
                     residual=buf,
                 )
             assert torch.equal(buf, before)
-
-            # Overlapping slice view must also raise without corrupting storage.
-            slice_buf = torch.randn(
-                rows + 1, out_features, device="cuda", dtype=torch.bfloat16
-            )
-            slice_before = slice_buf.clone()
-            with pytest.raises(
-                ValueError, match="SwiGLUDown in-place residual requires"
-            ):
-                blockscaled.run_swiglu_down(
-                    plan,
-                    gate_up,
-                    vals,
-                    None,
-                    smma,
-                    w_vals,
-                    w_mma_phys,
-                    slice_buf[:rows],
-                    residual=slice_buf[1 : rows + 1],
-                )
-            assert torch.equal(slice_buf, slice_before)
 
 
 def test_gpu_explicit_streamk_tactic_workspace_parity_and_cudagraph() -> None:

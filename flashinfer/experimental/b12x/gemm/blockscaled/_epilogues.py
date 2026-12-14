@@ -856,6 +856,39 @@ def _can_fuse_residual(residual: torch.Tensor, output: torch.Tensor) -> bool:
     )
 
 
+def _is_exact_inplace_alias(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether ``a`` and ``b`` map every logical index to the exact same bytes."""
+    return (
+        a.is_contiguous()
+        and b.is_contiguous()
+        and a.device == b.device
+        and a.dtype == b.dtype
+        and a.shape == b.shape
+        and a.data_ptr() == b.data_ptr()
+    )
+
+
+def _contiguous_overlaps_row_strided_2d(
+    contig_span: tuple[int, int], strided: torch.Tensor
+) -> bool | None:
+    """Exact byte overlap between a contiguous span and a positive row-strided 2D view."""
+    if (
+        strided.ndim != 2
+        or strided.shape[0] <= 1
+        or strided.stride(1) != 1
+        or strided.stride(0) <= strided.shape[1]
+    ):
+        return None
+    elem = strided.element_size()
+    row_bytes = strided.shape[1] * elem
+    step = strided.stride(0) * elem
+    base = strided.data_ptr()
+    c_start, c_end = contig_span
+    first_row = max(0, (c_start - row_bytes - base) // step + 1)
+    last_row = min(strided.shape[0] - 1, (c_end - 1 - base) // step)
+    return first_row <= last_row
+
+
 def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
         return False
@@ -876,9 +909,21 @@ def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
         ptr = tensor.data_ptr()
         return ptr + min_off * elem, ptr + (max_off + 1) * elem
 
-    a_start, a_end = _byte_span(a)
-    b_start, b_end = _byte_span(b)
-    return a_start < b_end and b_start < a_end
+    a_span = _byte_span(a)
+    b_span = _byte_span(b)
+    if not (a_span[0] < b_span[1] and b_span[0] < a_span[1]):
+        return False
+    if a.is_contiguous():
+        exact = _contiguous_overlaps_row_strided_2d(a_span, b)
+        if exact is not None:
+            return exact
+    if b.is_contiguous():
+        exact = _contiguous_overlaps_row_strided_2d(b_span, a)
+        if exact is not None:
+            return exact
+    # For general non-contiguous views whose bounding byte spans intersect,
+    # reject conservatively rather than risking a data race.
+    return True
 
 
 @dataclass(frozen=True)
@@ -935,17 +980,22 @@ class SwiGLUDownState:
                 if scale_rows is None or scale_rows.shape == (1, 1)
                 else scale_rows
             )
-        if (
+        can_fuse_residual = (
             residual is not None
-            and (
-                self.dense_residual is None or not _can_fuse_residual(residual, output)
-            )
-            and _tensors_overlap(output, residual)
-        ):
-            raise ValueError(
-                "SwiGLUDown in-place residual requires a fused dense_residual "
-                "kernel; pass a distinct output buffer or a non-128x256 backend"
-            )
+            and self.dense_residual is not None
+            and _can_fuse_residual(residual, output)
+        )
+        if residual is not None and _tensors_overlap(output, residual):
+            if not _is_exact_inplace_alias(residual, output):
+                raise ValueError(
+                    "SwiGLUDown overlapping output and residual buffers must either "
+                    "be disjoint or exact element-for-element in-place aliases"
+                )
+            if not can_fuse_residual:
+                raise ValueError(
+                    "SwiGLUDown in-place residual requires a fused dense_residual "
+                    "kernel; pass a distinct output buffer or a non-128x256 backend"
+                )
         dense_sk_kwargs = (
             {"streamk_workspace_gpu": streamk_workspace}
             if (self.uses_128x256 and streamk_workspace is not None)
@@ -959,9 +1009,7 @@ class SwiGLUDownState:
                 scale_mma.view(-1),
             )
             if residual is not None:
-                if self.dense_residual is None or not _can_fuse_residual(
-                    residual, output
-                ):
+                if not can_fuse_residual:
                     self.dense(
                         a_tensor_gpu=values.view(rows, k, 1),
                         b_tensor_gpu=weight_values.view(n, k, 1),
