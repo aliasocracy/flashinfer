@@ -1119,3 +1119,31 @@ def test_fused_quant_a_ungrouped_and_grouped_expected_m1_all_row_parity(m: int) 
     assert torch.isfinite(out_g).all()
     ref_g = _ref(src_g.permute(0, 2, 1), b_g_q.values, b_g_q.scale_rows)
     torch.testing.assert_close(out_g, ref_g, atol=2.0, rtol=2e-2)
+
+
+def test_inferred_swap_ab_rejects_explicit_bk64_override_cpu() -> None:
+    """Inferred swap_ab for unaligned N must reject an explicit _tile_k_override=64 instead of rewriting it to 128."""
+    from types import SimpleNamespace
+
+    from b12x._lib.dense_gemm import execution as dense_exec
+    from b12x._lib.dense_gemm import preparation as dense_prep
+
+    a_desc = (SimpleNamespace(shape=(32, 4096, 1), device=None), None)
+    b_desc = (SimpleNamespace(shape=(5121, 4096, 1), device=None), None)
+    kwargs = dict(
+        ab_dtype="float8_e4m3fn",
+        sf_dtype="float8_e8m0fnu",
+        sf_vec_size=32,
+        c_dtype="bfloat16",
+        sm_count=48,
+        mma_tiler_mn=(128, 64),
+        _tile_k_override=64,
+    )
+    with pytest.raises(
+        ValueError, match="swapped MXFP8 dense_gemm requires tile_k=128"
+    ):
+        dense_prep._lower_dense_gemm(a_desc, b_desc, **kwargs)
+    with pytest.raises(
+        ValueError, match="swapped MXFP8 dense_gemm requires tile_k=128"
+    ):
+        dense_exec.dense_gemm(a_desc, b_desc, **kwargs)

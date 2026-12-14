@@ -693,6 +693,10 @@ def dense_gemm(
         # an explicitly forced incompatible BK64 still fails validation below.
         tile_k = 128
     if is_mxfp8 and swap_ab:
+        if _tile_k_override is not None and _tile_k_override != 128:
+            raise ValueError(
+                f"swapped MXFP8 dense_gemm requires tile_k=128, got {_tile_k_override}"
+            )
         # BK64 packed-scale staging requires the weight operand to remain in
         # the unswapped 128-row slot. Swapped storage therefore uses BK128.
         tile_k = 128
