@@ -2823,12 +2823,16 @@ def test_h24_decode_raw_observe_launchers_preserves_angle_specialization_cpu(
 
     monkeypatch.setattr(h24_decode, "_decode_runtime_args", lambda *a, **k: ())
     monkeypatch.setattr(h24_decode, "sm120_consumer_pdl_enabled", lambda *a, **k: False)
+
+    class _FakeCompiled:
+        def __init__(self, func: object, spec: object) -> None:
+            self.func = func
+            self.spec = spec
+
     monkeypatch.setattr(
         b12x_compiler,
         "compile",
-        lambda func, *args, compile_spec, **kw: SimpleNamespace(
-            func=func, spec=compile_spec
-        ),
+        lambda func, *args, compile_spec, **kw: _FakeCompiled(func, compile_spec),
     )
     monkeypatch.setattr(
         b12x_compiler, "run_compiled", lambda prog, args: ("replayed_raw", prog)
@@ -2974,12 +2978,16 @@ def test_prefill_mg_raw_observe_launchers_preserves_scale_rows_specialization_cp
     )
     monkeypatch.setattr(prefill_mg, "_to_cute", lambda t, *a, **k: t)
     monkeypatch.setattr(prefill_mg, "sm120_consumer_pdl_enabled", lambda *a, **k: False)
+
+    class _FakeCompiled:
+        def __init__(self, func: object, spec: object) -> None:
+            self.func = func
+            self.spec = spec
+
     monkeypatch.setattr(
         b12x_compiler,
         "compile",
-        lambda func, *args, compile_spec, **kw: SimpleNamespace(
-            func=func, spec=compile_spec
-        ),
+        lambda func, *args, compile_spec, **kw: _FakeCompiled(func, compile_spec),
     )
     replayed_progs: list[object] = []
     monkeypatch.setattr(
@@ -3110,24 +3118,32 @@ def test_h24_and_mg_metadata_registries_use_identity_not_equality_cpu() -> None:
     assert _lookup_prefill_mg_meta(reg_mg) == (False, False, True, False, True)
     assert _lookup_prefill_mg_meta(other_mg) is None
     assert _lookup_prefill_mg_meta(copy.copy(reg_mg)) is None
-    # Non-weakrefable fallback (SimpleNamespace) also rejects copy.copy().
+    # Non-weakrefable objects (and successive copy.copy chains reusing freed IDs) never retain or inherit metadata.
     from types import SimpleNamespace
 
-    ns_h24 = SimpleNamespace(tag="h24")
-    _record_h24_decode_meta(ns_h24, fuse_rope=True, split_angles=False)
-    assert _lookup_h24_decode_meta(ns_h24) == (True, False)
-    assert _lookup_h24_decode_meta(copy.copy(ns_h24)) is None
-    ns_mg = SimpleNamespace(tag="mg")
-    _record_prefill_mg_meta(
-        ns_mg,
-        fuse_q_rope=False,
-        fuse_mxfp8_out=False,
-        fuse_mxfp8_wo=True,
-        mxfp8_write_scale_rows=False,
-        has_extra=True,
-    )
-    assert _lookup_prefill_mg_meta(ns_mg) == (False, False, True, False, True)
-    assert _lookup_prefill_mg_meta(copy.copy(ns_mg)) is None
+    copies_h24: list[object] = []
+    copies_mg: list[object] = []
+    for i in range(64):
+        ns_h = SimpleNamespace(tag=i)
+        _record_h24_decode_meta(ns_h, fuse_rope=True, split_angles=False)
+        assert _lookup_h24_decode_meta(ns_h) is None
+        copies_h24.append(copy.copy(ns_h))
+        ns_m = SimpleNamespace(tag=i)
+        _record_prefill_mg_meta(
+            ns_m,
+            fuse_q_rope=False,
+            fuse_mxfp8_out=False,
+            fuse_mxfp8_wo=True,
+            mxfp8_write_scale_rows=False,
+            has_extra=True,
+        )
+        assert _lookup_prefill_mg_meta(ns_m) is None
+        copies_mg.append(copy.copy(ns_m))
+    gc.collect()
+    for c in copies_h24:
+        assert _lookup_h24_decode_meta(copy.copy(c)) is None
+    for c in copies_mg:
+        assert _lookup_prefill_mg_meta(copy.copy(c)) is None
 
     # Cyclic GC stress: re-entrant weakref eviction during registration must not deadlock or leak.
     class _CyclicProg:

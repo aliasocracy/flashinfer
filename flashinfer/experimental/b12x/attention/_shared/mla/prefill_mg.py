@@ -15617,7 +15617,6 @@ def _extract_mxfp8_wo_buffers(
     return values_u8, scale_rows_u8, scale_phys_u8, hpg, m_tiles
 
 
-_PREFILL_MG_LAUNCH_META_ATTR = "_b12x_prefill_mg_launch_meta"
 _PREFILL_MG_LAUNCH_META: dict[
     int, tuple[weakref.ReferenceType[object], tuple[bool, bool, bool, bool, bool]]
 ] = {}
@@ -15651,8 +15650,6 @@ def _record_prefill_mg_meta(
     try:
         ref = weakref.ref(program, _evict)
     except TypeError:
-        with suppress(Exception):
-            setattr(program, _PREFILL_MG_LAUNCH_META_ATTR, (prog_id, meta))
         return
     with _PREFILL_MG_LAUNCH_META_LOCK:
         _PREFILL_MG_LAUNCH_META[prog_id] = (ref, meta)
@@ -15661,26 +15658,10 @@ def _record_prefill_mg_meta(
 def _lookup_prefill_mg_meta(
     program: object,
 ) -> tuple[bool, bool, bool, bool, bool] | None:
-    prog_id = id(program)
     with _PREFILL_MG_LAUNCH_META_LOCK:
-        entry = _PREFILL_MG_LAUNCH_META.get(prog_id)
+        entry = _PREFILL_MG_LAUNCH_META.get(id(program))
         if entry is not None and entry[0]() is program:
             return entry[1]
-    attr = getattr(program, _PREFILL_MG_LAUNCH_META_ATTR, None)
-    if (
-        isinstance(attr, tuple)
-        and len(attr) == 2
-        and attr[0] == prog_id
-        and isinstance(attr[1], tuple)
-        and len(attr[1]) == 5
-    ):
-        return (
-            bool(attr[1][0]),
-            bool(attr[1][1]),
-            bool(attr[1][2]),
-            bool(attr[1][3]),
-            bool(attr[1][4]),
-        )
     return None
 
 

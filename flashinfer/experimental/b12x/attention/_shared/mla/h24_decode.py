@@ -532,7 +532,6 @@ def _normalize_split_arrive(
     return split_arrive
 
 
-_H24_DECODE_LAUNCH_META_ATTR = "_b12x_h24_decode_launch_meta"
 _H24_DECODE_LAUNCH_META: dict[
     int, tuple[weakref.ReferenceType[object], tuple[bool, bool]]
 ] = {}
@@ -554,28 +553,16 @@ def _record_h24_decode_meta(
     try:
         ref = weakref.ref(program, _evict)
     except TypeError:
-        with suppress(Exception):
-            setattr(program, _H24_DECODE_LAUNCH_META_ATTR, (prog_id, meta))
         return
     with _H24_DECODE_LAUNCH_META_LOCK:
         _H24_DECODE_LAUNCH_META[prog_id] = (ref, meta)
 
 
 def _lookup_h24_decode_meta(program: object) -> tuple[bool, bool] | None:
-    prog_id = id(program)
     with _H24_DECODE_LAUNCH_META_LOCK:
-        entry = _H24_DECODE_LAUNCH_META.get(prog_id)
+        entry = _H24_DECODE_LAUNCH_META.get(id(program))
         if entry is not None and entry[0]() is program:
             return entry[1]
-    attr = getattr(program, _H24_DECODE_LAUNCH_META_ATTR, None)
-    if (
-        isinstance(attr, tuple)
-        and len(attr) == 2
-        and attr[0] == prog_id
-        and isinstance(attr[1], tuple)
-        and len(attr[1]) == 2
-    ):
-        return bool(attr[1][0]), bool(attr[1][1])
     return None
 
 
