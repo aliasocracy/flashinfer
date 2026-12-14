@@ -1113,3 +1113,317 @@ def test_plan_p8_execution_none_config_fallback_uses_device_identity() -> None:
     )
     assert gmem_bare.scratch == gmem_none.scratch == gmem_sm120.scratch
     assert gmem_sm121.scratch_nbytes > gmem_sm120.scratch_nbytes
+
+
+def test_sm121_grouped_tile_pin_takes_precedence_over_default_and_race() -> None:
+    """An explicit nonzero grouped_tile_m runtime pin is preserved on SM121 and keeps choices consistent."""
+    from types import SimpleNamespace
+
+    from b12x.moe import fused_moe as moe
+    from b12x.moe._shared.p8.options import P8RuntimeOptions
+    from b12x.moe._shared.p8.plan import (
+        P8ProgramSpec,
+        arm_key,
+        launch_spec,
+        p8_capacity_scratch_nbytes,
+    )
+    from b12x.moe.fused_moe.trellismx_p8 import (
+        TrellisMxP8Backend,
+        TrellisMxP8Contract,
+        TrellisMxP8Descriptor,
+        TrellisMxP8Options,
+        plan_p8_execution,
+    )
+    from b12x.preparation import DetectedDevice
+    from b12x.preparation.types import plan_compile_jobs, plan_memory_requirements
+
+    experts, hidden, intermediate, top_k, tokens = 64, 4096, 512, 8, 160
+    rates = ("k2", "k3", "k4")
+
+    def _make_bundle(grouped_tile_m: int):
+        opts = P8RuntimeOptions(
+            compact_scale_storage=True,
+            compact_input_storage=True,
+            csf_inline_scales=True,
+            rp2_direct_max_tokens=16,
+            grouped_tile_m=grouped_tile_m,
+        )
+        spec = P8ProgramSpec.from_options(
+            opts,
+            rate_set=rates,
+            alphabet="e2m1",
+            experts=experts,
+            hidden=hidden,
+            intermediate=intermediate,
+            topk=top_k,
+            full_coupled=True,
+        )
+        backend = TrellisMxP8Backend(
+            package="b12x",
+            files=(("moe/_shared/p8/p8_native_kernel.py", "0" * 64),),
+            upstream=None,
+        )
+        contract = TrellisMxP8Contract(
+            device=torch.device("cpu"),
+            num_experts=experts,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            top_k=top_k,
+            bits=3,
+            rate_set=rates,
+            io_dtype="bfloat16",
+            activation="silu",
+            swiglu_limit=10.0,
+            swiglu_clamp_after_silu=False,
+            codebook="trellis",
+            alphabet="e2m1",
+            scale_format="ue8m0-k32",
+        )
+        options = TrellisMxP8Options(values=())
+        desc = TrellisMxP8Descriptor(
+            backend=backend,
+            contract=contract,
+            options=options,
+            _geometry=(),
+            _fields=(),
+            resident_nbytes=1024,
+            token=f"tok-pin-{grouped_tile_m}",
+            programs=("b12x.moe._shared.p8.p8_native_kernel:compile_p8_programs", spec),
+        )
+        activation = SimpleNamespace(
+            nonlinearity="silu",
+            swiglu_limit=10.0,
+            swiglu_clamp_after_silu=False,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+            io_dtype="bfloat16",
+        )
+        bundle = SimpleNamespace(
+            device=torch.device("cpu"),
+            representation=SimpleNamespace(value=SimpleNamespace(p8=desc)),
+            plan=SimpleNamespace(activation=activation),
+        )
+        return bundle, spec
+
+    sm121_dev = DetectedDevice(0, _SM121)
+
+    # 1. Explicit grouped_tile_m=32 pin stays at 32 on SM121 at M=160.
+    pinned_bundle, pinned_spec = _make_bundle(grouped_tile_m=32)
+    pinned_plan = plan_p8_execution(
+        experts=pinned_bundle,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+        routing=None,
+        invocation={},
+        override=None,
+        scale_expansion=None,
+    )
+    assert pinned_plan.query.grouped_tile_pin == 32
+    pinned_default = P8_TUNING.default_config(pinned_plan.query, _SM121)
+    assert pinned_default.grouped_tile_m == 0
+    P8_TUNING.validate_config(pinned_plan.query, pinned_default, _SM121)
+
+    for effort in ("off", "default", "audit"):
+        q_eff = replace(pinned_plan.query, autotune_effort=effort)
+        choices = [cfg for _, cfg in P8_TUNING.choices(q_eff, _SM121)]
+        assert pinned_default in choices
+        assert {cfg.grouped_tile_m for cfg in choices} == {0}
+
+    with pytest.raises(ValueError, match="pins its grouped tile M to 32"):
+        P8_TUNING.validate_config(
+            pinned_plan.query, P8LaunchConfig(grouped_tile_m=64), _SM121
+        )
+    with pytest.raises(ValueError, match="pins its grouped tile M to 32"):
+        P8_TUNING.validate_config(
+            pinned_plan.query, P8LaunchConfig(grouped_tile_m=32), _SM121
+        )
+
+    (pinned_job,) = plan_compile_jobs(pinned_plan, None, sm121_dev)
+    assert pinned_job.args[0].grouped_tile_m == 32
+    assert arm_key(pinned_job.args[0], True, False, tokens)[2] == 32
+    pinned_mem = plan_memory_requirements(pinned_plan, None, sm121_dev)
+    assert pinned_mem.scratch[0].nbytes == p8_capacity_scratch_nbytes(
+        pinned_spec, tokens
+    )
+
+    # Even direct launch_spec with an explicit grouped_tile_m=64 config preserves spec pin=32.
+    assert (
+        launch_spec(pinned_spec, P8LaunchConfig(grouped_tile_m=64)).grouped_tile_m == 32
+    )
+
+    # 2. Unpinned grouped_tile_m=0 still promotes to 64 on SM121 at M=160.
+    unpinned_bundle, _ = _make_bundle(grouped_tile_m=0)
+    unpinned_plan = plan_p8_execution(
+        experts=unpinned_bundle,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+        routing=None,
+        invocation={},
+        override=None,
+        scale_expansion=None,
+    )
+    assert unpinned_plan.query.grouped_tile_pin == 0
+    unpinned_default = P8_TUNING.default_config(unpinned_plan.query, _SM121)
+    assert unpinned_default.grouped_tile_m == 64
+    (unpinned_job,) = plan_compile_jobs(unpinned_plan, None, sm121_dev)
+    assert unpinned_job.args[0].grouped_tile_m == 64
+    assert arm_key(unpinned_job.args[0], True, False, tokens)[2] == 64
+
+    # 3. Direct arm with grouped_tile_pin=32 still promotes fc1_warps=8 and keeps grouped_tile_m=0.
+    q_direct_pinned = _make_query(
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=1152,
+        top_k=6,
+        num_tokens=16,
+        direct_tokens=16,
+        rate_set=rates,
+        csf_inline_scales=True,
+        alphabet="e2m1",
+        grouped_tile_pin=32,
+    )
+    direct_pinned_cfg = P8_TUNING.default_config(q_direct_pinned, _SM121)
+    assert direct_pinned_cfg.fc1_warps == 8
+    assert direct_pinned_cfg.grouped_tile_m == 0
+    P8_TUNING.validate_config(q_direct_pinned, direct_pinned_cfg, _SM121)
+
+    # 4. Invalid grouped_tile_pin is rejected by query validation.
+    with pytest.raises(ValueError, match="grouped_tile_pin must be one of"):
+        P8_TUNING.validate_query(
+            replace(pinned_plan.query, grouped_tile_pin=16), _SM121
+        )
+
+
+def test_sm121_grouped_tile_pin_m32_preserved_cuda() -> None:
+    """On SM121 at M=160, an explicit grouped_tile_m=32 pin executes tile M=32 and matches unpinned M=64."""
+    dev = _require_sm12x()
+    from b12x.moe._shared.p8.options import P8RuntimeOptions
+    from b12x.moe._shared.p8.p8_native_kernel import (
+        P8NativeTPMoE,
+        P8TensorSource,
+        compile_p8_programs,
+    )
+    from b12x.moe._shared.p8.plan import arm_key
+    from b12x.preparation import detect_device
+
+    experts, hidden, intermediate, topk, tokens = 64, 4096, 512, 8, 160
+    rates = ("k2", "k3", "k4")
+    tensors, metadata = _build_per_expert_csf_sidecar(
+        experts=experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        rates_order=rates,
+        alphabet="e2m1",
+    )
+    opts_pinned = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+        rp2_direct_max_tokens=16,
+        grouped_tile_m=32,
+    )
+    opts_unpinned = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+        rp2_direct_max_tokens=16,
+        grouped_tile_m=0,
+    )
+    rt_pinned = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        device=dev,
+        tp_rank=0,
+        world_size=2,
+        layer=0,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts_pinned,
+    )
+    rt_unpinned = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        device=dev,
+        tp_rank=0,
+        world_size=2,
+        layer=0,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts_unpinned,
+    )
+
+    dev_id = detect_device(dev).identity
+    sm121_id = dev_id if dev_id.compute_capability == (12, 1) else _SM121
+    q_pinned = _make_query(
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        top_k=topk,
+        num_tokens=tokens,
+        direct_tokens=16,
+        rate_set=rates,
+        csf_inline_scales=True,
+        alphabet="e2m1",
+        grouped_tile_pin=32,
+    )
+    q_unpinned = replace(q_pinned, grouped_tile_pin=0)
+
+    cfg_pinned = P8_TUNING.default_config(q_pinned, sm121_id)
+    cfg_unpinned = P8_TUNING.default_config(q_unpinned, sm121_id)
+    assert cfg_pinned.grouped_tile_m == 0
+    assert cfg_unpinned.grouped_tile_m == 64
+
+    spec_pinned = rt_pinned.launch_spec(cfg_pinned)
+    spec_unpinned = rt_unpinned.launch_spec(cfg_unpinned)
+    assert spec_pinned.grouped_tile_m == 32
+    assert spec_unpinned.grouped_tile_m == 64
+    assert arm_key(spec_pinned, True, False, tokens)[2] == 32
+    assert arm_key(spec_unpinned, True, False, tokens)[2] == 64
+    assert rt_pinned.launch_spec(cfg_unpinned).grouped_tile_m == 32
+
+    rt_pinned.install_compiled_programs(
+        compile_p8_programs(spec_pinned, tokens, torch.cuda.current_device()),
+        tokens,
+        cfg_pinned,
+    )
+    rt_unpinned.install_compiled_programs(
+        compile_p8_programs(spec_unpinned, tokens, torch.cuda.current_device()),
+        tokens,
+        cfg_unpinned,
+    )
+
+    torch.manual_seed(2028)
+    x = torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.25
+    ids = (
+        torch.stack([torch.randperm(experts, device=dev)[:topk] for _ in range(tokens)])
+        .to(torch.int32)
+        .contiguous()
+    )
+    w = torch.softmax(
+        torch.randn(tokens, topk, device=dev, dtype=torch.float32), dim=-1
+    ).contiguous()
+    (sp_pinned,) = rt_pinned.scratch_specs(dev, tokens, cfg_pinned)
+    (sp_unpinned,) = rt_unpinned.scratch_specs(dev, tokens, cfg_unpinned)
+    out_pinned = torch.full_like(x, float("nan"))
+    out_unpinned = torch.full_like(x, float("nan"))
+
+    rt_pinned(
+        x,
+        w,
+        ids,
+        out=out_pinned,
+        scratch=torch.full((sp_pinned.nbytes,), 0x5A, dtype=torch.uint8, device=dev),
+        config=cfg_pinned,
+    )
+    rt_unpinned(
+        x,
+        w,
+        ids,
+        out=out_unpinned,
+        scratch=torch.full((sp_unpinned.nbytes,), 0x5A, dtype=torch.uint8, device=dev),
+        config=cfg_unpinned,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_pinned).all()
+    assert torch.isfinite(out_unpinned).all()
+    rms = float(out_pinned.float().pow(2).mean().sqrt().item())
+    assert rms > 0.05
+    assert float((out_pinned.float() - out_unpinned.float()).abs().max().item()) == 0.0

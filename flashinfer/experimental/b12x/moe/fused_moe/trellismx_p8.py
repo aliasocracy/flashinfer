@@ -2103,7 +2103,10 @@ class TrellisMxP8Query:
     otherwise. ``mac_pin`` is a resident-grid cap the runtime pins at
     construction: such a runtime's calls never use a raced cap, so the race
     leaves the cap axis at ``0`` (the runtime's own cap) and rejects a
-    configuration that names another.
+    configuration that names another. ``grouped_tile_pin`` is a grouped-owner
+    tile M pinned at construction (``0`` keeps the row-count tile policy): when
+    non-zero, the default and race keep ``grouped_tile_m`` at ``0`` (the
+    runtime's own pin) and reject a configuration that names another.
     """
 
     backend: str
@@ -2118,6 +2121,7 @@ class TrellisMxP8Query:
     rate_set: tuple[str, ...] = ()
     direct_tokens: int
     mac_pin: int = 0
+    grouped_tile_pin: int = 0
     csf_inline_scales: bool = False
     alphabet: str = "e4m3"
     io_dtype: str = "bfloat16"
@@ -2257,7 +2261,7 @@ def _p8_default_config(query: TrellisMxP8Query, device) -> P8LaunchConfig:
     if _is_sm121(device):
         if _sm121_direct_csf_prefers_8_warps(query):
             return P8LaunchConfig(fc1_warps=8, rp2_stride=rp2_stride)
-        if _sm121_grouped_prefers_m64(query):
+        if not int(query.grouped_tile_pin) and _sm121_grouped_prefers_m64(query):
             return P8LaunchConfig(grouped_tile_m=64, rp2_stride=rp2_stride)
     return P8LaunchConfig(rp2_stride=rp2_stride)
 
@@ -2276,7 +2280,7 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
 
     direct = 0 < int(query.num_tokens) <= int(query.direct_tokens)
     grouped_m32_supported = _query_grouped_m32_supported(query)
-    if direct or not grouped_m32_supported:
+    if direct or int(query.grouped_tile_pin) or not grouped_m32_supported:
         grouped_tiles: tuple[int, ...] = (0,)
     else:
         grouped_tile = 32 if int(query.num_tokens) > 256 else 64
@@ -2326,6 +2330,11 @@ def _validate_p8_query(query, device) -> None:
     del device
     if not isinstance(query, TrellisMxP8Query):
         raise TypeError("query must be a TrellisMxP8Query")
+    if query.grouped_tile_pin not in (0, 32, 64):
+        raise ValueError(
+            "grouped_tile_pin must be one of (0, 32, 64); "
+            f"got {query.grouped_tile_pin!r}"
+        )
 
 
 def _validate_p8_config(query, config, device) -> None:
@@ -2345,6 +2354,11 @@ def _validate_p8_config(query, config, device) -> None:
             f"the runtime pins its resident-grid cap to {int(query.mac_pin)}; a "
             f"launch configuration cannot name another ({config.mac})"
         )
+    if int(query.grouped_tile_pin) and config.grouped_tile_m:
+        raise ValueError(
+            f"the runtime pins its grouped tile M to {int(query.grouped_tile_pin)}; a "
+            f"launch configuration cannot name another ({config.grouped_tile_m})"
+        )
     if config.direct_tile_m == 32 and (
         query.csf_inline_scales or query.alphabet != "e4m3"
     ):
@@ -2363,7 +2377,7 @@ def _validate_p8_config(query, config, device) -> None:
 #: races, measured on the complete invocation like every other b12x component.
 P8_TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=38,
+    query_schema_version=39,
     config_schema_version=32,
     query_fields=frozenset(field.name for field in fields(TrellisMxP8Query)),
     config_fields=frozenset(field.name for field in fields(P8LaunchConfig)),
@@ -2669,6 +2683,7 @@ def plan_p8_execution(
             rate_set=contract.rate_set,
             direct_tokens=direct_tokens,
             mac_pin=0 if spec.mac_override is None else int(spec.mac_override),
+            grouped_tile_pin=int(spec.grouped_tile_m),
             csf_inline_scales=bool(spec.csf_inline_scales),
             alphabet=contract.alphabet,
         )
