@@ -917,3 +917,205 @@ def test_sm121_mxfp8_expected_m_smaller_than_max_rows_all_row_parity(
 
     ref = (_deq(a_codes, a_scales) @ _deq(b_codes, b_scales).T).to(torch.bfloat16)
     torch.testing.assert_close(out_graph.squeeze(-1), ref, atol=2.0, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("sm_count", "generalize_mxfp8_split_k"),
+    [
+        (188, True),
+        (48, False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("m", "want_single_work_tile", "want_split_k"),
+    [
+        (15, True, 4),
+        (16, False, 4),
+        (17, False, 1),
+    ],
+)
+def test_split_k_candidate_boundary_m15_m16_m17_with_expected_m8(
+    sm_count: int,
+    generalize_mxfp8_split_k: bool,
+    m: int,
+    want_single_work_tile: bool,
+    want_split_k: int,
+) -> None:
+    """Split-K eligibility follows plan_m while non-split single_work_tile_per_cta and row limits enforce physical M."""
+    import cutlass
+
+    from b12x._lib.dense_gemm.config import _dense_gemm_policy_for
+
+    policy = _dense_gemm_policy_for(
+        m=m,
+        n=4096,
+        k=4096,
+        l=1,
+        ab_dtype=cutlass.Float8E4M3FN,
+        c_dtype=cutlass.BFloat16,
+        mma_tiler_mn=(16, 128),
+        cluster_shape_mn=(1, 1),
+        sm_count=sm_count,
+        tile_k=128,
+        expected_m=8,
+        generalize_mxfp8_split_k=generalize_mxfp8_split_k,
+    )
+    assert policy.single_work_tile_per_cta is want_single_work_tile
+    assert policy.split_k_slices == want_split_k
+
+
+def test_fused_quant_a_wide_tracks_use_m1_non_tma_across_lowering_paths_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prepared fused-quant lowering derives fused_quant_a_wide from policy.use_m1_non_tma for grouped and ungrouped plans."""
+    from contextlib import nullcontext
+
+    import cutlass
+
+    from b12x._lib.dense_gemm import preparation as dense_prep
+    from b12x._lib.dense_gemm.config import _dense_gemm_policy_for
+
+    seen_ungrouped: list[bool] = []
+    seen_grouped: list[bool] = []
+
+    monkeypatch.setattr(dense_prep.torch.cuda, "device", lambda _ord: nullcontext())
+    monkeypatch.setattr(
+        dense_prep,
+        "_get_compiled_dense_gemm_fused_quant_a",
+        lambda *args: seen_ungrouped.append(bool(args[-1])) or object(),
+    )
+    monkeypatch.setattr(
+        dense_prep,
+        "_get_compiled_dense_gemm_fused_quant_a_grouped",
+        lambda *args: seen_grouped.append(bool(args[-3])) or object(),
+    )
+
+    for m, expected_m, want_wide in ((8, 1, False), (1, 1, True)):
+        for grouped, groups in ((False, 1), (True, 2)):
+            policy = _dense_gemm_policy_for(
+                m=m,
+                n=1024,
+                k=2048,
+                l=groups,
+                ab_dtype=cutlass.Float8E4M3FN,
+                c_dtype=cutlass.BFloat16,
+                mma_tiler_mn=(16, 64),
+                cluster_shape_mn=(1, 1),
+                sm_count=48,
+                tile_k=128,
+                expected_m=expected_m,
+                generalize_mxfp8_split_k=True,
+            )
+            assert policy.use_m1_non_tma is want_wide
+            lowering = dense_prep._DenseFusedQuantLowering(
+                m=m,
+                n=1024,
+                k=2048,
+                groups=groups,
+                grouped=grouped,
+                source_shape=(m, groups, 2048) if grouped else (m, 2048),
+                source_strides=(groups * 2048, 2048, 1) if grouped else (2048, 1),
+                b_dtype="float8_e4m3fn",
+                sfb_dtype="float8_e8m0fnu",
+                expected_m=expected_m,
+                sm_count=48,
+                mma_tiler_mn=(16, 64),
+                policy=policy,
+                sfb_k_replicated=False,
+                b_tile_major=False,
+                a_inner_span=2048,
+                inv_rope=False,
+                head_dim=0,
+                nope_dim=0,
+                rope_dim=0,
+                positions_dtype="int32",
+                cos_sin_dtype="float32",
+                output_provided=True,
+                atomic_output_precleared=False,
+            )
+            dense_prep._compile_dense_fused_quant_lowering.__wrapped__(
+                lowering.to_dict(), 0
+            )
+            if grouped:
+                assert seen_grouped[-1] is want_wide
+            else:
+                assert seen_ungrouped[-1] is want_wide
+
+
+@pytest.mark.parametrize("m", [8, 1])
+def test_fused_quant_a_ungrouped_and_grouped_expected_m1_all_row_parity(m: int) -> None:
+    """Ungrouped and grouped fused-quant GEMMs match MXFP8 reference across all physical rows with expected_m=1."""
+    from b12x._lib.dense_gemm.compile import dense_gemm_fused_quant_a_grouped
+    from b12x._lib.dense_gemm.execution import dense_gemm_fused_quant_a
+    from b12x.gemm._shared.wo_mxfp8 import (
+        dequantize_mxfp8_rows_torch,
+        quantize_mxfp8_rows_torch,
+    )
+
+    device = require_b12x()
+    n, k = 1024, 2048
+
+    def _ref(
+        source_mkl: torch.Tensor, b_values: torch.Tensor, b_scale_rows: torch.Tensor
+    ) -> torch.Tensor:
+        a_q = quantize_mxfp8_rows_torch(source_mkl)
+        a_deq = dequantize_mxfp8_rows_torch(a_q.values, a_q.scale_rows).float()
+        b_deq = dequantize_mxfp8_rows_torch(b_values, b_scale_rows).float()
+        return torch.einsum("mkl,nkl->mnl", a_deq, b_deq).to(torch.bfloat16)
+
+    gen = torch.Generator(device=device).manual_seed(48100 + m)
+    # Give each physical row a distinct scale so row-zero aliasing fails immediately.
+    row_scales = (
+        torch.arange(1, m + 1, device=device, dtype=torch.bfloat16).unsqueeze(-1) * 0.25
+    )
+
+    # 1. Ungrouped eager fused quantization
+    src_u = (
+        torch.randn((m, k), generator=gen, device=device, dtype=torch.bfloat16)
+        * row_scales
+    ).contiguous()
+    b_u = (
+        torch.randn((n, k, 1), generator=gen, device=device, dtype=torch.bfloat16) / 32
+    ).contiguous()
+    b_u_q = quantize_mxfp8_rows_torch(b_u)
+    out_u = torch.full((m, n, 1), float("nan"), device=device, dtype=torch.bfloat16)
+    dense_gemm_fused_quant_a(
+        src_u,
+        b_u_q.values,
+        b_u_q.scale_mma,
+        out=out_u,
+        mma_tiler_mn=(16, 64),
+        expected_m=1,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out_u).all()
+    ref_u = _ref(src_u.unsqueeze(-1), b_u_q.values, b_u_q.scale_rows)
+    torch.testing.assert_close(out_u, ref_u, atol=2.0, rtol=2e-2)
+
+    # 2. Grouped fused quantization
+    groups = 2
+    src_g = (
+        torch.randn((m, groups, k), generator=gen, device=device, dtype=torch.bfloat16)
+        * row_scales.unsqueeze(1)
+    ).contiguous()
+    b_g = (
+        torch.randn((n, k, groups), generator=gen, device=device, dtype=torch.bfloat16)
+        / 32
+    ).contiguous()
+    b_g_q = quantize_mxfp8_rows_torch(b_g)
+    out_g = torch.full(
+        (groups, m, n), float("nan"), device=device, dtype=torch.bfloat16
+    ).as_strided((m, n, groups), (n, 1, m * n))
+    dense_gemm_fused_quant_a_grouped(
+        src_g,
+        b_g_q.values,
+        b_g_q.scale_mma,
+        groups=groups,
+        out=out_g,
+        mma_tiler_mn=(16, 64),
+        expected_m=1,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out_g).all()
+    ref_g = _ref(src_g.permute(0, 2, 1), b_g_q.values, b_g_q.scale_rows)
+    torch.testing.assert_close(out_g, ref_g, atol=2.0, rtol=2e-2)

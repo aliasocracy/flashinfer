@@ -1453,7 +1453,7 @@ def _lower_dense_gemm_fused_quant_a(
 @program_cache(scope="preparation")
 def _compile_dense_fused_quant_lowering(payload, device_ordinal):
     p = _DenseFusedQuantLowering.from_dict(payload)
-    one_m = (p.expected_m if p.expected_m is not None else p.m) == 1
+    one_m = p.policy.use_m1_non_tma
     split = p.policy.split_k_slices > 1
     partials = split and not p.policy.split_k_atomic_bf16
     with torch.cuda.device(device_ordinal):

@@ -223,7 +223,7 @@ def dense_gemm_fused_quant_a(
         rhs_values_tiled is not None,
         a_inner_span,
         kernel_c_l,
-        (expected_m if expected_m is not None else m) == 1,
+        policy.use_m1_non_tma,
     )
     compiled(
         source,

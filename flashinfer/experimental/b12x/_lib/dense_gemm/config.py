@@ -429,8 +429,13 @@ def _dense_gemm_policy_for(
         one_work_tile_per_cta and sched_m == 1 and sched_m <= tile_m and l == 1
     )
     use_m1_non_tma = ab_dtype == cutlass.Float8E4M3FN and sched_m == 1
+    plan_one_work_tile_per_cta = ((plan_m + tile_m - 1) // tile_m) * (
+        (n + tile_n - 1) // tile_n
+    ) * l <= max_active_clusters
     split_k_candidate = (
-        single_work_tile_per_cta
+        plan_one_work_tile_per_cta
+        and plan_m < 16
+        and plan_m <= tile_m
         and ab_dtype == cutlass.Float8E4M3FN
         and c_dtype == cutlass.BFloat16
         and plan_m <= 8
