@@ -10520,6 +10520,7 @@ def _workspace_pool_key(
     source_format: str = "modelopt_nvfp4",
     trellis_bits: int | None = None,
     trellis_codebook: str | None = None,
+    trellis_tile_config: tuple[int, int, int, int] | None = None,
 ) -> tuple:
     # Pool-backed workspaces are capacity-based. Avoid
     # exact-shape keys here or long-tail prompt lengths will accumulate one
@@ -10545,6 +10546,7 @@ def _workspace_pool_key(
         if implementation == "w4a16"
         else 0,
         (trellis_codebook or "") if implementation == "w4a16" else "",
+        trellis_tile_config if implementation == "w4a16" else None,
     )
 
 
@@ -10836,6 +10838,7 @@ def _resolve_workspace(
         source_format=plan.spec.source_format,
         trellis_bits=plan.trellis_bits,
         trellis_codebook=plan.trellis_codebook,
+        trellis_tile_config=plan.trellis_tile_config,
     )
     resolved = workspace.workspaces.get(key)
     if resolved is None and torch.cuda.is_current_stream_capturing():
@@ -12889,6 +12892,7 @@ def materialize_tp_moe_arena_workspaces(
             source_format=plan.spec.source_format,
             trellis_bits=plan.trellis_bits,
             trellis_codebook=plan.trellis_codebook,
+            trellis_tile_config=plan.trellis_tile_config,
         )
         existing_selection = selected.get(key)
         if existing_selection is None or required_nbytes > existing_selection[2]:

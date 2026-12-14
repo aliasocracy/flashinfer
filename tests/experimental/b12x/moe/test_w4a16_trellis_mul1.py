@@ -1823,6 +1823,7 @@ def test_mul1_legacy_workspace_pool_lookup_non_trellis_and_trellis(
             source_format=p.spec.source_format,
             trellis_bits=p.trellis_bits,
             trellis_codebook=p.trellis_codebook,
+            trellis_tile_config=p.trellis_tile_config,
         )
         sentinel = SimpleNamespace(state_E=p.state_E, max_rows=p.max_rows)
         pool.workspaces[key] = sentinel
@@ -1882,3 +1883,40 @@ def test_mul1_legacy_workspace_pool_lookup_non_trellis_and_trellis(
         (3, MUL1, (64, 128, 64, 128)),
         (2, MUL1, (64, 128, 64, 128)),
     ]
+
+    # Two valid MUL1 plans with the same geometry but distinct 128 vs 256 tile configs must not collide.
+    key_128 = _workspace_pool_key(
+        "w4a16",
+        quant_mode="w4a16",
+        activation="silu",
+        state_E=8,
+        weight_E=8,
+        max_rows=16,
+        k=512,
+        n=512,
+        num_topk=2,
+        device=device,
+        dtype=torch.bfloat16,
+        source_format="exl3",
+        trellis_bits=3,
+        trellis_codebook=MUL1,
+        trellis_tile_config=(64, 128, 64, 128),
+    )
+    key_256 = _workspace_pool_key(
+        "w4a16",
+        quant_mode="w4a16",
+        activation="silu",
+        state_E=8,
+        weight_E=8,
+        max_rows=16,
+        k=512,
+        n=512,
+        num_topk=2,
+        device=device,
+        dtype=torch.bfloat16,
+        source_format="exl3",
+        trellis_bits=3,
+        trellis_codebook=MUL1,
+        trellis_tile_config=(64, 256, 64, 256),
+    )
+    assert key_128 != key_256
