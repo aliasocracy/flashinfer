@@ -2325,9 +2325,13 @@ def test_prepared_fused_mxfp8_wo_rejects_absent_scale_rows_cpu(monkeypatch) -> N
         run_unified_prefill_mg(
             mxfp8_wo_out=mg_wo_without_rows, prepared=mg_prep_with, **mg_wo_kw
         )
-    with pytest.raises(ValueError, match="requires mxfp8_wo_out.scale_rows"):
+    with pytest.raises(ValueError, match="recorded specialization metadata"):
         run_unified_prefill_mg(
             mxfp8_wo_out=mg_wo_without_rows, prepared=object(), **mg_wo_kw
+        )
+    with pytest.raises(ValueError, match="recorded specialization metadata"):
+        run_unified_prefill_mg(
+            mxfp8_wo_out=mg_wo_with_rows, prepared=object(), **mg_wo_kw
         )
 
     # Explicitly overlapping scale_rows and scale_mma views are rejected; disjoint slices of one backing tensor succeed.
@@ -2549,17 +2553,12 @@ def test_retained_h24_decode_rejects_interleaved_angles_cpu(monkeypatch) -> None
         launch_h24_decode(
             *dec_args, has_extra=False, angles=a_split, _prepared=prep_no_rope
         )
-    # Raw launcher without H24DecodeLaunch metadata falls back to requiring split layout.
-    assert (
-        launch_h24_decode(
-            *dec_args, has_extra=False, angles=a_split, _prepared=object()
-        )
-        is not None
-    )
-    with pytest.raises(ValueError, match="requires split"):
-        launch_h24_decode(
-            *dec_args, has_extra=False, angles=a_interleaved, _prepared=object()
-        )
+    # Metadata-free raw launchers are rejected across split, interleaved, and no-RoPE replay.
+    for raw_angles in (a_split, a_interleaved, None):
+        with pytest.raises(ValueError, match="recorded angle specialization metadata"):
+            launch_h24_decode(
+                *dec_args, has_extra=False, angles=raw_angles, _prepared=object()
+            )
 
     # Prepared run_unified_decode also rejects interleaved (rows, 32, 2) before dispatching.
     from b12x.attention._shared.mla.traits import (
@@ -2798,3 +2797,248 @@ def test_tuning_contract_matrix_invariants_cpu() -> None:
                                 accepted += 1
     assert accepted > 0
     assert rejected > 0
+
+
+def test_h24_decode_raw_observe_launchers_preserves_angle_specialization_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Raw H24 decode executables extracted via observe_launchers() retain angle presence and layout validation."""
+    from types import SimpleNamespace
+
+    from b12x._lib import compiler as b12x_compiler
+    from b12x._lib.compile_plan import compile_only_launches
+    from b12x._lib.compiler import observe_launchers
+    from b12x.attention._shared.mla import h24_decode
+    from b12x.attention._shared.mla.h24_decode import launch_h24_decode
+
+    rows = 2
+    q_all = torch.empty((rows, 24, 512), dtype=torch.bfloat16)
+    kv_flat = torch.empty((2, 64 * 528), dtype=torch.uint8)
+    swa_idx = torch.zeros((rows, 64), dtype=torch.int32)
+    swa_len = torch.full((rows,), 64, dtype=torch.int32)
+    mid_out = torch.empty((rows, 24, 2, 512), dtype=torch.float32)
+    mid_lse = torch.empty((rows, 24, 2), dtype=torch.float32)
+    a_split = torch.empty((rows, 64), dtype=torch.float32)
+    a_interleaved = torch.empty((rows, 32, 2), dtype=torch.float32)
+
+    monkeypatch.setattr(h24_decode, "_decode_runtime_args", lambda *a, **k: ())
+    monkeypatch.setattr(h24_decode, "sm120_consumer_pdl_enabled", lambda *a, **k: False)
+    monkeypatch.setattr(
+        b12x_compiler,
+        "compile",
+        lambda func, *args, compile_spec, **kw: SimpleNamespace(
+            func=func, spec=compile_spec
+        ),
+    )
+    monkeypatch.setattr(
+        b12x_compiler, "run_compiled", lambda prog, args: ("replayed_raw", prog)
+    )
+
+    dec_args = (
+        q_all,
+        kv_flat,
+        swa_idx,
+        mid_out,
+        mid_lse,
+        swa_len,
+        kv_flat,
+        swa_idx,
+        swa_len,
+        512**-0.5,
+        1.0,
+        64,
+        128,
+        0,
+        2,
+        2,
+        1,
+        64 * 528,
+        64,
+        0,
+        swa_idx,
+        0,
+    )
+
+    with compile_only_launches(), observe_launchers() as observed_split:
+        launch_h24_decode(*dec_args, has_extra=False, angles=a_split)
+    with compile_only_launches(), observe_launchers() as observed_interleaved:
+        launch_h24_decode(*dec_args, has_extra=False, angles=a_interleaved)
+    with compile_only_launches(), observe_launchers() as observed_no_rope:
+        launch_h24_decode(*dec_args, has_extra=False, angles=None)
+
+    assert len(observed_split) == 1
+    assert len(observed_interleaved) == 1
+    assert len(observed_no_rope) == 1
+    raw_split = observed_split[0]
+    raw_interleaved = observed_interleaved[0]
+    raw_no_rope = observed_no_rope[0]
+
+    # Exact matches succeed for all three raw executables (including interleaved).
+    assert (
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_split, _prepared=raw_split
+        )[1]
+        is raw_split
+    )
+    assert (
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_interleaved, _prepared=raw_interleaved
+        )[1]
+        is raw_interleaved
+    )
+    assert (
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=None, _prepared=raw_no_rope
+        )[1]
+        is raw_no_rope
+    )
+
+    # All six incompatible angle presence/layout combinations are rejected.
+    with pytest.raises(ValueError, match="q_angles presence differs"):
+        launch_h24_decode(*dec_args, has_extra=False, angles=None, _prepared=raw_split)
+    with pytest.raises(ValueError, match="q_angles presence differs"):
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=None, _prepared=raw_interleaved
+        )
+    with pytest.raises(ValueError, match="q_angles presence differs"):
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_split, _prepared=raw_no_rope
+        )
+    with pytest.raises(ValueError, match="q_angles presence differs"):
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_interleaved, _prepared=raw_no_rope
+        )
+    with pytest.raises(ValueError, match="q_angles layout differs"):
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_interleaved, _prepared=raw_split
+        )
+    with pytest.raises(ValueError, match="q_angles layout differs"):
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_split, _prepared=raw_interleaved
+        )
+
+
+@pytest.mark.parametrize("has_extra", [False, True])
+def test_prefill_mg_raw_observe_launchers_preserves_scale_rows_specialization_cpu(
+    has_extra: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Raw MG prefill executables extracted via observe_launchers() enforce bidirectional scale_rows and mode checks."""
+    from types import SimpleNamespace
+
+    from b12x._lib import compiler as b12x_compiler
+    from b12x._lib.compile_plan import compile_only_launches
+    from b12x._lib.compiler import observe_launchers
+    from b12x.attention._shared.mla import prefill_mg
+    from b12x.attention._shared.mla.prefill_mg import run_unified_prefill_mg
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+    )
+    from b12x._lib.scratch_layout import (
+        wo_mxfp8_row_storage_shapes,
+        wo_mxfp8_row_views_from_bases,
+    )
+
+    rows = 2
+    group_width = 8 * 512
+    q_mg = torch.empty((rows, 16, 512), dtype=torch.bfloat16)
+    kv_mg = torch.empty((2, 64 * 528), dtype=torch.uint8)
+    idx_t = torch.zeros((rows, 64), dtype=torch.int32)
+    lens_t = torch.full((rows,), 64, dtype=torch.int32)
+    lse_mg = torch.empty((rows, 16), dtype=torch.float32)
+    pos_t = torch.zeros((rows,), dtype=torch.int32)
+    cs_t = torch.empty((16, 64), dtype=torch.float32)
+
+    mg_val_shape, mg_sr_shape, mg_sm_shape = wo_mxfp8_row_storage_shapes(
+        tokens=rows, groups=2, group_width=group_width
+    )
+    mg_vals, mg_scale_rows, mg_scale_mma = wo_mxfp8_row_views_from_bases(
+        torch.empty(mg_val_shape, dtype=torch.float8_e4m3fn),
+        torch.empty(mg_sr_shape, dtype=torch.uint8),
+        torch.empty(mg_sm_shape, dtype=torch.uint8),
+        m=rows,
+        k=group_width,
+        num_groups=2,
+    )
+    wo_with_rows = SimpleNamespace(
+        values=mg_vals, scale_rows=mg_scale_rows, scale_mma=mg_scale_mma
+    )
+    wo_without_rows = SimpleNamespace(
+        values=mg_vals, scale_rows=None, scale_mma=mg_scale_mma
+    )
+
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda *a, **k: SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setattr(prefill_mg, "_to_cute", lambda t, *a, **k: t)
+    monkeypatch.setattr(prefill_mg, "sm120_consumer_pdl_enabled", lambda *a, **k: False)
+    monkeypatch.setattr(
+        b12x_compiler,
+        "compile",
+        lambda func, *args, compile_spec, **kw: SimpleNamespace(
+            func=func, spec=compile_spec
+        ),
+    )
+    replayed_progs: list[object] = []
+    monkeypatch.setattr(
+        prefill_mg, "run_compiled", lambda prog, args: replayed_progs.append(prog)
+    )
+
+    mg_kw = dict(
+        q=q_mg,
+        kv_cache=kv_mg,
+        topk_indices=idx_t,
+        sm_scale=512**-0.5,
+        compute_mode=ComputeMode.BF16,
+        mg_n_hg=1,
+        model_type=ModelType.DSV41,
+        scale_format=ScaleFormat.NVFP4_E4M3,
+        topk_length=lens_t,
+        page_block_size=64,
+        output=None,
+        lse_out=lse_mg,
+        positions=pos_t,
+        cos_sin_cache=cs_t,
+        mxfp8_heads_per_group=8,
+    )
+    if has_extra:
+        mg_kw.update(
+            extra_kv_cache=kv_mg,
+            extra_indices=idx_t,
+            extra_topk_length=lens_t,
+            extra_page_block_size=64,
+        )
+
+    with compile_only_launches(), observe_launchers() as observed_without:
+        run_unified_prefill_mg(mxfp8_wo_out=wo_without_rows, **mg_kw)
+    with compile_only_launches(), observe_launchers() as observed_with:
+        run_unified_prefill_mg(mxfp8_wo_out=wo_with_rows, **mg_kw)
+
+    assert len(observed_without) == 1
+    assert len(observed_with) == 1
+    raw_without = observed_without[0]
+    raw_with = observed_with[0]
+
+    # Matching scale_rows presence succeeds in both modes.
+    run_unified_prefill_mg(mxfp8_wo_out=wo_without_rows, prepared=raw_without, **mg_kw)
+    assert replayed_progs[-1] is raw_without
+    run_unified_prefill_mg(mxfp8_wo_out=wo_with_rows, prepared=raw_with, **mg_kw)
+    assert replayed_progs[-1] is raw_with
+
+    # Mismatched scale_rows presence is rejected in BOTH directions.
+    with pytest.raises(ValueError, match="scale_rows presence differs"):
+        run_unified_prefill_mg(mxfp8_wo_out=wo_with_rows, prepared=raw_without, **mg_kw)
+    with pytest.raises(ValueError, match="scale_rows presence differs"):
+        run_unified_prefill_mg(mxfp8_wo_out=wo_without_rows, prepared=raw_with, **mg_kw)
+
+    # Mode mismatch (BF16 output against MXFP8-WO raw launcher) is rejected.
+    bf16_out = torch.empty((rows, 16, 512), dtype=torch.bfloat16)
+    bf16_kw = {
+        k: v
+        for k, v in mg_kw.items()
+        if k not in ("output", "positions", "cos_sin_cache", "mxfp8_heads_per_group")
+    }
+    with pytest.raises(ValueError, match="MXFP8 WO output mode differs"):
+        run_unified_prefill_mg(output=bf16_out, prepared=raw_without, **bf16_kw)

@@ -30,9 +30,11 @@ Supports:
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 import functools
 import threading
+import weakref
 from typing import Literal
 
 import cuda.bindings.driver as cuda
@@ -528,6 +530,34 @@ def _normalize_split_arrive(
             f"{None if split_arrive is None else (tuple(split_arrive.shape), split_arrive.dtype, split_arrive.stride())}"
         )
     return split_arrive
+
+
+_H24_DECODE_LAUNCH_META_ATTR = "_b12x_h24_decode_launch_meta"
+_H24_DECODE_LAUNCH_META: weakref.WeakKeyDictionary[object, tuple[bool, bool]] = (
+    weakref.WeakKeyDictionary()
+)
+_H24_DECODE_LAUNCH_META_LOCK = threading.Lock()
+
+
+def _record_h24_decode_meta(
+    program: object, *, fuse_rope: bool, split_angles: bool
+) -> None:
+    meta = (bool(fuse_rope), bool(split_angles))
+    with suppress(Exception):
+        setattr(program, _H24_DECODE_LAUNCH_META_ATTR, meta)
+    with _H24_DECODE_LAUNCH_META_LOCK:
+        with suppress(TypeError):
+            _H24_DECODE_LAUNCH_META[program] = meta
+
+
+def _lookup_h24_decode_meta(program: object) -> tuple[bool, bool] | None:
+    meta = getattr(program, _H24_DECODE_LAUNCH_META_ATTR, None)
+    if isinstance(meta, tuple) and len(meta) == 2:
+        return bool(meta[0]), bool(meta[1])
+    with _H24_DECODE_LAUNCH_META_LOCK:
+        with suppress(TypeError):
+            return _H24_DECODE_LAUNCH_META.get(program)
+    return None
 
 
 @dataclass(frozen=True)
@@ -6802,20 +6832,27 @@ def launch_h24_decode(
         angles, rows, require_contiguous=retained_angles
     )
     fuse_rope = angles_2d is not None
+    prepared_program = None
     if _prepared is not None:
         if isinstance(_prepared, H24DecodeLaunch):
-            if _prepared.fuse_rope != fuse_rope:
+            prepared_meta = (_prepared.fuse_rope, _prepared.split_angles)
+            prepared_program = _prepared.program
+        else:
+            prepared_meta = _lookup_h24_decode_meta(_prepared)
+            if prepared_meta is None:
                 raise ValueError(
-                    "H24 decode replay q_angles presence differs from prepared plan"
+                    "H24 decode retained replay requires H24DecodeLaunch or a "
+                    "launcher with recorded angle specialization metadata"
                 )
-            if fuse_rope and _prepared.split_angles != split_angles:
-                raise ValueError(
-                    "H24 decode replay q_angles layout differs from prepared plan"
-                )
-        elif fuse_rope and not split_angles:
+            prepared_program = _prepared
+        prepared_fuse_rope, prepared_split_angles = prepared_meta
+        if prepared_fuse_rope != fuse_rope:
             raise ValueError(
-                "retained H24 decode fused Q-RoPE requires split [rows, 64] or "
-                "[rows, 2, 32] FP32 angles"
+                "H24 decode replay q_angles presence differs from prepared plan"
+            )
+        if fuse_rope and prepared_split_angles != split_angles:
+            raise ValueError(
+                "H24 decode replay q_angles layout differs from prepared plan"
             )
     split_swa_args = (
         None
@@ -6852,10 +6889,7 @@ def launch_h24_decode(
         fused_merge=fused_merge,
     )
     if _prepared is not None:
-        program = (
-            _prepared.program if isinstance(_prepared, H24DecodeLaunch) else _prepared
-        )
-        return run_compiled(program, args)
+        return run_compiled(prepared_program, args)
 
     traits = make_unified_traits(
         ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
@@ -7129,6 +7163,11 @@ def launch_h24_decode(
         entry = kernel.call_pertok_rope if fuse_rope else kernel.call_pertok
     compiled = launch(entry, compile_spec=spec, compile_args=args, runtime_args=args)
     if compile_only_launches_enabled():
+        _record_h24_decode_meta(
+            compiled,
+            fuse_rope=fuse_rope,
+            split_angles=split_angles,
+        )
         return H24DecodeLaunch(
             program=compiled,
             fuse_rope=fuse_rope,

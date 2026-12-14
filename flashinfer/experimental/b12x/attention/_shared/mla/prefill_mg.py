@@ -9,7 +9,10 @@ from global/L2.
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass, replace
+import threading
+import weakref
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -15614,6 +15617,46 @@ def _extract_mxfp8_wo_buffers(
     return values_u8, scale_rows_u8, scale_phys_u8, hpg, m_tiles
 
 
+_PREFILL_MG_LAUNCH_META_ATTR = "_b12x_prefill_mg_launch_meta"
+_PREFILL_MG_LAUNCH_META: weakref.WeakKeyDictionary[
+    object, tuple[bool, bool, bool, bool]
+] = weakref.WeakKeyDictionary()
+_PREFILL_MG_LAUNCH_META_LOCK = threading.Lock()
+
+
+def _record_prefill_mg_meta(
+    program: object,
+    *,
+    fuse_q_rope: bool,
+    fuse_mxfp8_out: bool,
+    fuse_mxfp8_wo: bool,
+    mxfp8_write_scale_rows: bool,
+) -> None:
+    meta = (
+        bool(fuse_q_rope),
+        bool(fuse_mxfp8_out),
+        bool(fuse_mxfp8_wo),
+        bool(mxfp8_write_scale_rows),
+    )
+    with suppress(Exception):
+        setattr(program, _PREFILL_MG_LAUNCH_META_ATTR, meta)
+    with _PREFILL_MG_LAUNCH_META_LOCK:
+        with suppress(TypeError):
+            _PREFILL_MG_LAUNCH_META[program] = meta
+
+
+def _lookup_prefill_mg_meta(
+    program: object,
+) -> tuple[bool, bool, bool, bool] | None:
+    meta = getattr(program, _PREFILL_MG_LAUNCH_META_ATTR, None)
+    if isinstance(meta, tuple) and len(meta) == 4:
+        return bool(meta[0]), bool(meta[1]), bool(meta[2]), bool(meta[3])
+    with _PREFILL_MG_LAUNCH_META_LOCK:
+        with suppress(TypeError):
+            return _PREFILL_MG_LAUNCH_META.get(program)
+    return None
+
+
 @dataclass(frozen=True)
 class PrefillMgLaunch:
     """Prepared native MG prefill executable handle for direct b12x replay."""
@@ -16447,44 +16490,68 @@ def _sparse_mla_prefill_mg_flat_launch(
         entry = kernel.call_dual if has_extra else kernel
     if prepared is not None:
         if isinstance(prepared, PrefillMgLaunch):
-            if prepared.fuse_q_rope != fuse_q_rope:
-                raise ValueError(
-                    "SM120 sparse MLA MG replay q_angles presence differs from prepared plan"
-                )
-            if prepared.fuse_mxfp8_out != fuse_mxfp8_out:
-                raise ValueError(
-                    "SM120 sparse MLA MG replay MXFP8 output mode differs from prepared plan"
-                )
-            if prepared.fuse_mxfp8_wo != fuse_mxfp8_wo:
-                raise ValueError(
-                    "SM120 sparse MLA MG replay MXFP8 WO output mode differs from prepared plan"
-                )
-            if fuse_mxfp8_wo and (mxfp8_scale_rows_u8 is not None) != bool(
-                prepared.mxfp8_write_scale_rows
-            ):
-                raise ValueError(
-                    "SM120 sparse MLA MG replay mxfp8_wo_out.scale_rows presence "
-                    "differs from prepared plan"
-                )
-            return run_compiled(prepared.program, args)
-        if fuse_mxfp8_wo and mxfp8_scale_rows_u8 is None:
-            raise ValueError(
-                "retained SM120 sparse MLA MG fused MXFP8 WO without launch "
-                "metadata requires mxfp8_wo_out.scale_rows"
+            prepared_meta = (
+                prepared.fuse_q_rope,
+                prepared.fuse_mxfp8_out,
+                prepared.fuse_mxfp8_wo,
+                bool(prepared.mxfp8_write_scale_rows),
             )
-        return run_compiled(prepared, args)
+            prepared_program = prepared.program
+        else:
+            prepared_meta = _lookup_prefill_mg_meta(prepared)
+            if prepared_meta is None:
+                raise ValueError(
+                    "SM120 sparse MLA MG retained replay requires PrefillMgLaunch or a "
+                    "launcher with recorded specialization metadata"
+                )
+            prepared_program = prepared
+        (
+            prepared_fuse_q_rope,
+            prepared_fuse_mxfp8_out,
+            prepared_fuse_mxfp8_wo,
+            prepared_write_scale_rows,
+        ) = prepared_meta
+        if prepared_fuse_q_rope != fuse_q_rope:
+            raise ValueError(
+                "SM120 sparse MLA MG replay q_angles presence differs from prepared plan"
+            )
+        if prepared_fuse_mxfp8_out != fuse_mxfp8_out:
+            raise ValueError(
+                "SM120 sparse MLA MG replay MXFP8 output mode differs from prepared plan"
+            )
+        if prepared_fuse_mxfp8_wo != fuse_mxfp8_wo:
+            raise ValueError(
+                "SM120 sparse MLA MG replay MXFP8 WO output mode differs from prepared plan"
+            )
+        if (
+            fuse_mxfp8_wo
+            and (mxfp8_scale_rows_u8 is not None) != prepared_write_scale_rows
+        ):
+            raise ValueError(
+                "SM120 sparse MLA MG replay mxfp8_wo_out.scale_rows presence "
+                "differs from prepared plan"
+            )
+        return run_compiled(prepared_program, args)
     compiled = b12x_launch(
         entry, compile_spec=compile_spec, compile_args=args, runtime_args=args
     )
     if compile_only_launches_enabled():
+        write_scale_rows = (
+            True if not fuse_mxfp8_wo else (mxfp8_scale_rows_u8 is not None)
+        )
+        _record_prefill_mg_meta(
+            compiled,
+            fuse_q_rope=fuse_q_rope,
+            fuse_mxfp8_out=fuse_mxfp8_out,
+            fuse_mxfp8_wo=fuse_mxfp8_wo,
+            mxfp8_write_scale_rows=write_scale_rows,
+        )
         return PrefillMgLaunch(
             program=compiled,
             fuse_q_rope=fuse_q_rope,
             fuse_mxfp8_out=fuse_mxfp8_out,
             fuse_mxfp8_wo=fuse_mxfp8_wo,
-            mxfp8_write_scale_rows=(
-                True if not fuse_mxfp8_wo else (mxfp8_scale_rows_u8 is not None)
-            ),
+            mxfp8_write_scale_rows=write_scale_rows,
         )
     return compiled
 
