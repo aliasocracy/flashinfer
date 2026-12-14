@@ -951,6 +951,8 @@ class SwiGLUDownState:
         stream=None,
         streamk_workspace: torch.Tensor | None = None,
     ) -> None:
+        if not output.is_contiguous():
+            raise ValueError("SwiGLUDownState.run requires a contiguous output tensor")
         rows = int(gate_up.shape[0])
         k = self.query.padded_k
         n = self.query.out_features

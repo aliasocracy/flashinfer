@@ -447,6 +447,80 @@ def test_swiglu_down_state_run_overlap_rules_fused_and_unfused_cpu() -> None:
     )
     assert unfused_calls == ["quant", "dense"]
 
+    # Non-contiguous output (including strided views like buf[::513] paired with
+    # disjoint residual buf[1:513], or without residual) must be rejected before
+    # quantization or DenseGemm dispatch on both fused and unfused paths so the
+    # packed DenseGemm output layout cannot overwrite neighboring rows.
+    strided_buf = torch.randn(rows + 512, out_features, dtype=torch.bfloat16)
+    strided_before = strided_buf.clone()
+    noncontig_out = strided_buf[::513] if rows == 2 else strided_buf[rows::2]
+    if noncontig_out.shape[0] != rows:
+        strided_buf = torch.randn(3 * rows, out_features, dtype=torch.bfloat16)
+        strided_before = strided_buf.clone()
+        noncontig_out = strided_buf[rows::2]
+    assert not noncontig_out.is_contiguous()
+    for has_fused in (True, False):
+        state, calls = _make_state(has_fused=has_fused)
+        for res in (None, strided_buf[:rows]):
+            with pytest.raises(ValueError, match="requires a contiguous output tensor"):
+                state.run(
+                    gate_up,
+                    vals,
+                    None,
+                    smma,
+                    w_vals,
+                    w_mma,
+                    noncontig_out,
+                    residual=res,
+                )
+        assert calls == []
+        assert torch.equal(strided_buf, strided_before)
+
+    # Also test the exact buf[::513] output vs buf[1:513] residual 2-row geometry.
+    buf_514 = torch.randn(514, out_features, dtype=torch.bfloat16)
+    buf_514_before = buf_514.clone()
+    out_513 = buf_514[::513]
+    res_513 = buf_514[1:3]
+    assert out_513.shape == (2, out_features) and not out_513.is_contiguous()
+    gate_up_2 = torch.zeros(2, 2 * padded_k, dtype=torch.bfloat16)
+    vals_2 = torch.zeros(2, padded_k, dtype=torch.float8_e4m3fn)
+    smma_2 = torch.zeros(1, 1, padded_k // 128, 32, 4, 4, dtype=torch.uint8)
+    for has_fused in (True, False):
+        state, calls = _make_state(has_fused=has_fused)
+        with pytest.raises(ValueError, match="requires a contiguous output tensor"):
+            state.run(
+                gate_up_2,
+                vals_2,
+                None,
+                smma_2,
+                w_vals,
+                w_mma,
+                out_513,
+                residual=res_513,
+            )
+        assert calls == []
+        assert torch.equal(buf_514, buf_514_before)
+
+    # Disjoint row-strided residual with contiguous output must still succeed
+    # (falling back to unfused dense + add_ without corrupting other rows).
+    strided_res_buf = torch.randn(3 * rows, out_features, dtype=torch.bfloat16)
+    contig_out = strided_res_buf[:rows]
+    strided_res = strided_res_buf[rows::2]
+    assert contig_out.is_contiguous() and not strided_res.is_contiguous()
+    for has_fused in (True, False):
+        state, calls = _make_state(has_fused=has_fused)
+        state.run(
+            gate_up,
+            vals,
+            None,
+            smma,
+            w_vals,
+            w_mma,
+            contig_out,
+            residual=strided_res,
+        )
+        assert calls == ["quant", "dense"]
+
 
 def _make_swiglu_down_inputs(
     rows: int, width: int, padded_k: int, out_features: int, seed: int
@@ -845,6 +919,60 @@ def test_gpu_residual_capable_inplace_default_and_128x256_overlap_rejection() ->
                     residual=buf,
                 )
             assert torch.equal(buf, before)
+
+        # Non-contiguous output (e.g., row-strided view paired with disjoint contiguous
+        # residual or no residual) must raise before kernel dispatch on both fused and
+        # unfused plans without mutating storage, while disjoint row-strided residual
+        # paired with contiguous output must still succeed.
+        strided_gpu_buf = torch.empty(
+            3 * rows, out_features, device="cuda", dtype=torch.bfloat16
+        )
+        strided_gpu_buf[:rows].copy_(residual_next)
+        strided_gpu_buf[rows::2].copy_(residual_next)
+        strided_gpu_buf[rows + 1 :: 2].fill_(3.0)
+        strided_gpu_before = strided_gpu_buf.clone()
+        noncontig_gpu_out = strided_gpu_buf[rows::2]
+        assert not noncontig_gpu_out.is_contiguous()
+        for plan in (default_plan, override_sk_plan, override_dp_plan):
+            for res in (None, strided_gpu_buf[:rows]):
+                with pytest.raises(
+                    ValueError, match="requires a contiguous output tensor"
+                ):
+                    blockscaled.run_swiglu_down(
+                        plan,
+                        gate_up,
+                        vals,
+                        None,
+                        smma,
+                        w_vals,
+                        w_mma_phys,
+                        noncontig_gpu_out,
+                        residual=res,
+                    )
+            assert torch.equal(strided_gpu_buf, strided_gpu_before)
+
+        for plan in (default_plan, override_dp_plan):
+            strided_gpu_buf[:rows].fill_(float("nan"))
+            blockscaled.run_swiglu_down(
+                plan,
+                gate_up,
+                vals,
+                None,
+                smma,
+                w_vals,
+                w_mma_phys,
+                strided_gpu_buf[:rows],
+                residual=strided_gpu_buf[rows::2],
+            )
+            torch.cuda.synchronize()
+            assert torch.isfinite(strided_gpu_buf[:rows]).all()
+            cos_strided = F.cosine_similarity(
+                strided_gpu_buf[:rows].float().flatten(),
+                out_oop.float().flatten(),
+                dim=0,
+            ).item()
+            assert cos_strided >= 0.999
+            assert torch.equal(strided_gpu_buf[rows:], strided_gpu_before[rows:])
 
 
 def test_gpu_explicit_streamk_tactic_workspace_parity_and_cudagraph() -> None:
