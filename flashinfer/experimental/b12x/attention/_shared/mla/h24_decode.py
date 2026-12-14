@@ -536,15 +536,13 @@ _H24_DECODE_LAUNCH_META_ATTR = "_b12x_h24_decode_launch_meta"
 _H24_DECODE_LAUNCH_META: dict[
     int, tuple[weakref.ReferenceType[object], tuple[bool, bool]]
 ] = {}
-_H24_DECODE_LAUNCH_META_LOCK = threading.Lock()
+_H24_DECODE_LAUNCH_META_LOCK = threading.RLock()
 
 
 def _record_h24_decode_meta(
     program: object, *, fuse_rope: bool, split_angles: bool
 ) -> None:
     meta = (bool(fuse_rope), bool(split_angles))
-    with suppress(Exception):
-        setattr(program, _H24_DECODE_LAUNCH_META_ATTR, meta)
     prog_id = id(program)
 
     def _evict(ref: weakref.ReferenceType[object], key: int = prog_id) -> None:
@@ -553,19 +551,31 @@ def _record_h24_decode_meta(
             if entry is not None and entry[0] is ref:
                 _H24_DECODE_LAUNCH_META.pop(key, None)
 
+    try:
+        ref = weakref.ref(program, _evict)
+    except TypeError:
+        with suppress(Exception):
+            setattr(program, _H24_DECODE_LAUNCH_META_ATTR, (prog_id, meta))
+        return
     with _H24_DECODE_LAUNCH_META_LOCK:
-        with suppress(TypeError):
-            _H24_DECODE_LAUNCH_META[prog_id] = (weakref.ref(program, _evict), meta)
+        _H24_DECODE_LAUNCH_META[prog_id] = (ref, meta)
 
 
 def _lookup_h24_decode_meta(program: object) -> tuple[bool, bool] | None:
-    meta = getattr(program, _H24_DECODE_LAUNCH_META_ATTR, None)
-    if isinstance(meta, tuple) and len(meta) == 2:
-        return bool(meta[0]), bool(meta[1])
+    prog_id = id(program)
     with _H24_DECODE_LAUNCH_META_LOCK:
-        entry = _H24_DECODE_LAUNCH_META.get(id(program))
+        entry = _H24_DECODE_LAUNCH_META.get(prog_id)
         if entry is not None and entry[0]() is program:
             return entry[1]
+    attr = getattr(program, _H24_DECODE_LAUNCH_META_ATTR, None)
+    if (
+        isinstance(attr, tuple)
+        and len(attr) == 2
+        and attr[0] == prog_id
+        and isinstance(attr[1], tuple)
+        and len(attr[1]) == 2
+    ):
+        return bool(attr[1][0]), bool(attr[1][1])
     return None
 
 

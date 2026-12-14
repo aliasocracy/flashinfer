@@ -3069,19 +3069,22 @@ def test_prefill_mg_raw_observe_launchers_preserves_scale_rows_specialization_cp
 
 
 def test_h24_and_mg_metadata_registries_use_identity_not_equality_cpu() -> None:
-    """Distinct callables comparing equal to a registered executable must not inherit its metadata."""
+    """Distinct or shallow-copied callables must not inherit metadata, and cyclic GC must not deadlock."""
+    import copy
+    import gc
+
     from b12x.attention._shared.mla.h24_decode import (
+        _H24_DECODE_LAUNCH_META,
         _lookup_h24_decode_meta,
         _record_h24_decode_meta,
     )
     from b12x.attention._shared.mla.prefill_mg import (
+        _PREFILL_MG_LAUNCH_META,
         _lookup_prefill_mg_meta,
         _record_prefill_mg_meta,
     )
 
     class _EqualCallable:
-        __slots__ = ("__weakref__",)
-
         def __eq__(self, other: object) -> bool:
             return isinstance(other, _EqualCallable)
 
@@ -3093,6 +3096,7 @@ def test_h24_and_mg_metadata_registries_use_identity_not_equality_cpu() -> None:
     _record_h24_decode_meta(reg_h24, fuse_rope=True, split_angles=False)
     assert _lookup_h24_decode_meta(reg_h24) == (True, False)
     assert _lookup_h24_decode_meta(other_h24) is None
+    assert _lookup_h24_decode_meta(copy.copy(reg_h24)) is None
 
     reg_mg, other_mg = _EqualCallable(), _EqualCallable()
     _record_prefill_mg_meta(
@@ -3105,6 +3109,50 @@ def test_h24_and_mg_metadata_registries_use_identity_not_equality_cpu() -> None:
     )
     assert _lookup_prefill_mg_meta(reg_mg) == (False, False, True, False, True)
     assert _lookup_prefill_mg_meta(other_mg) is None
+    assert _lookup_prefill_mg_meta(copy.copy(reg_mg)) is None
+    # Non-weakrefable fallback (SimpleNamespace) also rejects copy.copy().
+    from types import SimpleNamespace
+
+    ns_h24 = SimpleNamespace(tag="h24")
+    _record_h24_decode_meta(ns_h24, fuse_rope=True, split_angles=False)
+    assert _lookup_h24_decode_meta(ns_h24) == (True, False)
+    assert _lookup_h24_decode_meta(copy.copy(ns_h24)) is None
+    ns_mg = SimpleNamespace(tag="mg")
+    _record_prefill_mg_meta(
+        ns_mg,
+        fuse_q_rope=False,
+        fuse_mxfp8_out=False,
+        fuse_mxfp8_wo=True,
+        mxfp8_write_scale_rows=False,
+        has_extra=True,
+    )
+    assert _lookup_prefill_mg_meta(ns_mg) == (False, False, True, False, True)
+    assert _lookup_prefill_mg_meta(copy.copy(ns_mg)) is None
+
+    # Cyclic GC stress: re-entrant weakref eviction during registration must not deadlock or leak.
+    class _CyclicProg:
+        __slots__ = ("loop", "__weakref__")
+
+    base_h24 = len(_H24_DECODE_LAUNCH_META)
+    base_mg = len(_PREFILL_MG_LAUNCH_META)
+    for i in range(2500):
+        a = _CyclicProg()
+        a.loop = a if i % 2 == 0 else (a, object())
+        _record_h24_decode_meta(a, fuse_rope=True, split_angles=False)
+        b = _CyclicProg()
+        b.loop = b if i % 2 == 0 else (b, object())
+        _record_prefill_mg_meta(
+            b,
+            fuse_q_rope=False,
+            fuse_mxfp8_out=False,
+            fuse_mxfp8_wo=True,
+            mxfp8_write_scale_rows=False,
+            has_extra=False,
+        )
+        del a, b
+    gc.collect()
+    assert len(_H24_DECODE_LAUNCH_META) == base_h24
+    assert len(_PREFILL_MG_LAUNCH_META) == base_mg
 
 
 def test_unified_h24_raw_interleaved_launcher_honors_recorded_split_angles_cpu(
@@ -3176,7 +3224,13 @@ def test_unified_h24_raw_interleaved_launcher_honors_recorded_split_angles_cpu(
         h24_q_rope=True,
         h24_split_swa=False,
     )
-    fake_ws = SimpleNamespace(max_chunks_per_row=2)
+    fake_ws = SimpleNamespace(
+        max_chunks_per_row=2,
+        tmp_output=torch.empty((rows, 24, 2, 512), dtype=torch.float32),
+        tmp_lse=torch.empty((rows, 24, 2), dtype=torch.float32),
+        output_buffer=torch.empty((rows, 24, 512), dtype=torch.bfloat16),
+        final_lse=torch.empty((rows, 24), dtype=torch.float32),
+    )
 
     # Split [rows, 64] angles must be rejected against a recorded interleaved raw launcher.
     with pytest.raises(ValueError, match="q_angles layout differs from prepared plan"):
@@ -3189,23 +3243,27 @@ def test_unified_h24_raw_interleaved_launcher_honors_recorded_split_angles_cpu(
             sm_scale=512**-0.5,
             swa_page_size=64,
             q_angles=a_split,
+            v41_compute_mode="bf16",
             prepared=prep_launch,
         )
 
-    # Matching interleaved [rows, 32, 2] angles must pass the unified pre-check.
+    # Matching interleaved [rows, 32, 2] angles must reach the real launch_h24_decode dispatch.
     class _ReachedDispatch(RuntimeError):
         pass
 
-    def _stop_after_precheck(*args, **kwargs):
+    seen_prepared: list[object] = []
+
+    def _stop_at_h24_dispatch(*args, **kwargs):
+        seen_prepared.append(kwargs.get("_prepared"))
         raise _ReachedDispatch()
 
+    monkeypatch.setattr(h24_decode, "launch_h24_decode", _stop_at_h24_dispatch)
     monkeypatch.setattr(
-        h24_decode, "run_h24_decode_grid", _stop_after_precheck, raising=False
+        "b12x.attention._shared.mla.kernel.launch_h24_decode",
+        _stop_at_h24_dispatch,
+        raising=False,
     )
-    monkeypatch.setattr(
-        h24_decode, "run_h24_decode", _stop_after_precheck, raising=False
-    )
-    try:
+    with pytest.raises(_ReachedDispatch):
         run_unified_decode(
             q_all=q_all,
             swa_k_cache=torch.empty((2, 64 * 528), dtype=torch.uint8),
@@ -3218,9 +3276,4 @@ def test_unified_h24_raw_interleaved_launcher_honors_recorded_split_angles_cpu(
             v41_compute_mode="bf16",
             prepared=prep_launch,
         )
-    except ValueError as exc:
-        raise AssertionError(
-            f"interleaved raw launcher unexpectedly rejected by unified pre-check: {exc}"
-        ) from exc
-    except Exception:
-        pass
+    assert seen_prepared == [raw_interleaved]

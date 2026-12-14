@@ -15621,7 +15621,7 @@ _PREFILL_MG_LAUNCH_META_ATTR = "_b12x_prefill_mg_launch_meta"
 _PREFILL_MG_LAUNCH_META: dict[
     int, tuple[weakref.ReferenceType[object], tuple[bool, bool, bool, bool, bool]]
 ] = {}
-_PREFILL_MG_LAUNCH_META_LOCK = threading.Lock()
+_PREFILL_MG_LAUNCH_META_LOCK = threading.RLock()
 
 
 def _record_prefill_mg_meta(
@@ -15640,8 +15640,6 @@ def _record_prefill_mg_meta(
         bool(mxfp8_write_scale_rows),
         bool(has_extra),
     )
-    with suppress(Exception):
-        setattr(program, _PREFILL_MG_LAUNCH_META_ATTR, meta)
     prog_id = id(program)
 
     def _evict(ref: weakref.ReferenceType[object], key: int = prog_id) -> None:
@@ -15650,27 +15648,39 @@ def _record_prefill_mg_meta(
             if entry is not None and entry[0] is ref:
                 _PREFILL_MG_LAUNCH_META.pop(key, None)
 
+    try:
+        ref = weakref.ref(program, _evict)
+    except TypeError:
+        with suppress(Exception):
+            setattr(program, _PREFILL_MG_LAUNCH_META_ATTR, (prog_id, meta))
+        return
     with _PREFILL_MG_LAUNCH_META_LOCK:
-        with suppress(TypeError):
-            _PREFILL_MG_LAUNCH_META[prog_id] = (weakref.ref(program, _evict), meta)
+        _PREFILL_MG_LAUNCH_META[prog_id] = (ref, meta)
 
 
 def _lookup_prefill_mg_meta(
     program: object,
 ) -> tuple[bool, bool, bool, bool, bool] | None:
-    meta = getattr(program, _PREFILL_MG_LAUNCH_META_ATTR, None)
-    if isinstance(meta, tuple) and len(meta) == 5:
-        return (
-            bool(meta[0]),
-            bool(meta[1]),
-            bool(meta[2]),
-            bool(meta[3]),
-            bool(meta[4]),
-        )
+    prog_id = id(program)
     with _PREFILL_MG_LAUNCH_META_LOCK:
-        entry = _PREFILL_MG_LAUNCH_META.get(id(program))
+        entry = _PREFILL_MG_LAUNCH_META.get(prog_id)
         if entry is not None and entry[0]() is program:
             return entry[1]
+    attr = getattr(program, _PREFILL_MG_LAUNCH_META_ATTR, None)
+    if (
+        isinstance(attr, tuple)
+        and len(attr) == 2
+        and attr[0] == prog_id
+        and isinstance(attr[1], tuple)
+        and len(attr[1]) == 5
+    ):
+        return (
+            bool(attr[1][0]),
+            bool(attr[1][1]),
+            bool(attr[1][2]),
+            bool(attr[1][3]),
+            bool(attr[1][4]),
+        )
     return None
 
 
