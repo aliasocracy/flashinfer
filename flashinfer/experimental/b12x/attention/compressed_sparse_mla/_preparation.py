@@ -965,6 +965,10 @@ class _PreparedCompressedSparseMla:
     def bind_for_preparation(self, **kwargs) -> B12XCompressedSparseMLABinding:
         raw_q = kwargs.get("q")
         raw_q_angles = kwargs.get("q_angles")
+        if self.query.fused_mxfp8_wo and raw_q_angles is not None:
+            raise ValueError(
+                "fused MLA->MXFP8 WO output does not support fused Q-RoPE (q_angles)"
+            )
         if raw_q is not None and raw_q_angles is not None:
             self._validate_q_angles(raw_q_angles, rows=int(raw_q.shape[0]))
         binding = self.scratch_plan.bind(**kwargs)
@@ -1105,8 +1109,9 @@ class _PreparedCompressedSparseMla:
                 "compressed MLA indexed page size differs from the prepared plan"
             )
         q_angles = kwargs.pop("q_angles", None)
+        bound_q_angles = getattr(binding, "q_angles", None)
         if q_angles is None:
-            q_angles = getattr(binding, "q_angles", None)
+            q_angles = bound_q_angles
         if self.uses_q_angles:
             if q_angles is None:
                 raise ValueError(
@@ -1114,8 +1119,14 @@ class _PreparedCompressedSparseMla:
                 )
             self._validate_q_angles(q_angles, rows=int(binding.q.shape[0]))
         else:
+            if self.query.fused_mxfp8_wo and (
+                q_angles is not None or bound_q_angles is not None
+            ):
+                raise ValueError(
+                    "fused MLA->MXFP8 WO output does not support fused Q-RoPE (q_angles)"
+                )
             q_angles = None
-            if getattr(binding, "q_angles", None) is not None:
+            if bound_q_angles is not None:
                 binding = replace(binding, q_angles=None)
         if self.h24_split_arrive is not None and kwargs.get("split_arrive") is None:
             kwargs["split_arrive"] = self.h24_split_arrive

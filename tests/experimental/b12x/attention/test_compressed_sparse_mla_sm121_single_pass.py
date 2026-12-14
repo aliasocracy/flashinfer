@@ -1247,3 +1247,71 @@ def test_fused_mxfp8_wo_does_not_advertise_or_drop_q_angles_cpu() -> None:
             cos_sin_cache=torch.zeros((16, 64), dtype=torch.float32),
             mxfp8_heads_per_group=8,
         )
+
+    # Prepared bind_for_preparation and run reject both explicit and bound q_angles on fused_mxfp8_wo plans.
+    from b12x.attention.compressed_sparse_mla._scratch import (
+        B12XCompressedSparseMLABinding,
+    )
+
+    class _StubScratchPlan:
+        def bind(self, **kwargs):
+            return B12XCompressedSparseMLABinding(
+                scratch=None,
+                q=kwargs["q"],
+                swa_indices=kwargs["swa_indices"],
+                swa_lengths=kwargs["swa_lengths"],
+                q_angles=kwargs.get("q_angles"),
+            )
+
+    pos_t = torch.zeros((16,), dtype=torch.int32)
+    cs_t = torch.zeros((16, 64), dtype=torch.float32)
+    idx_k_t = torch.zeros((16, 512), dtype=torch.int32)
+    idx_lens_t = torch.full((16,), 512, dtype=torch.int32)
+    for q_angles_present in (False, True):
+        q_plan = replace(query, q_angles_present=q_angles_present)
+        c_plan = TUNING.default_config(q_plan, SM121)
+        st_plan = _PreparedCompressedSparseMla(
+            query=q_plan,
+            config=c_plan,
+            scratch_plan=_StubScratchPlan(),
+            launch=None,
+            mapper=None,
+        )
+        assert st_plan.uses_q_angles is False
+        with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+            st_plan.bind_for_preparation(
+                q=q_t,
+                swa_indices=idx_t,
+                swa_lengths=lens_t,
+                q_angles=q_angles,
+            )
+        binding_no_angles = B12XCompressedSparseMLABinding(
+            scratch=None,
+            q=q_t,
+            swa_indices=idx_t,
+            swa_lengths=lens_t,
+            indexed_indices=idx_k_t,
+            indexed_lengths=idx_lens_t,
+            q_angles=None,
+        )
+        binding_with_angles = B12XCompressedSparseMLABinding(
+            scratch=None,
+            q=q_t,
+            swa_indices=idx_t,
+            swa_lengths=lens_t,
+            indexed_indices=idx_k_t,
+            indexed_lengths=idx_lens_t,
+            q_angles=q_angles,
+        )
+        common_run_kwargs = dict(
+            mxfp8_wo_out=SimpleNamespace(),
+            positions=pos_t,
+            cos_sin_cache=cs_t,
+            mxfp8_heads_per_group=8,
+            indexed_k_cache=kv_t,
+            indexed_page_size=q_plan.indexed_page_size,
+        )
+        with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+            st_plan.run(binding_no_angles, q_angles=q_angles, **common_run_kwargs)
+        with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+            st_plan.run(binding_with_angles, **common_run_kwargs)
