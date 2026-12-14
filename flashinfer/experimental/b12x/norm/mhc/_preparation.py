@@ -95,8 +95,12 @@ def _lower_native(query, config, device):
     elif route == "post_pre":
         threshold = int(controls.get("B12X_MHC_PREFILL_MIN_TOKENS", "96"))
         bf16_threshold = int(controls.get("B12X_MHC_PREFILL_BF16_MIN_TOKENS", "384"))
+        from ._tuning import _native_decode_pinned
+
         if config.backend == "tf32_tma":
             route = "tf32"
+        elif _native_decode_pinned(query):
+            route = "decode"
         elif (
             query.has_norm_weight
             and query.has_fn_bf16
@@ -127,13 +131,17 @@ def _lower_native(query, config, device):
     bf16x2 = False
     if route == "decode":
         raw = controls.get("B12X_MHC_DECODE_SPLITS")
+        raw_tile_n = controls.get("B12X_MHC_DECODE_TILE_N")
         if raw is not None and raw != "":
             source_splits = int(raw)
             tile_n = (
-                int(controls.get("B12X_MHC_DECODE_TILE_N", "3")) if source_splits else 0
+                int(raw_tile_n)
+                if source_splits and raw_tile_n not in (None, "")
+                else (3 if source_splits else 0)
             )
         elif capability == (12, 1) and hidden == 4096 and tokens >= 8:
-            source_splits, tile_n = (8, 6) if tokens >= 10 else (4, 6)
+            source_splits = 8 if tokens >= 10 else 4
+            tile_n = int(raw_tile_n) if raw_tile_n not in (None, "") else 6
         if source_splits and (
             source_splits <= 0 or source_splits > 32 or hidden % source_splits
         ):

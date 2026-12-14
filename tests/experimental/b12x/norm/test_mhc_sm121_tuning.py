@@ -707,3 +707,237 @@ def test_sm121_default_plan_fused_finalize_mxfp8_parity(hidden, rows, expected_k
         )
         torch.testing.assert_close(pre_mx, pre_ref, rtol=2e-5, atol=4e-5)
         assert torch.isfinite(fp8_vals.float()).all()
+
+
+@pytest.mark.parametrize("tokens", (8, 16))
+@pytest.mark.parametrize("effort", ("off", "default", "audit"))
+def test_explicit_decode_controls_preserve_native_route_on_sm121(
+    tokens: int, effort: str
+) -> None:
+    from b12x.norm.mhc._preparation import _lower_native
+
+    # Explicit B12X_MHC_DECODE_SPLITS + B12X_MHC_DECODE_TILE_N keep the native decode route.
+    q_both = MhcQuery(
+        dtype="bfloat16",
+        max_tokens=tokens,
+        hidden_size=4096,
+        split_k=64,
+        operation="post_pre",
+        has_norm_weight=False,
+        lagged_mix=False,
+        smem_limit=101376,
+        controls=FrozenMapping(
+            {
+                "B12X_AUTOTUNE_EFFORT": effort,
+                "B12X_MHC_DECODE_SPLITS": "4",
+                "B12X_MHC_DECODE_TILE_N": "3",
+            }
+        ),
+    )
+    cfg = TUNING.default_config(q_both, _SM121)
+    assert cfg.backend == "native"
+    TUNING.validate_config(q_both, cfg, _SM121)
+    choices = [c for _, c in TUNING.choices(q_both, _SM121)]
+    assert cfg in choices
+    assert all(c.backend == "native" for c in choices)
+    launch = _lower_native(q_both, cfg, SimpleNamespace(identity=_SM121))
+    assert launch.route == "decode"
+    assert launch.source_splits == 4
+    assert launch.decode_tile_n == 3
+
+    # Explicit B12X_MHC_DECODE_TILE_N alone also preserves native decode and overrides tile_n.
+    q_tile_only = MhcQuery(
+        dtype="bfloat16",
+        max_tokens=tokens,
+        hidden_size=4096,
+        split_k=64,
+        operation="post_pre",
+        has_norm_weight=False,
+        lagged_mix=False,
+        smem_limit=101376,
+        controls=FrozenMapping(
+            {
+                "B12X_AUTOTUNE_EFFORT": effort,
+                "B12X_MHC_DECODE_TILE_N": "3",
+            }
+        ),
+    )
+    cfg_tile = TUNING.default_config(q_tile_only, _SM121)
+    assert cfg_tile.backend == "native"
+    launch_tile = _lower_native(q_tile_only, cfg_tile, SimpleNamespace(identity=_SM121))
+    assert launch_tile.route == "decode"
+    assert launch_tile.source_splits == (8 if tokens >= 10 else 4)
+    assert launch_tile.decode_tile_n == 3
+
+    # Without explicit decode controls, SM121 retains tf32_fused promotion.
+    q_default = MhcQuery(
+        dtype="bfloat16",
+        max_tokens=tokens,
+        hidden_size=4096,
+        split_k=64,
+        operation="post_pre",
+        has_norm_weight=False,
+        lagged_mix=False,
+        smem_limit=101376,
+        controls=FrozenMapping({"B12X_AUTOTUNE_EFFORT": effort}),
+    )
+    assert TUNING.default_config(q_default, _SM121).backend == "tf32_fused"
+
+
+@pytest.mark.parametrize("tokens", (8, 16))
+def test_explicit_decode_controls_live_execution_parity_on_sm121(
+    tokens: int, monkeypatch
+) -> None:
+    from b12x.norm.mhc._preparation import _lower_native
+
+    device = _require_sm121()
+    hidden = 4096
+    residual, x, fn, scale, bias = make_inputs(
+        tokens=tokens, hidden_size=hidden, seed=1400 + tokens, device=device
+    )
+    _, prev_post, prev_comb = pre_reference(
+        residual, fn, scale, bias, rms_eps=1e-6, hc_eps=1e-6, sinkhorn_iters=20
+    )
+    args = (
+        x,
+        residual,
+        prev_post.contiguous(),
+        prev_comb.contiguous(),
+        fn,
+        scale,
+        bias,
+    )
+    options = dict(
+        norm_weight=None,
+        norm_eps=0.0,
+        rms_eps=1e-6,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+    )
+    with monkeypatch.context() as controls:
+        controls.setenv("B12X_AUTOTUNE_EFFORT", "off")
+        controls.setenv("B12X_MHC_DECODE_SPLITS", "4")
+        controls.setenv("B12X_MHC_DECODE_TILE_N", "3")
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=4
+        ) as session:
+            plan = prepare(session, "post_pre", args, options)
+            cfg = plan.prepared.selection.config
+            assert cfg.backend == "native"
+            launch = _lower_native(plan.query, cfg, plan.prepared.device)
+            assert launch.route == "decode"
+            assert launch.source_splits == 4
+            assert launch.decode_tile_n == 3
+            session.freeze()
+
+            binding = bind(plan)
+            binding.y.fill_(float("nan"))
+            binding.post_buffer.fill_(float("nan"))
+            binding.comb_buffer.fill_(float("nan"))
+            next_residual, next_post, next_comb, y = mhc.run_post_pre(
+                *args, binding=binding, **options
+            )
+            torch.cuda.synchronize(device)
+            ref_next_res = post_reference(
+                x, residual, prev_post.contiguous(), prev_comb.contiguous()
+            )
+            ref_y, ref_post, ref_comb = pre_reference(
+                ref_next_res,
+                fn,
+                scale,
+                bias,
+                rms_eps=1e-6,
+                hc_eps=1e-6,
+                sinkhorn_iters=20,
+            )
+            assert torch.isfinite(y).all()
+            assert torch.isfinite(next_residual).all()
+            torch.testing.assert_close(
+                next_residual.float(), ref_next_res.float(), atol=5e-2, rtol=2e-2
+            )
+            torch.testing.assert_close(y.float(), ref_y.float(), atol=5e-2, rtol=2e-2)
+            torch.testing.assert_close(
+                next_post.float(), ref_post.float(), atol=2e-2, rtol=2e-2
+            )
+            torch.testing.assert_close(
+                next_comb.float(), ref_comb.float(), atol=2e-2, rtol=2e-2
+            )
+
+
+def test_explicit_decode_controls_preserve_decode_route_lagged_and_m96_cpu() -> None:
+    """Explicit decode controls keep lagged_prepare=False on lagged_mix=True M=8 and route=decode on has_norm_weight=True M=96."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from b12x.norm.mhc._preparation import _lower_native
+    from b12x.norm.mhc._tuning import TUNING, MhcQuery
+
+    fake_dev = SimpleNamespace(identity=_SM121)
+    pinned_controls = FrozenMapping(
+        {
+            "B12X_MHC_DECODE_SPLITS": "4",
+            "B12X_MHC_DECODE_TILE_N": "3",
+        }
+    )
+
+    # Case 1: lagged_mix=True, M=8, H=4096 -> every candidate has lagged_prepare=False and lowers to decode (4, 3).
+    for effort in ("off", "default", "audit"):
+        q_lag = MhcQuery(
+            operation="post_pre",
+            dtype="bfloat16",
+            max_tokens=8,
+            hidden_size=4096,
+            split_k=64,
+            lagged_mix=True,
+            has_norm_weight=False,
+            smem_limit=101376,
+            controls=FrozenMapping(
+                {
+                    **dict(pinned_controls),
+                    "B12X_AUTOTUNE_EFFORT": effort,
+                }
+            ),
+        )
+        cfg_lag = TUNING.default_config(q_lag, _SM121)
+        assert cfg_lag.backend == "native"
+        assert cfg_lag.lagged_prepare is False
+        TUNING.validate_config(q_lag, cfg_lag, _SM121)
+        with pytest.raises(ValueError, match="lagged_prepare=False"):
+            TUNING.validate_config(q_lag, replace(cfg_lag, lagged_prepare=True), _SM121)
+        choices_lag = [c for _, c in TUNING.choices(q_lag, _SM121)]
+        assert cfg_lag in choices_lag
+        assert all(c.backend == "native" and not c.lagged_prepare for c in choices_lag)
+        for c in choices_lag:
+            launch = _lower_native(q_lag, c, fake_dev)
+            assert launch.route == "decode"
+            assert launch.source_splits == 4
+            assert launch.decode_tile_n == 3
+
+    # Case 2: has_norm_weight=True, M=96 -> native lowering preserves decode (4, 3) instead of block_m.
+    for effort in ("off", "default", "audit"):
+        q_m96 = MhcQuery(
+            operation="post_pre",
+            dtype="bfloat16",
+            max_tokens=96,
+            hidden_size=4096,
+            split_k=64,
+            lagged_mix=False,
+            has_norm_weight=True,
+            smem_limit=101376,
+            controls=FrozenMapping(
+                {
+                    **dict(pinned_controls),
+                    "B12X_AUTOTUNE_EFFORT": effort,
+                }
+            ),
+        )
+        cfg_m96 = TUNING.default_config(q_m96, _SM121)
+        assert cfg_m96.backend == "native"
+        TUNING.validate_config(q_m96, cfg_m96, _SM121)
+        choices_m96 = [c for _, c in TUNING.choices(q_m96, _SM121)]
+        assert cfg_m96 in choices_m96
+        for c in choices_m96:
+            launch = _lower_native(q_m96, c, fake_dev)
+            assert launch.route == "decode"
+            assert launch.source_splits == 4
+            assert launch.decode_tile_n == 3

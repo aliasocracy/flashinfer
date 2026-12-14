@@ -155,7 +155,14 @@ def _projection_default_config(
     tokens = int(query.max_tokens)
     eligible = _tf32_eligible(query)
     pin = _tf32_pin(query)
-    tf32 = eligible and (pin is True or (pin is None and tokens >= _TF32_MIN_TOKENS))
+    tf32 = eligible and (
+        pin is True
+        or (
+            pin is None
+            and not _native_decode_pinned(query)
+            and tokens >= _TF32_MIN_TOKENS
+        )
+    )
     if not tf32:
         return _tf32_config(
             backend="native",
@@ -264,7 +271,11 @@ def _sm121_fused_default_config(
 
 
 def _default_config(query, device):
-    if _fused_eligible(query) and _tf32_pin(query) is None:
+    if (
+        _fused_eligible(query)
+        and _tf32_pin(query) is None
+        and not _native_decode_pinned(query)
+    ):
         if _is_sm121(device):
             if query.lagged_mix or query.max_tokens >= _SM121_FUSED_MIN_TOKENS:
                 return _sm121_fused_default_config(query, device)
@@ -387,6 +398,14 @@ def _validate(
             raise ValueError("fused TF32 requires post_pre or expanded pre mHC")
         return
     if config.backend == "native":
+        if (
+            config.lagged_prepare
+            and _native_decode_pinned(query)
+            and _tf32_pin(query) is None
+        ):
+            raise ValueError(
+                "explicit MHC decode controls require lagged_prepare=False"
+            )
         return
     if not _tf32_eligible(query):
         raise ValueError(
@@ -509,6 +528,14 @@ def _tf32_pin(query):
     return None if value is None else value != "0"
 
 
+def _native_decode_pinned(query: MhcQuery) -> bool:
+    """Return True when explicit decode controls request the native decode route."""
+    return query.operation == "post_pre" and any(
+        query.controls.get(name) not in (None, "")
+        for name in ("B12X_MHC_DECODE_SPLITS", "B12X_MHC_DECODE_TILE_N")
+    )
+
+
 def _validate_query(query, device):
     if not isinstance(query, MhcQuery):
         raise TypeError("query must be MhcQuery")
@@ -583,8 +610,9 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
     total_k = _MHC_MULT * query.hidden_size
     tf32 = _tf32_eligible(query)
     pin = _tf32_pin(query)
+    decode_pin = _native_decode_pinned(query)
     gram_proj_ok = _gram_proj_eligible(query)
-    if _fused_eligible(query) and pin is None:
+    if _fused_eligible(query) and pin is None and not decode_pin:
         if query.lagged_mix:
             backends = ("tf32_fused",)
             if tf32 and query.max_tokens >= _LAGGED_TMA_MIN_TOKENS:
@@ -611,7 +639,9 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
         backends = ("native", "tf32_tma") if tf32 else ("native",)
         if tf32 and gram_proj_ok and query.max_tokens >= _TF32_MIN_TOKENS:
             backends += ("tf32_gram_proj",)
-        if tf32 and pin is not None:
+        if decode_pin and pin is None:
+            backends = ("native",)
+        elif tf32 and pin is not None:
             if pin:
                 backends = (
                     ("tf32_tma", "tf32_gram_proj")
@@ -635,7 +665,11 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
             )
         ),
         "fused_k_splits": _fused_k_splits_candidates(query, device),
-        "lagged_prepare": (False, True) if query.lagged_mix else (False,),
+        "lagged_prepare": (
+            (False, True)
+            if (query.lagged_mix and not (decode_pin and pin is None))
+            else (False,)
+        ),
         "partials_per_cta": (int(partials),)
         if partials not in (None, "")
         else (4, 9, 13, 25),
