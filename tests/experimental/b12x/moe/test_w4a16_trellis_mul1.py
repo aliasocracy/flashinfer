@@ -1920,3 +1920,205 @@ def test_mul1_legacy_workspace_pool_lookup_non_trellis_and_trellis(
         trellis_tile_config=(64, 256, 64, 256),
     )
     assert key_128 != key_256
+
+
+def test_moe_decode_query_trellis_identity_and_validation() -> None:
+    """MoeDecodeQuery carries trellis weight-plan identity so mixed-bitrate layers do not coalesce."""
+    from b12x.moe.fused_moe._tuning import MoeDecodeQuery, TUNING
+    from b12x.preparation import FrozenMapping
+
+    base = MoeDecodeQuery(
+        quant_mode="w4a16",
+        quant_modes=("w4a16",),
+        source_format="exl3",
+        activation="silu",
+        io_dtype="bfloat16",
+        num_experts=8,
+        hidden_size=512,
+        intermediate_size=256,
+        top_k=2,
+        num_tokens=64,
+        routed_rows=128,
+        route_num_experts=None,
+        route_logits_dtype="float32",
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        deterministic_output=False,
+        swiglu_limit=None,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        w13_layout="w31",
+        weight_layouts=("trellis_native",),
+        w4a16_weight_layout="trellis_t256",
+        w4a16_scale_format="e4m3_k32",
+        w4a16_block_size_m=None,
+        fast_math=True,
+        numerical_recipe=None,
+        controls=FrozenMapping({}),
+    )
+    encoded_base = base.to_dict()
+    for field_name in (
+        "trellis_bits",
+        "trellis_tile_config",
+        "intermediate_hadamard",
+        "trellis_codebook",
+        "trellis_rate_granularity",
+        "trellis_pair_kinds",
+        "intermediate_hadamard_blocks",
+    ):
+        assert field_name not in encoded_base
+
+    q_k3 = MoeDecodeQuery(
+        **{
+            **base.__dict__,
+            "trellis_bits": 3,
+            "trellis_tile_config": (64, 128, 64, 128),
+            "intermediate_hadamard": True,
+            "trellis_codebook": MUL1,
+            "trellis_rate_granularity": "layer",
+            "trellis_pair_kinds": ("k3_k4", "k2_k3"),
+            "intermediate_hadamard_blocks": (128, 128),
+        }
+    )
+    q_k2 = MoeDecodeQuery(**{**q_k3.__dict__, "trellis_bits": 2})
+    q_lut = MoeDecodeQuery(**{**q_k3.__dict__, "trellis_codebook": "lut_e4m3"})
+    q_reordered = MoeDecodeQuery(
+        **{**q_k3.__dict__, "trellis_pair_kinds": ("k2_k3", "k3_k4")}
+    )
+
+    assert q_k3.to_dict() != q_k2.to_dict()
+    assert q_k3.to_dict() != q_lut.to_dict()
+    assert q_k3.to_dict()["trellis_pair_kinds"] == ("k2_k3", "k3_k4")
+    assert q_k3.to_dict() == q_reordered.to_dict()
+    TUNING.validate_query(q_k3, None)
+    TUNING.validate_query(q_k2, None)
+
+    for bad_override, exc_type in (
+        ({"trellis_bits": 0}, ValueError),
+        ({"trellis_bits": True}, ValueError),
+        ({"trellis_tile_config": (64, 128, 64)}, ValueError),
+        ({"intermediate_hadamard": 1}, TypeError),
+        ({"trellis_codebook": ""}, ValueError),
+        ({"trellis_rate_granularity": ""}, ValueError),
+        ({"trellis_pair_kinds": ()}, ValueError),
+        ({"trellis_pair_kinds": ("",)}, ValueError),
+        ({"intermediate_hadamard_blocks": (128, 0)}, ValueError),
+    ):
+        bad = MoeDecodeQuery(**{**base.__dict__, **bad_override})
+        with pytest.raises(exc_type):
+            TUNING.validate_query(bad, None)
+
+
+def test_preparation_session_mixed_layer_bitrate_mul1_cuda() -> None:
+    """PreparationSession must not coalesce K=3, K=2, and K=4 EXL3 mul1 layers into one obligation."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    device = torch.device("cuda", torch.cuda.current_device())
+    cc = torch.cuda.get_device_capability(device)
+    if cc not in {(12, 0), (12, 1), (10, 3)}:
+        pytest.skip(f"SM120/SM121/SM103 required, got {cc}")
+
+    from b12x.moe import fused_moe
+    from b12x.moe.fused_moe import (
+        ActivationMode,
+        ActivationSpec,
+        ExecutionCapacity,
+        MoEGeometry,
+        RoutingSpec,
+        TrellisSource,
+    )
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.preparation.session import _coalesce_requests
+
+    hidden, intermediate, num_experts, top_k, m = 512, 384, 8, 2, 64
+    geom = MoEGeometry(
+        num_experts=num_experts, hidden_size=hidden, intermediate_size=intermediate
+    )
+    act = ActivationSpec(
+        mode=ActivationMode.A16,
+        nonlinearity="silu",
+        swiglu_limit=10.0,
+        io_dtype=torch.bfloat16,
+    )
+    routing = RoutingSpec(
+        score_func="sigmoid",
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        logits_dtype=torch.float32,
+        deterministic_output=False,
+    )
+    cfg = _mul1_trellis_config()
+    gen = torch.Generator(device="cpu").manual_seed(9556)
+    slots = intermediate // 32
+
+    x = torch.randn((m, hidden), generator=gen, dtype=torch.bfloat16).to(device=device)
+    topk_ids = torch.randint(
+        0, num_experts, (m, top_k), generator=gen, dtype=torch.int32
+    ).to(device=device)
+    topk_w = torch.full((m, top_k), 1.0 / top_k, dtype=torch.float32, device=device)
+
+    def make_prep(state):
+        sc = tuple(
+            torch.empty(sp.shape, dtype=sp.dtype, device=device)
+            for sp in state.scratch.scratch_specs()
+        )
+        out = torch.empty((m, hidden), dtype=torch.bfloat16, device=device)
+        b = state.bind(
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_w,
+            output=out,
+            scratch=sc,
+        )
+        return PreparedCall(run=lambda: state.run(b), output=out, owners=(sc, b))
+
+    plans_by_bits = {}
+    requests = []
+    for bits in (3, 2, 4):
+        wp = fused_moe.plan_weights(
+            source=TrellisSource(config=cfg, uniform_bits=bits),
+            activation=act,
+            geometry=geom,
+        )
+        section = (hidden // 16) * 64 * bits
+        codes = torch.randint(
+            0, 256, (slots, num_experts * 3 * section), generator=gen, dtype=torch.uint8
+        )
+        scales_h = (
+            0.75 + 0.5 * torch.rand((num_experts, 2, hidden), generator=gen)
+        ).to(device=device, dtype=torch.float16)
+        scales_i = (
+            0.75 + 0.5 * torch.rand((num_experts, 3, intermediate), generator=gen)
+        ).to(device=device, dtype=torch.float16)
+        scales_o = (
+            0.75 + 0.5 * torch.rand((num_experts, hidden), generator=gen)
+        ).to(device=device, dtype=torch.float16)
+        rate_byte = (bits << 4) | bits
+        tw = fused_moe.TrellisWeights(
+            codes=codes,
+            rate=torch.tensor([rate_byte], dtype=torch.uint8),
+            input_scales=fused_moe.ScaleFactors(vectors=scales_h),
+            intermediate_scales=fused_moe.ScaleFactors(vectors=scales_i),
+            output_scales=fused_moe.ScaleFactors(vectors=scales_o),
+        )
+        experts = fused_moe.prepare_weights(plan=wp, weights=tw, device=device)
+        plan = fused_moe.plan_execution(
+            experts=experts,
+            capacity=ExecutionCapacity(max_tokens=m, top_k=top_k),
+            routing=routing,
+        )
+        plans_by_bits[bits] = (plan, experts)
+        requests.append(plan.request(name=f"layer_k{bits}", prepare_call=make_prep))
+
+    # K=3, K=2, and K=4 must form 3 distinct coalesced obligation groups.
+    groups = _coalesce_requests(requests)
+    assert len(groups) == 3
+
+    # Full PreparationSession with autotune=True compiles via workers and
+    # materializes under no_compilation() without hitting an unplanned program.
+    with PreparationSession(device=device, autotune=True, compile_workers=1) as session:
+        session.prepare(requests)
+        for bits, (plan, _) in plans_by_bits.items():
+            assert plan.prepared is not None, f"K={bits} plan not materialized"
+            assert plan.query.trellis_bits == bits
+            assert plan.query.trellis_codebook == MUL1
