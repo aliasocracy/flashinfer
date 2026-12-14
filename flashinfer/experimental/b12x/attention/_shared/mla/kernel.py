@@ -3692,18 +3692,21 @@ def run_unified_decode(
         if prepared.h24_q_rope and q_angles is not None:
             from b12x.attention._shared.mla.h24_decode import (
                 H24DecodeLaunch,
+                _lookup_h24_decode_meta,
                 _normalize_angles,
             )
 
             _, split_angles = _normalize_angles(q_angles, rows, require_contiguous=True)
-            expected_split = (
-                prepared.grid_programs[0].split_angles
-                if (
-                    prepared.grid_programs
-                    and isinstance(prepared.grid_programs[0], H24DecodeLaunch)
+            first_grid = prepared.grid_programs[0] if prepared.grid_programs else None
+            if isinstance(first_grid, H24DecodeLaunch):
+                expected_split = first_grid.split_angles
+            else:
+                recorded_meta = (
+                    _lookup_h24_decode_meta(first_grid)
+                    if first_grid is not None
+                    else None
                 )
-                else True
-            )
+                expected_split = recorded_meta[1] if recorded_meta is not None else True
             if not compile_only_launches_enabled() and split_angles != expected_split:
                 raise ValueError(
                     "prepared H24 decode fused Q-RoPE requires split [rows, 64] or "

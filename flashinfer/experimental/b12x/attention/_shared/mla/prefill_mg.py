@@ -15618,9 +15618,9 @@ def _extract_mxfp8_wo_buffers(
 
 
 _PREFILL_MG_LAUNCH_META_ATTR = "_b12x_prefill_mg_launch_meta"
-_PREFILL_MG_LAUNCH_META: weakref.WeakKeyDictionary[
-    object, tuple[bool, bool, bool, bool]
-] = weakref.WeakKeyDictionary()
+_PREFILL_MG_LAUNCH_META: dict[
+    int, tuple[weakref.ReferenceType[object], tuple[bool, bool, bool, bool, bool]]
+] = {}
 _PREFILL_MG_LAUNCH_META_LOCK = threading.Lock()
 
 
@@ -15631,29 +15631,46 @@ def _record_prefill_mg_meta(
     fuse_mxfp8_out: bool,
     fuse_mxfp8_wo: bool,
     mxfp8_write_scale_rows: bool,
+    has_extra: bool,
 ) -> None:
     meta = (
         bool(fuse_q_rope),
         bool(fuse_mxfp8_out),
         bool(fuse_mxfp8_wo),
         bool(mxfp8_write_scale_rows),
+        bool(has_extra),
     )
     with suppress(Exception):
         setattr(program, _PREFILL_MG_LAUNCH_META_ATTR, meta)
+    prog_id = id(program)
+
+    def _evict(ref: weakref.ReferenceType[object], key: int = prog_id) -> None:
+        with _PREFILL_MG_LAUNCH_META_LOCK:
+            entry = _PREFILL_MG_LAUNCH_META.get(key)
+            if entry is not None and entry[0] is ref:
+                _PREFILL_MG_LAUNCH_META.pop(key, None)
+
     with _PREFILL_MG_LAUNCH_META_LOCK:
         with suppress(TypeError):
-            _PREFILL_MG_LAUNCH_META[program] = meta
+            _PREFILL_MG_LAUNCH_META[prog_id] = (weakref.ref(program, _evict), meta)
 
 
 def _lookup_prefill_mg_meta(
     program: object,
-) -> tuple[bool, bool, bool, bool] | None:
+) -> tuple[bool, bool, bool, bool, bool] | None:
     meta = getattr(program, _PREFILL_MG_LAUNCH_META_ATTR, None)
-    if isinstance(meta, tuple) and len(meta) == 4:
-        return bool(meta[0]), bool(meta[1]), bool(meta[2]), bool(meta[3])
+    if isinstance(meta, tuple) and len(meta) == 5:
+        return (
+            bool(meta[0]),
+            bool(meta[1]),
+            bool(meta[2]),
+            bool(meta[3]),
+            bool(meta[4]),
+        )
     with _PREFILL_MG_LAUNCH_META_LOCK:
-        with suppress(TypeError):
-            return _PREFILL_MG_LAUNCH_META.get(program)
+        entry = _PREFILL_MG_LAUNCH_META.get(id(program))
+        if entry is not None and entry[0]() is program:
+            return entry[1]
     return None
 
 
@@ -15666,6 +15683,7 @@ class PrefillMgLaunch:
     fuse_mxfp8_out: bool = False
     fuse_mxfp8_wo: bool = False
     mxfp8_write_scale_rows: bool = True
+    has_extra: bool = False
 
     @property
     def __b12x_programs__(self):
@@ -16495,6 +16513,7 @@ def _sparse_mla_prefill_mg_flat_launch(
                 prepared.fuse_mxfp8_out,
                 prepared.fuse_mxfp8_wo,
                 bool(prepared.mxfp8_write_scale_rows),
+                bool(prepared.has_extra),
             )
             prepared_program = prepared.program
         else:
@@ -16510,6 +16529,7 @@ def _sparse_mla_prefill_mg_flat_launch(
             prepared_fuse_mxfp8_out,
             prepared_fuse_mxfp8_wo,
             prepared_write_scale_rows,
+            prepared_has_extra,
         ) = prepared_meta
         if prepared_fuse_q_rope != fuse_q_rope:
             raise ValueError(
@@ -16531,6 +16551,10 @@ def _sparse_mla_prefill_mg_flat_launch(
                 "SM120 sparse MLA MG replay mxfp8_wo_out.scale_rows presence "
                 "differs from prepared plan"
             )
+        if prepared_has_extra != has_extra:
+            raise ValueError(
+                "SM120 sparse MLA MG replay extra-KV cache presence differs from prepared plan"
+            )
         return run_compiled(prepared_program, args)
     compiled = b12x_launch(
         entry, compile_spec=compile_spec, compile_args=args, runtime_args=args
@@ -16545,6 +16569,7 @@ def _sparse_mla_prefill_mg_flat_launch(
             fuse_mxfp8_out=fuse_mxfp8_out,
             fuse_mxfp8_wo=fuse_mxfp8_wo,
             mxfp8_write_scale_rows=write_scale_rows,
+            has_extra=has_extra,
         )
         return PrefillMgLaunch(
             program=compiled,
@@ -16552,6 +16577,7 @@ def _sparse_mla_prefill_mg_flat_launch(
             fuse_mxfp8_out=fuse_mxfp8_out,
             fuse_mxfp8_wo=fuse_mxfp8_wo,
             mxfp8_write_scale_rows=write_scale_rows,
+            has_extra=has_extra,
         )
     return compiled
 

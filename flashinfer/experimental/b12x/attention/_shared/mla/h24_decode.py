@@ -533,9 +533,9 @@ def _normalize_split_arrive(
 
 
 _H24_DECODE_LAUNCH_META_ATTR = "_b12x_h24_decode_launch_meta"
-_H24_DECODE_LAUNCH_META: weakref.WeakKeyDictionary[object, tuple[bool, bool]] = (
-    weakref.WeakKeyDictionary()
-)
+_H24_DECODE_LAUNCH_META: dict[
+    int, tuple[weakref.ReferenceType[object], tuple[bool, bool]]
+] = {}
 _H24_DECODE_LAUNCH_META_LOCK = threading.Lock()
 
 
@@ -545,9 +545,17 @@ def _record_h24_decode_meta(
     meta = (bool(fuse_rope), bool(split_angles))
     with suppress(Exception):
         setattr(program, _H24_DECODE_LAUNCH_META_ATTR, meta)
+    prog_id = id(program)
+
+    def _evict(ref: weakref.ReferenceType[object], key: int = prog_id) -> None:
+        with _H24_DECODE_LAUNCH_META_LOCK:
+            entry = _H24_DECODE_LAUNCH_META.get(key)
+            if entry is not None and entry[0] is ref:
+                _H24_DECODE_LAUNCH_META.pop(key, None)
+
     with _H24_DECODE_LAUNCH_META_LOCK:
         with suppress(TypeError):
-            _H24_DECODE_LAUNCH_META[program] = meta
+            _H24_DECODE_LAUNCH_META[prog_id] = (weakref.ref(program, _evict), meta)
 
 
 def _lookup_h24_decode_meta(program: object) -> tuple[bool, bool] | None:
@@ -555,8 +563,9 @@ def _lookup_h24_decode_meta(program: object) -> tuple[bool, bool] | None:
     if isinstance(meta, tuple) and len(meta) == 2:
         return bool(meta[0]), bool(meta[1])
     with _H24_DECODE_LAUNCH_META_LOCK:
-        with suppress(TypeError):
-            return _H24_DECODE_LAUNCH_META.get(program)
+        entry = _H24_DECODE_LAUNCH_META.get(id(program))
+        if entry is not None and entry[0]() is program:
+            return entry[1]
     return None
 
 

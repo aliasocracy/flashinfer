@@ -3042,3 +3042,185 @@ def test_prefill_mg_raw_observe_launchers_preserves_scale_rows_specialization_cp
     }
     with pytest.raises(ValueError, match="MXFP8 WO output mode differs"):
         run_unified_prefill_mg(output=bf16_out, prepared=raw_without, **bf16_kw)
+
+    # Opposite extra-KV cache presence (single-cache vs dual-cache) must be rejected.
+    opp_kw = dict(mg_kw)
+    if has_extra:
+        for k in (
+            "extra_kv_cache",
+            "extra_indices",
+            "extra_topk_length",
+            "extra_page_block_size",
+        ):
+            opp_kw.pop(k, None)
+    else:
+        opp_kw.update(
+            extra_kv_cache=kv_mg,
+            extra_indices=idx_t,
+            extra_topk_length=lens_t,
+            extra_page_block_size=64,
+        )
+    with pytest.raises(ValueError, match="extra-KV cache presence differs"):
+        run_unified_prefill_mg(
+            mxfp8_wo_out=wo_without_rows, prepared=raw_without, **opp_kw
+        )
+    with pytest.raises(ValueError, match="extra-KV cache presence differs"):
+        run_unified_prefill_mg(mxfp8_wo_out=wo_with_rows, prepared=raw_with, **opp_kw)
+
+
+def test_h24_and_mg_metadata_registries_use_identity_not_equality_cpu() -> None:
+    """Distinct callables comparing equal to a registered executable must not inherit its metadata."""
+    from b12x.attention._shared.mla.h24_decode import (
+        _lookup_h24_decode_meta,
+        _record_h24_decode_meta,
+    )
+    from b12x.attention._shared.mla.prefill_mg import (
+        _lookup_prefill_mg_meta,
+        _record_prefill_mg_meta,
+    )
+
+    class _EqualCallable:
+        __slots__ = ("__weakref__",)
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _EqualCallable)
+
+        def __hash__(self) -> int:
+            return 42
+
+    reg_h24, other_h24 = _EqualCallable(), _EqualCallable()
+    assert reg_h24 == other_h24 and reg_h24 is not other_h24
+    _record_h24_decode_meta(reg_h24, fuse_rope=True, split_angles=False)
+    assert _lookup_h24_decode_meta(reg_h24) == (True, False)
+    assert _lookup_h24_decode_meta(other_h24) is None
+
+    reg_mg, other_mg = _EqualCallable(), _EqualCallable()
+    _record_prefill_mg_meta(
+        reg_mg,
+        fuse_q_rope=False,
+        fuse_mxfp8_out=False,
+        fuse_mxfp8_wo=True,
+        mxfp8_write_scale_rows=False,
+        has_extra=True,
+    )
+    assert _lookup_prefill_mg_meta(reg_mg) == (False, False, True, False, True)
+    assert _lookup_prefill_mg_meta(other_mg) is None
+
+
+def test_unified_h24_raw_interleaved_launcher_honors_recorded_split_angles_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unified decode replay must consult recorded metadata for raw H24 interleaved executables."""
+    from types import SimpleNamespace
+
+    from b12x.attention._shared.mla import h24_decode
+    from b12x.attention._shared.mla.kernel import (
+        UnifiedDecodeLaunch,
+        run_unified_decode,
+    )
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+
+    class _RawProg:
+        __slots__ = ("__weakref__",)
+
+    raw_interleaved = _RawProg()
+    h24_decode._record_h24_decode_meta(
+        raw_interleaved, fuse_rope=True, split_angles=False
+    )
+
+    rows = 2
+    q_all = torch.empty((rows, 24, 576), dtype=torch.bfloat16)
+    swa_idx = torch.zeros((rows, 128), dtype=torch.int32)
+    swa_len = torch.full((rows,), 128, dtype=torch.int32)
+    a_interleaved = torch.zeros((rows, 32, 2), dtype=torch.float32)
+    a_split = torch.zeros((rows, 64), dtype=torch.float32)
+    prep_launch = UnifiedDecodeLaunch(
+        traits=make_unified_traits(
+            ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+        ),
+        rows=rows,
+        heads=24,
+        topk=128,
+        extra_topk=0,
+        swa_page_size=64,
+        indexed_page_size=None,
+        max_chunks=2,
+        num_chunks=2,
+        num_splits=2,
+        chunks_per_split=1,
+        native_dsv4_h8=False,
+        native_dsv4_h16=False,
+        native_glm_h8=False,
+        native_dsv41_fp8=False,
+        v41_heads_per_block=16,
+        hpb=16,
+        h_blocks=1,
+        h_blocks_full=1,
+        rem_heads=0,
+        has_extra=False,
+        has_attn_sink=False,
+        return_lse=False,
+        sm_count=48,
+        vector_q=True,
+        grid_programs=(raw_interleaved,),
+        merge_program=object(),
+        lse_program=None,
+        direct_output=False,
+        native_dsv41_h24=True,
+        h24_fused_merge=False,
+        h24_q_rope=True,
+        h24_split_swa=False,
+    )
+    fake_ws = SimpleNamespace(max_chunks_per_row=2)
+
+    # Split [rows, 64] angles must be rejected against a recorded interleaved raw launcher.
+    with pytest.raises(ValueError, match="q_angles layout differs from prepared plan"):
+        run_unified_decode(
+            q_all=q_all,
+            swa_k_cache=torch.empty((2, 64 * 528), dtype=torch.uint8),
+            swa_indices=swa_idx,
+            swa_topk_lengths=swa_len,
+            workspace=fake_ws,
+            sm_scale=512**-0.5,
+            swa_page_size=64,
+            q_angles=a_split,
+            prepared=prep_launch,
+        )
+
+    # Matching interleaved [rows, 32, 2] angles must pass the unified pre-check.
+    class _ReachedDispatch(RuntimeError):
+        pass
+
+    def _stop_after_precheck(*args, **kwargs):
+        raise _ReachedDispatch()
+
+    monkeypatch.setattr(
+        h24_decode, "run_h24_decode_grid", _stop_after_precheck, raising=False
+    )
+    monkeypatch.setattr(
+        h24_decode, "run_h24_decode", _stop_after_precheck, raising=False
+    )
+    try:
+        run_unified_decode(
+            q_all=q_all,
+            swa_k_cache=torch.empty((2, 64 * 528), dtype=torch.uint8),
+            swa_indices=swa_idx,
+            swa_topk_lengths=swa_len,
+            workspace=fake_ws,
+            sm_scale=512**-0.5,
+            swa_page_size=64,
+            q_angles=a_interleaved,
+            v41_compute_mode="bf16",
+            prepared=prep_launch,
+        )
+    except ValueError as exc:
+        raise AssertionError(
+            f"interleaved raw launcher unexpectedly rejected by unified pre-check: {exc}"
+        ) from exc
+    except Exception:
+        pass
