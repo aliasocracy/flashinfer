@@ -313,6 +313,24 @@ class PreparedTrellis256DenseWeight:
     trellis_rate_axis: str | None = None
     mul1: torch.Tensor | None = None
 
+    def __post_init__(self) -> None:
+        from .kernel.config import _validate_trellis256_payload_u32
+
+        bits = normalize_trellis_bits(self.trellis_bits)
+        object.__setattr__(self, "trellis_bits", bits)
+        if self.trellis_pair_kind is None and int(self.trellis.numel()) > 0:
+            expected_bytes = (
+                (int(self.in_features) // 16)
+                * (int(self.out_features) // 16)
+                * trellis_tile_u32(bits)
+                * 4
+            )
+            _validate_trellis256_payload_u32(
+                self.trellis,
+                name="PreparedTrellis256DenseWeight.trellis",
+                expected_bytes=expected_bytes,
+            )
+
 
 def _make_workspace(
     device: torch.device,

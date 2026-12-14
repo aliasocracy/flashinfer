@@ -867,28 +867,29 @@ def test_half_bit_exl3_checkpoint_cpu_roundtrip(tmp_path, bits: float) -> None:
     logical_row_bytes = cfg.num_experts * 3 * section_bytes
     expected_rows = torch.empty((cfg.num_slots, logical_row_bytes), dtype=torch.uint8)
     word_idx = torch.arange(hidden_tiles * tile_i16, dtype=torch.int64)
+    unique_payloads: set[bytes] = set()
     for slot in range(cfg.num_slots):
         cursor = 0
         for expert in range(cfg.num_experts):
             for matrix in range(3):
                 plane_pair: list[torch.Tensor] = []
                 for plane_id in (0, 1):
-                    # Non-256-periodic 16-bit tag distinguishing (expert, slot, matrix, plane, word).
-                    tag = (
-                        (
-                            (expert * 97 + slot * 41 + matrix * 17 + plane_id * 7 + 1)
-                            * 257
-                        )
-                        + word_idx * 131
-                    ) & 0xFFFF
+                    # Injective plane index over all (expert, slot, matrix, plane) with
+                    # non-256-periodic word mixing.
+                    plane_uid = (
+                        (expert * cfg.num_slots + slot) * 3 + matrix
+                    ) * 2 + plane_id
+                    tag = ((plane_uid + 1) * 257 + word_idx * 131) & 0xFFFF
                     plane_i16 = (
                         (tag - 0x8000).to(torch.int16).reshape(hidden_tiles, tile_i16)
                     )
                     plane_pair.append(plane_i16)
                     raw = plane_i16.contiguous().view(torch.uint8).reshape(-1)
+                    unique_payloads.add(bytes(raw.tolist()))
                     expected_rows[slot, cursor : cursor + raw.numel()] = raw
                     cursor += raw.numel()
                 payloads.planes[(expert, slot, matrix)] = (plane_pair[0], plane_pair[1])
+    assert len(unique_payloads) == cfg.num_experts * cfg.num_slots * 3 * 2
 
     write_exl3_checkpoint(tmp_path, cfg, layer_payloads={0: payloads})
     manifest = read_exl3_manifest(tmp_path)
@@ -1333,8 +1334,8 @@ def test_half_bit_fail_closed_regressions_across_all_boundaries() -> None:
         validate_codebook_bits(LUT_FP16, 1)
 
 
-def test_half_bit_round2_boundary_regressions(tmp_path) -> None:
-    """Targeted regression tests for Round-2 fail-closed boundary checks:
+def test_half_bit_launcher_plan_and_rate_boundaries(tmp_path) -> None:
+    """Verify fail-closed launcher, plan, and rate-encoding boundary checks:
     direct fused launcher & custom-op guards, remaining scalar-rate truncation
     callers, MoEWeightPreparationPlan/MoeDecodeQuery half-bit contracts,
     PreparedW4A16MoeWeights annex consistency, exact Rational normalization,
@@ -1342,7 +1343,6 @@ def test_half_bit_round2_boundary_regressions(tmp_path) -> None:
     """
     from dataclasses import replace
     from fractions import Fraction
-    from types import SimpleNamespace
 
     from safetensors import safe_open
     from safetensors.torch import save_file
@@ -1362,7 +1362,7 @@ def test_half_bit_round2_boundary_regressions(tmp_path) -> None:
     from b12x.moe._shared.p8.rates import uniform_rate_assignment_sha256
     from b12x.moe.fused_moe.trellismx import TrellisMxBoundaryOps
 
-    # P1 #1: _w4a16_fused_moe_launch_flat validates explicit launcher metadata and
+    # Direct fused launch validates explicit launcher metadata and
     # uniform trellis payload byte lengths, and registered custom ops reject trellis_t256.
     dummy_i32 = torch.zeros((4,), dtype=torch.int32)
     dummy_f16 = torch.zeros((1, 256), dtype=torch.float16)
@@ -1434,32 +1434,67 @@ def test_half_bit_round2_boundary_regressions(tmp_path) -> None:
         trellis_bits=2.5,
         trellis_codebook=MUL1,
     )
-    mismatched_launcher = SimpleNamespace(
-        broadcast_suh=False,
+    from b12x.moe._shared.kernels.w4a16.kernel.types import W4A16FusedMoeCompileResult
+
+    spy_calls: list[tuple] = []
+
+    def _spy_compiled(*args):
+        spy_calls.append(args)
+
+    matching_launcher = W4A16FusedMoeCompileResult(
+        compiled=_spy_compiled,
+        size_m=1,
+        hidden_size=256,
+        intermediate_size=256,
+        num_experts=2,
+        top_k=1,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=True,
+        element_dtype="fp16",
+        fast_math=True,
+        swiglu_limit=None,
+        swiglu_clamp_after_silu=False,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        fc1_tile_n=256,
+        fc1_tile_k=64,
+        fc2_tile_n=256,
+        fc2_tile_k=64,
+        moe_block_size=8,
+        max_m_blocks=1,
+        blocks_per_sm=1,
         weight_layout="trellis_t256",
-        trellis_bits=2,
-        trellis_codebook=MUL1,
-        fc1_trellis_pair_kind=None,
-        fc2_trellis_pair_kind=None,
-    )
-    with pytest.raises(ValueError, match="launcher metadata"):
-        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
-            **common_flat,
-            launcher=mismatched_launcher,  # type: ignore[arg-type]
-        )
-    matching_launcher = SimpleNamespace(
-        broadcast_suh=False,
-        weight_layout="trellis_t256",
+        w13_layout="trellis_t256_proj",
+        direct_topk_routes=False,
+        use_expert_map=False,
+        scale_format="e4m3_k32",
+        tc_decode_fused_sum=False,
+        prefill_fused_sum_fp32=False,
+        collect_activation_amax=False,
+        intermediate_rotation=False,
         trellis_bits=2.5,
         trellis_codebook=MUL1,
         fc1_trellis_pair_kind=None,
         fc2_trellis_pair_kind=None,
+        full_rotation=False,
+        external_input_boundary=False,
+        intermediate_hadamard=False,
+        rotation_input_dtype="fp16",
+        broadcast_suh=False,
     )
-    with pytest.raises(ValueError, match="payload byte sizes"):
+    mismatched_launcher = replace(matching_launcher, trellis_bits=2)
+    with pytest.raises(ValueError, match="launcher metadata"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **common_flat,
+            launcher=mismatched_launcher,
+        )
+    with pytest.raises(ValueError, match="byte size"):
         w4a16_fused_launch._w4a16_fused_moe_launch_flat(
             **{**common_flat, "w13_arg": wrong_w13_k2},
-            launcher=matching_launcher,  # type: ignore[arg-type]
+            launcher=matching_launcher,
         )
+    assert not spy_calls
     with pytest.raises(NotImplementedError, match="trellis_t256"):
         w4a16_fused_launch._w4a16_fused_moe_launch_op(
             dummy_f16,
@@ -1561,7 +1596,7 @@ def test_half_bit_round2_boundary_regressions(tmp_path) -> None:
             0,
         )
 
-    # P1 #2: P8ProgramSpec with populated rate_set still rejects bad trellis_bits;
+    # P8ProgramSpec with populated rate_set still rejects bad trellis_bits;
     # P8H128FC1Kernel/Narrow, uniform_rate_assignment_sha256, TrellisMxBoundaryOps reject half-bit.
     p8_valid = P8ProgramSpec(
         rate_set=("k2",),
@@ -1619,7 +1654,7 @@ def test_half_bit_round2_boundary_regressions(tmp_path) -> None:
                 down_svh=torch.ones((512,), dtype=torch.float16),
             )
 
-    # P1 #3: MoEWeightPreparationPlan rejects non-W4A16 quant_modes for half-bit, and
+    # MoEWeightPreparationPlan rejects non-W4A16 quant_modes for half-bit, and
     # MoeDecodeQuery rejects bad source_format/weight_layouts/scale_format/hadamard_blocks/amax.
     valid_w4a8_plan = plan_b12x_fp4_moe_weights(
         num_experts=8,
@@ -1680,7 +1715,7 @@ def test_half_bit_round2_boundary_regressions(tmp_path) -> None:
                 MoeDecodeQuery(**{**base_moe, **bad_override}), sm121
             )
 
-    # P1 #5: PreparedW4A16MoeWeights rejects conflicting weight_layout and trellis annex.
+    # PreparedW4A16MoeWeights rejects conflicting weight_layout and trellis annex.
     base_pw = dict(
         w13=dummy_i32,
         w13_scale=dummy_i32,
@@ -1706,14 +1741,14 @@ def test_half_bit_round2_boundary_regressions(tmp_path) -> None:
             trellis=TrellisWeightState(codebook=MUL1, bits=2.5),
         )
 
-    # P2 #6a: Exact Rational rejection when denominator exceeds 2 (even within float64 ULP).
+    # Exact Rational rejection when denominator exceeds 2 (even within float64 ULP).
     near_2p5 = Fraction(5, 2) + Fraction(1, 1 << 64)
     with pytest.raises(ValueError):
         normalize_trellis_bits(near_2p5)
     assert normalize_trellis_bits(Fraction(5, 2)) == 2.5
     assert type(normalize_trellis_bits(Fraction(6, 2))) is int
 
-    # P2 #6b: EXL3 reader rejects non-uint8 (e.g. float32) rate tables.
+    # EXL3 reader rejects non-uint8 (e.g. float32) rate tables.
     pair_dir = tmp_path / "pair_bad_dtype"
     rates_tbl = torch.full((1, 2), rate_code(3, 3), dtype=torch.uint8)
     pair_cfg = Exl3SynthConfig(
@@ -1736,6 +1771,313 @@ def test_half_bit_round2_boundary_regressions(tmp_path) -> None:
     save_file(tensors, str(pair_file), metadata=st_meta)
     with pytest.raises(ValueError, match="uint8"):
         read_exl3_layer(pair_dir, pair_manifest, 0, first_slot=0, slot_count=8)
+
+
+def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> None:
+    """Verify storage, launcher specialization, and synthetic payload invariants:
+    - int16 views and zero-stride expanded tensors fail closed at flat launch and run_w4a16_moe
+    - explicit fused launchers enforce full specialization parity (intermediate_size, w13_layout)
+    - external_input_boundary mismatches fail closed at flat launch and run_w4a16_moe
+    - PreparedTrellis256DenseWeight rejects bitwidth changes that exceed payload capacity
+    - duck-typed weights with weight_layout='trellis_t256' and no trellis attribute fail closed
+    - trellismx rejects near-integer Rationals and scalar NPK decoders reject fractional bitrates
+    - exl3_synth rejects layer_payloads whose shapes conflict with the configured bitrate
+    """
+    from dataclasses import replace
+    from fractions import Fraction
+    from types import SimpleNamespace
+
+    from b12x.moe._shared.kernels.w4a16.exl3_synth import (
+        assemble_code_rows,
+        synth_layer_payloads,
+    )
+    from b12x.moe._shared.kernels.w4a16.kernel import (
+        fused_launch as w4a16_fused_launch,
+    )
+    from b12x.moe._shared.kernels.w4a16.kernel.types import W4A16FusedMoeCompileResult
+    from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
+    from b12x.moe._shared.p8.kernels.npk_decode import (
+        packed_decode_npk_scalar32_fast_to_e2m1x8,
+        packed_decode_npk_scalar32_fast_to_e4m3x8,
+        packed_decode_npk_scalar_fast_to_e4m3x8,
+    )
+    from b12x.moe.fused_moe.trellismx import TrellisMxMetadata
+
+    spy_calls: list[tuple] = []
+
+    def _spy_compiled(*args):
+        spy_calls.append(args)
+
+    dummy_i32 = torch.zeros((4,), dtype=torch.int32)
+    dummy_f16 = torch.zeros((1, 256), dtype=torch.float16)
+    dummy_f32 = torch.zeros((4,), dtype=torch.float32)
+    valid_w13 = torch.zeros(
+        (2 * 2 * (256 // 16) * (256 // 16) * trellis_tile_u32(2.5),),
+        dtype=torch.int32,
+    )
+    valid_w2 = torch.zeros(
+        (2 * (256 // 16) * (256 // 16) * trellis_tile_u32(2.5),),
+        dtype=torch.int32,
+    )
+    base_launcher = W4A16FusedMoeCompileResult(
+        compiled=_spy_compiled,
+        size_m=1,
+        hidden_size=256,
+        intermediate_size=256,
+        num_experts=2,
+        top_k=1,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=True,
+        element_dtype="fp16",
+        fast_math=True,
+        swiglu_limit=None,
+        swiglu_clamp_after_silu=False,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        fc1_tile_n=256,
+        fc1_tile_k=64,
+        fc2_tile_n=256,
+        fc2_tile_k=64,
+        moe_block_size=8,
+        max_m_blocks=1,
+        blocks_per_sm=1,
+        weight_layout="trellis_t256",
+        w13_layout="trellis_t256_proj",
+        direct_topk_routes=False,
+        use_expert_map=False,
+        scale_format="e4m3_k32",
+        tc_decode_fused_sum=False,
+        prefill_fused_sum_fp32=False,
+        collect_activation_amax=False,
+        intermediate_rotation=False,
+        trellis_bits=2.5,
+        trellis_codebook=MUL1,
+        fc1_trellis_pair_kind=None,
+        fc2_trellis_pair_kind=None,
+        full_rotation=False,
+        external_input_boundary=False,
+        intermediate_hadamard=False,
+        rotation_input_dtype="fp16",
+        broadcast_suh=False,
+    )
+    common_flat = dict(
+        a_input=dummy_f16,
+        w13_arg=valid_w13,
+        w2_arg=valid_w2,
+        fc1_out=dummy_f16,
+        activated=dummy_f16,
+        fc2_out=dummy_f16,
+        w13_scale_i32=dummy_i32,
+        w2_scale_i32=dummy_i32,
+        w13_global_scale=dummy_f32,
+        w2_global_scale=dummy_f32,
+        packed_route_indices=dummy_i32,
+        block_expert_ids=dummy_i32,
+        packed_route_count=dummy_i32,
+        activation_amax=None,
+        layer_idx=0,
+        topk_weights=dummy_f32,
+        fc1_scratch=dummy_f32,
+        fc2_scratch=dummy_f32,
+        workspace=dummy_i32,
+        m=1,
+        size_m=1,
+        hidden_size=256,
+        intermediate_size=256,
+        num_experts=2,
+        topk=1,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=True,
+        moe_block_size=8,
+        max_m_blocks=1,
+        element_dtype="fp16",
+        fast_math=True,
+        sms=48,
+        max_shared_mem=101376,
+        has_swiglu_limit=False,
+        swiglu_limit_value=0.0,
+        swiglu_clamp_after_silu=False,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="trellis_t256_proj",
+        fc1_tile_k=64,
+        fc1_tile_n=256,
+        fc2_tile_k=64,
+        fc2_tile_n=256,
+        direct_topk_routes=False,
+        tc_decode_fused_sum=False,
+        prefill_fused_sum_fp32=False,
+        collect_activation_amax=False,
+        stream_int=0,
+        trellis_bits=2.5,
+        trellis_codebook=MUL1,
+    )
+
+    # int16 view and zero-stride expanded tensor fail closed.
+    with pytest.raises(ValueError, match="32-bit integer dtype"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{**common_flat, "w13_arg": valid_w13.view(torch.int16)},
+            launcher=base_launcher,
+        )
+    expanded_w13 = torch.zeros((1,), dtype=torch.int32).expand(valid_w13.numel())
+    with pytest.raises(ValueError, match="contiguous"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{**common_flat, "w13_arg": expanded_w13},
+            launcher=base_launcher,
+        )
+
+    # Mismatched intermediate_size and w13_layout in an explicit launcher fail closed.
+    with pytest.raises(ValueError, match="launcher metadata"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **common_flat,
+            launcher=replace(base_launcher, intermediate_size=512),
+        )
+    with pytest.raises(ValueError, match="launcher metadata"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **common_flat,
+            launcher=replace(base_launcher, w13_layout="packed"),
+        )
+
+    # external_input_boundary mismatch fails closed in flat launch (including full_rotation=True).
+    rot_scales = torch.ones((2, 3 * 256), dtype=torch.float16)
+    suh = torch.ones((2, 256), dtype=torch.float16)
+    full_rot_launcher = replace(
+        base_launcher,
+        intermediate_rotation=True,
+        full_rotation=True,
+        external_input_boundary=False,
+    )
+    with pytest.raises(ValueError, match="launcher metadata"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **common_flat,
+            rot_scales=rot_scales,
+            intermediate_rotation=True,
+            full_rotation=True,
+            external_input_boundary=True,
+            rotation_input=dummy_f16,
+            suh_gate_table=suh,
+            suh_up_table=suh,
+            launcher=full_rot_launcher,
+        )
+    assert not spy_calls
+
+    # Updating trellis_bits via dataclasses.replace to exceed payload capacity fails closed.
+    trellis_1p5 = torch.zeros(
+        ((128 // 16) * (128 // 16) * trellis_tile_u32(1.5),), dtype=torch.int32
+    )
+    dense_1p5 = PreparedTrellis256DenseWeight(
+        trellis=trellis_1p5,
+        suh=torch.ones((128,), dtype=torch.float16),
+        svh=torch.ones((128,), dtype=torch.float16),
+        scale=torch.ones((1,), dtype=torch.uint8),
+        global_scale=torch.ones((1,), dtype=torch.float32),
+        workspace=torch.zeros((1,), dtype=torch.int32),
+        in_features=128,
+        out_features=128,
+        params_dtype=torch.float16,
+        trellis_bits=1.5,
+        trellis_codebook=MUL1,
+    )
+    with pytest.raises(ValueError, match="byte size"):
+        replace(dense_1p5, trellis_bits=3.5)
+
+    # Duck-typed object with weight_layout='trellis_t256' and no trellis attribute fails closed.
+    duck_prepared = SimpleNamespace(
+        weight_layout="trellis_t256",
+        params_dtype=torch.float16,
+        num_experts=2,
+        hidden_size=256,
+        intermediate_size=256,
+    )
+    with pytest.raises(ValueError, match="trellis annex"):
+        w4a16_execution.run_w4a16_moe(
+            dummy_f16,
+            duck_prepared,
+            torch.ones((1, 1), dtype=torch.float32),
+            torch.zeros((1, 1), dtype=torch.int32),
+            activation="silu",
+            intermediate_cache13=dummy_f16,
+            intermediate_cache2=dummy_f16,
+            output=dummy_f16.clone(),
+        )
+
+    # Exact Rational rejection in trellismx and fractional bitrate rejection in scalar NPK decoders.
+    base_sidecar = {
+        "law": "procedural-npk",
+        "compander_scale": "2.0",
+        "alphabet": "e4m3",
+        "scale": "ue8m0-k32",
+        "boundary": "coupled-h512-h128-suh-svh-v1",
+        "activation": "silu-cap10",
+        "hidden": "512",
+        "experts_start": "0",
+        "experts_end": "8",
+        "intermediate_per_rank": "256",
+        "topk": "2",
+        "world_size": "1",
+        "slice_begin": "0",
+        "slice_end": "256",
+        "schema": "test-trellismx-sidecar.v1",
+    }
+    near_3 = Fraction(3, 1) + Fraction(1, 1 << 64)
+    with pytest.raises(ValueError, match="integer"):
+        TrellisMxMetadata.from_sidecar(
+            {**base_sidecar, "bits": near_3},
+            num_experts=8,
+            hidden_size=512,
+            intermediate_size=256,
+            top_k=2,
+        )
+    for bad_bits in (3.5, 2.5, True):
+        with pytest.raises(ValueError):
+            packed_decode_npk_scalar_fast_to_e4m3x8(
+                0,
+                0,
+                0,
+                bad_bits,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError):
+            packed_decode_npk_scalar32_fast_to_e4m3x8(
+                0,
+                0,
+                0,
+                0,
+                0,
+                bad_bits,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError):
+            packed_decode_npk_scalar32_fast_to_e2m1x8(
+                0,
+                0,
+                0,
+                0,
+                0,
+                bad_bits,  # type: ignore[arg-type]
+            )
+
+    # exl3_synth rejects mismatched layer_payloads (1.5 bpw payloads in a 2.5 bpw config).
+    cfg_1p5 = Exl3SynthConfig(
+        num_experts=2,
+        hidden_size=256,
+        intermediate_size=128,
+        moe_layer_indices=(0,),
+        codebook=MUL1,
+        bits=1.5,
+        intermediate_hadamard=False,
+        seed=11,
+    )
+    cfg_2p5 = replace(cfg_1p5, bits=2.5)
+    payloads_1p5 = synth_layer_payloads(cfg_1p5, 0)
+    with pytest.raises(ValueError, match="payload plane"):
+        assemble_code_rows(cfg_2p5, 0, payloads_1p5)
+    with pytest.raises(ValueError, match="payload plane"):
+        write_exl3_checkpoint(
+            tmp_path / "mismatched_ckpt", cfg_2p5, layer_payloads={0: payloads_1p5}
+        )
 
 
 # =============================================================================
@@ -2409,3 +2751,264 @@ def test_dense_launch_rejects_mismatched_kernel_metadata_cuda() -> None:
                 grid_cap=1,
                 hadamard_128=lambda inp, out, *_args: out.copy_(inp),
             )
+
+
+@requires_sm12x
+def test_half_bit_gpu_payload_boundaries_and_npk_k5_funnel_cuda() -> None:
+    """Verify GPU dispatch payload/boundary checks and NPK K5 funnel compatibility:
+    - run_w4a16_moe rejects external_input_boundary mismatches and expanded w13 tensors
+    - _run_trellis256_dense_current_device rejects undersized trellis payloads
+    - _w4a8_trellis_lane_geom rejects 3.5; npk_funnel_windows supports K5
+      (ia=2, ib=3, s2=8) and rejects 2.5/3.5.
+    """
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32, Uint32
+    from cutlass.cute.runtime import from_dlpack
+
+    from b12x._lib.intrinsics.memory import shared_ptr_to_u32
+    from b12x.moe._shared.kernels.npk_state_law import npk_funnel_windows
+    from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import (
+        compile_w4a16_fused_moe,
+    )
+    from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_dense_weight
+    from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_trellis_lane_geom
+
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    # Undersized 1.5-bpw payload tagged as 3.5 bpw via SimpleNamespace fails at dispatch.
+    trellis_1p5 = torch.zeros(
+        (8, 8, trellis_tile_i16(1.5)), dtype=torch.int16, device=device
+    )
+    scale = torch.ones((128,), dtype=torch.float16, device=device)
+    prepared_1p5 = prepare_trellis256_dense_weight(
+        trellis_1p5,
+        suh=scale,
+        svh=scale,
+        params_dtype=torch.float16,
+        codebook=MUL1,
+    )
+    spoofed_dense = SimpleNamespace(**{**prepared_1p5.__dict__, "trellis_bits": 3.5})
+    matching_k35_launch = SimpleNamespace(
+        kernel=SimpleNamespace(
+            weight_layout="trellis_t256",
+            dense_route_fast_path=True,
+            w13_layout="packed",
+            size_k=128,
+            size_n=128,
+            num_experts=1,
+            moe_block_size=8,
+            max_m_blocks=1,
+            trellis_bits=3.5,
+            trellis_codebook=MUL1,
+            trellis_pair_kind=None,
+            trellis_rate_axis=None,
+            tile_n=128,
+        )
+    )
+    with pytest.raises(ValueError, match="byte size"):
+        w4a16_execution._run_trellis256_dense_current_device(
+            torch.zeros((1, 128), dtype=torch.float16, device=device),
+            spoofed_dense,
+            launch=matching_k35_launch,  # type: ignore[arg-type]
+            execution_lut=None,
+            grid_cap=1,
+            hadamard_128=lambda inp, out, *_args: out.copy_(inp),
+        )
+
+    # Preplanned fused launcher with external_input_boundary=False fails closed when
+    # run_w4a16_moe is called with external_input_boundary=True.
+    tile_i16 = trellis_tile_i16(2.5)
+    w13 = torch.zeros((2, 4, 16, 8, tile_i16), dtype=torch.int16, device=device)
+    w2 = torch.zeros((4, 8, 16, tile_i16), dtype=torch.int16, device=device)
+    suh = torch.ones((4, 256), dtype=torch.float16, device=device)
+    inter_rot = torch.ones((4, 3 * 128), dtype=torch.float16, device=device)
+    prepared_moe = prepare_trellis256_moe_weights(
+        w13,
+        w2,
+        hidden_size=256,
+        intermediate_size=128,
+        num_experts=4,
+        activation="silu",
+        fc1_tile_n=128,
+        fc2_tile_n=128,
+        params_dtype=torch.float16,
+        w13_layout="trellis_t256_proj",
+        trellis_bits=2.5,
+        codebook=MUL1,
+        gate_suh=suh,
+        up_suh=suh,
+        intermediate_rotations=inter_rot,
+        down_svh=suh,
+        tile_config=(64, 128, 64, 128),
+    )
+    buffers = make_w4a16_packed_buffers(
+        prepared_moe,
+        m=1,
+        topk=2,
+        dtype=torch.float16,
+        device=device,
+        full_rotation=True,
+    )
+    x_fp16 = torch.zeros((1, 256), dtype=torch.float16, device=device)
+    topk_w = torch.full((1, 2), 0.5, dtype=torch.float32, device=device)
+    topk_ids = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
+    out_f32 = torch.zeros((1, 256), dtype=torch.float32, device=device)
+    launcher_ext_false = compile_w4a16_fused_moe(
+        size_m=1,
+        hidden_size=256,
+        intermediate_size=128,
+        num_experts=4,
+        top_k=2,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        moe_block_size=8,
+        max_m_blocks=4,
+        element_dtype="fp16",
+        fast_math=True,
+        sms=48,
+        max_shared_mem=101376,
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="trellis_t256_proj",
+        trellis_bits=2.5,
+        trellis_codebook=MUL1,
+        force_tile_config=(64, 128, 64, 128),
+        intermediate_rotation=True,
+        full_rotation=True,
+        external_input_boundary=False,
+        rotation_input_dtype="fp16",
+    )
+    assert launcher_ext_false.external_input_boundary is False
+    with pytest.raises(RuntimeError, match="preplanned W4A16 fused MoE launch"):
+        w4a16_execution.run_w4a16_moe(
+            x_fp16,
+            prepared_moe,
+            topk_w,
+            topk_ids,
+            activation="silu",
+            intermediate_cache13=buffers.intermediate_cache13,
+            intermediate_cache2=buffers.intermediate_cache2,
+            output=out_f32,
+            fc1_c_tmp=buffers.fc1_c_tmp,
+            fc2_c_tmp=buffers.fc2_c_tmp,
+            packed_route_indices=buffers.packed_route_indices,
+            block_expert_ids=buffers.block_expert_ids,
+            packed_route_count=buffers.packed_route_count,
+            expert_offsets=buffers.expert_offsets,
+            expert_counts=buffers.expert_counts,
+            intermediate_rotation_scales=prepared_moe.intermediate_rotations,
+            full_rotation=True,
+            external_input_boundary=True,
+            suh_gate_table=prepared_moe.gate_suh,
+            suh_up_table=prepared_moe.up_suh,
+            svh_table=prepared_moe.down_svh,
+            fused_launch=launcher_ext_false,
+            route_mode="packed",
+        )
+
+    # Expanded zero-stride w13 fails closed in run_w4a16_moe.
+    bad_expanded_moe = replace(
+        prepared_moe,
+        w13=torch.zeros((1,), dtype=torch.int32, device=device).expand(
+            prepared_moe.w13.numel()
+        ),
+    )
+    with pytest.raises(ValueError, match="contiguous"):
+        w4a16_execution.run_w4a16_moe(
+            x_fp16,
+            bad_expanded_moe,
+            topk_w,
+            topk_ids,
+            activation="silu",
+            intermediate_cache13=buffers.intermediate_cache13,
+            intermediate_cache2=buffers.intermediate_cache2,
+            output=out_f32,
+            fc1_c_tmp=buffers.fc1_c_tmp,
+            fc2_c_tmp=buffers.fc2_c_tmp,
+            packed_route_indices=buffers.packed_route_indices,
+            block_expert_ids=buffers.block_expert_ids,
+            packed_route_count=buffers.packed_route_count,
+            expert_offsets=buffers.expert_offsets,
+            expert_counts=buffers.expert_counts,
+            intermediate_rotation_scales=prepared_moe.intermediate_rotations,
+            full_rotation=True,
+            suh_gate_table=prepared_moe.gate_suh,
+            suh_up_table=prepared_moe.up_suh,
+            svh_table=prepared_moe.down_svh,
+            rotation_a_gate=buffers.rotation_a_gate,
+            rotation_a_up=buffers.rotation_a_up,
+            fused_launch=launcher_ext_false,
+            route_mode="packed",
+        )
+
+    # npk_funnel_windows supports K5 (ia=2, ib=3, s2=8) and rejects 2.5/3.5,
+    # and _w4a8_trellis_lane_geom rejects 3.5.
+    ring_words = torch.tensor(
+        [0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF01],
+        dtype=torch.uint32,
+        device=device,
+    )
+    out_wins = torch.zeros((2,), dtype=torch.uint32, device=device)
+
+    @cute.kernel
+    def _k5_funnel_kernel(ring, out):
+        smem = cutlass.utils.SmemAllocator()
+        buf = smem.allocate_tensor(
+            cutlass.Uint32, cute.make_layout(4), byte_alignment=16
+        )
+        base = shared_ptr_to_u32(buf.iterator)
+        for idx in cutlass.range_constexpr(4):
+            buf[idx] = Uint32(ring[idx])
+        wa, wb = npk_funnel_windows(base, Int32(0), Int32(2), Int32(3), Int32(8), 5)
+        out[0] = wa
+        out[1] = wb
+
+    @cute.jit
+    def _launch_k5(ring, out):
+        _k5_funnel_kernel(ring, out).launch(grid=(1, 1, 1), block=(1, 1, 1))
+
+    _launch_k5(from_dlpack(ring_words), from_dlpack(out_wins))
+    torch.cuda.synchronize(device)
+    merged = (0x99AABBCC << 32) | 0xDDEEFF01
+    assert int(out_wins[0].item()) == ((merged >> 8) & 0xFFFFFFFF)
+    assert int(out_wins[1].item()) == ((merged >> (8 + 20)) & 0xFFFFFFFF)
+
+    for bad_bits in (2.5, 3.5):
+
+        @cute.kernel
+        def _bad_funnel(out):
+            smem = cutlass.utils.SmemAllocator()
+            buf = smem.allocate_tensor(
+                cutlass.Uint32, cute.make_layout(4), byte_alignment=16
+            )
+            base = shared_ptr_to_u32(buf.iterator)
+            wa, _ = npk_funnel_windows(
+                base, Int32(0), Int32(0), Int32(1), Int32(0), bad_bits
+            )
+            out[0] = wa
+
+        @cute.jit
+        def _launch_bad_funnel(out):
+            _bad_funnel(out).launch(grid=(1, 1, 1), block=(1, 1, 1))
+
+        with pytest.raises(
+            (ValueError, RuntimeError), match="unsupported trellis bitrate"
+        ):
+            _launch_bad_funnel(from_dlpack(out_wins))
+
+    @cute.kernel
+    def _bad_lane_geom(out):
+        ia, _, _ = _w4a8_trellis_lane_geom(Int32(0), 3.5)
+        out[0] = Uint32(ia)
+
+    @cute.jit
+    def _launch_bad_lane_geom(out):
+        _bad_lane_geom(out).launch(grid=(1, 1, 1), block=(1, 1, 1))
+
+    with pytest.raises((ValueError, RuntimeError), match="unsupported trellis bitrate"):
+        _launch_bad_lane_geom(from_dlpack(out_wins))

@@ -317,7 +317,10 @@ def _w4a8_trellis_lane_geom(lane: Int32, bits: cutlass.Constexpr):
     eight-weight span starting at the lane origin.
     """
 
-    ia, ib, s2, _ = trellis256_lane_geom_bits(lane, 0, 8, bits)
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    canonical_bits = int(normalize_trellis_bits(bits, allowed=(2, 3, 4, 5)))
+    ia, ib, s2, _ = trellis256_lane_geom_bits(lane, 0, 8, canonical_bits)
     return ia, ib, s2
 
 
@@ -341,7 +344,7 @@ def _w4a8_trellis_window_words(
 
     from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 
-    canonical_bits = int(normalize_trellis_bits(bits, allowed=(2, 3, 4)))
+    canonical_bits = int(normalize_trellis_bits(bits, allowed=(2, 3, 4, 5)))
     a = Uint32(ld_shared_u32(smem_base + ((base_u32 + ia) << Int32(2))))
     b = Uint32(ld_shared_u32(smem_base + ((base_u32 + ib) << Int32(2))))
     merged = (Int64(a) << Int64(32)) | Int64(b)

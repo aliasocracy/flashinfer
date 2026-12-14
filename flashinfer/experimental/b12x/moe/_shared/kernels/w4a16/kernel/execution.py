@@ -8,6 +8,7 @@ from b12x.moe._shared.trellis_codebooks import (
     codebook_requires_lut,
     is_half_bit_trellis,
     normalize_trellis_bits,
+    trellis_tile_u32,
 )
 from b12x.moe._shared.kernels.w4a16.route_pack import (
     pack_topk_routes_by_expert as _pack_topk_routes_by_expert,
@@ -47,6 +48,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _normalize_activation_swiglu_params,
     _normalize_element_dtype,
     _normalize_scale_format,
+    _validate_trellis256_payload_u32,
     _w4a16_tc_decode_preferred,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.direct_launch import (
@@ -426,6 +428,17 @@ def _run_trellis256_dense_current_device(
     tile_n = int(launch.kernel.tile_n)
     n_tiles = size_n // tile_n
     grid_x = min(int(grid_cap), max(route_blocks * n_tiles, 1))
+    expected_dense_bytes = (
+        (size_k // 16) * (size_n // 16) * trellis_tile_u32(trellis_bits) * 4
+        if trellis_pair_kind is None
+        else None
+    )
+    trellis_payload = _validate_trellis256_payload_u32(
+        prepared_dense.trellis,
+        name="prepared_dense.trellis",
+        expected_bytes=expected_dense_bytes,
+        expected_device=x.device,
+    )
     if codebook_requires_lut(trellis_codebook) and execution_lut is None:
         raise ValueError("prepared Trellis decoder is missing its execution LUT")
     stream = current_cuda_stream() if stream is None else stream
@@ -443,7 +456,7 @@ def _run_trellis256_dense_current_device(
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
-        prepared_dense.trellis,
+        trellis_payload,
         make_ptr(
             cutlass_dtype,
             gemm_output.data_ptr(),
@@ -665,11 +678,7 @@ def run_w4a16_moe(
             f"prepared weight_layout={weight_layout!r} conflicts with a populated "
             "trellis annex"
         )
-    if (
-        weight_layout == "trellis_t256"
-        and hasattr(prepared, "trellis")
-        and prepared_trellis is None
-    ):
+    if weight_layout == "trellis_t256" and prepared_trellis is None:
         raise ValueError("prepared trellis_t256 weights require a trellis annex")
     raw_trellis_bits = getattr(prepared, "trellis_bits", 3)
     intermediate_hadamard = bool(getattr(prepared, "intermediate_hadamard", False))
@@ -1396,6 +1405,7 @@ def run_w4a16_moe(
             bool(intermediate_rotation_scales is not None),
             dual_a_required,
             full_rotation,
+            external_input_boundary,
             intermediate_hadamard,
             rotation_input_dtype,
         )
@@ -1441,6 +1451,7 @@ def run_w4a16_moe(
             bool(getattr(fused_launch, "intermediate_rotation", False)),
             bool(getattr(fused_launch, "dual_a", False)),
             bool(getattr(fused_launch, "full_rotation", False)),
+            bool(getattr(fused_launch, "external_input_boundary", False)),
             bool(getattr(fused_launch, "intermediate_hadamard", False)),
             getattr(fused_launch, "rotation_input_dtype", fused_launch.element_dtype),
         )
@@ -1517,6 +1528,38 @@ def run_w4a16_moe(
     if weight_layout == "modelopt":
         w13_arg = prepared.w13.view(torch.uint8).view(-1)
         w2_arg = prepared.w2.view(torch.uint8).view(-1)
+    elif weight_layout == "trellis_t256":
+        if fc1_trellis_pair_kind is None and fc2_trellis_pair_kind is None:
+            tile_u32 = trellis_tile_u32(trellis_bits)
+            exp_w13_b: int | None = (
+                int(prepared.num_experts)
+                * (hidden_size // 16)
+                * (fc1_cols // 16)
+                * tile_u32
+                * 4
+            )
+            exp_w2_b: int | None = (
+                int(prepared.num_experts)
+                * (intermediate_size // 16)
+                * (hidden_size // 16)
+                * tile_u32
+                * 4
+            )
+        else:
+            exp_w13_b = None
+            exp_w2_b = None
+        w13_arg = _validate_trellis256_payload_u32(
+            prepared.w13,
+            name="prepared.w13",
+            expected_bytes=exp_w13_b,
+            expected_device=a_input.device,
+        )
+        w2_arg = _validate_trellis256_payload_u32(
+            prepared.w2,
+            name="prepared.w2",
+            expected_bytes=exp_w2_b,
+            expected_device=a_input.device,
+        )
     else:
         w13_arg = prepared.w13.view(torch.int32).view(-1)
         w2_arg = prepared.w2.view(torch.int32).view(-1)

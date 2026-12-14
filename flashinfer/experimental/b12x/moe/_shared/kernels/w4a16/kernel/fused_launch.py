@@ -54,6 +54,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _normalize_scale_format,
     _select_tile_config,
     _trellis256_execution_lut,
+    _validate_trellis256_payload_u32,
     _w4a16_small_m_occupancy,
     _w4a16_small_m_splitk_enabled,
 )
@@ -835,6 +836,7 @@ def compile_w4a16_fused_moe(
         fc1_trellis_pair_kind=kernel.fc1_trellis_pair_kind,
         fc2_trellis_pair_kind=kernel.fc2_trellis_pair_kind,
         full_rotation=full_rotation,
+        external_input_boundary=external_input_boundary,
         intermediate_hadamard=intermediate_hadamard,
         rotation_input_dtype=rotation_input_dtype,
         cta_threads=kernel.cta_threads,
@@ -983,6 +985,13 @@ def _w4a16_fused_moe_launch_flat(
         suh_gate_arg = _rot_scales_dummy(w13_global_scale.device)
         suh_up_arg = suh_gate_arg
         rotation_input_dtype = element_dtype
+    norm_activation = normalize_moe_activation(activation)
+    norm_scale_format = _normalize_scale_format(scale_format)
+    norm_element_dtype = (
+        _normalize_element_dtype(element_dtype)
+        if isinstance(element_dtype, torch.dtype)
+        else str(element_dtype).lower()
+    )
     norm_codebook = str(trellis_codebook).lower()
     norm_fc1_pair = (
         None if fc1_trellis_pair_kind is None else str(fc1_trellis_pair_kind).upper()
@@ -1000,14 +1009,88 @@ def _w4a16_fused_moe_launch_flat(
             raise ValueError(
                 "prepared W4A16 input rotation layout differs from the bound tables"
             )
-        if launcher.weight_layout != weight_layout:
+        if int(launcher.size_m) < int(m) or int(launcher.max_m_blocks) < int(
+            max_m_blocks
+        ):
             raise ValueError(
-                "prepared W4A16 launcher weight_layout "
-                f"{launcher.weight_layout!r} differs from {weight_layout!r}"
+                "prepared W4A16 launcher capacity is smaller than requested rows: "
+                f"requested=(m={int(m)}, blocks={int(max_m_blocks)}), "
+                f"planned=(m={int(launcher.size_m)}, blocks={int(launcher.max_m_blocks)})"
+            )
+        expected_spec = (
+            int(hidden_size),
+            int(intermediate_size),
+            int(num_experts),
+            int(topk),
+            norm_activation,
+            bool(apply_router_weight_on_input),
+            bool(zero_fc2_output),
+            norm_element_dtype,
+            bool(fast_math),
+            swiglu_limit,
+            bool(swiglu_clamp_after_silu),
+            float(swiglu_alpha),
+            float(swiglu_beta),
+            int(fc1_tile_k),
+            int(fc1_tile_n),
+            int(fc2_tile_k),
+            int(fc2_tile_n),
+            int(moe_block_size),
+            weight_layout,
+            norm_scale_format,
+            w13_layout,
+            bool(direct_topk_routes),
+            use_expert_map,
+            bool(tc_decode_fused_sum),
+            bool(prefill_fused_sum_fp32),
+            collect_activation_amax,
+            intermediate_rotation,
+            full_rotation,
+            external_input_boundary,
+            intermediate_hadamard,
+            str(rotation_input_dtype).lower(),
+        )
+        actual_spec = (
+            int(launcher.hidden_size),
+            int(launcher.intermediate_size),
+            int(launcher.num_experts),
+            int(launcher.top_k),
+            normalize_moe_activation(launcher.activation),
+            bool(launcher.apply_router_weight_on_input),
+            bool(launcher.zero_fc2_output),
+            str(launcher.element_dtype).lower(),
+            bool(launcher.fast_math),
+            launcher.swiglu_limit,
+            bool(launcher.swiglu_clamp_after_silu),
+            float(launcher.swiglu_alpha),
+            float(launcher.swiglu_beta),
+            int(launcher.fc1_tile_k),
+            int(launcher.fc1_tile_n),
+            int(launcher.fc2_tile_k),
+            int(launcher.fc2_tile_n),
+            int(launcher.moe_block_size),
+            launcher.weight_layout,
+            _normalize_scale_format(launcher.scale_format),
+            launcher.w13_layout,
+            bool(launcher.direct_topk_routes),
+            bool(launcher.use_expert_map),
+            bool(launcher.tc_decode_fused_sum),
+            bool(launcher.prefill_fused_sum_fp32),
+            bool(launcher.collect_activation_amax),
+            bool(launcher.intermediate_rotation),
+            bool(launcher.full_rotation),
+            bool(getattr(launcher, "external_input_boundary", False)),
+            bool(launcher.intermediate_hadamard),
+            str(launcher.rotation_input_dtype).lower(),
+        )
+        if actual_spec != expected_spec:
+            raise ValueError(
+                "prepared W4A16 launcher metadata differs from the launch arguments: "
+                f"requested={expected_spec}, planned={actual_spec}"
             )
         if weight_layout == "trellis_t256" and (
             launcher.trellis_bits,
-            launcher.trellis_codebook,
+            str(launcher.trellis_codebook).lower(),
             launcher.fc1_trellis_pair_kind,
             launcher.fc2_trellis_pair_kind,
         ) != (
@@ -1019,39 +1102,43 @@ def _w4a16_fused_moe_launch_flat(
             raise ValueError(
                 "prepared W4A16 Trellis launcher metadata differs from the weight"
             )
-    if (
-        weight_layout == "trellis_t256"
-        and norm_fc1_pair is None
-        and norm_fc2_pair is None
-    ):
-        tile_u32 = trellis_tile_u32(trellis_bits)
-        fc1_n = (
-            2 * int(intermediate_size)
-            if is_gated_moe_activation(normalize_moe_activation(activation))
-            else int(intermediate_size)
-        )
-        expected_w13_bytes = (
-            int(num_experts) * (int(hidden_size) // 16) * (fc1_n // 16) * tile_u32 * 4
-        )
-        expected_w2_bytes = (
-            int(num_experts)
-            * (int(intermediate_size) // 16)
-            * (int(hidden_size) // 16)
-            * tile_u32
-            * 4
-        )
-        actual_w13_bytes = int(w13_arg.numel()) * int(w13_arg.element_size())
-        actual_w2_bytes = int(w2_arg.numel()) * int(w2_arg.element_size())
-        if (
-            actual_w13_bytes != expected_w13_bytes
-            or actual_w2_bytes != expected_w2_bytes
-        ):
-            raise ValueError(
-                "trellis_t256 payload byte sizes do not match "
-                f"trellis_bits={trellis_bits}: got w13={actual_w13_bytes}B "
-                f"(expected {expected_w13_bytes}B), w2={actual_w2_bytes}B "
-                f"(expected {expected_w2_bytes}B)"
+    if weight_layout == "trellis_t256":
+        if norm_fc1_pair is None and norm_fc2_pair is None:
+            tile_u32 = trellis_tile_u32(trellis_bits)
+            fc1_n = (
+                2 * int(intermediate_size)
+                if is_gated_moe_activation(norm_activation)
+                else int(intermediate_size)
             )
+            expected_w13_bytes: int | None = (
+                int(num_experts)
+                * (int(hidden_size) // 16)
+                * (fc1_n // 16)
+                * tile_u32
+                * 4
+            )
+            expected_w2_bytes: int | None = (
+                int(num_experts)
+                * (int(intermediate_size) // 16)
+                * (int(hidden_size) // 16)
+                * tile_u32
+                * 4
+            )
+        else:
+            expected_w13_bytes = None
+            expected_w2_bytes = None
+        w13_arg = _validate_trellis256_payload_u32(
+            w13_arg,
+            name="trellis_t256 w13 payload",
+            expected_bytes=expected_w13_bytes,
+            expected_device=a_input.device,
+        )
+        w2_arg = _validate_trellis256_payload_u32(
+            w2_arg,
+            name="trellis_t256 w2 payload",
+            expected_bytes=expected_w2_bytes,
+            expected_device=a_input.device,
+        )
     fused = launcher or compile_w4a16_fused_moe(
         size_m=size_m,
         hidden_size=hidden_size,

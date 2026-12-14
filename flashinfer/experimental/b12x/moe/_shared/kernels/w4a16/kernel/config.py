@@ -1002,3 +1002,48 @@ def _cutlass_element_dtype(element_dtype: str):
     if element_dtype == "fp16":
         return cutlass.Float16
     raise ValueError(f"unsupported element_dtype {element_dtype!r}")
+
+
+def _validate_trellis256_payload_u32(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    expected_bytes: int | None,
+    expected_device: torch.device | None = None,
+) -> torch.Tensor:
+    """Validate contiguous 4-byte-aligned backing storage and return a 1D int32 view.
+
+    Rejects non-contiguous/expanded views, non-32-bit element dtypes (such as
+    ``int16`` views whose element count doubles the word count), unaligned
+    pointers, out-of-bounds storage spans, and mismatched exact byte sizes.
+    """
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if expected_device is not None and tensor.device != expected_device:
+        raise ValueError(
+            f"{name} must reside on {expected_device}, got {tensor.device}"
+        )
+    if tensor.dtype not in (torch.int32, torch.uint32):
+        raise ValueError(
+            f"{name} must have 32-bit integer dtype (int32/uint32), got {tensor.dtype}"
+        )
+    if not tensor.is_contiguous():
+        raise ValueError(f"{name} must be contiguous")
+    nbytes = int(tensor.numel()) * int(tensor.element_size())
+    if nbytes % 4 != 0:
+        raise ValueError(f"{name} byte size ({nbytes}) must be divisible by 4")
+    if expected_bytes is not None and nbytes != int(expected_bytes):
+        raise ValueError(
+            f"{name} byte size ({nbytes}B) does not match expected {int(expected_bytes)}B"
+        )
+    if not tensor.is_meta:
+        offset_bytes = int(tensor.storage_offset()) * int(tensor.element_size())
+        storage_nbytes = int(tensor.untyped_storage().nbytes())
+        if offset_bytes < 0 or offset_bytes + nbytes > storage_nbytes:
+            raise ValueError(
+                f"{name} backing storage ({storage_nbytes}B) cannot cover "
+                f"[{offset_bytes}, {offset_bytes + nbytes})"
+            )
+        if int(tensor.data_ptr()) % 4 != 0:
+            raise ValueError(f"{name} data pointer must be 4-byte aligned")
+    return tensor.reshape(-1).view(torch.int32)

@@ -76,12 +76,18 @@ def trellis256_lane_geom_bits(
     ``i2 - i0`` before ring wrap-around.
     """
 
-    bits_i32 = Int32(int(bits))
-    ring_u32 = Int32(8 * int(bits))
+    from b12x.moe._shared.trellis_codebooks import (
+        TRELLIS256_INTEGER_BITS,
+        normalize_trellis_bits,
+    )
+
+    canonical_bits = int(normalize_trellis_bits(bits, allowed=TRELLIS256_INTEGER_BITS))
+    bits_i32 = Int32(canonical_bits)
+    ring_u32 = Int32(8 * canonical_bits)
     t_offset = Int32(8) * lane + Int32(weight_offset)
     b1 = (t_offset + Int32(257)) * bits_i32
     b0 = b1 - Int32(16)
-    b2 = b1 + Int32((int(weight_count) - 1) * int(bits))
+    b2 = b1 + Int32((int(weight_count) - 1) * canonical_bits)
     i0 = b0 >> Int32(5)
     i2 = (b2 - Int32(1)) >> Int32(5)
     ia = i0 - ring_u32 * (i0 >= ring_u32).to(Int32)

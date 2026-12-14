@@ -207,15 +207,41 @@ def assemble_code_rows(
     alignment = config.row_alignment
     stride = (max(row_bytes) + alignment - 1) // alignment * alignment
     codes = torch.zeros((slots, stride), dtype=torch.uint8)
+    hidden_tiles = config.hidden_size // 16
     for slot in range(slots):
+        pair = slot // SLOTS_PER_PAIR
         cursor = 0
         for expert in range(config.num_experts):
+            fc1_low, fc1_high = rate_code_bits(int(rates_fc1[pair, expert]))
+            fc2_low, fc2_high = rate_code_bits(int(rates_fc2[pair, expert]))
             for matrix in range(3):
-                low, high = payloads.planes[(expert, slot, matrix)]
-                for plane in (low, high):
+                key = (expert, slot, matrix)
+                if key not in payloads.planes:
+                    raise ValueError(f"missing EXL3 payload planes for {key}")
+                low, high = payloads.planes[key]
+                expected_bits = (
+                    (fc1_low, fc1_high) if matrix < 2 else (fc2_low, fc2_high)
+                )
+                for plane_idx, (plane, plane_bits) in enumerate(
+                    zip((low, high), expected_bits, strict=True)
+                ):
+                    expected_shape = (hidden_tiles, trellis_tile_i16(plane_bits))
+                    if (
+                        plane.dtype != torch.int16
+                        or tuple(plane.shape) != expected_shape
+                    ):
+                        raise ValueError(
+                            f"EXL3 payload plane {key}[{plane_idx}] must be int16 "
+                            f"{expected_shape} for {plane_bits} bpw; got "
+                            f"{plane.dtype} {tuple(plane.shape)}"
+                        )
                     raw = plane.contiguous().view(torch.uint8).reshape(-1)
                     codes[slot, cursor : cursor + raw.numel()] = raw
                     cursor += raw.numel()
+        if cursor != row_bytes[slot]:
+            raise ValueError(
+                f"EXL3 slot {slot} assembled {cursor}B, expected {row_bytes[slot]}B"
+            )
     return codes
 
 

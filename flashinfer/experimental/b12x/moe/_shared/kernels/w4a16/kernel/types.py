@@ -98,6 +98,7 @@ class W4A16FusedMoeCompileResult:
     fc1_trellis_pair_kind: str | None = None
     fc2_trellis_pair_kind: str | None = None
     full_rotation: bool = False
+    external_input_boundary: bool = False
     intermediate_hadamard: bool = False
     rotation_input_dtype: str = "fp16"
     cta_threads: int = -1

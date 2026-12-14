@@ -159,10 +159,12 @@ def _int_field(
             ) from exc
     if isinstance(value, numbers.Integral):
         return int(value)
-    if isinstance(value, numbers.Real):
-        fval = float(value)
-        if math.isfinite(fval) and fval.is_integer():
-            return int(fval)
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            return int(value)
+    elif isinstance(value, numbers.Rational):
+        if int(value.denominator) == 1:
+            return int(value.numerator)
     raise ValueError(
         f"TrellisMX metadata {names[0]!r} must be an integer; got {value!r}"
     )
