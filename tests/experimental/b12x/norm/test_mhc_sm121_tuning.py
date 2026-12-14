@@ -941,3 +941,69 @@ def test_explicit_decode_controls_preserve_decode_route_lagged_and_m96_cpu() -> 
             assert launch.route == "decode"
             assert launch.source_splits == 4
             assert launch.decode_tile_n == 3
+
+
+def test_explicit_decode_controls_zero_splits_and_tile_only_lagged_h5120_cross_arch_cpu() -> (
+    None
+):
+    """DECODE_SPLITS=0 and tile-only DECODE_TILE_N=3 return lagged_prepare=False consistently across SM121/SM120/SM103."""
+    from types import SimpleNamespace
+
+    from b12x.norm.mhc._preparation import _lower_native
+
+    control_variants = [
+        {"B12X_MHC_DECODE_SPLITS": "0"},
+        {"B12X_MHC_DECODE_TILE_N": "3"},
+        {"B12X_MHC_DECODE_SPLITS": "0", "B12X_MHC_DECODE_TILE_N": "3"},
+    ]
+    shapes = (
+        (5120, 80, 8),
+        (4096, 64, 4),
+        (4096, 64, 8),
+    )
+    for dev in (_SM121, _SM120, _SM103, None):
+        fake_dev = SimpleNamespace(identity=dev) if dev is not None else None
+        for hidden_size, split_k, max_tokens in shapes:
+            for controls in control_variants:
+                for has_norm in (False, True):
+                    for effort in ("off", "default", "audit"):
+                        q = MhcQuery(
+                            operation="post_pre",
+                            dtype="bfloat16",
+                            max_tokens=max_tokens,
+                            hidden_size=hidden_size,
+                            split_k=split_k,
+                            lagged_mix=True,
+                            has_norm_weight=has_norm,
+                            smem_limit=101376,
+                            controls=FrozenMapping(
+                                {
+                                    **controls,
+                                    "B12X_AUTOTUNE_EFFORT": effort,
+                                }
+                            ),
+                        )
+                        cfg = TUNING.default_config(q, dev)
+                        assert cfg.backend == "native"
+                        assert cfg.lagged_prepare is False
+                        TUNING.validate_config(q, cfg, dev)
+                        choices = [c for _, c in TUNING.choices(q, dev)]
+                        assert cfg in choices
+                        assert all(
+                            c.backend == "native" and not c.lagged_prepare
+                            for c in choices
+                        )
+                        if fake_dev is not None:
+                            launch = _lower_native(q, cfg, fake_dev)
+                            assert launch.route == "decode"
+                            if (
+                                dev == _SM121
+                                and hidden_size == 4096
+                                and max_tokens >= 8
+                                and "B12X_MHC_DECODE_SPLITS" not in controls
+                            ):
+                                assert launch.source_splits == 4
+                                assert launch.decode_tile_n == 3
+                            else:
+                                assert launch.source_splits == 0
+                                assert launch.decode_tile_n == 0

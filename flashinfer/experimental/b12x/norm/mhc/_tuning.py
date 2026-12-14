@@ -305,16 +305,19 @@ def _default_config(query, device):
         prepared = prepared and (
             not query.has_norm_weight or query.max_tokens < threshold
         )
-        splits = query.controls.get("B12X_MHC_DECODE_SPLITS")
-        if splits not in (None, ""):
-            prepared = prepared and int(splits) == 0
-        elif (
-            device is not None
-            and device.compute_capability == (12, 1)
-            and query.hidden_size == 4096
-            and query.max_tokens >= 8
-        ):
+        if _native_decode_pinned(query) and _tf32_pin(query) is None:
             prepared = False
+        else:
+            splits = query.controls.get("B12X_MHC_DECODE_SPLITS")
+            if splits not in (None, ""):
+                prepared = prepared and int(splits) == 0
+            elif (
+                device is not None
+                and device.compute_capability == (12, 1)
+                and query.hidden_size == 4096
+                and query.max_tokens >= 8
+            ):
+                prepared = False
     partials = 4
     if prepared:
         raw = query.controls.get("B12X_MHC_PARTIALS_PER_CTA")
