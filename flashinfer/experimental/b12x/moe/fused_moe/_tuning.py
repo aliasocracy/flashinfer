@@ -543,6 +543,36 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
                     f"half-bit MoE trellis_bits={query.trellis_bits} is "
                     "incompatible with intermediate_hadamard"
                 )
+            if query.source_format not in ("exl3", "b12x_trellis"):
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    f"source_format in ('exl3', 'b12x_trellis'), got {query.source_format!r}"
+                )
+            if query.weight_layouts != ("trellis_native",):
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    f"weight_layouts=('trellis_native',), got {query.weight_layouts!r}"
+                )
+            if query.w4a16_weight_layout != "trellis_t256":
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    f"w4a16_weight_layout='trellis_t256', got {query.w4a16_weight_layout!r}"
+                )
+            if query.w4a16_scale_format != "e4m3_k32":
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    f"w4a16_scale_format='e4m3_k32', got {query.w4a16_scale_format!r}"
+                )
+            if query.intermediate_hadamard_blocks is not None:
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} is "
+                    "incompatible with intermediate_hadamard_blocks"
+                )
+            if query.collect_activation_amax:
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} is "
+                    "incompatible with collect_activation_amax"
+                )
     if query.trellis_tile_config is not None and (
         not isinstance(query.trellis_tile_config, tuple)
         or len(query.trellis_tile_config) != 4

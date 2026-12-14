@@ -24,6 +24,9 @@ class W4A16GemmCompileResult:
     trellis_codebook: str = LUT_E4M3
     trellis_pair_kind: str | None = None
     trellis_rate_axis: str | None = None
+    size_n: int = 0
+    size_k: int = 0
+    num_experts: int = 0
 
 
 @dataclass(frozen=True)

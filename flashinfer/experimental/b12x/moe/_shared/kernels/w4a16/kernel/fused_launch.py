@@ -14,6 +14,7 @@ from b12x.moe._shared.trellis_codebooks import (
     is_half_bit_trellis,
     normalize_trellis_bits,
     trellis_planner_weight_bits,
+    trellis_tile_u32,
     validate_codebook_bits,
 )
 from cutlass.base_dsl.compiler import OptLevel
@@ -982,10 +983,75 @@ def _w4a16_fused_moe_launch_flat(
         suh_gate_arg = _rot_scales_dummy(w13_global_scale.device)
         suh_up_arg = suh_gate_arg
         rotation_input_dtype = element_dtype
-    if launcher is not None and launcher.broadcast_suh != broadcast_suh:
-        raise ValueError(
-            "prepared W4A16 input rotation layout differs from the bound tables"
+    norm_codebook = str(trellis_codebook).lower()
+    norm_fc1_pair = (
+        None if fc1_trellis_pair_kind is None else str(fc1_trellis_pair_kind).upper()
+    )
+    norm_fc2_pair = (
+        None if fc2_trellis_pair_kind is None else str(fc2_trellis_pair_kind).upper()
+    )
+    if weight_layout == "trellis_t256":
+        trellis_bits = normalize_trellis_bits(trellis_bits, allowed=_TRELLIS256_BITS)
+        validate_codebook_bits(norm_codebook, trellis_bits)
+    elif type(trellis_bits) is not int or trellis_bits != 3:
+        raise ValueError("trellis_bits is only valid for trellis_t256 weights")
+    if launcher is not None:
+        if launcher.broadcast_suh != broadcast_suh:
+            raise ValueError(
+                "prepared W4A16 input rotation layout differs from the bound tables"
+            )
+        if launcher.weight_layout != weight_layout:
+            raise ValueError(
+                "prepared W4A16 launcher weight_layout "
+                f"{launcher.weight_layout!r} differs from {weight_layout!r}"
+            )
+        if weight_layout == "trellis_t256" and (
+            launcher.trellis_bits,
+            launcher.trellis_codebook,
+            launcher.fc1_trellis_pair_kind,
+            launcher.fc2_trellis_pair_kind,
+        ) != (
+            trellis_bits,
+            norm_codebook,
+            norm_fc1_pair,
+            norm_fc2_pair,
+        ):
+            raise ValueError(
+                "prepared W4A16 Trellis launcher metadata differs from the weight"
+            )
+    if (
+        weight_layout == "trellis_t256"
+        and norm_fc1_pair is None
+        and norm_fc2_pair is None
+    ):
+        tile_u32 = trellis_tile_u32(trellis_bits)
+        fc1_n = (
+            2 * int(intermediate_size)
+            if is_gated_moe_activation(normalize_moe_activation(activation))
+            else int(intermediate_size)
         )
+        expected_w13_bytes = (
+            int(num_experts) * (int(hidden_size) // 16) * (fc1_n // 16) * tile_u32 * 4
+        )
+        expected_w2_bytes = (
+            int(num_experts)
+            * (int(intermediate_size) // 16)
+            * (int(hidden_size) // 16)
+            * tile_u32
+            * 4
+        )
+        actual_w13_bytes = int(w13_arg.numel()) * int(w13_arg.element_size())
+        actual_w2_bytes = int(w2_arg.numel()) * int(w2_arg.element_size())
+        if (
+            actual_w13_bytes != expected_w13_bytes
+            or actual_w2_bytes != expected_w2_bytes
+        ):
+            raise ValueError(
+                "trellis_t256 payload byte sizes do not match "
+                f"trellis_bits={trellis_bits}: got w13={actual_w13_bytes}B "
+                f"(expected {expected_w13_bytes}B), w2={actual_w2_bytes}B "
+                f"(expected {expected_w2_bytes}B)"
+            )
     fused = launcher or compile_w4a16_fused_moe(
         size_m=size_m,
         hidden_size=hidden_size,
@@ -1309,6 +1375,11 @@ def _w4a16_fused_moe_launch_op(
     tc_decode_fused_sum: bool,
     stream_int: int,
 ) -> None:
+    if weight_layout == "trellis_t256":
+        raise NotImplementedError(
+            "b12x::w4a16_fused_moe_launch custom op does not support trellis_t256 "
+            "weights because it omits trellis bitrate and codebook metadata"
+        )
     _w4a16_fused_moe_launch_flat(
         a_input=a_input,
         w13_arg=w13_arg,
@@ -1414,6 +1485,11 @@ def _w4a16_fused_moe_launch_fake(
     tc_decode_fused_sum: bool,
     stream_int: int,
 ) -> None:
+    if weight_layout == "trellis_t256":
+        raise NotImplementedError(
+            "b12x::w4a16_fused_moe_launch custom op does not support trellis_t256 "
+            "weights because it omits trellis bitrate and codebook metadata"
+        )
     return None
 
 
@@ -1470,6 +1546,11 @@ def _w4a16_fused_moe_calibrated_launch_op(
     fc2_tile_n: int,
     stream_int: int,
 ) -> None:
+    if weight_layout == "trellis_t256":
+        raise NotImplementedError(
+            "b12x::w4a16_fused_moe_calibrated_launch custom op does not support "
+            "trellis_t256 weights because it omits trellis bitrate and codebook metadata"
+        )
     _w4a16_fused_moe_launch_flat(
         a_input=a_input,
         w13_arg=w13_arg,
@@ -1575,4 +1656,9 @@ def _w4a16_fused_moe_calibrated_launch_fake(
     fc2_tile_n: int,
     stream_int: int,
 ) -> None:
+    if weight_layout == "trellis_t256":
+        raise NotImplementedError(
+            "b12x::w4a16_fused_moe_calibrated_launch custom op does not support "
+            "trellis_t256 weights because it omits trellis bitrate and codebook metadata"
+        )
     return None

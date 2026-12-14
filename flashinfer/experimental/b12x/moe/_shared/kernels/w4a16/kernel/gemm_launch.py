@@ -230,6 +230,9 @@ def compile_w4a16_gemm(
         trellis_codebook=str(trellis_codebook).lower(),
         trellis_pair_kind=trellis_pair_kind,
         trellis_rate_axis=trellis_rate_axis,
+        size_n=int(size_n),
+        size_k=int(size_k),
+        num_experts=int(num_experts),
     )
     attach_programs(result, compiled)
     _CACHE[cache_key] = result

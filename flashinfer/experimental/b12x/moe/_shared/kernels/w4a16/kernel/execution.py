@@ -401,12 +401,22 @@ def _run_trellis256_dense_current_device(
         raise ValueError("prepared Trellis launch cannot cover the requested rows")
     if (
         launch.kernel.weight_layout,
+        bool(launch.kernel.dense_route_fast_path),
+        launch.kernel.w13_layout,
+        int(launch.kernel.size_k),
+        int(launch.kernel.size_n),
+        int(launch.kernel.num_experts),
         launch.kernel.trellis_bits,
         launch.kernel.trellis_codebook,
         launch.kernel.trellis_pair_kind,
         launch.kernel.trellis_rate_axis,
     ) != (
         "trellis_t256",
+        True,
+        "packed",
+        size_k,
+        size_n,
+        1,
         trellis_bits,
         trellis_codebook,
         trellis_pair_kind,
@@ -649,6 +659,18 @@ def run_w4a16_moe(
     weight_layout = getattr(prepared, "weight_layout", "packed")
     if weight_layout not in _WEIGHT_LAYOUTS:
         raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
+    prepared_trellis = getattr(prepared, "trellis", None)
+    if weight_layout != "trellis_t256" and prepared_trellis is not None:
+        raise ValueError(
+            f"prepared weight_layout={weight_layout!r} conflicts with a populated "
+            "trellis annex"
+        )
+    if (
+        weight_layout == "trellis_t256"
+        and hasattr(prepared, "trellis")
+        and prepared_trellis is None
+    ):
+        raise ValueError("prepared trellis_t256 weights require a trellis annex")
     raw_trellis_bits = getattr(prepared, "trellis_bits", 3)
     intermediate_hadamard = bool(getattr(prepared, "intermediate_hadamard", False))
     trellis_codebook = str(

@@ -101,11 +101,12 @@ def _layer_rate_codes(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-(pair, expert) rate-code tables, synthesized for uniform rates."""
 
-    pairs = config.num_slots // SLOTS_PER_PAIR
     if config.bits is not None:
+        pairs = (config.num_slots + SLOTS_PER_PAIR - 1) // SLOTS_PER_PAIR
         code = rate_code(config.bits, config.bits)
         table = torch.full((pairs, config.num_experts), code, dtype=torch.uint8)
         return table, table
+    pairs = config.num_slots // SLOTS_PER_PAIR
     assert config.rate_tables is not None
     rates_fc1, rates_fc2 = config.rate_tables[layer]
     expected = (pairs, config.num_experts)
@@ -282,7 +283,10 @@ def layer_metadata(config: Exl3SynthConfig, layer: int) -> dict[str, str]:
 
 
 def write_exl3_checkpoint(
-    root: str | pathlib.Path, config: Exl3SynthConfig
+    root: str | pathlib.Path,
+    config: Exl3SynthConfig,
+    *,
+    layer_payloads: dict[int, Exl3LayerPayloads] | None = None,
 ) -> Exl3Manifest:
     """Write a complete synthetic checkpoint and return its parsed manifest."""
 
@@ -292,7 +296,11 @@ def write_exl3_checkpoint(
     root.mkdir(parents=True, exist_ok=True)
     manifest = _manifest_dict(config)
     for layer in config.moe_layer_indices:
-        payloads = synth_layer_payloads(config, layer)
+        payloads = (
+            layer_payloads[layer]
+            if layer_payloads is not None and layer in layer_payloads
+            else synth_layer_payloads(config, layer)
+        )
         tensors: dict[str, torch.Tensor] = {
             "codes": assemble_code_rows(config, layer, payloads),
             "rotations": payloads.rotations,

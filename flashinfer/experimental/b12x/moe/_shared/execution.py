@@ -383,6 +383,11 @@ class MoEWeightPreparationPlan:
                     f"trellismx declares the procedural NPK codebook; got {codebook!r}"
                 )
             _validate_trellis_codebook_bits(codebook, bits)
+            if _is_half_bit_trellis(bits) and self.quant_modes != frozenset({"w4a16"}):
+                raise ValueError(
+                    f"half-bit Trellis rate {bits} bpw requires W4A16-only quant_modes, "
+                    f"got {sorted(self.quant_modes)!r}"
+                )
             if codebook == "mcg" and bits == 2:
                 raise ValueError("MCG Trellis weights require trellis_bits>=3")
             object.__setattr__(self, "trellis_codebook", codebook)

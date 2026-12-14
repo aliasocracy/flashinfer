@@ -101,22 +101,29 @@ def normalize_trellis_bits(
         )
     if isinstance(bits, numbers.Integral):
         canonical: int | float = int(bits)
-    elif isinstance(bits, numbers.Real):
-        value = float(bits)
-        if not math.isfinite(value):
+    elif isinstance(bits, float):
+        if not math.isfinite(bits):
             raise ValueError(
                 f"unsupported trellis bitrate {bits!r}; expected one of {allowed}"
             )
-        doubled = value * 2.0
+        doubled = bits * 2.0
         if not doubled.is_integer():
             raise ValueError(
                 f"unsupported trellis bitrate {bits!r}; expected one of {allowed}"
             )
         half = int(doubled)
-        if value != half / 2.0:
+        if bits != half / 2.0:
             raise ValueError(
                 f"unsupported trellis bitrate {bits!r}; expected one of {allowed}"
             )
+        canonical = half // 2 if half % 2 == 0 else half / 2.0
+    elif isinstance(bits, numbers.Rational):
+        denom = int(bits.denominator)
+        if denom not in (1, 2):
+            raise ValueError(
+                f"unsupported trellis bitrate {bits!r}; expected one of {allowed}"
+            )
+        half = int(bits.numerator) * (2 // denom)
         canonical = half // 2 if half % 2 == 0 else half / 2.0
     else:
         raise ValueError(

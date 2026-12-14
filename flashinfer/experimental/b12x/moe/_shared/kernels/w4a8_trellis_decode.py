@@ -339,11 +339,14 @@ def _w4a8_trellis_window_words(
     law that turns a 16-bit window into an operand byte differs.
     """
 
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    canonical_bits = int(normalize_trellis_bits(bits, allowed=(2, 3, 4)))
     a = Uint32(ld_shared_u32(smem_base + ((base_u32 + ia) << Int32(2))))
     b = Uint32(ld_shared_u32(smem_base + ((base_u32 + ib) << Int32(2))))
     merged = (Int64(a) << Int64(32)) | Int64(b)
     win_a = Uint32(merged >> Int64(s2))
-    win_b = Uint32(merged >> Int64(s2 + Int32(4 * int(bits))))
+    win_b = Uint32(merged >> Int64(s2 + Int32(4 * canonical_bits)))
     return win_a, win_b
 
 
@@ -361,13 +364,18 @@ def _w4a8_trellis_decode_half(
 ) -> Uint32:
     """Decode one K16 window's E4M3x4 word for one n8 half of an N16 tile."""
 
-    win_a, win_b = _w4a8_trellis_window_words(smem_base, base_u32, ia, ib, s2, bits)
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    canonical_bits = int(normalize_trellis_bits(bits, allowed=(2, 3, 4)))
+    win_a, win_b = _w4a8_trellis_window_words(
+        smem_base, base_u32, ia, ib, s2, canonical_bits
+    )
     if cutlass.const_expr(direct_lut):
         lo, hi = packed_decode_lut_e4m3_direct_to_e4m3x8(
             win_a,
             win_b,
             lut_addr,
-            int(bits),
+            canonical_bits,
             rate_indexed=True,
         )
     else:
@@ -375,7 +383,7 @@ def _w4a8_trellis_decode_half(
             win_a,
             win_b,
             lut_addr,
-            int(bits),
+            canonical_bits,
             value_table_in_shared=True,
         )
     value = lo
@@ -436,13 +444,18 @@ def _w4a8_trellis_decode_both(
 ):
     """Decode one K16 window's E4M3x4 words for both n8 halves."""
 
-    win_a, win_b = _w4a8_trellis_window_words(smem_base, base_u32, ia, ib, s2, bits)
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    canonical_bits = int(normalize_trellis_bits(bits, allowed=(2, 3, 4)))
+    win_a, win_b = _w4a8_trellis_window_words(
+        smem_base, base_u32, ia, ib, s2, canonical_bits
+    )
     if cutlass.const_expr(direct_lut):
         lo, hi = packed_decode_lut_e4m3_direct_to_e4m3x8(
             win_a,
             win_b,
             lut_addr,
-            int(bits),
+            canonical_bits,
             rate_indexed=True,
         )
     else:
@@ -450,7 +463,7 @@ def _w4a8_trellis_decode_both(
             win_a,
             win_b,
             lut_addr,
-            int(bits),
+            canonical_bits,
             value_table_in_shared=bool(lut_in_smem),
         )
     return lo, hi

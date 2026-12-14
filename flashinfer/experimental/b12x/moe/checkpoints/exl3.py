@@ -182,6 +182,11 @@ def read_exl3_layer(
                         "[num_slots/8, num_experts]"
                     )
                 table = table_slice[first_pair : first_pair + pair_count]
+                if table.dtype != torch.uint8:
+                    raise ValueError(
+                        f"EXL3 layer {layer_index} {name} must have dtype uint8, "
+                        f"got {table.dtype}"
+                    )
                 for code in table.unique().tolist():
                     kind = RATE_CODE_PAIR_KINDS.get(int(code))
                     if kind is None:

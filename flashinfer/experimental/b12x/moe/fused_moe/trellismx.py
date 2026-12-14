@@ -714,10 +714,13 @@ class TrellisMxBoundaryOps:
             TrellisMxBoundarySpec,
         )
 
+        from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+        canonical_bits = int(normalize_trellis_bits(self.bits, allowed=SUPPORTED_BITS))
         TrellisMxBoundarySpec(
             hidden_size=int(self.hidden_size),
             intermediate_size=int(self.intermediate_size),
-            bits=int(self.bits),
+            bits=canonical_bits,
         )
         for name in ("gate_up_suh", "down_svh"):
             tensor = getattr(self, name)

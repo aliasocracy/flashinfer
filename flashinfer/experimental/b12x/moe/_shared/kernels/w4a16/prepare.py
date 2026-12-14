@@ -198,6 +198,18 @@ class PreparedW4A16MoeWeights:
     scale_format: str = "e4m3_k32"
     trellis: TrellisWeightState | None = None
 
+    def __post_init__(self) -> None:
+        if self.weight_layout == "trellis_t256" and self.trellis is None:
+            raise ValueError(
+                "PreparedW4A16MoeWeights with weight_layout='trellis_t256' requires "
+                "a TrellisWeightState annex"
+            )
+        if self.weight_layout != "trellis_t256" and self.trellis is not None:
+            raise ValueError(
+                f"PreparedW4A16MoeWeights with weight_layout={self.weight_layout!r} "
+                "cannot carry a TrellisWeightState annex"
+            )
+
     @property
     def trellis_codebook(self) -> str | None:
         return None if self.trellis is None else self.trellis.codebook

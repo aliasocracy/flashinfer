@@ -89,14 +89,16 @@ class P8ProgramSpec:
     fc1_broadcast_a: bool
 
     def __post_init__(self) -> None:
-        if self.rate_set is None:
-            if self.trellis_bits is None:
-                raise ValueError("P8ProgramSpec requires rate_set or trellis_bits")
-            from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+        from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 
+        canonical_bits: int | None = None
+        if self.trellis_bits is not None:
             canonical_bits = int(
                 normalize_trellis_bits(self.trellis_bits, allowed=(2, 3, 4, 5))
             )
+        if self.rate_set is None:
+            if canonical_bits is None:
+                raise ValueError("P8ProgramSpec requires rate_set or trellis_bits")
             normalized = normalize_rate_set((f"k{canonical_bits}",))
         else:
             normalized = normalize_rate_set(self.rate_set)
