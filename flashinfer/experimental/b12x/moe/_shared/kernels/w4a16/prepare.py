@@ -280,7 +280,6 @@ class PreparedTrellis256DenseWeight:
     trellis_bits: int
     trellis_codebook: str
     mcg: torch.Tensor | None = None
-    mul1: torch.Tensor | None = None
     mul1_e4m3: torch.Tensor | None = None
     num_experts: int = 1
     weight_layout: str = "trellis_t256"
@@ -296,6 +295,7 @@ class PreparedTrellis256DenseWeight:
     # required record-major storage order.
     trellis_pair_kind: str | None = None
     trellis_rate_axis: str | None = None
+    mul1: torch.Tensor | None = None
 
 
 def _make_workspace(

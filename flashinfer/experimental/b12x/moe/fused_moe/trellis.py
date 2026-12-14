@@ -492,6 +492,10 @@ def _uniform_prepared(
                 "expert_sign_patterns is invalid when expert transform is 'none'"
             )
         return prepared
+    if config.codebook is TrellisCodebook.MUL1:
+        raise ValueError(
+            "MUL1 trellis weights do not support intermediate_hadamard expert transforms"
+        )
     sign_patterns = weights.expert_sign_patterns
     if sign_patterns is None:
         raise ValueError(

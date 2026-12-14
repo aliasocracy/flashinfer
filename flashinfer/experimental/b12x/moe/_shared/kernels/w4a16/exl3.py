@@ -73,6 +73,10 @@ def prepare_exl3_moe_weights(
 
     manifest = layer.manifest
     device = torch.device(device)
+    if manifest.codebook == "mul1" and manifest.hadamard.intermediate_hadamard:
+        raise ValueError(
+            "EXL3 MUL1 checkpoints do not support intermediate_hadamard transforms"
+        )
     if manifest.rates.structure == RATE_STRUCTURE_UNIFORM:
         from b12x.moe.fused_moe.trellis import prepare_trellis_weights
 

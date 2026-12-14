@@ -178,6 +178,7 @@ def _reference_full_rotation_mul1_moe(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     compute_dtype: torch.dtype,
+    swiglu_limit: float | None = None,
 ) -> torch.Tensor:
     """Independent FP32 full-rotation SwiGLU MoE reference over routed experts."""
     device = x.device
@@ -221,6 +222,9 @@ def _reference_full_rotation_mul1_moe(
             xu = _apply_h128(xt * u_suh, h128)
             yg = _apply_h128(xg @ w_gate_cache[e], h128) * gate_svh[e].float()
             yu = _apply_h128(xu @ w_up_cache[e], h128) * up_svh[e].float()
+            if swiglu_limit is not None:
+                yg = torch.clamp(yg, max=float(swiglu_limit))
+                yu = torch.clamp(yu, min=-float(swiglu_limit), max=float(swiglu_limit))
             act = torch.nn.functional.silu(yg) * yu
             xd = _apply_h128(act * down_suh[e].float(), h128)
             yd = _apply_h128(xd @ w_down_cache[e], h128) * d_svh
@@ -1205,3 +1209,462 @@ def test_w4a16_mul1_moe_bf16_mma_arm_parity(
     ).item()
     assert cos > 0.9995, f"bf16 MMA MUL1 K{bits} m={m} cosine={cos}"
     assert rel_l2 < 3.5e-2, f"bf16 MMA MUL1 K{bits} m={m} rel_l2={rel_l2}"
+
+
+def test_w4a16_intermediate_rotation_swiglu_limit_contract() -> None:
+    common = dict(
+        size_m=8,
+        hidden_size=512,
+        intermediate_size=256,
+        num_experts=8,
+        top_k=2,
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        fc1_tile_n=128,
+        fc1_tile_k=64,
+        fc2_tile_n=128,
+        fc2_tile_k=64,
+        moe_block_size=16,
+        max_m_blocks=16,
+        element_dtype="fp16",
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="trellis_t256_proj",
+        trellis_bits=3,
+        trellis_codebook=MUL1,
+        intermediate_rotation=True,
+        full_rotation=True,
+    )
+    k_unclamped = W4A16FusedMoeKernel(activation="silu", swiglu_limit=None, **common)
+    k_clamped = W4A16FusedMoeKernel(activation="silu", swiglu_limit=10.0, **common)
+    assert k_clamped.has_swiglu_limit is True
+    assert k_clamped.swiglu_limit == 10.0
+    assert k_clamped.__cache_key__ != k_unclamped.__cache_key__
+
+    with pytest.raises(ValueError, match="swiglu_limit"):
+        W4A16FusedMoeKernel(activation="situ", swiglu_limit=10.0, **common)
+    with pytest.raises(ValueError, match="intermediate_rotation"):
+        W4A16FusedMoeKernel(activation="geglu", swiglu_limit=None, **common)
+    with pytest.raises(ValueError, match="intermediate_rotation"):
+        W4A16FusedMoeKernel(
+            activation="swigluoai_uninterleave", swiglu_limit=10.0, **common
+        )
+
+
+@requires_sm12x
+@pytest.mark.parametrize("bits", [2, 3, 4])
+def test_w4a16_mul1_moe_swiglu_limit_parity_and_cuda_graph(
+    bits: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify full-rotation EXL3 MUL1 enforces swiglu_limit=10.0 and captures in CUDAGraph."""
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    def _forbid_lut(*args, **kwargs):
+        raise AssertionError(f"MUL1 must not request an execution LUT: {args} {kwargs}")
+
+    monkeypatch.setattr(w4a16_fused_launch, "_trellis256_execution_lut", _forbid_lut)
+
+    hidden, intermediate, num_experts, m, top_k = 512, 256, 8, 8, 2
+    tile_config = (64, 256, 64, 256)
+    swiglu_limit = 10.0
+    gen = torch.Generator(device="cpu").manual_seed(9100 + bits)
+
+    w13 = torch.randint(
+        -32768,
+        32767,
+        (2, num_experts, hidden // 16, intermediate // 16, 16 * bits),
+        generator=gen,
+        dtype=torch.int16,
+    ).to(device)
+    w2 = torch.randint(
+        -32768,
+        32767,
+        (num_experts, intermediate // 16, hidden // 16, 16 * bits),
+        generator=gen,
+        dtype=torch.int16,
+    ).to(device)
+
+    def _scales(shape: tuple[int, ...]) -> torch.Tensor:
+        return (0.75 + 0.5 * torch.rand(shape, generator=gen, dtype=torch.float32)).to(
+            device=device, dtype=torch.float16
+        )
+
+    gate_suh = _scales((num_experts, hidden))
+    up_suh = _scales((num_experts, hidden))
+    intermediate_rotations = _scales((num_experts, 3 * intermediate))
+    down_svh = _scales((num_experts, hidden))
+
+    prepared = prepare_trellis256_moe_weights(
+        w13,
+        w2,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        num_experts=num_experts,
+        activation="silu",
+        fc1_tile_n=tile_config[1],
+        fc2_tile_n=tile_config[3],
+        params_dtype=torch.float16,
+        w13_layout="trellis_t256_proj",
+        trellis_bits=bits,
+        codebook=MUL1,
+        gate_suh=gate_suh,
+        up_suh=up_suh,
+        intermediate_rotations=intermediate_rotations,
+        down_svh=down_svh,
+        tile_config=tile_config,
+    )
+
+    # Large input amplitude guarantees gate/up projections exceed +-10.0 so clamping is exercised.
+    x = (torch.randn((m, hidden), generator=gen, dtype=torch.float32) * 1.5).to(
+        device=device, dtype=torch.bfloat16
+    )
+    router_logits = torch.randn((m, num_experts), generator=gen, dtype=torch.float32)
+    topk_vals, topk_ids = torch.topk(router_logits, k=top_k, dim=-1)
+    topk_weights = torch.softmax(topk_vals, dim=-1).to(
+        device=device, dtype=torch.float32
+    )
+    topk_ids = topk_ids.to(device=device, dtype=torch.int32)
+
+    buffers = make_w4a16_packed_buffers(
+        prepared,
+        m=m,
+        topk=top_k,
+        dtype=torch.float16,
+        device=device,
+        full_rotation=True,
+    )
+    output = buffers.output
+    output.fill_(float("nan"))
+
+    def _invoke() -> torch.Tensor:
+        return w4a16_execution.run_w4a16_moe(
+            x,
+            prepared,
+            topk_weights,
+            topk_ids,
+            activation="silu",
+            swiglu_limit=swiglu_limit,
+            intermediate_cache13=buffers.intermediate_cache13,
+            intermediate_cache2=buffers.intermediate_cache2,
+            output=output,
+            fc1_c_tmp=buffers.fc1_c_tmp,
+            fc2_c_tmp=buffers.fc2_c_tmp,
+            packed_route_indices=buffers.packed_route_indices,
+            block_expert_ids=buffers.block_expert_ids,
+            packed_route_count=buffers.packed_route_count,
+            expert_offsets=buffers.expert_offsets,
+            expert_counts=buffers.expert_counts,
+            intermediate_rotation_scales=prepared.intermediate_rotations,
+            full_rotation=True,
+            suh_gate_table=prepared.gate_suh,
+            suh_up_table=prepared.up_suh,
+            svh_table=prepared.down_svh,
+            rotation_a_gate=buffers.rotation_a_gate,
+            rotation_a_up=buffers.rotation_a_up,
+        )
+
+    actual = _invoke().clone()
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(actual).all()
+
+    ref_clamped = _reference_full_rotation_mul1_moe(
+        x,
+        w13_proj=w13,
+        w2=w2,
+        gate_suh=gate_suh,
+        up_suh=up_suh,
+        intermediate_rotations=intermediate_rotations,
+        down_svh=down_svh,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        compute_dtype=torch.float16,
+        swiglu_limit=swiglu_limit,
+    )
+    ref_unclamped = _reference_full_rotation_mul1_moe(
+        x,
+        w13_proj=w13,
+        w2=w2,
+        gate_suh=gate_suh,
+        up_suh=up_suh,
+        intermediate_rotations=intermediate_rotations,
+        down_svh=down_svh,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        compute_dtype=torch.float16,
+        swiglu_limit=None,
+    )
+
+    cos = torch.nn.functional.cosine_similarity(
+        actual.float().reshape(-1), ref_clamped.reshape(-1), dim=0
+    ).item()
+    rel_l2 = (
+        torch.linalg.norm(actual.float() - ref_clamped)
+        / torch.linalg.norm(ref_clamped).clamp_min(1e-6)
+    ).item()
+    unclamped_diff = (
+        torch.linalg.norm(ref_clamped - ref_unclamped)
+        / torch.linalg.norm(ref_unclamped).clamp_min(1e-6)
+    ).item()
+    assert unclamped_diff > 0.25, (
+        f"test inputs did not exercise clamping: diff={unclamped_diff}"
+    )
+    assert cos > 0.9998, f"clamped EXL3 MUL1 K{bits} cosine={cos}"
+    assert rel_l2 < 1.5e-2, f"clamped EXL3 MUL1 K{bits} rel_l2={rel_l2}"
+
+    # Verify CUDAGraph capture & replay is bit-exact.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _invoke()
+    output.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(output, actual, atol=0.0, rtol=0.0)
+
+
+def test_mul1_public_plan_tile_fallback_and_pool_key_and_guards() -> None:
+    from dataclasses import fields
+
+    from b12x._lib.intrinsics.trellis import (
+        packed_dequant_mul1_to_bfloat2x4,
+        packed_dequant_mul1_to_half2x4,
+    )
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import compile_mixed_trellis
+    from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
+    from b12x.moe.fused_moe._impl import _workspace_pool_key
+
+    # 1. Public MoEWeightPreparationPlan falls back to (64, 128, 64, 128) when H or I % 256 != 0.
+    from b12x.moe.fused_moe._impl import plan_b12x_fp4_moe_weights as plan_moe_weights
+
+    p_i1152 = plan_moe_weights(
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=1152,
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        quant_modes="w4a16",
+        source_format="exl3",
+        trellis_bits=3,
+        trellis_codebook=MUL1,
+    )
+    assert p_i1152.trellis_tile_config == (64, 128, 64, 128)
+    p_h5248 = plan_moe_weights(
+        num_experts=8,
+        hidden_size=5248,
+        intermediate_size=1024,
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        quant_modes="w4a16",
+        source_format="exl3",
+        trellis_bits=3,
+        trellis_codebook=MUL1,
+    )
+    assert p_h5248.trellis_tile_config == (64, 128, 64, 128)
+    p_256 = plan_moe_weights(
+        num_experts=8,
+        hidden_size=5120,
+        intermediate_size=2304,
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        quant_modes="w4a16",
+        source_format="exl3",
+        trellis_bits=3,
+        trellis_codebook=MUL1,
+    )
+    assert p_256.trellis_tile_config == (64, 256, 64, 256)
+
+    # 4. Non-stream 32-bit window MUL1 intrinsics reject 6-bit payloads.
+    with pytest.raises(ValueError, match="32-bit window MUL1 bitrate"):
+        packed_dequant_mul1_to_half2x4(0, 0, bits=6)
+    with pytest.raises(ValueError, match="32-bit window MUL1 bitrate"):
+        packed_dequant_mul1_to_bfloat2x4(0, 0, bits=6)
+
+    # 5. Two-tier mixed Trellis compiler rejects MUL1 fail-closed.
+    with pytest.raises(ValueError, match="MUL1"):
+        compile_mixed_trellis(
+            size_m=4,
+            hidden_size=512,
+            intermediate_size=256,
+            tier0_num_experts=4,
+            tier1_num_experts=4,
+            top_k=2,
+            max_m_blocks=8,
+            sms=48,
+            max_shared_mem=101376,
+            force_tile_config=(128, 128, 128, 128),
+            trellis_codebook=MUL1,
+        )
+
+    # 6. Legacy workspace pool key distinguishes trellis_bits and trellis_codebook.
+    common = dict(
+        quant_mode="w4a16",
+        activation="silu",
+        state_E=384,
+        weight_E=384,
+        max_rows=64,
+        k=5120,
+        n=1152,
+        num_topk=6,
+        device=torch.device("cuda", 0),
+        dtype=torch.bfloat16,
+        source_format="b12x_trellis",
+    )
+    k_mul1_3 = _workspace_pool_key(
+        "w4a16", trellis_bits=3, trellis_codebook=MUL1, **common
+    )
+    k_mul1_2 = _workspace_pool_key(
+        "w4a16", trellis_bits=2, trellis_codebook=MUL1, **common
+    )
+    k_mcg_3 = _workspace_pool_key(
+        "w4a16", trellis_bits=3, trellis_codebook=MCG, **common
+    )
+    assert k_mul1_3 != k_mul1_2
+    assert k_mul1_3 != k_mcg_3
+
+    # 7. Dataclass positional compatibility: mul1 stays at the end of PreparedTrellis256DenseWeight.
+    assert fields(PreparedTrellis256DenseWeight)[-1].name == "mul1"
+
+
+@requires_sm12x
+def test_mul1_typed_bf16_default_rotation_dtype_and_swiglu_limit_e2e() -> None:
+    """Verify typed fused_moe API works with io_dtype=bf16, rotation_dtype=None, and swiglu_limit=10.0."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    cfg = _mul1_trellis_config()
+    hidden, intermediate, num_experts, top_k, bits, m = 512, 384, 8, 2, 3, 4
+    source = TrellisSource(config=cfg, uniform_bits=bits)
+    geom = MoEGeometry(
+        num_experts=num_experts, hidden_size=hidden, intermediate_size=intermediate
+    )
+    # Intentionally omit rotation_dtype (None) and pass swiglu_limit=10.0 on non-256-aligned I=384.
+    act = ActivationSpec(
+        mode=ActivationMode.A16,
+        nonlinearity="silu",
+        swiglu_limit=10.0,
+        io_dtype=torch.bfloat16,
+    )
+    wp = fused_moe.plan_weights(source=source, activation=act, geometry=geom)
+    assert wp._impl.trellis_tile_config == (64, 128, 64, 128)
+
+    gen = torch.Generator(device="cpu").manual_seed(9555)
+    slots = intermediate // 32
+    section = (hidden // 16) * 64 * bits
+    codes = torch.randint(
+        0, 256, (slots, num_experts * 3 * section), generator=gen, dtype=torch.uint8
+    )
+    scales_h = (0.75 + 0.5 * torch.rand((num_experts, 2, hidden), generator=gen)).to(
+        device=device, dtype=torch.float16
+    )
+    scales_i = (
+        0.75 + 0.5 * torch.rand((num_experts, 3, intermediate), generator=gen)
+    ).to(device=device, dtype=torch.float16)
+    scales_o = (0.75 + 0.5 * torch.rand((num_experts, hidden), generator=gen)).to(
+        device=device, dtype=torch.float16
+    )
+    tw = fused_moe.TrellisWeights(
+        codes=codes,
+        rate=torch.tensor([0x33], dtype=torch.uint8),
+        input_scales=fused_moe.ScaleFactors(vectors=scales_h),
+        intermediate_scales=fused_moe.ScaleFactors(vectors=scales_i),
+        output_scales=fused_moe.ScaleFactors(vectors=scales_o),
+    )
+    pe = fused_moe.prepare_weights(plan=wp, weights=tw, device=device)
+    assert pe.representation is not None
+    assert pe.representation.value.params_dtype == torch.float16
+
+    # Reject mul1 + intermediate_hadamard directly at prepare_trellis_weights boundary.
+    cfg_ih = _mul1_trellis_config(expert_kind="intermediate_hadamard")
+    with pytest.raises(ValueError, match="intermediate_hadamard"):
+        from b12x.moe.fused_moe.trellis import prepare_trellis_weights
+
+        prepare_trellis_weights(
+            TrellisSource(config=cfg_ih, uniform_bits=bits),
+            tw,
+            activation="silu",
+            params_dtype=torch.float16,
+            num_experts=num_experts,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            device=device,
+        )
+
+    ep = fused_moe.plan_execution(
+        experts=pe,
+        capacity=fused_moe.ExecutionCapacity(max_tokens=m, top_k=top_k),
+    )
+    x = (torch.randn((m, hidden), generator=gen, dtype=torch.float32) * 1.5).to(
+        device=device, dtype=torch.bfloat16
+    )
+    logits = torch.randn((m, num_experts), generator=gen, dtype=torch.float32)
+    topk_vals, topk_ids = torch.topk(logits, k=top_k, dim=-1)
+    topk_weights = torch.softmax(topk_vals, dim=-1).to(
+        device=device, dtype=torch.float32
+    )
+    topk_ids = topk_ids.to(device=device, dtype=torch.int32)
+    output = torch.full((m, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+
+    def _alloc_scratch(specs):
+        return {
+            spec.name: torch.empty(spec.nbytes, dtype=torch.uint8, device=device)
+            for spec in specs
+        }
+
+    def _make_call(state):
+        scratch = _alloc_scratch(state.scratch.scratch_specs())
+        binding = state.bind(
+            a=x,
+            experts=pe,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            output=output,
+            scratch=scratch,
+        )
+        return PreparedCall(run=lambda: state.run(binding=binding))
+
+    req = ep.request(
+        name="mul1_typed_bf16_swiglu10",
+        prepare_call=_make_call,
+    )
+    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+        sess.prepare((req,))
+        output.fill_(float("nan"))
+        scratch = _alloc_scratch(ep.scratch_specs())
+        binding = fused_moe.bind(
+            a=x,
+            experts=pe,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            output=output,
+            scratch=scratch,
+            plan=ep,
+        )
+        fused_moe.run(binding=binding)
+        torch.cuda.synchronize(device)
+
+    assert torch.isfinite(output).all()
+    rep = pe.representation.value
+    w13 = rep.w13.view(torch.int16).reshape(
+        2, num_experts, hidden // 16, intermediate // 16, 16 * bits
+    )
+    w2 = rep.w2.view(torch.int16).reshape(
+        num_experts, intermediate // 16, hidden // 16, 16 * bits
+    )
+    ref = _reference_full_rotation_mul1_moe(
+        x,
+        w13_proj=w13,
+        w2=w2,
+        gate_suh=rep.gate_suh,
+        up_suh=rep.up_suh,
+        intermediate_rotations=rep.intermediate_rotations,
+        down_svh=rep.down_svh,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        compute_dtype=torch.float16,
+        swiglu_limit=10.0,
+    )
+    cos = torch.nn.functional.cosine_similarity(
+        output.float().reshape(-1), ref.reshape(-1), dim=0
+    ).item()
+    rel_l2 = (
+        torch.linalg.norm(output.float() - ref) / torch.linalg.norm(ref).clamp_min(1e-6)
+    ).item()
+    assert cos > 0.9998, f"typed BF16 MUL1 swiglu_limit=10 cosine={cos}"
+    assert rel_l2 < 1.5e-2, f"typed BF16 MUL1 swiglu_limit=10 rel_l2={rel_l2}"

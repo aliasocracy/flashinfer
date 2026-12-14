@@ -9335,11 +9335,20 @@ def prepare_b12x_trellis_v2_weights(
     }.get(plan.io_dtype)
     if params_dtype is None:
         raise TypeError(f"unsupported trellis activation dtype {plan.io_dtype!r}")
+    effective_params_dtype = (
+        rotation_dtype
+        if rotation_dtype is not None
+        else (
+            torch.float16
+            if source.config.transform.projection.kind != "none"
+            else params_dtype
+        )
+    )
     value = prepare_trellis_weights(
         source,
         weights,
         activation=plan.activation,
-        params_dtype=rotation_dtype or params_dtype,
+        params_dtype=effective_params_dtype,
         num_experts=plan.num_experts,
         hidden_size=plan.hidden_size,
         intermediate_size=plan.intermediate_size,
@@ -10491,6 +10500,8 @@ def _workspace_pool_key(
     device: torch.device,
     dtype: torch.dtype,
     source_format: str = "modelopt_nvfp4",
+    trellis_bits: int = 3,
+    trellis_codebook: str | None = None,
 ) -> tuple:
     # Pool-backed workspaces are capacity-based. Avoid
     # exact-shape keys here or long-tail prompt lengths will accumulate one
@@ -10512,6 +10523,8 @@ def _workspace_pool_key(
         dtype,
         # Scratch buffer sets and sizes depend on the source format.
         source_format,
+        int(trellis_bits) if implementation == "w4a16" else 0,
+        (trellis_codebook or "") if implementation == "w4a16" else "",
     )
 
 
@@ -10801,6 +10814,8 @@ def _resolve_workspace(
         quant_mode=plan.quant_mode,
         activation=plan.activation,
         source_format=plan.spec.source_format,
+        trellis_bits=plan.spec.trellis_bits,
+        trellis_codebook=plan.spec.trellis_codebook,
     )
     resolved = workspace.workspaces.get(key)
     if resolved is None and torch.cuda.is_current_stream_capturing():
@@ -12574,6 +12589,7 @@ def _prewarm_w4a16_planned_launches(
                         w13_layout=w13_layout,
                         collect_activation_amax=False,
                         trellis_bits=workspace.trellis_bits,
+                        trellis_codebook=workspace.trellis_codebook or LUT_E4M3,
                         fc1_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                         fc2_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                         force_tile_config=workspace.trellis_tile_config,
@@ -12845,6 +12861,8 @@ def materialize_tp_moe_arena_workspaces(
             device=plan.device,
             dtype=plan.dtype,
             source_format=plan.spec.source_format,
+            trellis_bits=plan.spec.trellis_bits,
+            trellis_codebook=plan.spec.trellis_codebook,
         )
         existing_selection = selected.get(key)
         if existing_selection is None or required_nbytes > existing_selection[2]:

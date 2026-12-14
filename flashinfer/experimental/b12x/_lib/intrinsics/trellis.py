@@ -731,9 +731,10 @@ def packed_dequant_mul1_to_half2x4(win_a, win_b, bits: int = 3, *, loc=None, ip=
     ``packed_dequant_trellis_to_half2x4``.
     """
     bits = int(bits)
-    if bits not in (2, 3, 4, 5, 6):
+    if bits not in (2, 3, 4, 5):
         raise ValueError(
-            f"unsupported trellis bitrate {bits}; expected 2, 3, 4, 5, or 6"
+            f"unsupported 32-bit window MUL1 bitrate {bits}; expected 2, 3, 4, or 5 "
+            "(6-bit requires packed_dequant_mul1_stream_*)"
         )
     asm = """
         {
