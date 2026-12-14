@@ -1668,3 +1668,217 @@ def test_mul1_typed_bf16_default_rotation_dtype_and_swiglu_limit_e2e() -> None:
     ).item()
     assert cos > 0.9998, f"typed BF16 MUL1 swiglu_limit=10 cosine={cos}"
     assert rel_l2 < 1.5e-2, f"typed BF16 MUL1 swiglu_limit=10 rel_l2={rel_l2}"
+
+
+def test_mul1_legacy_workspace_pool_lookup_non_trellis_and_trellis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify legacy workspace-pool lookup and core workspace planning for non-Trellis and MUL1 plans."""
+    from types import SimpleNamespace
+
+    from b12x.moe.fused_moe import _impl as fused_moe_impl
+    from b12x.moe.fused_moe._impl import (
+        MoeDecodeConfig,
+        TPMoEScratchCaps,
+        TPMoEWorkspacePool,
+        TPW4A16Workspace,
+        _plan_core_workspace,
+        _resolve_workspace,
+        _workspace_pool_key,
+        materialize_tp_moe_arena_workspaces,
+        plan_b12x_fp4_moe_weights,
+        plan_tp_moe_execution,
+    )
+
+    device = torch.device("cuda", 0)
+    decode_cfg = MoeDecodeConfig(
+        backend="w4a16", route_planner="internal", max_active_clusters=None
+    )
+    wp_fp4 = plan_b12x_fp4_moe_weights(
+        num_experts=8,
+        hidden_size=512,
+        intermediate_size=256,
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        quant_modes="w4a16",
+        source_format="modelopt_nvfp4",
+    )
+    plan_fp4 = plan_tp_moe_execution(
+        num_tokens=4,
+        num_topk=2,
+        device=device,
+        quant_mode="w4a16",
+        weight_plan=wp_fp4,
+        decode_config=decode_cfg,
+    )
+    assert plan_fp4.trellis_bits is None
+    assert plan_fp4.trellis_codebook is None
+    assert plan_fp4.trellis_tile_config is None
+
+    wp_k3 = plan_b12x_fp4_moe_weights(
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=1152,
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        quant_modes="w4a16",
+        source_format="exl3",
+        trellis_bits=3,
+        trellis_codebook=MUL1,
+    )
+    wp_k2 = plan_b12x_fp4_moe_weights(
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=1152,
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        quant_modes="w4a16",
+        source_format="exl3",
+        trellis_bits=2,
+        trellis_codebook=MUL1,
+    )
+    plan_k3 = plan_tp_moe_execution(
+        num_tokens=4,
+        num_topk=6,
+        device=device,
+        quant_mode="w4a16",
+        weight_plan=wp_k3,
+        decode_config=decode_cfg,
+    )
+    plan_k2 = plan_tp_moe_execution(
+        num_tokens=4,
+        num_topk=6,
+        device=device,
+        quant_mode="w4a16",
+        weight_plan=wp_k2,
+        decode_config=decode_cfg,
+    )
+    assert plan_k3.trellis_bits == 3 and plan_k3.trellis_codebook == MUL1
+    assert plan_k3.trellis_tile_config == (64, 128, 64, 128)
+    assert plan_k2.trellis_bits == 2 and plan_k2.trellis_codebook == MUL1
+    assert plan_k2.trellis_tile_config == (64, 128, 64, 128)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 1))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev=None: SimpleNamespace(
+            major=12,
+            minor=1,
+            multi_processor_count=48,
+            shared_memory_per_block_optin=101376,
+        ),
+    )
+    monkeypatch.setattr(fused_moe_impl, "get_num_sm", lambda _dev=None: 48)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    # _plan_core_workspace fallback selects (64, 128, 64, 128) when n % 256 != 0 and tile_config is None.
+    core_k3 = _plan_core_workspace(
+        plan_k3.implementation,
+        plan_k3.quant_mode,
+        plan_k3.state_E,
+        plan_k3.weight_E,
+        plan_k3.k,
+        plan_k3.n,
+        plan_k3.num_topk,
+        plan_k3.device,
+        plan_k3.dtype,
+        routed_rows=plan_k3.routed_rows,
+        max_rows=plan_k3.max_rows,
+        activation=plan_k3.activation,
+        source_format=plan_k3.spec.source_format,
+        trellis_bits=3,
+        trellis_codebook=MUL1,
+        trellis_tile_config=None,
+    )
+    assert core_k3.trellis_tile_config == (64, 128, 64, 128)
+
+    # Frozen-pool miss raises RuntimeError (not AttributeError) for non-Trellis & MUL1 plans.
+    empty_pool = TPMoEWorkspacePool(frozen=True)
+    for p in (plan_fp4, plan_k3, plan_k2):
+        with pytest.raises(RuntimeError, match="frozen MoE workspace pool"):
+            _resolve_workspace(
+                empty_pool,
+                plan=p,
+                a1_gscale=torch.ones((), dtype=torch.float32),
+                a2_gscale=torch.ones((), dtype=torch.float32),
+                input_scales_static=True,
+            )
+
+    monkeypatch.setattr(fused_moe_impl, "_validate_workspace", lambda *a, **kw: None)
+    pool = TPMoEWorkspacePool(frozen=True)
+    for p in (plan_fp4, plan_k3, plan_k2):
+        key = _workspace_pool_key(
+            p.implementation,
+            quant_mode=p.quant_mode,
+            activation=p.activation,
+            state_E=p.state_E,
+            weight_E=p.weight_E,
+            max_rows=p.max_rows,
+            k=p.k,
+            n=p.n,
+            num_topk=p.num_topk,
+            device=p.device,
+            dtype=p.dtype,
+            source_format=p.spec.source_format,
+            trellis_bits=p.trellis_bits,
+            trellis_codebook=p.trellis_codebook,
+        )
+        sentinel = SimpleNamespace(state_E=p.state_E, max_rows=p.max_rows)
+        pool.workspaces[key] = sentinel
+        resolved = _resolve_workspace(
+            pool,
+            plan=p,
+            a1_gscale=torch.ones((), dtype=torch.float32),
+            a2_gscale=torch.ones((), dtype=torch.float32),
+            input_scales_static=True,
+        )
+        assert resolved is sentinel
+    assert len(pool.workspaces) == 3
+
+    # Also exercise materialize_tp_moe_arena_workspaces key selection for both non-Trellis and MUL1.
+    arena_pool = TPMoEWorkspacePool(frozen=False)
+    selected_plans: list[tuple] = []
+
+    def _fake_allocate_core_arena(core_plan, *a, **kw):
+        return SimpleNamespace(plan=core_plan)
+
+    def _fake_materialize_ws(core_plan, core_arena, *a, **kw):
+        selected_plans.append(
+            (
+                core_plan.trellis_bits,
+                core_plan.trellis_codebook,
+                core_plan.trellis_tile_config,
+            )
+        )
+        ws = object.__new__(TPW4A16Workspace)
+        ws.state_E = core_plan.state_E
+        ws.max_rows = core_plan.max_rows
+        return ws
+
+    monkeypatch.setattr(
+        fused_moe_impl, "_allocate_core_arena", _fake_allocate_core_arena
+    )
+    monkeypatch.setattr(
+        fused_moe_impl, "_materialize_workspace_from_core_arena", _fake_materialize_ws
+    )
+    monkeypatch.setattr(
+        fused_moe_impl, "_prewarm_w4a16_planned_launches", lambda *a, **kw: None
+    )
+    for wp, topk in ((wp_fp4, 2), (wp_k3, 6), (wp_k2, 6)):
+        caps = TPMoEScratchCaps(
+            max_tokens=4,
+            num_topk=topk,
+            device=device,
+            weight_plan=wp,
+            quant_mode="w4a16",
+            decode_config=decode_cfg,
+            core_token_counts=(4,),
+        )
+        materialize_tp_moe_arena_workspaces(arena_pool, caps=caps)
+    assert len(arena_pool.workspaces) == 3
+    assert selected_plans == [
+        (3, None, None),
+        (3, MUL1, (64, 128, 64, 128)),
+        (2, MUL1, (64, 128, 64, 128)),
+    ]
