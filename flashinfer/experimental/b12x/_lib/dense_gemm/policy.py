@@ -444,6 +444,47 @@ def _select_fp4_tile_k(
     return 128
 
 
+def _supports_dense_swap_ab(
+    *,
+    l: int,
+    ab_dtype: str,
+    sf_vec_size: int,
+    is_mxfp8: bool,
+    block_fp8: bool,
+    k: int,
+) -> bool:
+    return l == 1 and (
+        (ab_dtype == "float4_e2m1fn" and sf_vec_size == 16)
+        or (is_mxfp8 and not block_fp8 and k % 128 == 0)
+    )
+
+
+def _select_swapped_output_storage(
+    *,
+    use_default_output_storage: bool,
+    supports_swap_ab: bool,
+    output_requires_swapped_store: bool,
+    is_mxfp8: bool,
+    block_fp8: bool,
+    n: int,
+) -> bool:
+    return (
+        use_default_output_storage
+        and supports_swap_ab
+        and (output_requires_swapped_store or (is_mxfp8 and not block_fp8 and n < 64))
+    )
+
+
+def _infer_explicit_tile_swap_ab(
+    mma_tiler_mn: Tuple[int, int],
+    *,
+    supports_swap_ab: bool,
+    output_requires_swapped_store: bool,
+) -> bool:
+    tile_requires_swap_ab = mma_tiler_mn[0] >= 64 and mma_tiler_mn[1] < 64
+    return supports_swap_ab and (tile_requires_swap_ab or output_requires_swapped_store)
+
+
 def _validate_mxfp8_bk64_plan(
     tile_k: int,
     mma_tiler_mn: Tuple[int, int],
@@ -622,10 +663,6 @@ def _select_default_dense_gemm_plan(
         # benefits from doubling tile M: it halves the number of CTAs that
         # reload each weight/scaling block without starving the large-M grid.
         tile = (128, 128)
-    if is_mxfp8 and not block_fp8 and k % 128 != 0 and k % 64 == 0:
-        # K64-only MXFP8 shapes require BK64 staging, which is only valid for
-        # unswapped 128-row tiles.
-        tile = (128, tile[1])
     if not is_mxfp8 and not is_mxfp6 and not allow_fp4_swap and tile[1] < 64:
         tile = (tile[0], 64)
     plan = _DenseGemmPlan(

@@ -476,10 +476,14 @@ def test_sm121_mxfp8_prefill_default_cudagraph_and_fp32_parity(
 @pytest.mark.parametrize(
     ("max_rows", "expected_m", "n", "k", "want_tile"),
     [
-        (1536, 1536, 4224, 8256, (128, 128)),
-        (2048, 2048, 4096, 1984, (128, 128)),
-        (1, None, 32, 64, (128, 64)),
-        (32, 32, 1024, 192, (128, 64)),
+        (1536, 1536, 4224, 8256, (64, 128)),
+        (2048, 2048, 4096, 1984, (64, 128)),
+        (1, None, 32, 64, (16, 64)),
+        (32, 32, 1024, 192, (64, 64)),
+        (1, 1, 4096, 576, (16, 64)),
+        (16, 16, 4096, 576, (32, 128)),
+        (512, 512, 4096, 576, (64, 128)),
+        (2048, 2048, 4096, 576, (128, 128)),
     ],
 )
 def test_k64_only_mxfp8_defaults_select_valid_bk64_tile_across_archs(
@@ -495,6 +499,34 @@ def test_k64_only_mxfp8_defaults_select_valid_bk64_tile_across_archs(
     cfg = _assert_dense_contract(q, device)
     assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (*want_tile, 64)
     assert cfg.swap_ab is False
+
+
+@pytest.mark.parametrize("device", (GB10, SM120_188, SM103))
+@pytest.mark.parametrize("k", (1984, 576))
+@pytest.mark.parametrize("tile", ((16, 64), (32, 64)))
+def test_k64_only_mxfp8_explicit_short_m_override_validates_and_is_reachable(
+    device: DeviceIdentity,
+    k: int,
+    tile: tuple[int, int],
+) -> None:
+    q = replace(
+        _mxfp8_query(16, 4096, k, expected_m=None),
+        entry_point="gemm.mm",
+        overrides={"mma_tiler_mn": tile},
+    )
+    cfg = _assert_dense_contract(q, device)
+    assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (*tile, 64)
+    assert cfg.swap_ab is False
+
+    # K divisible by 128 still requires a 128-row tile for MXFP8 BK64 staging.
+    q_k128 = replace(
+        _mxfp8_query(16, 4096, 4096, expected_m=None),
+        entry_point="gemm.mm",
+        overrides={"mma_tiler_mn": tile, "_tile_k_override": 64},
+    )
+    bad_cfg = replace(cfg, tile_k=64)
+    with pytest.raises(ValueError, match="128-row tile"):
+        DENSE_TUNING.validate_config(q_k128, bad_cfg, device)
 
 
 def test_large_m_unroll_override_false_clears_automatic_preserve_raster() -> None:
@@ -543,7 +575,7 @@ def test_large_m_unroll_override_false_clears_automatic_preserve_raster() -> Non
         (GB10, "block_fp8", 32, 128, 1024, 8192, (128, 128), 128, False),
         (GB10, "mxfp8", 8, None, 5121, 4096, (128, 16), 128, True),
         (GB10, "mxfp8", 256, 8, 4096, 4096, (16, 128), 128, False),
-        (SM120_188, "mxfp8", 4096, 128, 4096, 8256, (128, 128), 64, False),
+        (SM120_188, "mxfp8", 4096, 128, 4096, 8256, (32, 128), 64, False),
     ],
 )
 def test_effective_row_geometry_and_swapped_store_membership(
@@ -622,7 +654,7 @@ def test_sm121_mxfp8_k64_only_default_cudagraph_and_fp32_parity() -> None:
         )
         cfg = plan.selection.config
         assert (cfg.tile_m, cfg.tile_n, cfg.tile_k, cfg.swap_ab) == (
-            128,
+            64,
             128,
             64,
             False,
@@ -677,12 +709,35 @@ def test_sm121_mxfp8_k64_only_default_cudagraph_and_fp32_parity() -> None:
     torch.testing.assert_close(actual, ref, atol=2.0, rtol=2e-2)
 
 
+def test_split_k_slices_override_clears_automatic_preserve_raster() -> None:
+    """_split_k_slices_override != 1 clears automatic preserve_raster while _split_k_slices_override == 1 preserves it."""
+    from b12x.gemm._preparation import _default_lowering
+
+    base = replace(
+        _mxfp8_query(128, 2048, 2048, expected_m=4096),
+        entry_point="gemm.mm",
+    )
+    q_sk1 = replace(base, overrides={"_split_k_slices_override": 1})
+    low_sk1 = _default_lowering(q_sk1, GB10)
+    assert low_sk1.policy.split_k_slices == 1
+    assert low_sk1.policy.preserve_raster is True
+    cfg_sk1 = _assert_dense_contract(q_sk1, GB10)
+    assert cfg_sk1.split_k_slices == 1
+
+    q_sk2 = replace(base, overrides={"_split_k_slices_override": 2})
+    low_sk2 = _default_lowering(q_sk2, GB10)
+    assert low_sk2.policy.split_k_slices == 2
+    assert low_sk2.policy.preserve_raster is False
+    cfg_sk2 = _assert_dense_contract(q_sk2, GB10)
+    assert cfg_sk2.split_k_slices == 2
+
+
 @pytest.mark.parametrize("dev", [SM120_188, SM103])
 @pytest.mark.parametrize("effort", ["off", "default", "audit"])
 def test_mxfp8_bk64_force_unroll_uses_effective_query_sm_count(
     dev: DeviceIdentity, effort: str
 ) -> None:
-    """bk64_force_unroll uses query.sm_count (green-ctx partition) rather than physical device.sm_count."""
+    """Effective query.sm_count governs both bk64_force_unroll and high-SM tile_n=256 gates."""
     q = replace(
         _mxfp8_query(
             m=1024,
@@ -697,3 +752,15 @@ def test_mxfp8_bk64_force_unroll_uses_effective_query_sm_count(
     DENSE_TUNING.validate_config(q, cfg, dev)
     choices = [c for _, c in DENSE_TUNING.choices(q, dev)]
     assert cfg in choices
+    assert all(c.tile_n != 256 for c in choices)
+    bad_256 = replace(
+        cfg,
+        tile_m=128,
+        tile_n=256,
+        tile_k=64,
+        split_k_slices=1,
+        programmatic_serialization=False,
+        evict_first=False,
+    )
+    with pytest.raises(ValueError, match="high-SM prefill"):
+        DENSE_TUNING.validate_config(q, bad_256, dev)

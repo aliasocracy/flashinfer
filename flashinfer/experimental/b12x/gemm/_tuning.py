@@ -552,6 +552,14 @@ def knob_values(query):
     )
 
 
+def _effective_sm_count(query, device):
+    if query.sm_count is not None:
+        return query.sm_count
+    if device is None:
+        return None
+    return getattr(device, "sm_count", None)
+
+
 def validate_config(query, config, device):
     if not isinstance(config, DenseGemmConfig):
         raise ValueError("dense GEMM requires a typed launch config")
@@ -626,6 +634,7 @@ def validate_config(query, config, device):
         raise ValueError(
             "evict-first launch requires unswapped TMA with max_rows <= tile_m"
         )
+    effective_sm_count = _effective_sm_count(query, device)
     if config.tile_n == 256 and (
         query.recipe != "mxfp8"
         or query.max_rows < 512
@@ -639,9 +648,9 @@ def validate_config(query, config, device):
         or config.programmatic_serialization
         or config.evict_first
         or (
-            device is not None
+            effective_sm_count is not None
             and _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
-                device.sm_count
+                effective_sm_count
             )
         )
     ):
@@ -667,15 +676,7 @@ def validate_config(query, config, device):
                 )
             from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
 
-            sm_count = (
-                query.sm_count
-                if query.sm_count is not None
-                else (
-                    int(device.sm_count)
-                    if device is not None and getattr(device, "sm_count", None)
-                    else 188
-                )
-            )
+            sm_count = int(effective_sm_count) if effective_sm_count else 188
             sk_bytes = streamk_required_bytes(
                 query.max_rows,
                 query.out_features,
@@ -771,14 +772,13 @@ def validate_config(query, config, device):
             )
     if query.recipe in ("mxfp8", "tensor_fp8"):
         _module__lib_dense_gemm_policy._validate_mxfp8_bk64_plan(
-            config.tile_k, (config.tile_m, config.tile_n), config.swap_ab
+            config.tile_k,
+            (config.tile_m, config.tile_n),
+            config.swap_ab,
+            allow_short_m=(query.in_features % 128 != 0),
         )
     if config.split_k_slices is not None and config.split_k_slices > 1:
-        sm_count = (
-            query.sm_count
-            if query.sm_count is not None
-            else (device.sm_count if device is not None else None)
-        )
+        sm_count = effective_sm_count
         non_split_ctas = (
             ((query.max_rows + config.tile_m - 1) // config.tile_m)
             * ((query.out_features + config.tile_n - 1) // config.tile_n)
@@ -946,10 +946,12 @@ def _parameters(query, device):
     output_requires_swapped_store = (query.max_rows > 1 or query.batch > 1) and (
         query.out_features * 2
     ) % 16 != 0
+    effective_m = max(query.max_rows, query.expected_m or 0)
+    plan_m = query.expected_m if query.expected_m is not None else query.max_rows
+    effective_sm_count = _effective_sm_count(query, device)
 
     def bounded_row_padding(p):
         row_tile = p["tile_n"] if p["swap_ab"] else p["tile_m"]
-        effective_m = max(query.max_rows, query.expected_m or 0)
         if query.recipe == "nvfp4":
             if (
                 query.out_features >= 32768
@@ -984,7 +986,6 @@ def _parameters(query, device):
 
     def reuse_rows(p):
         row_tile = p["tile_n"] if p["swap_ab"] else p["tile_m"]
-        plan_m = query.expected_m if query.expected_m is not None else query.max_rows
         if (
             query.recipe == "mxfp8"
             and 25 <= plan_m <= 48
@@ -1029,24 +1030,16 @@ def _parameters(query, device):
             and not p["programmatic_serialization"]
             and not p["evict_first"]
             and (
-                device is None
+                effective_sm_count is None
                 or not _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
-                    device.sm_count
+                    effective_sm_count
                 )
             )
         )
 
     from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
 
-    sm_count_for_sk = (
-        query.sm_count
-        if query.sm_count is not None
-        else (
-            int(device.sm_count)
-            if device is not None and getattr(device, "sm_count", None)
-            else 188
-        )
-    )
+    sm_count_for_sk = int(effective_sm_count) if effective_sm_count else 188
     sk_bytes_for_params = streamk_required_bytes(
         query.max_rows,
         query.out_features,
@@ -1128,7 +1121,6 @@ def _parameters(query, device):
         # On SM120 high-SM wide-M MXFP8 prefill (M >= 3072, K >= BK64_MIN_K,
         # N >= 1536, tile=(128, 128/256, 64)), large_m_unroll=True lowers register
         # pressure and improves throughput over False.
-        plan_m = query.expected_m if query.expected_m is not None else query.max_rows
         if (
             query.recipe != "mxfp8"
             or query.batch != 1
@@ -1136,11 +1128,7 @@ def _parameters(query, device):
             or query.in_features < _module__lib_dense_gemm_config._DENSE_GEMM_BK64_MIN_K
             or query.out_features < 1536
             or (
-                (
-                    effective_sm_count := query.sm_count
-                    or (device.sm_count if device is not None else None)
-                )
-                is not None
+                effective_sm_count is not None
                 and _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
                     effective_sm_count
                 )

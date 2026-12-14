@@ -64,9 +64,12 @@ from b12x._lib.dense_gemm.config import (
 )
 from b12x._lib.dense_gemm.execution import _dense_split_storage, _expand_packed_mxfp6_ab
 from b12x._lib.dense_gemm.policy import (
+    _infer_explicit_tile_swap_ab,
     _select_default_dense_gemm_plan,
     _select_fp4_tile_k,
     _select_mxfp8_tile_k,
+    _select_swapped_output_storage,
+    _supports_dense_swap_ab,
     _validate_mxfp8_bk64_plan,
 )
 from b12x._lib.dense_gemm.reductions import (
@@ -480,9 +483,13 @@ def _lower_dense_gemm(
         swap_ab = False
     c_row_stride_bytes = n * c_cutlass_dtype.width // 8
     output_requires_swapped_store = (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
-    supports_swap_ab = l == 1 and (
-        (ab_dtype == "float4_e2m1fn" and sf_vec_size == 16)
-        or (is_mxfp8 and not block_fp8 and not is_mxfp6 and k % 128 == 0)
+    supports_swap_ab = _supports_dense_swap_ab(
+        l=l,
+        ab_dtype=ab_dtype,
+        sf_vec_size=sf_vec_size,
+        is_mxfp8=is_mxfp8,
+        block_fp8=block_fp8,
+        k=k,
     )
     use_default_mma_tiler = mma_tiler_mn is None
     use_default_output_storage = mma_tiler_mn is None and swap_ab is None
@@ -498,13 +505,13 @@ def _lower_dense_gemm(
             plain_fp8=plain_fp8,
             allow_fp4_swap=ab_dtype != "float4_e2m1fn" or sf_vec_size == 16,
             expected_m=expected_m,
-            select_swapped_output_storage=(
-                use_default_output_storage
-                and supports_swap_ab
-                and (
-                    output_requires_swapped_store
-                    or (is_mxfp8 and not block_fp8 and n < 64)
-                )
+            select_swapped_output_storage=_select_swapped_output_storage(
+                use_default_output_storage=use_default_output_storage,
+                supports_swap_ab=supports_swap_ab,
+                output_requires_swapped_store=output_requires_swapped_store,
+                is_mxfp8=is_mxfp8,
+                block_fp8=block_fp8,
+                n=n,
             ),
             batch=l,
         )
@@ -516,9 +523,10 @@ def _lower_dense_gemm(
             if use_default_mma_tiler:
                 swap_ab = default_plan.swap_ab
             else:
-                tile_requires_swap_ab = mma_tiler_mn[0] >= 64 and mma_tiler_mn[1] < 64
-                swap_ab = supports_swap_ab and (
-                    tile_requires_swap_ab or output_requires_swapped_store
+                swap_ab = _infer_explicit_tile_swap_ab(
+                    mma_tiler_mn,
+                    supports_swap_ab=supports_swap_ab,
+                    output_requires_swapped_store=output_requires_swapped_store,
                 )
     assert load_path is not None
     assert swap_ab is not None
