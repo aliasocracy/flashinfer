@@ -4962,7 +4962,6 @@ class MHCFinalizeGramKernel:
             if self.single_cta
             else _GRAM_BLOCK_H
         )
-        self.pack_iters = (self.total_packs + self.num_threads - 1) // self.num_threads
         if self.single_cta and (
             self.num_threads <= 0
             or self.num_threads > 1024
@@ -4971,6 +4970,7 @@ class MHCFinalizeGramKernel:
             raise ValueError(
                 "single_cta_threads must be a positive multiple of 32 in [32, 1024]"
             )
+        self.pack_iters = (self.total_packs + self.num_threads - 1) // self.num_threads
         self.block_h = self.num_threads
         if not self.lagged_y_ready and self.hidden_size % self.block_h != 0:
             raise ValueError(

@@ -1802,3 +1802,21 @@ def test_decode_finalize_auto_groups_live_execution_parity_on_sm121(
             torch.testing.assert_close(
                 next_comb.float(), ref_comb.float(), atol=2e-2, rtol=2e-2
             )
+
+
+def test_mhc_finalize_gram_kernel_rejects_zero_single_cta_threads_cpu() -> None:
+    """Direct MHCFinalizeGramKernel construction with single_cta=True and single_cta_threads=0 raises ValueError, not ZeroDivisionError."""
+    from b12x.norm.mhc._kernels import MHCFinalizeGramKernel
+
+    for bad_threads in (0, -32, 16, 1056):
+        with pytest.raises(ValueError, match="single_cta_threads"):
+            MHCFinalizeGramKernel(
+                hidden_size=4096,
+                rms_eps=1e-6,
+                hc_eps=1e-6,
+                sinkhorn_iters=20,
+                norm_eps=1e-6,
+                single_cta=True,
+                single_cta_threads=bad_threads,
+                single_cta_groups=1,
+            )
