@@ -508,7 +508,9 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
         or len(query.trellis_tile_config) != 4
         or any(type(v) is not int or v <= 0 for v in query.trellis_tile_config)
     ):
-        raise ValueError("MoE trellis_tile_config must be a 4-tuple of positive integers")
+        raise ValueError(
+            "MoE trellis_tile_config must be a 4-tuple of positive integers"
+        )
     if type(query.intermediate_hadamard) is not bool:
         raise TypeError("intermediate_hadamard must be boolean")
     if query.trellis_codebook is not None and (

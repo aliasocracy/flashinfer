@@ -2090,9 +2090,9 @@ def test_preparation_session_mixed_layer_bitrate_mul1_cuda() -> None:
         scales_i = (
             0.75 + 0.5 * torch.rand((num_experts, 3, intermediate), generator=gen)
         ).to(device=device, dtype=torch.float16)
-        scales_o = (
-            0.75 + 0.5 * torch.rand((num_experts, hidden), generator=gen)
-        ).to(device=device, dtype=torch.float16)
+        scales_o = (0.75 + 0.5 * torch.rand((num_experts, hidden), generator=gen)).to(
+            device=device, dtype=torch.float16
+        )
         rate_byte = (bits << 4) | bits
         tw = fused_moe.TrellisWeights(
             codes=codes,
