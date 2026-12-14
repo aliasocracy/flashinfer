@@ -784,9 +784,12 @@ def test_explicit_decode_controls_preserve_native_route_on_sm121(
     assert TUNING.default_config(q_default, _SM121).backend == "tf32_fused"
 
 
-@pytest.mark.parametrize("tokens", (8, 16))
+@pytest.mark.parametrize(
+    ("tokens", "splits", "expect_bf16x2"),
+    [(8, 4, False), (16, 4, True), (16, 16, False)],
+)
 def test_explicit_decode_controls_live_execution_parity_on_sm121(
-    tokens: int, monkeypatch
+    tokens: int, splits: int, expect_bf16x2: bool, monkeypatch
 ) -> None:
     from b12x.norm.mhc._preparation import _lower_native
 
@@ -816,7 +819,7 @@ def test_explicit_decode_controls_live_execution_parity_on_sm121(
     )
     with monkeypatch.context() as controls:
         controls.setenv("B12X_AUTOTUNE_EFFORT", "off")
-        controls.setenv("B12X_MHC_DECODE_SPLITS", "4")
+        controls.setenv("B12X_MHC_DECODE_SPLITS", str(splits))
         controls.setenv("B12X_MHC_DECODE_TILE_N", "3")
         with PreparationSession(
             device=device, autotune=False, compile_workers=4
@@ -826,8 +829,9 @@ def test_explicit_decode_controls_live_execution_parity_on_sm121(
             assert cfg.backend == "native"
             launch = _lower_native(plan.query, cfg, plan.prepared.device)
             assert launch.route == "decode"
-            assert launch.source_splits == 4
+            assert launch.source_splits == splits
             assert launch.decode_tile_n == 3
+            assert launch.decode_bf16x2 is expect_bf16x2
             session.freeze()
 
             binding = bind(plan)
@@ -1262,3 +1266,163 @@ def test_decode_tile_n_only_outside_sm121_band_preserves_routes_and_validates_va
             )
             with pytest.raises(ValueError, match="decode tile_n must divide 24"):
                 _lower_native(q_bad, cfg_native, SimpleNamespace(identity=dev))
+
+
+def test_decode_split_geometry_validation_and_bf16x2_alignment_cpu() -> None:
+    """Split-N validation rejects unconstructible/malformed splits at query time and disables automatic bf16x2 when slice width is 256."""
+    from b12x.norm.mhc._kernels import MHCPostPreDecodeSplitNPartialKernel
+    from b12x.norm.mhc._preparation import _lower_native
+
+    fake_sm121 = SimpleNamespace(identity=_SM121)
+
+    # H=4096, M=16, splits=16 has 256 elements/split: legal scalar split-N, disables auto bf16x2.
+    for effort in ("off", "default", "audit"):
+        q_s16 = MhcQuery(
+            operation="post_pre",
+            dtype="bfloat16",
+            max_tokens=16,
+            hidden_size=4096,
+            split_k=64,
+            lagged_mix=False,
+            has_norm_weight=False,
+            smem_limit=101376,
+            controls=FrozenMapping(
+                {
+                    "B12X_MHC_DECODE_SPLITS": "16",
+                    "B12X_AUTOTUNE_EFFORT": effort,
+                }
+            ),
+        )
+        cfg = TUNING.configure(q_s16, device=_SM121).default
+        assert cfg.backend == "native"
+        choices = [c for _, c in TUNING.choices(q_s16, _SM121)]
+        assert cfg in choices
+        if effort == "off":
+            assert choices == [cfg]
+        launch = _lower_native(q_s16, cfg, fake_sm121)
+        assert launch.route == "decode"
+        assert launch.source_splits == 16
+        assert launch.decode_tile_n == 3
+        assert launch.decode_bf16x2 is False
+        MHCPostPreDecodeSplitNPartialKernel(
+            hidden_size=4096,
+            split_k=64,
+            source_splits=launch.source_splits,
+            tile_n=launch.decode_tile_n,
+            bf16x2=launch.decode_bf16x2,
+            compute_gram=False,
+        )
+
+    # Explicit B12X_MHC_DECODE_BF16X2="1" with 256-aligned splits=16 fails at query validation and lowering.
+    q_s16_bf16x2 = MhcQuery(
+        operation="post_pre",
+        dtype="bfloat16",
+        max_tokens=16,
+        hidden_size=4096,
+        split_k=64,
+        lagged_mix=False,
+        has_norm_weight=False,
+        smem_limit=101376,
+        controls=FrozenMapping(
+            {
+                "B12X_MHC_DECODE_SPLITS": "16",
+                "B12X_MHC_DECODE_BF16X2": "1",
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="divisible by 512"):
+        TUNING.configure(q_s16_bf16x2, device=_SM121)
+    cfg_native = TUNING.default_config(
+        MhcQuery(
+            operation="post_pre",
+            dtype="bfloat16",
+            max_tokens=16,
+            hidden_size=4096,
+            split_k=64,
+            lagged_mix=False,
+            has_norm_weight=False,
+            smem_limit=101376,
+            controls=FrozenMapping({"B12X_MHC_PREFILL_TF32_MMA": "0"}),
+        ),
+        _SM121,
+    )
+    with pytest.raises(ValueError, match="divisible by 512"):
+        _lower_native(q_s16_bf16x2, cfg_native, fake_sm121)
+
+    # Unconstructible and malformed B12X_MHC_DECODE_SPLITS fail consistently at query validation and lowering.
+    bad_cases = (
+        (4096, 64, "32"),
+        (5120, 80, "8"),
+        (7168, 112, "8"),
+        (4096, 64, "abc"),
+        (4096, 64, "-1"),
+        (4096, 64, "33"),
+        (4096, 64, "3"),
+    )
+    for hidden_size, split_k, bad_splits in bad_cases:
+        for dev in (_SM121, _SM120, _SM103, None):
+            q_bad = MhcQuery(
+                operation="post_pre",
+                dtype="bfloat16",
+                max_tokens=8,
+                hidden_size=hidden_size,
+                split_k=split_k,
+                lagged_mix=False,
+                has_norm_weight=False,
+                smem_limit=101376,
+                controls=FrozenMapping({"B12X_MHC_DECODE_SPLITS": bad_splits}),
+            )
+            with pytest.raises(ValueError, match="decode source splits"):
+                TUNING.configure(q_bad, device=dev)
+            with pytest.raises(ValueError, match="decode source splits"):
+                _lower_native(q_bad, cfg_native, SimpleNamespace(identity=dev))
+
+    # Exhaustive sweep over splits 0..33 x all divisors of 24 across H in {4096, 5120, 7168}:
+    # every accepted split/tile geometry constructs MHCPostPreDecodeSplitNPartialKernel cleanly.
+    tile_divisors = (1, 2, 3, 4, 6, 8, 12, 24)
+    for hidden_size, split_k in ((4096, 64), (5120, 80), (7168, 112)):
+        for tokens in (1, 8, 16):
+            for splits in range(0, 34):
+                valid_split = splits == 0 or (
+                    1 <= splits <= 32
+                    and hidden_size % splits == 0
+                    and (hidden_size // splits) % 256 == 0
+                )
+                for tile_n in tile_divisors:
+                    q = MhcQuery(
+                        operation="post_pre",
+                        dtype="bfloat16",
+                        max_tokens=tokens,
+                        hidden_size=hidden_size,
+                        split_k=split_k,
+                        lagged_mix=False,
+                        has_norm_weight=False,
+                        smem_limit=101376,
+                        controls=FrozenMapping(
+                            {
+                                "B12X_MHC_DECODE_SPLITS": str(splits),
+                                "B12X_MHC_DECODE_TILE_N": str(tile_n),
+                                "B12X_AUTOTUNE_EFFORT": "off",
+                            }
+                        ),
+                    )
+                    if not valid_split:
+                        with pytest.raises(ValueError, match="decode source splits"):
+                            TUNING.configure(q, device=_SM121)
+                        continue
+                    cfg = TUNING.configure(q, device=_SM121).default
+                    launch = _lower_native(q, cfg, fake_sm121)
+                    assert launch.route == "decode"
+                    assert launch.source_splits == splits
+                    if splits > 0:
+                        assert launch.decode_tile_n == tile_n
+                        MHCPostPreDecodeSplitNPartialKernel(
+                            hidden_size=hidden_size,
+                            split_k=split_k,
+                            source_splits=launch.source_splits,
+                            tile_n=launch.decode_tile_n,
+                            bf16x2=launch.decode_bf16x2,
+                            compute_gram=False,
+                        )
+                    else:
+                        assert launch.decode_tile_n == 0

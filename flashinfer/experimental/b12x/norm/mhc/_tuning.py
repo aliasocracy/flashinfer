@@ -16,6 +16,7 @@ from b12x.preparation.tuning import (
 
 _MHC_MULT = 4
 _MIXES = 24
+_DECODE_SPLIT_THREADS = 256
 # Off-effort fallback only. The native/TF32 crossover is measured by the race
 # at default and audit effort, so this single-part constant never decides a
 # tuned plan; it exists for `effort=off`, which runs no race at all.
@@ -524,6 +525,37 @@ def _has_sm121_default_decode_splits(
     return _is_sm121(device) and query.hidden_size == 4096 and query.max_tokens >= 8
 
 
+def _parse_decode_splits(controls: FrozenMapping, hidden_size: int) -> int | None:
+    raw = controls.get("B12X_MHC_DECODE_SPLITS")
+    if raw in (None, ""):
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(
+            "decode source splits must be 0 or divide hidden size with "
+            "256-aligned slices in [1, 32]"
+        )
+    try:
+        splits = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "decode source splits must be 0 or divide hidden size with "
+            "256-aligned slices in [1, 32]"
+        ) from exc
+    if splits == 0:
+        return 0
+    if (
+        splits < 0
+        or splits > 32
+        or hidden_size % splits != 0
+        or (hidden_size // splits) % _DECODE_SPLIT_THREADS != 0
+    ):
+        raise ValueError(
+            "decode source splits must be 0 or divide hidden size with "
+            "256-aligned slices in [1, 32]"
+        )
+    return splits
+
+
 def _parse_decode_tile_n(controls: FrozenMapping) -> int | None:
     raw = controls.get("B12X_MHC_DECODE_TILE_N")
     if raw in (None, ""):
@@ -620,6 +652,19 @@ def _validate_query(query, device):
     if query.lagged_mix and query.operation not in ("pre", "post_pre"):
         raise ValueError("lagged MHC supports only pre and post_pre operations")
     _parse_decode_tile_n(query.controls)
+    if query.operation == "post_pre":
+        splits = _parse_decode_splits(query.controls, query.hidden_size)
+        raw_bf16x2 = query.controls.get("B12X_MHC_DECODE_BF16X2")
+        if (
+            splits is not None
+            and splits > 0
+            and raw_bf16x2 not in (None, "", "0")
+            and query.bf16x2_eligible
+            and (query.hidden_size // splits) % (2 * _DECODE_SPLIT_THREADS) != 0
+        ):
+            raise ValueError(
+                "decode bf16x2 requires hidden_size/source_splits divisible by 512"
+            )
 
 
 def _autotune_effort(query: MhcQuery) -> AutotuneEffort:

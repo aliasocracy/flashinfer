@@ -23,8 +23,10 @@ from ._tuning import (
     MhcConfig,
     MhcQuery,
     TUNING,
+    _DECODE_SPLIT_THREADS,
     _has_sm121_default_decode_splits,
     _native_decode_pinned,
+    _parse_decode_splits,
     _parse_decode_tile_n,
 )
 
@@ -87,6 +89,11 @@ def _lower_native(query, config, device):
     controls = query.controls
     parsed_tile_n = _parse_decode_tile_n(controls)
     tokens, hidden = query.max_tokens, query.hidden_size
+    parsed_splits = (
+        _parse_decode_splits(controls, hidden)
+        if query.operation == "post_pre"
+        else None
+    )
     capability = None if device.identity is None else device.identity.compute_capability
     route = query.operation
     if config.backend == "tf32_fused":
@@ -136,9 +143,8 @@ def _lower_native(query, config, device):
     partials = 4
     bf16x2 = False
     if route == "decode":
-        raw = controls.get("B12X_MHC_DECODE_SPLITS")
-        if raw is not None and raw != "":
-            source_splits = int(raw)
+        if parsed_splits is not None:
+            source_splits = parsed_splits
             tile_n = (
                 parsed_tile_n
                 if source_splits and parsed_tile_n is not None
@@ -147,21 +153,23 @@ def _lower_native(query, config, device):
         elif _has_sm121_default_decode_splits(query, device.identity):
             source_splits = 8 if tokens >= 10 else 4
             tile_n = parsed_tile_n if parsed_tile_n is not None else 6
-        if source_splits and (
-            source_splits <= 0 or source_splits > 32 or hidden % source_splits
-        ):
-            raise ValueError(
-                "decode source splits must divide hidden size and be in [1, 32]"
-            )
         if source_splits and (tile_n <= 0 or 24 % tile_n):
             raise ValueError("decode tile_n must divide 24")
         raw = controls.get("B12X_MHC_DECODE_BF16X2")
+        bf16x2_aligned = (
+            source_splits > 0
+            and (hidden // source_splits) % (2 * _DECODE_SPLIT_THREADS) == 0
+        )
         bf16x2 = (
             raw != "0"
-            if raw is not None
-            else tokens == 16 and hidden == 4096 and source_splits > 0
+            if raw not in (None, "")
+            else tokens == 16 and hidden == 4096 and bf16x2_aligned
         )
         bf16x2 = bf16x2 and query.bf16x2_eligible
+        if bf16x2 and source_splits > 0 and not bf16x2_aligned:
+            raise ValueError(
+                "decode bf16x2 requires hidden_size/source_splits divisible by 512"
+            )
     threads, groups = 0, 1
     if route in ("pre", "decode", "post_pre"):
         raw = controls.get("B12X_MHC_PARTIALS_PER_CTA")
