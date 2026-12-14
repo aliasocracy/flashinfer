@@ -19,7 +19,14 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation._efficiency import capture_autotune_effort
-from ._tuning import MhcConfig, MhcQuery, TUNING
+from ._tuning import (
+    MhcConfig,
+    MhcQuery,
+    TUNING,
+    _has_sm121_default_decode_splits,
+    _native_decode_pinned,
+    _parse_decode_tile_n,
+)
 
 _CONTROL_NAMES = (
     "B12X_AUTOTUNE_EFFORT",
@@ -78,6 +85,7 @@ class _NativeLaunch:
 
 def _lower_native(query, config, device):
     controls = query.controls
+    parsed_tile_n = _parse_decode_tile_n(controls)
     tokens, hidden = query.max_tokens, query.hidden_size
     capability = None if device.identity is None else device.identity.compute_capability
     route = query.operation
@@ -95,11 +103,9 @@ def _lower_native(query, config, device):
     elif route == "post_pre":
         threshold = int(controls.get("B12X_MHC_PREFILL_MIN_TOKENS", "96"))
         bf16_threshold = int(controls.get("B12X_MHC_PREFILL_BF16_MIN_TOKENS", "384"))
-        from ._tuning import _native_decode_pinned
-
         if config.backend == "tf32_tma":
             route = "tf32"
-        elif _native_decode_pinned(query):
+        elif _native_decode_pinned(query, device.identity):
             route = "decode"
         elif (
             query.has_norm_weight
@@ -131,17 +137,16 @@ def _lower_native(query, config, device):
     bf16x2 = False
     if route == "decode":
         raw = controls.get("B12X_MHC_DECODE_SPLITS")
-        raw_tile_n = controls.get("B12X_MHC_DECODE_TILE_N")
         if raw is not None and raw != "":
             source_splits = int(raw)
             tile_n = (
-                int(raw_tile_n)
-                if source_splits and raw_tile_n not in (None, "")
+                parsed_tile_n
+                if source_splits and parsed_tile_n is not None
                 else (3 if source_splits else 0)
             )
-        elif capability == (12, 1) and hidden == 4096 and tokens >= 8:
+        elif _has_sm121_default_decode_splits(query, device.identity):
             source_splits = 8 if tokens >= 10 else 4
-            tile_n = int(raw_tile_n) if raw_tile_n not in (None, "") else 6
+            tile_n = parsed_tile_n if parsed_tile_n is not None else 6
         if source_splits and (
             source_splits <= 0 or source_splits > 32 or hidden % source_splits
         ):
