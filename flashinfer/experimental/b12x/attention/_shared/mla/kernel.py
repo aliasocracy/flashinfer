@@ -3689,6 +3689,15 @@ def run_unified_decode(
             raise ValueError(
                 "runtime unified decode metadata differs from its prepared launch"
             )
+        if prepared.h24_q_rope and q_angles is not None:
+            from b12x.attention._shared.mla.h24_decode import _normalize_angles
+
+            _, split_angles = _normalize_angles(q_angles, rows, require_contiguous=True)
+            if not split_angles:
+                raise ValueError(
+                    "prepared H24 decode fused Q-RoPE requires split [rows, 64] or "
+                    "[rows, 2, 32] FP32 angles"
+                )
         if not compile_only_launches_enabled():
             expected_grids = int(prepared.h_blocks_full > 0) + int(
                 prepared.rem_heads > 0

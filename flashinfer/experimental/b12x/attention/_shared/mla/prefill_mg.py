@@ -15654,6 +15654,18 @@ def _normalize_q_angles(
             )
     elif int(q_angles.stride(1)) != 1 or int(q_angles.stride(0)) % 4 != 0:
         q_angles = q_angles.contiguous()
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    if (
+        q_angles.numel()
+        and not (
+            isinstance(q_angles, FakeTensor)
+            or getattr(q_angles, "is_meta", False)
+            or hasattr(q_angles, "fake_mode")
+        )
+        and int(q_angles.data_ptr()) % 16 != 0
+    ):
+        raise ValueError(f"SM120 sparse MLA MG {name} requires 16-byte aligned storage")
     return q_angles
 
 
@@ -15780,6 +15792,7 @@ def _sparse_mla_prefill_mg_flat_launch(
             "SM120 sparse MLA MG dual-cache prefill requires num_main_tiles>=1 "
             f"(topk>=1); got num_main_tiles={num_main_tiles}"
         )
+    retained_mode = prepared is not None or compile_only_launches_enabled()
     fuse_q_rope = q_angles is not None
     fuse_mxfp8_out = out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
     fuse_mxfp8_wo = mxfp8_wo_out is not None
@@ -15811,7 +15824,7 @@ def _sparse_mla_prefill_mg_flat_launch(
             q_angles,
             num_tokens=int(q.shape[0]),
             device=q.device,
-            require_contiguous=(prepared is not None),
+            require_contiguous=retained_mode,
         )
 
     mxfp8_val_flat: torch.Tensor | None = None
@@ -15891,6 +15904,10 @@ def _sparse_mla_prefill_mg_flat_launch(
             device=q.device,
             heads_per_group=mxfp8_heads_per_group,
         )
+        if retained_mode and mxfp8_scale_rows_u8 is None:
+            raise ValueError(
+                "retained SM120 sparse MLA MG fused MXFP8 WO requires mxfp8_wo_out.scale_rows"
+            )
         positions_t = positions
         flat_elems = (
             0
@@ -15954,7 +15971,7 @@ def _sparse_mla_prefill_mg_flat_launch(
             inv_rope_angles,
             num_tokens=num_tok,
             device=q.device,
-            require_contiguous=(prepared is not None),
+            require_contiguous=retained_mode,
             name="inv_rope_angles",
         )
         mxfp8_m_tiles = (num_tok + 127) // 128

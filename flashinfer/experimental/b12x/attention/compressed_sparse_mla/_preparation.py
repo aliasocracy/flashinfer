@@ -973,6 +973,20 @@ class _PreparedCompressedSparseMla:
                     f"shape ({rows}, 2, 32) and stride (64, 32, 1), got "
                     f"shape {tuple(angles.shape)} and stride {tuple(angles.stride())}"
                 )
+            from torch._subclasses.fake_tensor import FakeTensor
+
+            if (
+                angles.numel()
+                and not (
+                    isinstance(angles, FakeTensor)
+                    or getattr(angles, "is_meta", False)
+                    or hasattr(angles, "fake_mode")
+                )
+                and int(angles.data_ptr()) % 16 != 0
+            ):
+                raise ValueError(
+                    f"compressed MLA retained {name} requires 16-byte aligned storage"
+                )
             return
         if angles.ndim != 2 or tuple(angles.shape) != (rows, 64):
             raise ValueError(
@@ -987,6 +1001,20 @@ class _PreparedCompressedSparseMla:
                 f"compressed MLA retained {name} must be contiguous with "
                 f"shape ({rows}, 64) and stride (64, 1), got "
                 f"shape {tuple(angles.shape)} and stride {tuple(angles.stride())}"
+            )
+        from torch._subclasses.fake_tensor import FakeTensor
+
+        if (
+            angles.numel()
+            and not (
+                isinstance(angles, FakeTensor)
+                or getattr(angles, "is_meta", False)
+                or hasattr(angles, "fake_mode")
+            )
+            and int(angles.data_ptr()) % 16 != 0
+        ):
+            raise ValueError(
+                f"compressed MLA retained {name} requires 16-byte aligned storage"
             )
 
     def _validate_q_angles(self, q_angles: torch.Tensor | None, *, rows: int) -> None:
@@ -1170,6 +1198,13 @@ class _PreparedCompressedSparseMla:
             q_angles = None
             if bound_q_angles is not None:
                 binding = replace(binding, q_angles=None)
+        if (
+            self.query.fused_mxfp8_wo
+            and getattr(mxfp8_wo_out, "scale_rows", None) is None
+        ):
+            raise ValueError(
+                "prepared fused MLA->MXFP8 WO plan requires mxfp8_wo_out.scale_rows"
+            )
         if self.h24_split_arrive is not None and kwargs.get("split_arrive") is None:
             kwargs["split_arrive"] = self.h24_split_arrive
         caller_mxfp8_heads_per_group = kwargs.pop("mxfp8_heads_per_group", None)

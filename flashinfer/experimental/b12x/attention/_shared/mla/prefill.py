@@ -134,7 +134,7 @@ def dsv4_single_pass_q_angles_supported(
 ) -> bool:
     """Return whether DSV4 single-pass MG prefill dispatches BF16 compute mode (required by q_angles)."""
     swa_w = int(swa_width)
-    if swa_w <= 0:
+    if swa_w < 0:
         return False
     container = _topk_container(ModelType.DSV4, swa_w)
     return container in (128, 512) if has_indexed else container == 128

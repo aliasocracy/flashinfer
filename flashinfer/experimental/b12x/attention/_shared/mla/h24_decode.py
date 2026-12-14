@@ -6777,10 +6777,18 @@ def launch_h24_decode(
         if split_arrive is None:
             split_arrive = shared_split_arrive(q_all.device, min_rows=rows, like=q_all)
         arrive_t = _normalize_split_arrive(split_arrive, rows)
+    from b12x._lib.compile_plan import compile_only_launches_enabled
+
+    retained_angles = _prepared is not None or compile_only_launches_enabled()
     angles_2d, split_angles = _normalize_angles(
-        angles, rows, require_contiguous=(_prepared is not None)
+        angles, rows, require_contiguous=retained_angles
     )
     fuse_rope = angles_2d is not None
+    if retained_angles and fuse_rope and not split_angles:
+        raise ValueError(
+            "retained H24 decode fused Q-RoPE requires split [rows, 64] or "
+            "[rows, 2, 32] FP32 angles"
+        )
     split_swa_args = (
         None
         if split_swa is None

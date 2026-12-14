@@ -947,10 +947,12 @@ def test_dsv4_dual_cache_prefill_widened_swa_width_with_q_angles_cpu() -> None:
     """DSV4 BF16-QK prefill widths admit q_angles; FP8-container widths fail query validation."""
     from b12x.attention._shared.mla.prefill import dsv4_single_pass_q_angles_supported
 
+    assert dsv4_single_pass_q_angles_supported(swa_width=0, has_indexed=True) is True
     assert dsv4_single_pass_q_angles_supported(swa_width=192, has_indexed=True) is True
     assert dsv4_single_pass_q_angles_supported(swa_width=64, has_indexed=True) is True
     assert dsv4_single_pass_q_angles_supported(swa_width=256, has_indexed=True) is True
     assert dsv4_single_pass_q_angles_supported(swa_width=128, has_indexed=False) is True
+    assert dsv4_single_pass_q_angles_supported(swa_width=0, has_indexed=False) is False
     assert dsv4_single_pass_q_angles_supported(swa_width=64, has_indexed=False) is False
     assert (
         dsv4_single_pass_q_angles_supported(swa_width=512, has_indexed=False) is False
@@ -963,6 +965,7 @@ def test_dsv4_dual_cache_prefill_widened_swa_width_with_q_angles_cpu() -> None:
         for mode in ("extend", "verify", "draft_extend"):
             # Valid DSV4 BF16-QK containers: SWA-only 128 and dual-cache <= 512.
             valid_dsv4_specs = [
+                (0, 512),
                 (128, 0),
                 (64, 512),
                 (192, 512),
@@ -990,7 +993,21 @@ def test_dsv4_dual_cache_prefill_widened_swa_width_with_q_angles_cpu() -> None:
                     choices = [c for _, c in TUNING.choices(q_valid, dev)]
                     assert cfg in choices
 
-            # Unsupported DSV4 FP8 containers: SWA-only != 128 (e.g. 192) and dual-cache > 512 (e.g. 1024).
+            # Unsupported DSV4 FP8 containers: SWA-only != 128 (e.g. 0, 192) and dual-cache > 512 (e.g. 1024).
+            q_zero_swa_only = replace(
+                _decode_query(
+                    heads=64,
+                    rows=16,
+                    swa_width=128,
+                    indexed_width=0,
+                    cache_format="deepseek_v4",
+                ),
+                mode=mode,
+                swa_width=0,
+                q_angles_present=True,
+            )
+            with pytest.raises(ValueError, match="BF16-QK containers"):
+                TUNING.validate_query(q_zero_swa_only, dev)
             for swa_width, indexed_width in ((192, 0), (1024, 512)):
                 q_fp8 = replace(
                     _decode_query(
@@ -1798,3 +1815,826 @@ def test_fused_mxfp8_wo_does_not_advertise_or_drop_q_angles_cpu() -> None:
             indexed_lengths=idx_lens_t,
             q_angles=q_angles,
         )
+
+
+def test_compile_only_and_replay_angle_strides_and_eager_jit_cpu(monkeypatch) -> None:
+    """Compile-only and retained replay require canonical stride 64 while eager JIT retains stride 68."""
+    from types import SimpleNamespace
+
+    from b12x._lib.compile_plan import compile_only_launches
+    from b12x.attention._shared.mla import h24_prefill, prefill_mg
+    from b12x.attention._shared.mla.h24_prefill import (
+        H24PrefillLaunch,
+        launch_h24_prefill,
+    )
+    from b12x.attention._shared.mla.prefill_mg import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        run_unified_prefill_mg,
+    )
+
+    rows = 16
+    a_64 = torch.randn((rows, 64), dtype=torch.float32)
+    a_68 = torch.randn((rows, 68), dtype=torch.float32)[:, :64]
+    assert a_64.stride() == (64, 1)
+    assert a_68.stride() == (68, 1)
+
+    # Mock CUDA stream and kernel launch boundaries for pure-CPU dispatch validation.
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda *a, **k: SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setattr(prefill_mg, "_to_cute", lambda t, *a, **k: t)
+    monkeypatch.setattr(prefill_mg, "sm120_consumer_pdl_enabled", lambda *a, **k: False)
+    monkeypatch.setattr(
+        prefill_mg,
+        "b12x_launch",
+        lambda _entry, *, compile_spec, compile_args, runtime_args: (
+            "compiled",
+            compile_spec,
+        ),
+    )
+    monkeypatch.setattr(
+        prefill_mg, "run_compiled", lambda prog, args: ("replayed", prog)
+    )
+    from b12x._lib import compiler as b12x_compiler
+
+    monkeypatch.setattr(h24_prefill, "_prefill_runtime_args", lambda *a, **k: ())
+    monkeypatch.setattr(
+        h24_prefill, "sm120_consumer_pdl_enabled", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        b12x_compiler,
+        "launch",
+        lambda _entry, *, compile_spec, compile_args, runtime_args: (
+            "compiled_h24",
+            compile_spec,
+        ),
+    )
+    monkeypatch.setattr(
+        b12x_compiler, "run_compiled", lambda prog, args: ("replayed_h24", prog)
+    )
+
+    q_mg = torch.empty((rows, 16, 512), dtype=torch.bfloat16)
+    kv_mg = torch.empty((2, 64 * 528), dtype=torch.uint8)
+    idx_mg = torch.zeros((rows, 128), dtype=torch.int32)
+    lens_mg = torch.full((rows,), 128, dtype=torch.int32)
+    out_mg = torch.empty((rows, 16, 512), dtype=torch.bfloat16)
+    lse_mg = torch.empty((rows, 16), dtype=torch.float32)
+    mxfp8_vals = torch.empty((2, rows, 8 * 512), dtype=torch.float8_e4m3fn)
+    mxfp8_sc = torch.empty((2, 1, 32, 32, 4, 4), dtype=torch.uint8)
+
+    # 1. MG q_angles: eager stride 68 succeeds; compile-only rejects 68; 64->64 passes; 64->68 fails.
+    mg_rope_kw = dict(
+        q=q_mg,
+        kv_cache=kv_mg,
+        topk_indices=idx_mg,
+        sm_scale=512**-0.5,
+        compute_mode=ComputeMode.BF16,
+        mg_n_hg=1,
+        model_type=ModelType.DSV41,
+        scale_format=ScaleFormat.NVFP4_E4M3,
+        topk_length=lens_mg,
+        page_block_size=64,
+        output=out_mg,
+        lse_out=lse_mg,
+    )
+    assert run_unified_prefill_mg(q_angles=a_68, **mg_rope_kw) is not None
+    with compile_only_launches():
+        compiled_mg_64 = run_unified_prefill_mg(q_angles=a_64, **mg_rope_kw)
+        with pytest.raises(ValueError, match="must be contiguous"):
+            run_unified_prefill_mg(q_angles=a_68, **mg_rope_kw)
+    assert (
+        run_unified_prefill_mg(q_angles=a_64, prepared=compiled_mg_64, **mg_rope_kw)
+        is not None
+    )
+    with pytest.raises(ValueError, match="must be contiguous"):
+        run_unified_prefill_mg(q_angles=a_68, prepared=compiled_mg_64, **mg_rope_kw)
+
+    # 2. MG inv_rope_angles: eager stride 68 succeeds; compile-only rejects 68; 64->64 passes; 64->68 fails.
+    mg_inv_kw = dict(
+        q=q_mg,
+        kv_cache=kv_mg,
+        topk_indices=idx_mg,
+        sm_scale=512**-0.5,
+        compute_mode=ComputeMode.BF16,
+        mg_n_hg=1,
+        model_type=ModelType.DSV41,
+        scale_format=ScaleFormat.NVFP4_E4M3,
+        topk_length=lens_mg,
+        page_block_size=64,
+        output=None,
+        lse_out=lse_mg,
+        out_mxfp8_values=mxfp8_vals,
+        out_mxfp8_scale_mma=mxfp8_sc,
+        mxfp8_heads_per_group=8,
+    )
+    assert run_unified_prefill_mg(inv_rope_angles=a_68, **mg_inv_kw) is not None
+    with compile_only_launches():
+        compiled_mg_inv_64 = run_unified_prefill_mg(inv_rope_angles=a_64, **mg_inv_kw)
+        with pytest.raises(ValueError, match="must be contiguous"):
+            run_unified_prefill_mg(inv_rope_angles=a_68, **mg_inv_kw)
+    assert (
+        run_unified_prefill_mg(
+            inv_rope_angles=a_64, prepared=compiled_mg_inv_64, **mg_inv_kw
+        )
+        is not None
+    )
+    with pytest.raises(ValueError, match="must be contiguous"):
+        run_unified_prefill_mg(
+            inv_rope_angles=a_68, prepared=compiled_mg_inv_64, **mg_inv_kw
+        )
+
+    # 3. H24 prefill q_angles and inv_rope_angles: eager 68 passes; compile-only rejects 68;
+    #    64->64 passes; 64->68 fails; synthetic stride-68 handle rejects 68->64 and 68->68.
+    q_h24 = torch.empty((rows, 24, 512), dtype=torch.bfloat16)
+    out_h24 = torch.empty((rows, 24, 512), dtype=torch.bfloat16)
+    lse_h24 = torch.empty((rows, 24), dtype=torch.float32)
+    sink_h24 = torch.zeros((24,), dtype=torch.float32)
+    kv_flat = torch.empty((2 * 64 * 528,), dtype=torch.uint8)
+    h24_vals = torch.empty((3, rows, 8 * 512), dtype=torch.float8_e4m3fn)
+    h24_sc = torch.empty((3, 1, 32, 32, 4, 4), dtype=torch.uint8)
+
+    h24_base_args = (
+        q_h24,
+        kv_flat,
+        idx_mg,
+        lens_mg,
+        sink_h24,
+        out_h24,
+        lse_h24,
+        kv_flat,
+        idx_mg,
+        lens_mg,
+    )
+    h24_base_kw = dict(
+        sm_scale=512**-0.5,
+        latent_scale=1.0,
+        page_block_size=64,
+        num_tiles=2,
+        topk=128,
+        stride_kv_block=64 * 528,
+        has_sink=True,
+        has_extra=False,
+        pbs_extra=64,
+        num_main_tiles=2,
+        extra_topk=0,
+        stride_extra_kv_block=0,
+        num_splits=1,
+    )
+    assert launch_h24_prefill(*h24_base_args, angles=a_68, **h24_base_kw) is not None
+    with compile_only_launches():
+        h24_prep_64 = launch_h24_prefill(*h24_base_args, angles=a_64, **h24_base_kw)
+        assert isinstance(h24_prep_64, H24PrefillLaunch)
+        assert h24_prep_64.angles_stride0 == 64
+        with pytest.raises(ValueError, match="must be contiguous"):
+            launch_h24_prefill(*h24_base_args, angles=a_68, **h24_base_kw)
+    assert (
+        launch_h24_prefill(
+            *h24_base_args, angles=a_64, prepared=h24_prep_64, **h24_base_kw
+        )
+        is not None
+    )
+    with pytest.raises(ValueError, match="must be contiguous"):
+        launch_h24_prefill(
+            *h24_base_args, angles=a_68, prepared=h24_prep_64, **h24_base_kw
+        )
+    h24_prep_68 = replace(h24_prep_64, angles_stride0=68)
+    with pytest.raises(ValueError, match="differs from prepared stride 68"):
+        launch_h24_prefill(
+            *h24_base_args, angles=a_64, prepared=h24_prep_68, **h24_base_kw
+        )
+    with pytest.raises(ValueError, match="must be contiguous"):
+        launch_h24_prefill(
+            *h24_base_args, angles=a_68, prepared=h24_prep_68, **h24_base_kw
+        )
+
+    h24_mxfp8_args = (
+        q_h24,
+        kv_flat,
+        idx_mg,
+        lens_mg,
+        sink_h24,
+        None,
+        lse_h24,
+        kv_flat,
+        idx_mg,
+        lens_mg,
+    )
+    h24_mxfp8_kw = {
+        **h24_base_kw,
+        "out_mxfp8_values": h24_vals,
+        "out_mxfp8_scale_mma": h24_sc,
+        "mxfp8_heads_per_group": 8,
+    }
+    assert (
+        launch_h24_prefill(*h24_mxfp8_args, inv_rope_angles=a_68, **h24_mxfp8_kw)
+        is not None
+    )
+    with compile_only_launches():
+        h24_inv_64 = launch_h24_prefill(
+            *h24_mxfp8_args, inv_rope_angles=a_64, **h24_mxfp8_kw
+        )
+        assert isinstance(h24_inv_64, H24PrefillLaunch)
+        assert h24_inv_64.inv_rope_angles_stride0 == 64
+        with pytest.raises(ValueError, match="must be contiguous"):
+            launch_h24_prefill(*h24_mxfp8_args, inv_rope_angles=a_68, **h24_mxfp8_kw)
+    assert (
+        launch_h24_prefill(
+            *h24_mxfp8_args,
+            inv_rope_angles=a_64,
+            prepared=h24_inv_64,
+            **h24_mxfp8_kw,
+        )
+        is not None
+    )
+    with pytest.raises(ValueError, match="must be contiguous"):
+        launch_h24_prefill(
+            *h24_mxfp8_args,
+            inv_rope_angles=a_68,
+            prepared=h24_inv_64,
+            **h24_mxfp8_kw,
+        )
+    h24_inv_68 = replace(h24_inv_64, inv_rope_angles_stride0=68)
+    with pytest.raises(ValueError, match="differs from prepared stride 68"):
+        launch_h24_prefill(
+            *h24_mxfp8_args,
+            inv_rope_angles=a_64,
+            prepared=h24_inv_68,
+            **h24_mxfp8_kw,
+        )
+
+
+def test_prepared_fused_mxfp8_wo_rejects_absent_scale_rows_cpu(monkeypatch) -> None:
+    """Prepared H24 and MG fused-WO replay rejects scale_rows=None instead of aliasing scale_mma."""
+    from types import SimpleNamespace
+
+    from b12x._lib.compile_plan import compile_only_launches
+    from b12x._lib.scratch_layout import (
+        wo_mxfp8_row_storage_shapes,
+        wo_mxfp8_row_views_from_bases,
+    )
+    from b12x.attention._shared.mla import h24_prefill, prefill_mg
+    from b12x.attention._shared.mla.h24_prefill import (
+        H24PrefillLaunch,
+        launch_h24_prefill,
+    )
+    from b12x.attention._shared.mla.prefill_mg import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        run_unified_prefill_mg,
+    )
+    from b12x.attention.compressed_sparse_mla._preparation import (
+        _PreparedCompressedSparseMla,
+    )
+    from b12x.attention.compressed_sparse_mla._scratch import (
+        B12XCompressedSparseMLABinding,
+    )
+
+    rows = 16
+    groups = 3
+    hpg = 8
+    group_width = hpg * 512
+    val_shape, sr_shape, sm_shape = wo_mxfp8_row_storage_shapes(
+        tokens=rows, groups=groups, group_width=group_width
+    )
+    vals, scale_rows, scale_mma = wo_mxfp8_row_views_from_bases(
+        torch.empty(val_shape, dtype=torch.float8_e4m3fn),
+        torch.empty(sr_shape, dtype=torch.uint8),
+        torch.empty(sm_shape, dtype=torch.uint8),
+        m=rows,
+        k=group_width,
+        num_groups=groups,
+    )
+    wo_with_rows = SimpleNamespace(
+        values=vals, scale_rows=scale_rows, scale_mma=scale_mma
+    )
+    wo_without_rows = SimpleNamespace(values=vals, scale_rows=None, scale_mma=scale_mma)
+
+    from b12x._lib import compiler as b12x_compiler
+
+    monkeypatch.setattr(h24_prefill, "_prefill_runtime_args", lambda *a, **k: ())
+    monkeypatch.setattr(
+        h24_prefill, "sm120_consumer_pdl_enabled", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        b12x_compiler,
+        "launch",
+        lambda _entry, *, compile_spec, compile_args, runtime_args: "compiled_h24",
+    )
+    monkeypatch.setattr(
+        b12x_compiler, "run_compiled", lambda prog, args: ("replayed_h24", prog)
+    )
+
+    q_h24 = torch.empty((rows, 24, 512), dtype=torch.bfloat16)
+    idx_t = torch.zeros((rows, 128), dtype=torch.int32)
+    lens_t = torch.full((rows,), 128, dtype=torch.int32)
+    sink_h24 = torch.zeros((24,), dtype=torch.float32)
+    lse_h24 = torch.empty((rows, 24), dtype=torch.float32)
+    kv_flat = torch.empty((2 * 64 * 528,), dtype=torch.uint8)
+    pos_t = torch.zeros((rows,), dtype=torch.int32)
+    cs_t = torch.zeros((rows, 64), dtype=torch.float32)
+    a_64 = torch.randn((rows, 64), dtype=torch.float32)
+
+    h24_wo_args = (
+        q_h24,
+        kv_flat,
+        idx_t,
+        lens_t,
+        sink_h24,
+        None,
+        lse_h24,
+        kv_flat,
+        idx_t,
+        lens_t,
+    )
+    h24_wo_kw = dict(
+        sm_scale=512**-0.5,
+        latent_scale=1.0,
+        page_block_size=64,
+        num_tiles=2,
+        topk=128,
+        stride_kv_block=64 * 528,
+        has_sink=True,
+        has_extra=False,
+        pbs_extra=64,
+        num_main_tiles=2,
+        extra_topk=0,
+        stride_extra_kv_block=0,
+        angles=a_64,
+        positions=pos_t,
+        cos_sin_cache=cs_t,
+        mxfp8_heads_per_group=8,
+        num_splits=1,
+    )
+    with compile_only_launches():
+        prep_with_rows = launch_h24_prefill(
+            *h24_wo_args, mxfp8_wo_out=wo_with_rows, **h24_wo_kw
+        )
+        assert isinstance(prep_with_rows, H24PrefillLaunch)
+        assert prep_with_rows.mxfp8_write_scale_rows is True
+        prep_without_rows = launch_h24_prefill(
+            *h24_wo_args, mxfp8_wo_out=wo_without_rows, **h24_wo_kw
+        )
+        assert isinstance(prep_without_rows, H24PrefillLaunch)
+        assert prep_without_rows.mxfp8_write_scale_rows is False
+
+    # Matching scale_rows presence succeeds; mismatched presence raises ValueError.
+    assert (
+        launch_h24_prefill(
+            *h24_wo_args,
+            mxfp8_wo_out=wo_with_rows,
+            prepared=prep_with_rows,
+            **h24_wo_kw,
+        )
+        is not None
+    )
+    with pytest.raises(ValueError, match="scale_rows presence differs"):
+        launch_h24_prefill(
+            *h24_wo_args,
+            mxfp8_wo_out=wo_without_rows,
+            prepared=prep_with_rows,
+            **h24_wo_kw,
+        )
+    with pytest.raises(ValueError, match="scale_rows presence differs"):
+        launch_h24_prefill(
+            *h24_wo_args,
+            mxfp8_wo_out=wo_with_rows,
+            prepared=prep_without_rows,
+            **h24_wo_kw,
+        )
+
+    # _PreparedCompressedSparseMla.run rejects mxfp8_wo_out.scale_rows=None on prepared fused-WO plans.
+    h24_plan = _prefill_plan_cpu(
+        heads=24,
+        rows=rows,
+        swa_width=128,
+        indexed_width=0,
+        cache_format="deepseek_v41",
+        mode="extend",
+        q_angles_present=True,
+        fused_mxfp8_wo=True,
+        mxfp8_heads_per_group=8,
+    )
+    h24_cfg = contract_for_query(h24_plan.query).default_config(h24_plan.query, SM121)
+    st_h24 = _PreparedCompressedSparseMla(
+        query=h24_plan.query,
+        config=h24_cfg,
+        scratch_plan=None,
+        launch=(prep_with_rows,),
+        mapper=None,
+    )
+    binding = B12XCompressedSparseMLABinding(
+        scratch=None,
+        q=q_h24,
+        swa_indices=idx_t,
+        swa_lengths=lens_t,
+        q_angles=a_64,
+    )
+    with pytest.raises(ValueError, match="requires mxfp8_wo_out.scale_rows"):
+        st_h24.run(
+            binding,
+            mxfp8_wo_out=wo_without_rows,
+            positions=pos_t,
+            cos_sin_cache=cs_t,
+            mxfp8_heads_per_group=8,
+        )
+
+    # Retained MG fused-WO rejects scale_rows=None in both compile-only and prepared replay.
+    q_mg = torch.empty((rows, 16, 512), dtype=torch.bfloat16)
+    kv_mg = torch.empty((2, 64 * 528), dtype=torch.uint8)
+    lse_mg = torch.empty((rows, 16), dtype=torch.float32)
+    mg_val_shape, _, mg_sm_shape = wo_mxfp8_row_storage_shapes(
+        tokens=rows, groups=2, group_width=group_width
+    )
+    mg_vals, _, mg_scale_mma = wo_mxfp8_row_views_from_bases(
+        torch.empty(mg_val_shape, dtype=torch.float8_e4m3fn),
+        torch.empty((2, rows, group_width // 32), dtype=torch.uint8),
+        torch.empty(mg_sm_shape, dtype=torch.uint8),
+        m=rows,
+        k=group_width,
+        num_groups=2,
+    )
+    mg_wo_without_rows = SimpleNamespace(
+        values=mg_vals, scale_rows=None, scale_mma=mg_scale_mma
+    )
+    mg_wo_kw = dict(
+        q=q_mg,
+        kv_cache=kv_mg,
+        topk_indices=idx_t,
+        sm_scale=512**-0.5,
+        compute_mode=ComputeMode.BF16,
+        mg_n_hg=1,
+        model_type=ModelType.DSV41,
+        scale_format=ScaleFormat.NVFP4_E4M3,
+        topk_length=lens_t,
+        page_block_size=64,
+        output=None,
+        lse_out=lse_mg,
+        mxfp8_wo_out=mg_wo_without_rows,
+        positions=pos_t,
+        cos_sin_cache=cs_t,
+        mxfp8_heads_per_group=8,
+    )
+    with compile_only_launches():
+        with pytest.raises(ValueError, match="requires mxfp8_wo_out.scale_rows"):
+            run_unified_prefill_mg(**mg_wo_kw)
+    with pytest.raises(ValueError, match="requires mxfp8_wo_out.scale_rows"):
+        run_unified_prefill_mg(prepared=object(), **mg_wo_kw)
+
+
+def test_h24_zero_swa_width_fused_mxfp8_wo_q_angles_rejected_cpu() -> None:
+    """H24 DSV4.1 fused_mxfp8_wo + q_angles rejects swa_width=0 because H24 requires num_main_tiles>=1."""
+    bad_q = replace(
+        _decode_query(
+            heads=24,
+            rows=16,
+            swa_width=0,
+            indexed_width=512,
+            cache_format="deepseek_v41",
+        ),
+        mode="extend",
+        output_mode="mxfp8_wo",
+        fused_mxfp8_wo=True,
+        mxfp8_heads_per_group=8,
+        mxfp8_positions_dtype="int32",
+        mxfp8_cos_sin_dtype="float32",
+        mxfp8_cos_sin_stride=64,
+        q_angles_present=True,
+    )
+    with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+        contract_for_query(bad_q).validate_query(bad_q, None)
+    with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+        _prefill_plan_cpu(
+            heads=24,
+            rows=16,
+            swa_width=0,
+            indexed_width=512,
+            cache_format="deepseek_v41",
+            mode="extend",
+            q_angles_present=True,
+            fused_mxfp8_wo=True,
+            mxfp8_heads_per_group=8,
+        )
+
+
+def test_retained_h24_decode_rejects_interleaved_angles_cpu(monkeypatch) -> None:
+    """Retained H24 decode rejects interleaved (rows, 32, 2) angles while preserving eager interleaved support."""
+    from types import SimpleNamespace
+
+    from b12x._lib.compile_plan import compile_only_launches
+    from b12x.attention._shared.mla import h24_decode
+    from b12x.attention._shared.mla.h24_decode import launch_h24_decode
+    from b12x.attention._shared.mla.kernel import (
+        UnifiedDecodeLaunch,
+        run_unified_decode,
+    )
+
+    rows = 8
+    q_all = torch.empty((rows, 24, 512), dtype=torch.bfloat16)
+    kv_flat = torch.empty((2 * 64 * 528,), dtype=torch.uint8)
+    swa_idx = torch.zeros((rows, 128), dtype=torch.int32)
+    swa_len = torch.full((rows,), 128, dtype=torch.int32)
+    mid_out = torch.empty((rows, 24, 2, 512), dtype=torch.bfloat16)
+    mid_lse = torch.empty((rows, 24, 2), dtype=torch.float32)
+    a_split = torch.randn((rows, 64), dtype=torch.float32)
+    a_interleaved = torch.randn((rows, 32, 2), dtype=torch.float32)
+
+    from b12x._lib import compiler as b12x_compiler
+
+    monkeypatch.setattr(h24_decode, "_decode_runtime_args", lambda *a, **k: ())
+    monkeypatch.setattr(h24_decode, "sm120_consumer_pdl_enabled", lambda *a, **k: False)
+    monkeypatch.setattr(
+        b12x_compiler,
+        "launch",
+        lambda _entry, *, compile_spec, compile_args, runtime_args: "compiled_decode",
+    )
+    monkeypatch.setattr(
+        b12x_compiler, "run_compiled", lambda prog, args: ("replayed_decode", prog)
+    )
+
+    dec_args = (
+        q_all,
+        kv_flat,
+        swa_idx,
+        mid_out,
+        mid_lse,
+        swa_len,
+        kv_flat,
+        swa_idx,
+        swa_len,
+        512**-0.5,
+        1.0,
+        64,
+        128,
+        0,
+        2,
+        2,
+        1,
+        64 * 528,
+        64,
+        0,
+        swa_idx,
+        0,
+    )
+
+    # Eager H24 decode preserves interleaved (rows, 32, 2) support.
+    assert (
+        launch_h24_decode(*dec_args, has_extra=False, angles=a_interleaved) is not None
+    )
+
+    # Compile-only and prepared replay reject interleaved (rows, 32, 2) while accepting split (rows, 64).
+    with compile_only_launches():
+        assert launch_h24_decode(*dec_args, has_extra=False, angles=a_split) is not None
+        with pytest.raises(ValueError, match="requires split"):
+            launch_h24_decode(*dec_args, has_extra=False, angles=a_interleaved)
+
+    assert (
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_split, _prepared=object()
+        )
+        is not None
+    )
+    with pytest.raises(ValueError, match="requires split"):
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_interleaved, _prepared=object()
+        )
+
+    # Prepared run_unified_decode also rejects interleaved (rows, 32, 2) before dispatching.
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+
+    prep_launch = UnifiedDecodeLaunch(
+        traits=make_unified_traits(
+            ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+        ),
+        rows=rows,
+        heads=24,
+        topk=128,
+        extra_topk=0,
+        swa_page_size=64,
+        indexed_page_size=None,
+        max_chunks=2,
+        num_chunks=2,
+        num_splits=2,
+        chunks_per_split=1,
+        native_dsv4_h8=False,
+        native_dsv4_h16=False,
+        native_glm_h8=False,
+        native_dsv41_fp8=False,
+        v41_heads_per_block=16,
+        hpb=16,
+        h_blocks=1,
+        h_blocks_full=1,
+        rem_heads=0,
+        has_extra=False,
+        has_attn_sink=False,
+        return_lse=False,
+        sm_count=48,
+        vector_q=True,
+        grid_programs=(object(),),
+        merge_program=object(),
+        lse_program=None,
+        direct_output=False,
+        native_dsv41_h24=True,
+        h24_fused_merge=False,
+        h24_q_rope=True,
+        h24_split_swa=False,
+    )
+    fake_ws = SimpleNamespace(max_chunks_per_row=2)
+    with pytest.raises(ValueError, match="requires split"):
+        run_unified_decode(
+            q_all=q_all,
+            swa_k_cache=torch.empty((2, 64 * 528), dtype=torch.uint8),
+            swa_indices=swa_idx,
+            swa_topk_lengths=swa_len,
+            workspace=fake_ws,
+            sm_scale=512**-0.5,
+            swa_page_size=64,
+            q_angles=a_interleaved,
+            prepared=prep_launch,
+        )
+
+
+def test_mg_and_prepared_reject_misaligned_contiguous_angles_cpu() -> None:
+    """Contiguous but 4-byte-offset angle views fail 16-byte alignment in MG and _PreparedCompressedSparseMla."""
+    from b12x.attention._shared.mla.prefill_mg import _normalize_q_angles
+    from b12x.attention.compressed_sparse_mla._preparation import (
+        _PreparedCompressedSparseMla,
+    )
+    from b12x.attention.compressed_sparse_mla._scratch import (
+        B12XCompressedSparseMLABinding,
+    )
+
+    rows = 16
+    raw = torch.empty(rows * 64 + 1, dtype=torch.float32)
+    misaligned_2d = raw[1:].view(rows, 64)
+    misaligned_3d = raw[1:].view(rows, 2, 32)
+    assert misaligned_2d.is_contiguous() and misaligned_2d.stride() == (64, 1)
+    assert misaligned_3d.is_contiguous() and misaligned_3d.stride() == (64, 32, 1)
+    assert misaligned_2d.data_ptr() % 16 != 0
+
+    for bad in (misaligned_2d, misaligned_3d):
+        for req_contig in (False, True):
+            for name in ("q_angles", "inv_rope_angles"):
+                with pytest.raises(ValueError, match="16-byte aligned"):
+                    _normalize_q_angles(
+                        bad,
+                        num_tokens=rows,
+                        device=torch.device("cpu"),
+                        require_contiguous=req_contig,
+                        name=name,
+                    )
+
+    # Meta tensors bypass the data_ptr alignment check.
+    meta_angles = torch.empty((rows, 64), dtype=torch.float32, device="meta")
+    _normalize_q_angles(
+        meta_angles,
+        num_tokens=rows,
+        device=torch.device("meta"),
+        require_contiguous=True,
+    )
+    _PreparedCompressedSparseMla._validate_retained_angles(
+        meta_angles, rows=rows, name="q_angles"
+    )
+
+    # _PreparedCompressedSparseMla rejects misaligned q_angles and inv_rope_angles at bind and run.
+    class _StubScratchPlan:
+        def bind(self, **kwargs):
+            return B12XCompressedSparseMLABinding(
+                scratch=None,
+                q=kwargs["q"],
+                swa_indices=kwargs["swa_indices"],
+                swa_lengths=kwargs["swa_lengths"],
+                q_angles=kwargs.get("q_angles"),
+            )
+
+    q_t = torch.empty((rows, 64, 512), dtype=torch.bfloat16)
+    idx_t = torch.zeros((rows, 128), dtype=torch.int32)
+    lens_t = torch.full((rows,), 128, dtype=torch.int32)
+    out_t = torch.empty((rows, 64, 512), dtype=torch.bfloat16)
+
+    q_rope = replace(
+        _decode_query(
+            heads=64,
+            rows=rows,
+            swa_width=128,
+            indexed_width=0,
+            cache_format="deepseek_v41",
+        ),
+        mode="extend",
+        q_angles_present=True,
+    )
+    cfg = SparseMlaConfig(
+        max_chunks_per_row=1,
+        split_chunk_size=1,
+        single_pass=True,
+        v41_compute_mode="bf16",
+    )
+    st_rope = _PreparedCompressedSparseMla(
+        query=q_rope,
+        config=cfg,
+        scratch_plan=_StubScratchPlan(),
+        launch=None,
+        mapper=None,
+    )
+    for bad in (misaligned_2d, misaligned_3d):
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            st_rope.bind_for_preparation(
+                q=q_t, swa_indices=idx_t, swa_lengths=lens_t, q_angles=bad
+            )
+        bad_binding = B12XCompressedSparseMLABinding(
+            scratch=None, q=q_t, swa_indices=idx_t, swa_lengths=lens_t, q_angles=bad
+        )
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            st_rope.run(bad_binding, out=out_t)
+
+    q_inv = replace(
+        q_rope,
+        output_mode="internal",
+        q_angles_present=False,
+        mxfp8_inv_rope_heads_per_group=8,
+    )
+    st_inv = _PreparedCompressedSparseMla(
+        query=q_inv,
+        config=cfg,
+        scratch_plan=None,
+        launch=None,
+        mapper=None,
+    )
+    binding_inv = B12XCompressedSparseMLABinding(
+        scratch=None, q=q_t, swa_indices=idx_t, swa_lengths=lens_t
+    )
+    mxfp8_vals = torch.empty((8, rows, 8 * 512), dtype=torch.float8_e4m3fn)
+    mxfp8_sc = torch.empty((8, 1, 32, 32, 4, 4), dtype=torch.uint8)
+    for bad in (misaligned_2d, misaligned_3d):
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            st_inv.run(
+                binding_inv,
+                out_mxfp8_values=mxfp8_vals,
+                out_mxfp8_scale_mma=mxfp8_sc,
+                inv_rope_angles=bad,
+            )
+
+
+def test_tuning_contract_matrix_invariants_cpu() -> None:
+    """Every query admitted by validate_query has a valid default_config in choices across devices and efforts."""
+    base_queries: dict[tuple[str, int, int, int], object] = {}
+    for cache_format in ("deepseek_v4", "deepseek_v41"):
+        for heads in (16, 24, 32, 64):
+            for swa_width in (0, 64, 128, 192, 512, 1024):
+                for indexed_width in (0, 512):
+                    if swa_width == 0 and indexed_width == 0:
+                        continue
+                    base_queries[(cache_format, heads, swa_width, indexed_width)] = (
+                        _decode_query(
+                            heads=heads,
+                            rows=16,
+                            swa_width=swa_width,
+                            indexed_width=indexed_width,
+                            cache_format=cache_format,
+                        )
+                    )
+
+    accepted = 0
+    rejected = 0
+    for (cache_format, heads, swa_width, indexed_width), base in base_queries.items():
+        for mode in ("decode", "extend", "verify", "draft_extend"):
+            for compute_mode in ("auto", "bf16"):
+                for fused_mxfp8_wo in (False, True):
+                    for q_angles_present in (False, True):
+                        q_proto = replace(
+                            base,
+                            mode=mode,
+                            compute_mode=compute_mode,
+                            q_angles_present=q_angles_present,
+                            output_mode="mxfp8_wo" if fused_mxfp8_wo else "provided",
+                            fused_mxfp8_wo=fused_mxfp8_wo,
+                            mxfp8_heads_per_group=8 if fused_mxfp8_wo else None,
+                            mxfp8_positions_dtype="int32" if fused_mxfp8_wo else None,
+                            mxfp8_cos_sin_dtype="float32" if fused_mxfp8_wo else None,
+                            mxfp8_cos_sin_stride=64 if fused_mxfp8_wo else None,
+                        )
+                        contract = contract_for_query(q_proto)
+                        try:
+                            contract.validate_query(q_proto, None)
+                        except ValueError:
+                            rejected += 1
+                            continue
+                        for dev in (SM121, SM120, SM103, None):
+                            for effort in (AutotuneEffort.OFF, AutotuneEffort.DEFAULT):
+                                q = replace(q_proto, autotune_effort=effort)
+                                cfg = contract.default_config(q, dev)
+                                contract.validate_config(q, cfg, dev)
+                                choices = [c for _, c in contract.choices(q, dev)]
+                                assert cfg in choices
+                                if effort is AutotuneEffort.OFF:
+                                    assert choices == [cfg]
+                                accepted += 1
+    assert accepted > 0
+    assert rejected > 0

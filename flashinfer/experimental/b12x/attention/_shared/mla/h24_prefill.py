@@ -233,6 +233,9 @@ class H24PrefillLaunch:
     mid_out_stride: tuple[int, ...] | None = None
     mid_lse_stride: tuple[int, ...] | None = None
     split_angles: bool = True
+    angles_stride0: int = 64
+    inv_rope_angles_stride0: int = 64
+    mxfp8_write_scale_rows: bool = True
 
     @property
     def __b12x_programs__(self):
@@ -7362,8 +7365,9 @@ def launch_h24_prefill(
         raise ValueError(
             f"H24 dual-cache prefill requires num_main_tiles>=1, got {num_main_tiles}"
         )
+    retained_angles = prepared is not None or compile_only_launches_enabled()
     angles_2d, split_angles = _normalize_angles(
-        angles, rows, require_contiguous=(prepared is not None)
+        angles, rows, require_contiguous=retained_angles
     )
     fuse_rope = angles_2d is not None
     fuse_mxfp8_out = out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
@@ -7408,7 +7412,7 @@ def launch_h24_prefill(
             device=q.device,
             mxfp8_heads_per_group=mxfp8_heads_per_group,
             fallback_angles=angles,
-            require_contiguous=(prepared is not None),
+            require_contiguous=retained_angles,
         )
         mxfp8_pack = (
             val_flat,
@@ -7430,13 +7434,32 @@ def launch_h24_prefill(
             raise ValueError(
                 "H24 prefill replay q_angles layout differs from prepared plan"
             )
+        if fuse_rope and int(angles_2d.stride(0)) != int(prepared.angles_stride0):
+            raise ValueError(
+                f"H24 prefill replay q_angles row stride {int(angles_2d.stride(0))} "
+                f"differs from prepared stride {int(prepared.angles_stride0)}"
+            )
         if prepared.fuse_mxfp8_out != fuse_mxfp8_out:
             raise RuntimeError(
                 "H24 prefill replay MXFP8 output mode differs from prepared plan"
             )
+        if fuse_mxfp8_out and int(inv_rope_angles_2d.stride(0)) != int(
+            prepared.inv_rope_angles_stride0
+        ):
+            raise ValueError(
+                f"H24 prefill replay inv_rope_angles row stride "
+                f"{int(inv_rope_angles_2d.stride(0))} differs from prepared stride "
+                f"{int(prepared.inv_rope_angles_stride0)}"
+            )
         if prepared.fuse_mxfp8_wo != fuse_mxfp8_wo:
             raise RuntimeError(
                 "H24 prefill replay MXFP8 WO output mode differs from prepared plan"
+            )
+        if fuse_mxfp8_wo and (mxfp8_wo_pack[5] is not None) != bool(
+            prepared.mxfp8_write_scale_rows
+        ):
+            raise ValueError(
+                "H24 prefill replay mxfp8_wo_out.scale_rows presence differs from prepared plan"
             )
         num_splits_i = int(prepared.num_splits)
         mid_out_t = mid_lse_t = arrive_t = None
@@ -7878,6 +7901,13 @@ def launch_h24_prefill(
                 tuple(int(s) for s in mid_lse_t.stride()) if num_splits_i > 1 else None
             ),
             split_angles=split_angles,
+            angles_stride0=int(angles_2d.stride(0)) if fuse_rope else 64,
+            inv_rope_angles_stride0=(
+                int(inv_rope_angles_2d.stride(0)) if fuse_mxfp8_out else 64
+            ),
+            mxfp8_write_scale_rows=(
+                True if mxfp8_wo_pack is None else (mxfp8_wo_pack[5] is not None)
+            ),
         )
     return compiled
 

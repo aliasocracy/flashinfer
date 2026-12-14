@@ -225,6 +225,7 @@ def _fused_mxfp8_wo_q_angles_supported(query: SparseMlaQuery) -> bool:
         query.cache_format == "deepseek_v41"
         and query.mode in ("extend", "verify", "draft_extend")
         and query.num_q_heads == 24
+        and query.swa_width > 0
         and query.qk_head_dim == 512
         and bool(query.q_stride)
         and query.q_stride[-1] == 1
@@ -451,7 +452,7 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
             raise ValueError(
                 "DeepSeek V4 single-pass prefill fused Q-RoPE (q_angles) requires "
                 "BF16-QK containers (SWA-only swa_width==128 or dual-cache "
-                f"0 < swa_width <= 512), got swa_width={query.swa_width} with "
+                f"swa_width<=512), got swa_width={query.swa_width} with "
                 f"indexed_cache_present={query.indexed_cache_present}"
             )
 
