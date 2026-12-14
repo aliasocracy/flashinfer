@@ -1,0 +1,1409 @@
+"""CPU contracts, bit-exact ring geometry, and GPU parity tests for half-bit EXL3 MUL1."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from b12x._lib.intrinsics.trellis import (
+    packed_decode_trellis_mul1_e4m3_to_e4m3x8,
+    packed_dequant_mul1_to_bfloat2x4,
+    packed_dequant_mul1_to_half2x4,
+    packed_dequant_trellis_to_half2x4,
+)
+from b12x.gemm import trellis_linear
+from b12x.gemm.trellis_linear._tuning import (
+    TUNING as TRELLIS_LINEAR_TUNING,
+    TrellisQuery,
+)
+from b12x.moe import fused_moe
+from b12x.moe._shared.exl3_schema import (
+    Exl3Manifest,
+    bundle_bytes,
+    matrix_slot_bytes,
+    rate_code,
+    rate_code_bits,
+)
+from b12x.moe._shared.kernels.w4a16.exl3 import (
+    read_exl3_layer,
+    read_exl3_manifest,
+)
+from b12x.moe._shared.kernels.w4a16.exl3_synth import (
+    Exl3SynthConfig,
+    write_exl3_checkpoint,
+)
+from b12x.moe._shared.kernels.w4a16.host import make_w4a16_packed_buffers
+from b12x.moe._shared.kernels.w4a16.kernel import config as w4a16_config
+from b12x.moe._shared.kernels.w4a16.kernel import execution as w4a16_execution
+from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
+from b12x.moe._shared.kernels.w4a16.kernel.gemm import W4A16GemmKernel
+from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
+    compile_mixed_trellis,
+    compile_mixed_trellis3,
+)
+from b12x.moe._shared.kernels.w4a16.prepare import (
+    prepare_trellis256_moe_weights,
+)
+from b12x.moe._shared.trellis_codebooks import (
+    LUT_E4M3,
+    LUT_FP16,
+    MCG,
+    MUL1,
+    MUL1_MULTIPLIER,
+    PROCEDURAL_NPK,
+    TRELLIS256_BITS,
+    TRELLIS256_HALF_BITS,
+    TRELLIS256_INTEGER_BITS,
+    decode_trellis_rate_nibble,
+    encode_trellis_rate_nibble,
+    is_canonical_trellis_bits,
+    is_half_bit_trellis,
+    normalize_trellis_bits,
+    trellis_half_bits,
+    trellis_planner_weight_bits,
+    trellis_tile_bytes,
+    trellis_tile_i16,
+    trellis_tile_u32,
+    trellis_uniform_rate_byte,
+    trellis_unit_bytes,
+    validate_codebook_bits,
+)
+from b12x.moe.checkpoints.exl3 import trellis_from_exl3
+from b12x.moe.fused_moe import (
+    ActivationMode,
+    ActivationSpec,
+    ExecutionCapacity,
+    MoEGeometry,
+    RoutingSpec,
+    TrellisConfig,
+    TrellisSource,
+)
+from b12x.moe.fused_moe._impl import (
+    _PreparedW4A8TrellisWeights,
+    _workspace_pool_key,
+    plan_b12x_fp4_moe_weights,
+)
+from b12x.moe.fused_moe._tuning import TUNING as MOE_TUNING, MoeDecodeQuery
+from b12x.preparation import (
+    DeviceIdentity,
+    FrozenMapping,
+    PreparationSession,
+    PreparedCall,
+)
+from b12x.preparation.session import _coalesce_requests
+
+_MUL1_MULT = np.uint64(0x83DCD12D)
+_MUL1_K_INV = np.array([0x1EEE], dtype=np.uint16).view(np.float16)[0]
+_MUL1_K_BIAS = np.array([0xC931], dtype=np.uint16).view(np.float16)[0]
+
+
+def _sm12x_available() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability()
+    return major == 12 and minor in (0, 1)
+
+
+requires_sm12x = pytest.mark.skipif(
+    not _sm12x_available(), reason="requires an SM120/SM121 GPU"
+)
+
+
+def _mul1_trellis_config() -> TrellisConfig:
+    return TrellisConfig.from_dict(
+        {
+            "version": 2,
+            "codebook": MUL1,
+            "rate": {"granularity": "uniform"},
+            "scale": {
+                "input_scales": {"vectors": "per_expert", "gains": "none"},
+                "intermediate_scales": {"vectors": "per_expert", "gains": "none"},
+                "output_scales": {"vectors": "per_expert", "gains": "none"},
+            },
+            "transform": {
+                "projection": {"kind": "scaled_hadamard", "block_size": 128},
+                "expert": {"kind": "none"},
+            },
+        }
+    )
+
+
+def _decode_mul1_fp16_numpy(states: np.ndarray) -> np.ndarray:
+    """Independent pure-NumPy ExLlamaV3 cb==2 MUL1 decode (exact FP16)."""
+    product = ((states.astype(np.uint64) * _MUL1_MULT) & np.uint64(0xFFFFFFFF)).astype(
+        np.uint32
+    )
+    byte_sum = (
+        (product & np.uint32(0xFF))
+        + ((product >> np.uint32(8)) & np.uint32(0xFF))
+        + ((product >> np.uint32(16)) & np.uint32(0xFF))
+        + ((product >> np.uint32(24)) & np.uint32(0xFF))
+    )
+    acc_fp16 = (byte_sum + np.uint32(0x6400)).astype(np.uint16).view(np.float16)
+    exact = acc_fp16.astype(np.float64) * np.float64(_MUL1_K_INV) + np.float64(
+        _MUL1_K_BIAS
+    )
+    return exact.astype(np.float16)
+
+
+def _mul1_lut_fp16_torch(device: torch.device) -> torch.Tensor:
+    states = np.arange(65536, dtype=np.uint32)
+    decoded = _decode_mul1_fp16_numpy(states)
+    return torch.from_numpy(decoded.copy()).to(device=device)
+
+
+def _pack_exl3_half_bit_tile(codes_256: np.ndarray, bits: float) -> np.ndarray:
+    """Pure-Python ExLlamaV3 frac.cu MSB-first half-bit ring packer (MASK=0xAAAA).
+
+    Even indices ``2p`` consume ``KA = int(bits)`` bits; odd indices ``2p + 1``
+    consume ``KA + 1`` bits. The resulting ``128 * (2*KA + 1)`` bits pack
+    MSB-first into ``4 * (2*KA + 1)`` uint32 words viewed as ``int16``.
+    """
+    half_bits = trellis_half_bits(bits)
+    assert half_bits in (3, 5, 7)
+    ka = half_bits // 2
+    assert len(codes_256) == 256
+    bitstream: list[int] = []
+    for idx, code in enumerate(codes_256.tolist()):
+        width = ka if (idx & 1) == 0 else ka + 1
+        assert 0 <= int(code) < (1 << width)
+        for bit_pos in range(width - 1, -1, -1):
+            bitstream.append((int(code) >> bit_pos) & 1)
+    ring_bits = 128 * half_bits
+    assert len(bitstream) == ring_bits
+    ring_u32 = 4 * half_bits
+    words = np.zeros(ring_u32, dtype=np.uint32)
+    for w in range(ring_u32):
+        val = 0
+        for b in range(32):
+            val = (val << 1) | bitstream[w * 32 + b]
+        words[w] = np.uint32(val)
+    return words.view(np.int16).copy()
+
+
+def _extract_half_bit_windows_bitstream(
+    tile_i16: np.ndarray, bits: float
+) -> np.ndarray:
+    """Direct cyclic bitstream reference extractor for ExLlamaV3 half-bit tiles."""
+    half_bits = trellis_half_bits(bits)
+    ka = half_bits // 2
+    ring_u32 = 4 * half_bits
+    ring_bits = 128 * half_bits
+    words = tile_i16.view(np.uint32)
+    assert words.shape == (ring_u32,)
+    bitstream = np.empty(ring_bits, dtype=np.uint8)
+    for w in range(ring_u32):
+        val = int(words[w])
+        for b in range(32):
+            bitstream[w * 32 + b] = (val >> (31 - b)) & 1
+    windows = np.empty(256, dtype=np.uint16)
+    for idx in range(256):
+        pair = idx >> 1
+        end_bit = pair * half_bits + ka if (idx & 1) == 0 else (pair + 1) * half_bits
+        win = 0
+        for offset in range(-16, 0):
+            win = (win << 1) | int(bitstream[(end_bit + offset) % ring_bits])
+        windows[idx] = np.uint16(win)
+    return windows
+
+
+def _extract_half_bit_windows_lane_groups(
+    tile_i16: np.ndarray, bits: float
+) -> np.ndarray:
+    """Lane-group funnel-shift model matching trellis256_half_lane_geom_bits."""
+    half_bits = trellis_half_bits(bits)
+    ka = half_bits // 2
+    gspan = 18 + 3 * ka
+    ring_u32 = 4 * half_bits
+    words = tile_i16.view(np.uint32)
+    windows = np.empty(256, dtype=np.uint16)
+    shifts = (3 * ka + 2, 2 * ka + 1, ka + 1, 0)
+    for lane in range(32):
+        for group_idx, pair_end_offset in enumerate((2, 4)):
+            e = (4 * lane + pair_end_offset + 128) * half_bits
+            i0 = (e - gspan) >> 5
+            i2 = (e - 1) >> 5
+            ia = i0 - ring_u32 * int(i0 >= ring_u32)
+            ib = i2 - ring_u32 * int(i2 >= ring_u32)
+            s = (i2 + 1) * 32 - e
+            assert s == ((-e) & 31)
+            assert 0 <= i2 - i0 <= 1
+            merged = (int(words[ia]) << 32) | int(words[ib])
+            t = (merged >> s) & 0xFFFFFFFF
+            base = lane * 8 + group_idx * 4
+            for local_w, shift in enumerate(shifts):
+                windows[base + local_w] = np.uint16((t >> shift) & 0xFFFF)
+    return windows
+
+
+def _reconstruct_mul1_matrix(
+    trellis: torch.Tensor,
+    *,
+    bits: int | float,
+    codebook_lut: torch.Tensor,
+    compute_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Reconstruct ``[K, N]`` weight matrix from integer or half-bit native i16 tiles."""
+    device = trellis.device
+    k_tiles, n_tiles, tile_i16 = trellis.shape
+    half_bits = trellis_half_bits(bits)
+    assert tile_i16 == 8 * half_bits
+    width = 4 * half_bits
+    words = (
+        trellis.view(torch.uint16).to(torch.int64).reshape(k_tiles, n_tiles, width, 2)
+    )
+    tile_u32 = words[..., 0] | (words[..., 1] << 16)
+
+    idx = torch.arange(256, device=device, dtype=torch.int64)
+    if is_half_bit_trellis(bits):
+        ka = int(bits)
+        pair = idx >> 1
+        end_bit = (
+            torch.where((idx & 1) == 0, pair * half_bits + ka, (pair + 1) * half_bits)
+            + 128 * half_bits
+        )
+    else:
+        end_bit = (idx + 257) * int(bits)
+    start_bit = end_bit - 16
+    first_word = (start_bit // 32) % width
+    last_word = ((end_bit - 1) // 32) % width
+    shift = (end_bit - 1) // 32 * 32 + 32 - end_bit
+
+    first = tile_u32[:, :, first_word]
+    last = tile_u32[:, :, last_word]
+    merged = (first << 32) | last
+    states = (merged >> shift) & 0xFFFF
+    vals = codebook_lut[states].to(compute_dtype)
+
+    lanes = idx // 8
+    j = idx % 8
+    r = lanes % 4
+    n_local = 2 * (lanes // 8) + ((lanes >> 2) & 1) + torch.where(j >= 4, 8, 0)
+    k_offsets = torch.stack((2 * r, 2 * r + 1, 2 * r + 8, 2 * r + 9), dim=-1)
+    k_local = k_offsets[torch.arange(256, device=device), j % 4]
+
+    blocks = torch.empty((k_tiles, n_tiles, 16, 16), dtype=compute_dtype, device=device)
+    blocks[:, :, k_local, n_local] = vals
+    return blocks.permute(0, 2, 1, 3).reshape(k_tiles * 16, n_tiles * 16).contiguous()
+
+
+def _hadamard_matrix(order: int, device: torch.device) -> torch.Tensor:
+    h = torch.ones((1, 1), dtype=torch.float64)
+    while h.shape[0] < order:
+        h = torch.cat((torch.cat((h, h), dim=1), torch.cat((h, -h), dim=1)), dim=0)
+    return (h / (order**0.5)).to(device=device, dtype=torch.float32)
+
+
+def _apply_h128(x: torch.Tensor, h128: torch.Tensor) -> torch.Tensor:
+    shape = x.shape
+    return (x.reshape(-1, shape[-1] // 128, 128).float() @ h128).reshape(shape)
+
+
+def _reference_full_rotation_mul1_moe(
+    x: torch.Tensor,
+    *,
+    w13_proj: torch.Tensor,
+    w2: torch.Tensor,
+    bits: int | float,
+    gate_suh: torch.Tensor,
+    up_suh: torch.Tensor,
+    intermediate_rotations: torch.Tensor,
+    down_svh: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    compute_dtype: torch.dtype,
+    swiglu_limit: float | None = None,
+) -> torch.Tensor:
+    """Independent FP32 full-rotation SwiGLU MoE reference for integer or half-bit MUL1."""
+    device = x.device
+    m, hidden = x.shape
+    intermediate = intermediate_rotations.shape[1] // 3
+    h128 = _hadamard_matrix(128, device)
+    lut = _mul1_lut_fp16_torch(device)
+
+    gate_svh = intermediate_rotations[:, :intermediate]
+    up_svh = intermediate_rotations[:, intermediate : 2 * intermediate]
+    down_suh = intermediate_rotations[:, 2 * intermediate :]
+
+    x_f32 = x.float()
+    out = torch.zeros((m, hidden), dtype=torch.float32, device=device)
+    unique_experts = sorted({int(e) for e in topk_ids.reshape(-1).tolist()})
+    w_gate_cache: dict[int, torch.Tensor] = {}
+    w_up_cache: dict[int, torch.Tensor] = {}
+    w_down_cache: dict[int, torch.Tensor] = {}
+    for expert in unique_experts:
+        w_gate_cache[expert] = _reconstruct_mul1_matrix(
+            w13_proj[0, expert],
+            bits=bits,
+            codebook_lut=lut,
+            compute_dtype=compute_dtype,
+        ).float()
+        w_up_cache[expert] = _reconstruct_mul1_matrix(
+            w13_proj[1, expert],
+            bits=bits,
+            codebook_lut=lut,
+            compute_dtype=compute_dtype,
+        ).float()
+        w_down_cache[expert] = _reconstruct_mul1_matrix(
+            w2[expert], bits=bits, codebook_lut=lut, compute_dtype=compute_dtype
+        ).float()
+
+    for token in range(m):
+        x_row = x_f32[token : token + 1]
+        for slot in range(topk_ids.shape[1]):
+            expert = int(topk_ids[token, slot].item())
+            weight = float(topk_weights[token, slot].item())
+            x_gate = _apply_h128(x_row * gate_suh[expert].float(), h128)
+            x_up = _apply_h128(x_row * up_suh[expert].float(), h128)
+            gate = (
+                _apply_h128(x_gate @ w_gate_cache[expert], h128)
+                * gate_svh[expert].float()
+            )
+            up = _apply_h128(x_up @ w_up_cache[expert], h128) * up_svh[expert].float()
+            if swiglu_limit is not None:
+                gate = gate.clamp(max=swiglu_limit)
+                up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
+            inter = torch.nn.functional.silu(gate) * up
+            inter_rot = _apply_h128(inter * down_suh[expert].float(), h128)
+            down = (
+                _apply_h128(inter_rot @ w_down_cache[expert], h128)
+                * down_svh[expert].float()
+            )
+            out[token] += weight * down[0]
+    return out
+
+
+# =============================================================================
+# CPU mathematical & contract tests
+# =============================================================================
+
+
+@pytest.mark.parametrize("bits", TRELLIS256_HALF_BITS)
+def test_half_bit_frac_cu_ring_geometry_all_32_lanes_bit_exact(bits: float) -> None:
+    """Verify frac.cu MSB-first packing and lane-group funnel shifts across all 32 lanes."""
+    rng = np.random.default_rng(1000 + int(bits * 10))
+    half_bits = trellis_half_bits(bits)
+    ka = int(bits)
+
+    # Confirm both lo == hi and wrap-around (ia > ib) lanes occur and are covered.
+    saw_same_word = False
+    saw_wrap = False
+    ring_u32 = 4 * half_bits
+    gspan = 18 + 3 * ka
+    for lane in range(32):
+        for pair_end_offset in (2, 4):
+            e = (4 * lane + pair_end_offset + 128) * half_bits
+            i0 = (e - gspan) >> 5
+            i2 = (e - 1) >> 5
+            ia = i0 - ring_u32 * int(i0 >= ring_u32)
+            ib = i2 - ring_u32 * int(i2 >= ring_u32)
+            if ia == ib:
+                saw_same_word = True
+            if ia > ib:
+                saw_wrap = True
+    assert saw_wrap, f"expected ring wrap-around at {bits} bpw"
+    assert saw_same_word, f"expected same-word lo == hi span at {bits} bpw"
+
+    for _ in range(16):
+        codes = np.array(
+            [
+                int(rng.integers(0, 1 << (ka if (i & 1) == 0 else ka + 1)))
+                for i in range(256)
+            ],
+            dtype=np.uint16,
+        )
+        tile_i16 = _pack_exl3_half_bit_tile(codes, bits)
+        assert tile_i16.shape == (trellis_tile_i16(bits),)
+        win_ref = _extract_half_bit_windows_bitstream(tile_i16, bits)
+        win_lane = _extract_half_bit_windows_lane_groups(tile_i16, bits)
+        np.testing.assert_array_equal(win_lane, win_ref)
+
+        # Every code index must carry its packed symbol in the low width bits.
+        for i in range(256):
+            width = ka if (i & 1) == 0 else ka + 1
+            mask = (1 << width) - 1
+            assert int(win_ref[i]) & mask == int(codes[i])
+
+
+def test_normalize_trellis_bits_and_geometry_helpers() -> None:
+    """Verify canonical bitrate normalization, geometry helpers, and strict rejections."""
+    assert TRELLIS256_INTEGER_BITS == (2, 3, 4, 5, 6)
+    assert TRELLIS256_HALF_BITS == (1.5, 2.5, 3.5)
+    assert TRELLIS256_BITS == (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+
+    for b in TRELLIS256_INTEGER_BITS:
+        norm_i = normalize_trellis_bits(b)
+        norm_f = normalize_trellis_bits(float(b))
+        assert type(norm_i) is int and norm_i == b
+        assert type(norm_f) is int and norm_f == b
+        assert is_canonical_trellis_bits(b)
+        assert not is_canonical_trellis_bits(float(b))
+        assert not is_half_bit_trellis(b)
+        assert trellis_half_bits(b) == 2 * b
+        assert trellis_tile_i16(b) == 16 * b
+        assert trellis_tile_u32(b) == 8 * b
+        assert trellis_tile_bytes(b) == 32 * b
+        assert trellis_unit_bytes(b) == 4 * b
+        assert trellis_planner_weight_bits(b) == max(4, b)
+        assert decode_trellis_rate_nibble(encode_trellis_rate_nibble(b)) == b
+        assert trellis_uniform_rate_byte(b) == (b << 4) | b
+
+    expected_half = {
+        1.5: (3, 24, 12, 48, 6, 4, 0xBB),
+        2.5: (5, 40, 20, 80, 10, 4, 0xDD),
+        3.5: (7, 56, 28, 112, 14, 4, 0xFF),
+    }
+    for b, (hb, i16, u32, nbytes, unit_b, planner_b, rbyte) in expected_half.items():
+        norm = normalize_trellis_bits(b)
+        assert type(norm) is float and norm == b
+        assert is_canonical_trellis_bits(b)
+        assert is_half_bit_trellis(b)
+        assert trellis_half_bits(b) == hb
+        assert trellis_tile_i16(b) == i16
+        assert trellis_tile_u32(b) == u32
+        assert trellis_tile_bytes(b) == nbytes
+        assert trellis_unit_bytes(b) == unit_b
+        assert trellis_planner_weight_bits(b) == planner_b
+        assert decode_trellis_rate_nibble(encode_trellis_rate_nibble(b)) == b
+        assert trellis_uniform_rate_byte(b) == rbyte
+
+    for bad in (
+        True,
+        False,
+        None,
+        "2.5",
+        0,
+        0.5,
+        1,
+        2.25,
+        2.500001,
+        4.5,
+        5.5,
+        7,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ):
+        assert not is_canonical_trellis_bits(bad)
+        with pytest.raises(ValueError):
+            normalize_trellis_bits(bad)
+
+
+def test_half_bit_codebook_and_unsupported_paths_fail_closed() -> None:
+    """Half-bit rates are accepted only on MUL1 W4A16 paths and fail closed elsewhere."""
+    for bits in TRELLIS256_HALF_BITS:
+        validate_codebook_bits(MUL1, bits)
+        for bad_cb in (MCG, LUT_E4M3, LUT_FP16, PROCEDURAL_NPK):
+            with pytest.raises(ValueError, match="half-bit"):
+                validate_codebook_bits(bad_cb, bits)
+
+        # W4A8 / MCG / non-MUL1 intrinsics reject half-bit fail-closed (no int() truncation).
+        with pytest.raises(ValueError):
+            packed_decode_trellis_mul1_e4m3_to_e4m3x8(0, 0, bits)
+        with pytest.raises(ValueError):
+            packed_dequant_trellis_to_half2x4(0, 0, bits)
+
+        # W4A8 prepared weights reject half-bit.
+        dummy = torch.zeros(1, dtype=torch.int16)
+        dummy_f16 = torch.zeros(1, dtype=torch.float16)
+        dummy_f32 = torch.zeros(1, dtype=torch.float32)
+        with pytest.raises(ValueError, match="W4A8 trellis bits"):
+            _PreparedW4A8TrellisWeights(
+                w13=dummy,
+                w2=dummy,
+                w13_scale=dummy_f32,
+                w2_scale=dummy_f32,
+                w13_sfb=dummy_f32,
+                w2_sfb=dummy_f32,
+                intermediate_rotations=dummy_f16,
+                gate_suh=dummy_f16,
+                up_suh=dummy_f16,
+                down_svh=dummy_f16,
+                w13_global_scale=dummy_f32,
+                w2_global_scale=dummy_f32,
+                num_experts=1,
+                hidden_size=128,
+                intermediate_size=128,
+                params_dtype=torch.bfloat16,
+                trellis_bits=bits,  # type: ignore[arg-type]
+                trellis_alphabet="e4m3",
+            )
+
+        # Trellis pair kinds reject half-bit in W4A16GemmKernel and W4A16FusedMoeKernel.
+        with pytest.raises(ValueError):
+            W4A16GemmKernel(
+                size_m=8,
+                size_n=256,
+                size_k=256,
+                num_experts=1,
+                top_k=1,
+                mul_topk_weights=False,
+                tile_n=256,
+                tile_k=64,
+                moe_block_size=8,
+                max_m_blocks=1,
+                element_dtype="fp16",
+                weight_layout="trellis_t256",
+                scale_format="e4m3_k32",
+                trellis_bits=bits,
+                trellis_codebook=MUL1,
+                trellis_pair_kind="P33",
+                trellis_rate_axis="n",
+            )
+        with pytest.raises(ValueError):
+            W4A16FusedMoeKernel(
+                size_m=8,
+                hidden_size=256,
+                intermediate_size=256,
+                num_experts=4,
+                top_k=2,
+                activation="silu",
+                apply_router_weight_on_input=False,
+                zero_fc2_output=True,
+                fc1_tile_n=128,
+                fc1_tile_k=64,
+                fc2_tile_n=128,
+                fc2_tile_k=64,
+                moe_block_size=8,
+                max_m_blocks=2,
+                element_dtype="fp16",
+                weight_layout="trellis_t256",
+                scale_format="e4m3_k32",
+                w13_layout="trellis_t256_proj",
+                trellis_bits=bits,
+                trellis_codebook=MUL1,
+                fc1_trellis_pair_kind="P33",
+                fc2_trellis_pair_kind="P33",
+            )
+
+        # Mixed-trellis compilers reject half-bit (even on MCG).
+        with pytest.raises(ValueError):
+            compile_mixed_trellis(
+                size_m=4,
+                hidden_size=512,
+                intermediate_size=256,
+                tier0_num_experts=4,
+                tier1_num_experts=4,
+                top_k=2,
+                max_m_blocks=8,
+                sms=48,
+                max_shared_mem=101376,
+                force_tile_config=(128, 128, 128, 128),
+                trellis_codebook=MCG,
+                tier0_bits=bits,  # type: ignore[arg-type]
+                tier1_bits=4,
+            )
+        with pytest.raises(ValueError):
+            compile_mixed_trellis3(
+                size_m=4,
+                hidden_size=512,
+                intermediate_size=256,
+                tier0_num_experts=2,
+                tier1_num_experts=2,
+                tier2_num_experts=2,
+                top_k=2,
+                max_m_blocks=8,
+                sms=48,
+                max_shared_mem=101376,
+                force_tile_config=(128, 128, 128, 128),
+                trellis_codebook=MCG,
+                tier0_bits=bits,  # type: ignore[arg-type]
+                tier1_bits=4,
+                tier2_bits=5,
+            )
+
+        # TrellisSource rejects half-bit on MCG.
+        mcg_cfg = TrellisConfig.from_dict(
+            {**_mul1_trellis_config().to_dict(), "codebook": MCG}
+        )
+        with pytest.raises(ValueError, match="half-bit"):
+            TrellisSource(config=mcg_cfg, uniform_bits=bits)
+
+
+def test_half_bit_tuning_queries_choices_and_workspace_pool_keys() -> None:
+    """Verify TrellisQuery, MoeDecodeQuery, TUNING contracts, and workspace-pool keys."""
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+
+    for bits in TRELLIS256_HALF_BITS:
+        for effort in ("off", "default", "audit"):
+            q = TrellisQuery(
+                max_rows=16,
+                in_features=512,
+                out_features=512,
+                input_dtype="bfloat16",
+                compute_dtype="float16",
+                output_dtype="bfloat16",
+                codebook=MUL1,
+                bits=bits,
+                autotune_effort=effort,
+            )
+            TRELLIS_LINEAR_TUNING.validate_query(q, sm121)
+            default_cfg = TRELLIS_LINEAR_TUNING.default_config(q, sm121)
+            TRELLIS_LINEAR_TUNING.validate_config(q, default_cfg, sm121)
+            configured = TRELLIS_LINEAR_TUNING.configure(
+                q, device=sm121, search=(effort != "off")
+            )
+            assert configured.default == default_cfg
+            if effort != "off":
+                configured.space.validate(
+                    TRELLIS_LINEAR_TUNING.config_payload(default_cfg)
+                )
+
+        # Wrong codebook rejected on TrellisQuery.
+        with pytest.raises(ValueError):
+            TRELLIS_LINEAR_TUNING.validate_query(
+                TrellisQuery(
+                    max_rows=16,
+                    in_features=512,
+                    out_features=512,
+                    input_dtype="bfloat16",
+                    compute_dtype="float16",
+                    output_dtype="bfloat16",
+                    codebook=MCG,
+                    bits=bits,
+                ),
+                sm121,
+            )
+    for bad_bits in (True, 3.0, 2.25, 4.5, math.nan):
+        with pytest.raises(ValueError):
+            TRELLIS_LINEAR_TUNING.validate_query(
+                TrellisQuery(
+                    max_rows=16,
+                    in_features=512,
+                    out_features=512,
+                    input_dtype="bfloat16",
+                    compute_dtype="float16",
+                    output_dtype="bfloat16",
+                    codebook=MUL1,
+                    bits=bad_bits,  # type: ignore[arg-type]
+                ),
+                sm121,
+            )
+
+    # MoeDecodeQuery accepts canonical half-bit with MUL1 and distinguishes 2 vs 2.5 vs 3 vs 3.5.
+    base_moe = dict(
+        quant_mode="w4a16",
+        quant_modes=("w4a16",),
+        source_format="exl3",
+        activation="silu",
+        io_dtype="bfloat16",
+        num_experts=8,
+        hidden_size=512,
+        intermediate_size=256,
+        top_k=2,
+        num_tokens=64,
+        routed_rows=128,
+        route_num_experts=None,
+        route_logits_dtype="float32",
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        deterministic_output=False,
+        swiglu_limit=None,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        w13_layout="w31",
+        weight_layouts=("trellis_native",),
+        w4a16_weight_layout="trellis_t256",
+        w4a16_scale_format="e4m3_k32",
+        w4a16_block_size_m=None,
+        fast_math=True,
+        numerical_recipe=None,
+        controls=FrozenMapping({}),
+        trellis_codebook=MUL1,
+    )
+    encoded_by_bits = {}
+    for bits in (1.5, 2, 2.5, 3, 3.5, 4):
+        q = MoeDecodeQuery(**{**base_moe, "trellis_bits": bits})
+        MOE_TUNING.validate_query(q, sm121)
+        d = q.to_dict()
+        assert d["trellis_bits"] == bits
+        assert type(d["trellis_bits"]) is type(bits)
+        encoded_by_bits[bits] = d["trellis_bits"]
+    assert len(set(encoded_by_bits.values())) == 6
+
+    for bad_override in (
+        {"trellis_bits": True},
+        {"trellis_bits": 3.0},
+        {"trellis_bits": 2.25},
+        {"trellis_bits": 4.5},
+        {"trellis_bits": 2.5, "trellis_codebook": MCG},
+        {"trellis_bits": 1.5, "trellis_codebook": LUT_E4M3},
+    ):
+        with pytest.raises(ValueError):
+            MOE_TUNING.validate_query(
+                MoeDecodeQuery(**{**base_moe, **bad_override}), sm121
+            )
+
+    # Workspace pool keys must never collapse 2 vs 2.5 vs 3 vs 3.5.
+    common = dict(
+        implementation="w4a16",
+        quant_mode="w4a16",
+        activation="silu",
+        state_E=8,
+        weight_E=8,
+        max_rows=64,
+        k=512,
+        n=256,
+        num_topk=2,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        source_format="exl3",
+        trellis_codebook=MUL1,
+        trellis_tile_config=(64, 128, 64, 128),
+    )
+    pool_keys = [
+        _workspace_pool_key(**common, trellis_bits=b) for b in (1.5, 2, 2.5, 3, 3.5, 4)
+    ]
+    assert len(set(pool_keys)) == 6
+    assert _workspace_pool_key(**common, trellis_bits=3.0) == _workspace_pool_key(
+        **common, trellis_bits=3
+    )
+
+    # plan_b12x_fp4_moe_weights preserves half-bit MUL1 without int() truncation.
+    for bits in TRELLIS256_HALF_BITS:
+        wp = plan_b12x_fp4_moe_weights(
+            num_experts=8,
+            hidden_size=512,
+            intermediate_size=384,
+            activation="silu",
+            params_dtype=torch.bfloat16,
+            quant_modes="w4a16",
+            source_format="exl3",
+            trellis_bits=bits,
+            trellis_codebook=MUL1,
+        )
+        assert wp.trellis_bits == bits
+        assert type(wp.trellis_bits) is float
+        assert wp.trellis_tile_config == (64, 128, 64, 128)
+
+
+@pytest.mark.parametrize("bits", TRELLIS256_HALF_BITS)
+def test_half_bit_exl3_checkpoint_cpu_roundtrip(tmp_path, bits: float) -> None:
+    """Verify EXL3 schema, synth checkpoint writer, reader, and trellis_from_exl3 for half-bit MUL1."""
+    assert rate_code_bits(rate_code(bits, bits)) == (bits, bits)
+    assert matrix_slot_bytes(256, bits, bits) == (256 // 16) * 32 * trellis_half_bits(
+        bits
+    )
+    assert bundle_bytes(256, rate_code(bits, bits), rate_code(bits, bits)) == (
+        3 * matrix_slot_bytes(256, bits, bits)
+    )
+
+    cfg = Exl3SynthConfig(
+        num_experts=4,
+        hidden_size=256,
+        intermediate_size=256,
+        moe_layer_indices=(0,),
+        codebook=MUL1,
+        bits=bits,
+        intermediate_hadamard=False,
+        seed=300 + int(bits * 10),
+    )
+    write_exl3_checkpoint(tmp_path, cfg)
+    manifest = read_exl3_manifest(tmp_path)
+    assert manifest.codebook == MUL1
+    assert manifest.codebook_seed == MUL1_MULTIPLIER
+    assert manifest.rates.bits == bits
+    assert manifest.rates.uniform_code() == trellis_uniform_rate_byte(bits)
+
+    layer = read_exl3_layer(tmp_path, manifest, 0, first_slot=0, slot_count=8)
+    source, weights = trellis_from_exl3(layer)
+    assert source.uniform_bits == bits
+    assert int(weights.rate.item()) == trellis_uniform_rate_byte(bits)
+
+    import json
+
+    bad_dict = json.loads((tmp_path / "exl3-manifest.json").read_text())
+    bad_dict["codebook"] = MCG
+    bad_dict["codebook_seed"] = 0xCBAC1FED
+    with pytest.raises(ValueError, match="half-bit"):
+        Exl3Manifest.from_dict(bad_dict)
+
+
+# =============================================================================
+# Live SM12x GPU tests
+# =============================================================================
+
+
+@requires_sm12x
+@pytest.mark.parametrize("bits", TRELLIS256_HALF_BITS)
+@pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16])
+def test_half_bit_mul1_kernel_ring_and_intrinsic_bit_exact_all_lanes(
+    bits: float, out_dtype: torch.dtype
+) -> None:
+    """Bit-exact GPU check of trellis256_half_lane_geom_bits + MUL1 PTX across all 32 lanes."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64, Uint32
+    from cutlass.cute.runtime import from_dlpack
+
+    from b12x.moe._shared.kernels.trellis_ring import trellis256_half_lane_geom_bits
+
+    half_bits = trellis_half_bits(bits)
+    ring_u32 = 4 * half_bits
+    is_bf16 = out_dtype == torch.bfloat16
+
+    @cute.kernel
+    def _decode_tiles(tile_u32, out_u32):
+        lane = Int32(cute.arch.thread_idx()[0])
+        tile_id = Int32(cute.arch.block_idx()[0])
+        base = tile_id * Int32(ring_u32)
+
+        ib0, ib1, sb = trellis256_half_lane_geom_bits(lane, 0, half_bits)
+        ia0, ia1, sa = trellis256_half_lane_geom_bits(lane, 4, half_bits)
+
+        b0 = Uint32(tile_u32[base + ib0])
+        b1 = Uint32(tile_u32[base + ib1])
+        a0 = Uint32(tile_u32[base + ia0])
+        a1 = Uint32(tile_u32[base + ia1])
+
+        wb = Uint32(((Int64(b0) << Int64(32)) | Int64(b1)) >> Int64(sb))
+        wa = Uint32(((Int64(a0) << Int64(32)) | Int64(a1)) >> Int64(sa))
+
+        if cutlass.const_expr(is_bf16):
+            o0, o1, o2, o3 = packed_dequant_mul1_to_bfloat2x4(wa, wb, bits)
+        else:
+            o0, o1, o2, o3 = packed_dequant_mul1_to_half2x4(wa, wb, bits)
+
+        out_base = (tile_id * Int32(32) + lane) * Int32(4)
+        out_u32[out_base + Int32(0)] = o0.to(Int32)
+        out_u32[out_base + Int32(1)] = o1.to(Int32)
+        out_u32[out_base + Int32(2)] = o2.to(Int32)
+        out_u32[out_base + Int32(3)] = o3.to(Int32)
+
+    @cute.jit
+    def _launch(tile_u32, out_u32, num_tiles):
+        _decode_tiles(tile_u32, out_u32).launch(
+            grid=(num_tiles, 1, 1), block=(32, 1, 1)
+        )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    rng = np.random.default_rng(7000 + int(bits * 10))
+    ka = int(bits)
+    num_tiles = 64
+    tiles_i16 = np.stack(
+        [
+            _pack_exl3_half_bit_tile(
+                np.array(
+                    [
+                        int(rng.integers(0, 1 << (ka if (i & 1) == 0 else ka + 1)))
+                        for i in range(256)
+                    ],
+                    dtype=np.uint16,
+                ),
+                bits,
+            )
+            for _ in range(num_tiles)
+        ],
+        axis=0,
+    )
+    tiles_i32_gpu = torch.from_numpy(tiles_i16.view(np.int32).reshape(-1).copy()).to(
+        device=device
+    )
+    out_i32_gpu = torch.empty((num_tiles * 32 * 4,), dtype=torch.int32, device=device)
+
+    compiled = cute.compile(
+        _launch,
+        from_dlpack(tiles_i32_gpu),
+        from_dlpack(out_i32_gpu),
+        Int32(num_tiles),
+    )
+    compiled(from_dlpack(tiles_i32_gpu), from_dlpack(out_i32_gpu), Int32(num_tiles))
+    torch.cuda.synchronize(device)
+
+    actual_bits = out_i32_gpu.view(torch.uint16).reshape(num_tiles, 256).cpu().numpy()
+
+    ref_bits = np.empty((num_tiles, 256), dtype=np.uint16)
+    for t in range(num_tiles):
+        windows = _extract_half_bit_windows_bitstream(tiles_i16[t], bits)
+        decoded_f16 = _decode_mul1_fp16_numpy(windows.astype(np.uint32))
+        if is_bf16:
+            decoded_bf16 = torch.from_numpy(decoded_f16.copy()).to(torch.bfloat16)
+            ref_bits[t] = decoded_bf16.view(torch.uint16).numpy()
+        else:
+            ref_bits[t] = decoded_f16.view(np.uint16)
+
+    np.testing.assert_array_equal(actual_bits, ref_bits)
+
+
+@requires_sm12x
+@pytest.mark.parametrize("bits", TRELLIS256_HALF_BITS)
+@pytest.mark.parametrize("compute_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "m,k_dim,n_dim",
+    [(1, 256, 256), (16, 512, 256), (64, 512, 512), (128, 256, 512)],
+)
+def test_trellis_linear_half_bit_mul1_parity_and_cuda_graph(
+    bits: float,
+    compute_dtype: torch.dtype,
+    m: int,
+    k_dim: int,
+    n_dim: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify dense trellis_linear half-bit MUL1 FP16/BF16 parity, NaN overwrite, and CUDAGraph."""
+
+    def _forbid_lut(*args, **kwargs):
+        raise AssertionError(
+            f"MUL1 dense linear must not allocate a LUT: {args} {kwargs}"
+        )
+
+    monkeypatch.setattr(w4a16_config, "_trellis256_execution_lut", _forbid_lut)
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device="cpu").manual_seed(
+        5000 + int(bits * 10) * 100 + m + k_dim // 16
+    )
+    tile_i16 = trellis_tile_i16(bits)
+    trellis = torch.randint(
+        -32768,
+        32768,
+        (k_dim // 16, n_dim // 16, tile_i16),
+        generator=gen,
+        dtype=torch.int16,
+    ).to(device)
+    suh = torch.ones((k_dim,), dtype=torch.float16, device=device)
+    svh = torch.ones((n_dim,), dtype=torch.float16, device=device)
+    marker = torch.tensor(MUL1_MULTIPLIER, dtype=torch.uint32, device=device)
+    weight = trellis_linear.prepare_weight(
+        trellis, suh, svh, mul1=marker, params_dtype=compute_dtype
+    )
+    assert weight.trellis_codebook == MUL1
+    assert weight.trellis_bits == bits
+
+    x = (torch.randn((m, k_dim), generator=gen, dtype=torch.float32) * 0.05).to(
+        device=device, dtype=compute_dtype
+    )
+
+    def _identity_hadamard(source, destination, _ls, _rs, _scale):
+        destination.copy_(source)
+
+    output = torch.full((m, n_dim), float("nan"), dtype=compute_dtype, device=device)
+    gemm_output = torch.empty_like(output)
+    rotated_f16 = torch.empty((m, k_dim), dtype=torch.float16, device=device)
+    c_tmp = torch.empty((1 << 20,), dtype=torch.float32, device=device)
+    kwargs = {
+        "output": output,
+        "gemm_output": gemm_output,
+        "rotated_f16": rotated_f16,
+    }
+    if compute_dtype == torch.bfloat16:
+        kwargs["input_f16"] = torch.empty(
+            (m, k_dim), dtype=torch.float16, device=device
+        )
+        kwargs["rotated_compute"] = torch.empty_like(x)
+        kwargs["gemm_output_f16"] = torch.empty(
+            (m, n_dim), dtype=torch.float16, device=device
+        )
+        kwargs["output_f16"] = torch.empty(
+            (m, n_dim), dtype=torch.float16, device=device
+        )
+
+    query = trellis_linear.query_from_weight(
+        weight,
+        max_rows=m,
+        input_dtype=x.dtype,
+        output_mode="provided",
+        c_tmp_mode="provided",
+        hadamard_128=_identity_hadamard,
+        rotated_f16_provided=True,
+        gemm_output_provided=True,
+        input_f16_provided=(compute_dtype == torch.bfloat16),
+        rotated_compute_provided=(compute_dtype == torch.bfloat16),
+        gemm_output_f16_provided=(compute_dtype == torch.bfloat16),
+        output_f16_provided=(compute_dtype == torch.bfloat16),
+    )
+    assert query.bits == bits
+    plan = trellis_linear.plan(
+        query, weight=weight, c_tmp=c_tmp, hadamard_128=_identity_hadamard
+    )
+    req = plan.request(
+        name=f"trellis_mul1_half_{bits}_{compute_dtype}_m{m}",
+        prepare_call=lambda state: PreparedCall(run=lambda: state.run(x, **kwargs)),
+    )
+    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+        sess.prepare((req,))
+        output.fill_(float("nan"))
+        eager = trellis_linear.run(x, plan=plan, **kwargs).clone()
+        torch.cuda.synchronize(device)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            trellis_linear.run(x, plan=plan, **kwargs)
+        output.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+        captured = output.clone()
+
+    assert torch.isfinite(eager).all()
+    torch.testing.assert_close(captured, eager, atol=0.0, rtol=0.0)
+
+    lut = _mul1_lut_fp16_torch(device)
+    w_ref = _reconstruct_mul1_matrix(
+        trellis, bits=bits, codebook_lut=lut, compute_dtype=compute_dtype
+    ).float()
+    ref = x.float() @ w_ref
+    cos = torch.nn.functional.cosine_similarity(
+        eager.float().reshape(-1), ref.reshape(-1), dim=0
+    ).item()
+    rel_l2 = (
+        torch.linalg.norm(eager.float() - ref) / torch.linalg.norm(ref).clamp_min(1e-6)
+    ).item()
+    max_rel = 5e-3 if compute_dtype == torch.float16 else 1.5e-2
+    min_cos = 0.99995 if compute_dtype == torch.float16 else 0.9998
+    assert cos > min_cos, f"trellis_linear MUL1 {bits} bpw {compute_dtype} cosine={cos}"
+    assert rel_l2 < max_rel, (
+        f"trellis_linear MUL1 {bits} bpw {compute_dtype} rel_l2={rel_l2}"
+    )
+
+
+@requires_sm12x
+@pytest.mark.parametrize("bits", TRELLIS256_HALF_BITS)
+@pytest.mark.parametrize(
+    "m,hidden,intermediate,route_mode,swiglu_limit",
+    [
+        (1, 256, 128, "direct", None),
+        (8, 512, 256, "packed", 10.0),
+        (64, 512, 384, "packed", 10.0),
+    ],
+)
+def test_w4a16_half_bit_mul1_moe_parity_and_cuda_graph(
+    bits: float,
+    m: int,
+    hidden: int,
+    intermediate: int,
+    route_mode: str,
+    swiglu_limit: float | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify W4A16 full-rotation MUL1 MoE parity (direct/packed, I=128/256/384, swiglu_limit, CUDAGraph)."""
+
+    def _forbid_lut(*args, **kwargs):
+        raise AssertionError(f"MUL1 MoE must not allocate a LUT: {args} {kwargs}")
+
+    monkeypatch.setattr(w4a16_config, "_trellis256_execution_lut", _forbid_lut)
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    num_experts, top_k = 8, 2
+    tile_config = (
+        (64, 256, 64, 256)
+        if hidden % 256 == 0 and intermediate % 256 == 0
+        else (64, 128, 64, 128)
+    )
+    gen = torch.Generator(device="cpu").manual_seed(
+        8000 + int(bits * 10) * 100 + m + intermediate
+    )
+    tile_i16 = trellis_tile_i16(bits)
+    w13 = torch.randint(
+        -32768,
+        32768,
+        (2, num_experts, hidden // 16, intermediate // 16, tile_i16),
+        generator=gen,
+        dtype=torch.int16,
+    ).to(device)
+    w2 = torch.randint(
+        -32768,
+        32768,
+        (num_experts, intermediate // 16, hidden // 16, tile_i16),
+        generator=gen,
+        dtype=torch.int16,
+    ).to(device)
+
+    def _scales(shape: tuple[int, ...]) -> torch.Tensor:
+        return (0.75 + 0.5 * torch.rand(shape, generator=gen, dtype=torch.float32)).to(
+            device=device, dtype=torch.float16
+        )
+
+    gate_suh = _scales((num_experts, hidden))
+    up_suh = _scales((num_experts, hidden))
+    intermediate_rotations = _scales((num_experts, 3 * intermediate))
+    down_svh = _scales((num_experts, hidden))
+
+    prepared = prepare_trellis256_moe_weights(
+        w13,
+        w2,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        num_experts=num_experts,
+        activation="silu",
+        fc1_tile_n=tile_config[1],
+        fc2_tile_n=tile_config[3],
+        params_dtype=torch.float16,
+        w13_layout="trellis_t256_proj",
+        trellis_bits=bits,
+        codebook=MUL1,
+        gate_suh=gate_suh,
+        up_suh=up_suh,
+        intermediate_rotations=intermediate_rotations,
+        down_svh=down_svh,
+        tile_config=tile_config,
+    )
+    assert prepared.trellis_bits == bits
+    assert prepared.trellis_codebook == MUL1
+
+    x = (torch.randn((m, hidden), generator=gen, dtype=torch.float32) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    logits = torch.randn((m, num_experts), generator=gen, dtype=torch.float32)
+    topk_vals, topk_ids = torch.topk(logits, k=top_k, dim=-1)
+    topk_weights = torch.softmax(topk_vals, dim=-1).to(
+        device=device, dtype=torch.float32
+    )
+    topk_ids = topk_ids.to(device=device, dtype=torch.int32)
+
+    buffers = make_w4a16_packed_buffers(
+        prepared,
+        m=m,
+        topk=top_k,
+        dtype=torch.float16,
+        device=device,
+        full_rotation=True,
+    )
+    output = torch.full((m, hidden), float("nan"), dtype=torch.float32, device=device)
+    expert_map = (
+        torch.arange(num_experts, dtype=torch.int32, device=device)
+        if route_mode == "direct"
+        else None
+    )
+
+    def _invoke() -> torch.Tensor:
+        return w4a16_execution.run_w4a16_moe(
+            x,
+            prepared,
+            topk_weights,
+            topk_ids,
+            activation="silu",
+            swiglu_limit=swiglu_limit,
+            intermediate_cache13=buffers.intermediate_cache13,
+            intermediate_cache2=buffers.intermediate_cache2,
+            output=output,
+            fc1_c_tmp=buffers.fc1_c_tmp,
+            fc2_c_tmp=buffers.fc2_c_tmp,
+            packed_route_indices=buffers.packed_route_indices,
+            block_expert_ids=buffers.block_expert_ids,
+            packed_route_count=buffers.packed_route_count,
+            expert_offsets=buffers.expert_offsets,
+            expert_counts=buffers.expert_counts,
+            intermediate_rotation_scales=prepared.intermediate_rotations,
+            full_rotation=True,
+            suh_gate_table=prepared.gate_suh,
+            suh_up_table=prepared.up_suh,
+            svh_table=prepared.down_svh,
+            rotation_a_gate=buffers.rotation_a_gate,
+            rotation_a_up=buffers.rotation_a_up,
+            expert_map=expert_map,
+            route_mode=route_mode,
+        )
+
+    output.fill_(float("nan"))
+    eager = _invoke().clone()
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _invoke()
+    output.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize(device)
+    captured = output.clone()
+
+    assert torch.isfinite(eager).all()
+    torch.testing.assert_close(captured, eager, atol=0.0, rtol=0.0)
+
+    ref = _reference_full_rotation_mul1_moe(
+        x,
+        w13_proj=w13,
+        w2=w2,
+        bits=bits,
+        gate_suh=gate_suh,
+        up_suh=up_suh,
+        intermediate_rotations=intermediate_rotations,
+        down_svh=down_svh,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        compute_dtype=torch.float16,
+        swiglu_limit=swiglu_limit,
+    )
+    cos = torch.nn.functional.cosine_similarity(
+        eager.float().reshape(-1), ref.reshape(-1), dim=0
+    ).item()
+    rel_l2 = (
+        torch.linalg.norm(eager.float() - ref) / torch.linalg.norm(ref).clamp_min(1e-6)
+    ).item()
+    assert cos > 0.9999, f"W4A16 MUL1 {bits} bpw M={m} I={intermediate} cosine={cos}"
+    assert rel_l2 < 1.5e-2, (
+        f"W4A16 MUL1 {bits} bpw M={m} I={intermediate} rel_l2={rel_l2}"
+    )
+
+
+@requires_sm12x
+def test_preparation_session_mixed_half_and_integer_bitrate_mul1_cuda() -> None:
+    """Prepare 2.5, 3, and 2 bpw MUL1 MoE layers in one PreparationSession without collision."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    hidden, intermediate, num_experts, top_k, m = 512, 384, 8, 2, 16
+    geom = MoEGeometry(
+        num_experts=num_experts, hidden_size=hidden, intermediate_size=intermediate
+    )
+    act = ActivationSpec(
+        mode=ActivationMode.A16,
+        nonlinearity="silu",
+        swiglu_limit=10.0,
+        io_dtype=torch.bfloat16,
+    )
+    routing = RoutingSpec(
+        score_func="sigmoid",
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        logits_dtype=torch.float32,
+        deterministic_output=False,
+    )
+    cfg = _mul1_trellis_config()
+    gen = torch.Generator(device="cpu").manual_seed(9876)
+    slots = intermediate // 32
+
+    x = (torch.randn((m, hidden), generator=gen, dtype=torch.float32) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    logits = torch.randn((m, num_experts), generator=gen, dtype=torch.float32)
+    _, topk_ids = torch.topk(logits, k=top_k, dim=-1)
+    topk_ids = topk_ids.to(device=device, dtype=torch.int32)
+    topk_w = torch.full((m, top_k), 1.0 / top_k, dtype=torch.float32, device=device)
+
+    def _alloc_scratch(specs):
+        return {
+            spec.name: torch.empty(spec.nbytes, dtype=torch.uint8, device=device)
+            for spec in specs
+        }
+
+    layer_data: dict[int | float, tuple] = {}
+    requests = []
+    for bits in (2.5, 3, 2):
+        wp = fused_moe.plan_weights(
+            source=TrellisSource(config=cfg, uniform_bits=bits),
+            activation=act,
+            geometry=geom,
+        )
+        section = (hidden // 16) * 32 * trellis_half_bits(bits)
+        codes = torch.randint(
+            0, 256, (slots, num_experts * 3 * section), generator=gen, dtype=torch.uint8
+        )
+        scales_h = (
+            0.75 + 0.5 * torch.rand((num_experts, 2, hidden), generator=gen)
+        ).to(device=device, dtype=torch.float16)
+        scales_i = (
+            0.75 + 0.5 * torch.rand((num_experts, 3, intermediate), generator=gen)
+        ).to(device=device, dtype=torch.float16)
+        scales_o = (0.75 + 0.5 * torch.rand((num_experts, hidden), generator=gen)).to(
+            device=device, dtype=torch.float16
+        )
+        tw = fused_moe.TrellisWeights(
+            codes=codes,
+            rate=torch.tensor([trellis_uniform_rate_byte(bits)], dtype=torch.uint8),
+            input_scales=fused_moe.ScaleFactors(vectors=scales_h),
+            intermediate_scales=fused_moe.ScaleFactors(vectors=scales_i),
+            output_scales=fused_moe.ScaleFactors(vectors=scales_o),
+        )
+        experts = fused_moe.prepare_weights(plan=wp, weights=tw, device=device)
+        plan = fused_moe.plan_execution(
+            experts=experts,
+            capacity=ExecutionCapacity(max_tokens=m, top_k=top_k),
+            routing=routing,
+        )
+
+        def _make_prep(bound_experts):
+            def _prep(state):
+                sc = _alloc_scratch(state.scratch.scratch_specs())
+                out = torch.full(
+                    (m, hidden), float("nan"), dtype=torch.bfloat16, device=device
+                )
+                binding = state.bind(
+                    a=x,
+                    experts=bound_experts,
+                    topk_ids=topk_ids,
+                    topk_weights=topk_w,
+                    output=out,
+                    scratch=sc,
+                )
+                return PreparedCall(
+                    run=lambda: state.run(binding=binding),
+                    output=out,
+                    owners=(sc, binding),
+                )
+
+            return _prep
+
+        req = plan.request(name=f"layer_k{bits}", prepare_call=_make_prep(experts))
+        requests.append(req)
+        layer_data[bits] = (plan, experts, codes, scales_h, scales_i, scales_o)
+
+    # 2.5, 3, and 2 bpw must form three distinct coalesced obligation groups.
+    groups = _coalesce_requests(requests)
+    assert len(groups) == 3
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1
+    ) as session:
+        session.prepare(requests)
+        for bits, (
+            plan,
+            experts,
+            codes,
+            scales_h,
+            scales_i,
+            scales_o,
+        ) in layer_data.items():
+            assert plan.prepared is not None
+            assert plan.query.trellis_bits == bits
+            assert plan.query.trellis_codebook == MUL1
+
+            sc = _alloc_scratch(plan.scratch_specs())
+            out = torch.full(
+                (m, hidden), float("nan"), dtype=torch.bfloat16, device=device
+            )
+            binding = fused_moe.bind(
+                plan=plan,
+                a=x,
+                experts=experts,
+                topk_ids=topk_ids,
+                topk_weights=topk_w,
+                output=out,
+                scratch=sc,
+            )
+            fused_moe.run(binding=binding)
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(out).all()
+
+            from b12x.moe.fused_moe.trellis_layout import assemble_uniform_slots
+
+            w13_i16, w2_i16 = assemble_uniform_slots(
+                codes,
+                num_experts=num_experts,
+                hidden_size=hidden,
+                bits=bits,
+                device=device,
+            )
+            ref = _reference_full_rotation_mul1_moe(
+                x,
+                w13_proj=w13_i16,
+                w2=w2_i16,
+                bits=bits,
+                gate_suh=scales_h[:, 0],
+                up_suh=scales_h[:, 1],
+                intermediate_rotations=scales_i.reshape(num_experts, 3 * intermediate),
+                down_svh=scales_o,
+                topk_weights=topk_w,
+                topk_ids=topk_ids,
+                compute_dtype=torch.float16,
+                swiglu_limit=10.0,
+            )
+            cos = torch.nn.functional.cosine_similarity(
+                out.float().reshape(-1), ref.reshape(-1), dim=0
+            ).item()
+            rel_l2 = (
+                torch.linalg.norm(out.float() - ref)
+                / torch.linalg.norm(ref).clamp_min(1e-6)
+            ).item()
+            assert cos > 0.9999, f"mixed-session MUL1 {bits} bpw cosine={cos}"
+            assert rel_l2 < 1.5e-2, f"mixed-session MUL1 {bits} bpw rel_l2={rel_l2}"

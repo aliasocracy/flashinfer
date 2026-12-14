@@ -710,8 +710,13 @@ def prepare_intermediate_hadamard_uniform_materializer_inputs(
     values = (lower, upper)
     if any(not bool(value.intermediate_hadamard) for value in values):
         raise ValueError("materializer inputs require intermediate-Hadamard extents")
-    bits = int(lower.trellis_bits)
-    if bits not in (2, 3) or any(int(value.trellis_bits) != bits for value in values):
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    bits = int(normalize_trellis_bits(lower.trellis_bits, allowed=(2, 3)))
+    if any(
+        normalize_trellis_bits(value.trellis_bits, allowed=(2, 3)) != bits
+        for value in values
+    ):
         raise ValueError(
             "materializer inputs require matching uniform K2 or K3 extents"
         )
@@ -946,7 +951,12 @@ def prepare_intermediate_hadamard_uniform_k2_materializer_inputs(
 ) -> IntermediateHadamardUniformK2MaterializerInputs:
     """Join two uniform-K2 intermediate-Hadamard extents."""
 
-    if int(lower.trellis_bits) != 2 or int(upper.trellis_bits) != 2:
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    if (
+        normalize_trellis_bits(lower.trellis_bits, allowed=(2,)) != 2
+        or normalize_trellis_bits(upper.trellis_bits, allowed=(2,)) != 2
+    ):
         raise ValueError("K2 materializer inputs require uniform K2 extents")
     return prepare_intermediate_hadamard_uniform_materializer_inputs(lower, upper)
 

@@ -41,6 +41,7 @@ from b12x.moe._shared.trellis_codebooks import (
     MCG_MULTIPLIER,
     MUL1,
     MUL1_MULTIPLIER,
+    trellis_tile_i16,
 )
 
 
@@ -55,7 +56,7 @@ class Exl3SynthConfig:
     moe_layer_indices: tuple[int, ...]
     # Uniform structure declares bits; per-expert structure declares tables
     # via ``rate_tables`` below.
-    bits: int | None = None
+    bits: int | float | None = None
     # Optional per-layer {layer: (rates_fc1, rates_fc2)} u8 tables of shape
     # [num_slots/8, num_experts]. Present iff bits is None.
     rate_tables: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None
@@ -131,11 +132,11 @@ def synth_layer_payloads(config: Exl3SynthConfig, layer: int) -> Exl3LayerPayloa
     slots = config.num_slots
     rates_fc1, rates_fc2 = _layer_rate_codes(config, layer)
 
-    def _plane(bits: int) -> torch.Tensor:
+    def _plane(bits: int | float) -> torch.Tensor:
         return torch.randint(
             -(1 << 15),
             1 << 15,
-            (hidden_tiles, 16 * bits),
+            (hidden_tiles, trellis_tile_i16(bits)),
             dtype=torch.int16,
             generator=generator,
         )

@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from cutlass.cutlass_dsl import Int32
 from b12x._lib.compiler import KernelCompileSpec
-from b12x.moe._shared.trellis_codebooks import LUT_E4M3
+from b12x.moe._shared.trellis_codebooks import (
+    LUT_E4M3,
+    normalize_trellis_bits,
+    trellis_planner_weight_bits,
+    trellis_tile_u32,
+)
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.utils.device import current_cuda_stream
@@ -55,12 +60,13 @@ def compile_w4a16_gemm(
     weight_layout: str = "packed",
     scale_format: str = "e4m3_k16",
     w13_layout: str = "packed",
-    trellis_bits: int = 3,
+    trellis_bits: int | float = 3,
     trellis_codebook: str = LUT_E4M3,
     trellis_pair_kind: str | None = None,
     trellis_rate_axis: str | None = None,
     dense_route_fast_path: bool = False,
 ) -> W4A16GemmCompileResult:
+    trellis_bits = normalize_trellis_bits(trellis_bits)
     scale_format = _normalize_scale_format(scale_format)
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     if torch.cuda.is_available():
@@ -106,7 +112,10 @@ def compile_w4a16_gemm(
     a_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     if weight_layout == "trellis_t256":
         b_fake_elements = (
-            num_experts * (size_k // 16) * (size_n // 16) * (8 * int(trellis_bits))
+            num_experts
+            * (size_k // 16)
+            * (size_n // 16)
+            * trellis_tile_u32(trellis_bits)
         )
     else:
         b_fake_elements = num_experts * (size_k // 16) * (size_n // 16 * 32)
@@ -212,7 +221,7 @@ def compile_w4a16_gemm(
         scale_format=scale_format,
         w13_layout=w13_layout,
         dense_route_fast_path=bool(dense_route_fast_path),
-        trellis_bits=int(trellis_bits),
+        trellis_bits=trellis_bits,
         trellis_codebook=str(trellis_codebook).lower(),
         trellis_pair_kind=trellis_pair_kind,
         trellis_rate_axis=trellis_rate_axis,
@@ -241,7 +250,7 @@ def _compile_w4a16_gemm_launch(
     weight_layout: str = "packed",
     scale_format: str = "e4m3_k16",
     w13_layout: str = "packed",
-    trellis_bits: int = 3,
+    trellis_bits: int | float = 3,
     trellis_codebook: str = LUT_E4M3,
     trellis_pair_kind: str | None = None,
     trellis_rate_axis: str | None = None,
@@ -249,8 +258,11 @@ def _compile_w4a16_gemm_launch(
     route_slots: int | None = None,
     force_tile_config: tuple[int, int] | None = None,
 ) -> _W4A16GemmLaunch:
+    trellis_bits = normalize_trellis_bits(trellis_bits)
     planner_weight_bits = (
-        max(4, int(trellis_bits)) if weight_layout == "trellis_t256" else 4
+        trellis_planner_weight_bits(trellis_bits)
+        if weight_layout == "trellis_t256"
+        else 4
     )
     if force_tile_config is None:
         tile_k, tile_n, _, _ = _select_tile_config(

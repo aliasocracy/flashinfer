@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
-from b12x.moe._shared.trellis_codebooks import LUT_E4M3, codebook_requires_lut
+from b12x.moe._shared.trellis_codebooks import (
+    LUT_E4M3,
+    codebook_requires_lut,
+    is_half_bit_trellis,
+    normalize_trellis_bits,
+)
 from b12x.moe._shared.kernels.w4a16.route_pack import (
     pack_topk_routes_by_expert as _pack_topk_routes_by_expert,
 )
@@ -303,11 +308,15 @@ def _run_trellis256_dense_current_device(
         raise NotImplementedError(
             f"run_trellis256_dense has no decoder for codebook {trellis_codebook!r}"
         )
-    trellis_bits = int(getattr(prepared_dense, "trellis_bits", 0))
-    if trellis_bits not in _TRELLIS256_BITS:
-        raise ValueError(
-            f"prepared dense weight has invalid trellis_bits={trellis_bits}"
+    raw_trellis_bits = getattr(prepared_dense, "trellis_bits", 0)
+    try:
+        trellis_bits = normalize_trellis_bits(
+            raw_trellis_bits, allowed=_TRELLIS256_BITS
         )
+    except ValueError as exc:
+        raise ValueError(
+            f"prepared dense weight has invalid trellis_bits={raw_trellis_bits!r}"
+        ) from exc
     trellis_pair_kind = getattr(prepared_dense, "trellis_pair_kind", None)
     trellis_rate_axis = getattr(prepared_dense, "trellis_rate_axis", None)
     if (trellis_pair_kind is None) != (trellis_rate_axis is None):
@@ -638,7 +647,7 @@ def run_w4a16_moe(
     weight_layout = getattr(prepared, "weight_layout", "packed")
     if weight_layout not in _WEIGHT_LAYOUTS:
         raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
-    trellis_bits = int(getattr(prepared, "trellis_bits", 3))
+    raw_trellis_bits = getattr(prepared, "trellis_bits", 3)
     intermediate_hadamard = bool(getattr(prepared, "intermediate_hadamard", False))
     trellis_codebook = str(
         getattr(prepared, "trellis_codebook", None) or LUT_E4M3
@@ -653,12 +662,17 @@ def run_w4a16_moe(
     prepared_tile_config = getattr(prepared, "tile_config", None)
     if (fc1_trellis_pair_kind is None) != (fc2_trellis_pair_kind is None):
         raise ValueError("prepared trellis pair weights have incomplete pair metadata")
+    trellis_bits: int | float = 3
     if weight_layout == "trellis_t256":
-        if trellis_bits not in _TRELLIS256_BITS:
+        try:
+            trellis_bits = normalize_trellis_bits(
+                raw_trellis_bits, allowed=_TRELLIS256_BITS
+            )
+        except ValueError as exc:
             raise ValueError(
                 f"prepared trellis_t256 bitrate must be in {_TRELLIS256_BITS}, "
-                f"got {trellis_bits}"
-            )
+                f"got {raw_trellis_bits!r}"
+            ) from exc
         if trellis_codebook not in _TRELLIS256_CODEBOOKS:
             raise NotImplementedError(
                 "trellis_t256 execution has no decoder for codebook "
@@ -686,7 +700,7 @@ def run_w4a16_moe(
             pair_metadata_dtype = (
                 torch.int64 if fc1_trellis_pair_kind == "P33_P43" else torch.int32
             )
-            if trellis_bits != 3:
+            if trellis_bits != 3 or is_half_bit_trellis(trellis_bits):
                 raise ValueError(
                     "prepared trellis pairs require the trellis_bits=3 base "
                     "specialization"
@@ -1384,7 +1398,7 @@ def run_w4a16_moe(
                 if getattr(fused_launch, "weight_layout", "packed") == "modelopt"
                 else "packed",
             ),
-            int(getattr(fused_launch, "trellis_bits", 3)),
+            normalize_trellis_bits(getattr(fused_launch, "trellis_bits", 3)),
             str(
                 getattr(
                     fused_launch,

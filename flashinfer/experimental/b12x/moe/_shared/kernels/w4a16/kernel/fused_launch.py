@@ -7,7 +7,12 @@ from b12x._lib.quant.block_codec import IQ2_CODECS
 from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
 from b12x._lib.compiler import KernelCompileSpec
-from b12x.moe._shared.trellis_codebooks import LUT_E4M3, codebook_requires_lut
+from b12x.moe._shared.trellis_codebooks import (
+    LUT_E4M3,
+    codebook_requires_lut,
+    normalize_trellis_bits,
+    trellis_planner_weight_bits,
+)
 from cutlass.base_dsl.compiler import OptLevel
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import compile as b12x_compile
@@ -85,7 +90,7 @@ def compile_w4a16_fused_moe(
     weight_layout: str = "packed",
     scale_format: str = "e4m3_k16",
     w13_layout: str = "w13",
-    trellis_bits: int = 3,
+    trellis_bits: int | float = 3,
     trellis_codebook: str = LUT_E4M3,
     trellis_weight_scale_row_rotation: int | None = None,
     fc1_trellis_pair_kind: str | None = None,
@@ -134,17 +139,25 @@ def compile_w4a16_fused_moe(
     )
     if weight_layout not in _WEIGHT_LAYOUTS:
         raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
-    trellis_bits = int(trellis_bits)
     if weight_layout == "trellis_t256":
-        if trellis_bits not in _TRELLIS256_BITS:
-            raise ValueError(
-                f"trellis_t256 bits must be one of {_TRELLIS256_BITS}, got {trellis_bits}"
+        try:
+            trellis_bits = normalize_trellis_bits(
+                trellis_bits, allowed=_TRELLIS256_BITS
             )
-    elif trellis_bits != 3:
-        raise ValueError("trellis_bits is only valid for trellis_t256 weights")
-    # Existing 3-bpw scheduling was conservatively planned as 4 bpw. Keep that
-    # grid contract stable for D6; widen only the 5/6-bpw specializations.
-    weight_bits = max(4, trellis_bits) if weight_layout == "trellis_t256" else 4
+        except ValueError as exc:
+            raise ValueError(
+                f"trellis_t256 bits must be one of {_TRELLIS256_BITS}, got {trellis_bits!r}"
+            ) from exc
+    else:
+        if type(trellis_bits) is not int or trellis_bits != 3:
+            raise ValueError("trellis_bits is only valid for trellis_t256 weights")
+    # Existing 3-bpw and half-bit scheduling is conservatively planned as 4 bpw;
+    # only 5/6-bpw widen the shared-memory footprint estimate.
+    weight_bits = (
+        trellis_planner_weight_bits(trellis_bits)
+        if weight_layout == "trellis_t256"
+        else 4
+    )
     # GATE 5: the PRODUCTION 256-weight-tile fused-megakernel B-staging is now
     # wired (per-warp native [K/16,N/16,8*bits u32] tile staging + the per-lane
     # bitrate-specialized read) and ADMITTED at 3 bpw against a full-GEMM
@@ -883,7 +896,7 @@ def _w4a16_fused_moe_launch_flat(
     rot_scales: torch.Tensor | None = None,
     intermediate_rotation: bool = False,
     a_input_up: torch.Tensor | None = None,
-    trellis_bits: int = 3,
+    trellis_bits: int | float = 3,
     trellis_codebook: str = LUT_E4M3,
     trellis_weight_scale_row_rotation: int | None = None,
     fc1_trellis_pair_kind: str | None = None,

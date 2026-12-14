@@ -74,6 +74,49 @@ def trellis256_lane_geom_bits(
 
 
 @cute.jit
+def trellis256_half_lane_geom_bits(
+    lane: Int32,
+    weight_offset: cutlass.Constexpr[int],
+    half_bits: cutlass.Constexpr[int],
+):
+    """Ring geometry for four half-bit weights starting at ``weight_offset``.
+
+    ExLlamaV3 half-bit ``trellis_t256`` tiles (``K = KA + 0.5`` with
+    ``KA in {1, 2, 3}`` and ``half_bits = 2 * KA + 1 in {3, 5, 7}``) alternate
+    ``KA`` bits on even code indices and ``KA + 1`` bits on odd code indices
+    across a ring of ``4 * half_bits`` uint32 words (``128 * half_bits`` bits).
+    Each four-weight group at ``weight_offset in (0, 4)`` spans ``18 + 3 * KA``
+    bits (at most 27 bits), so two consecutive ring words always cover all four
+    16-bit windows.
+
+    Returns ``(ia, ib, s2)``: the wrapped ring word indices of the first and
+    last 32-bit words covering the group, and the funnel shift aligning the
+    merged 64-bit read on the final window (``w3`` or ``w7``).
+    """
+
+    if cutlass.const_expr(int(weight_offset) not in (0, 4)):
+        raise ValueError(
+            f"half-bit trellis weight_offset must be 0 or 4; got {weight_offset}"
+        )
+    if cutlass.const_expr(int(half_bits) not in (3, 5, 7)):
+        raise ValueError(
+            f"half-bit trellis half_bits must be 3, 5, or 7; got {half_bits}"
+        )
+    hb = int(half_bits)
+    ka = hb // 2
+    gspan = 18 + 3 * ka
+    ring_u32 = Int32(4 * hb)
+    pair_end_offset = 2 if int(weight_offset) == 0 else 4
+    e = (Int32(4) * lane + Int32(pair_end_offset + 128)) * Int32(hb)
+    i0 = (e - Int32(gspan)) >> Int32(5)
+    i2 = (e - Int32(1)) >> Int32(5)
+    ia = i0 - ring_u32 * (i0 >= ring_u32).to(Int32)
+    ib = i2 - ring_u32 * (i2 >= ring_u32).to(Int32)
+    s2 = (i2 + Int32(1)) * Int32(32) - e
+    return ia, ib, s2
+
+
+@cute.jit
 def trellis128_pair_lane_geom(
     lane: Int32,
     pair_offset: cutlass.Constexpr[int],

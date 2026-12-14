@@ -8,6 +8,7 @@ from b12x.moe._shared.trellis_codebooks import LUT_FP16
 from b12x.moe._shared.trellis_codebooks import MCG
 from b12x.moe._shared.trellis_codebooks import MUL1
 from b12x.moe._shared.trellis_codebooks import PROCEDURAL_NPK
+from b12x.moe._shared.trellis_codebooks import TRELLIS256_BITS
 from cutlass.cutlass_dsl import T
 from cutlass.cutlass_dsl import Uint32
 from b12x.moe._shared.kernels.w4a16.host import _W4A16_ALLOWED_ROUTED_SIZES
@@ -151,8 +152,8 @@ _MODEL_OPT_W13_LAYOUTS = {"w13", "w31"}
 _TRELLIS256_W13_LAYOUTS = {"packed", "trellis_t256_proj"}
 
 # Native t256 tiles contain 256 tail-biting codes at one compile-time
-# bitrate. Their exact storage is [16*bits] int16 == [8*bits] uint32 per tile.
-_TRELLIS256_BITS = (2, 3, 4, 5, 6)
+# bitrate. Storage is [8*half_bits] int16 == [4*half_bits] uint32 per tile.
+_TRELLIS256_BITS = TRELLIS256_BITS
 
 # ``procedural_npk`` is the TrellisMX release law. It decodes through the
 # released E4M3 alphabet (the same law as ``mcg`` plus the alpha-2 compander,

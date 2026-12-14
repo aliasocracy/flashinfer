@@ -8,11 +8,15 @@ from dataclasses import dataclass, replace
 import torch
 
 from b12x.moe._shared.trellis_codebooks import (
+    LUT_E4M3,
     MCG,
     MUL1,
-    LUT_E4M3,
     PROCEDURAL_NPK,
+    TRELLIS256_BITS,
     normalize_codebook,
+    normalize_trellis_bits,
+    trellis_tile_i16,
+    trellis_tile_u32,
     validate_codebook_bits,
 )
 
@@ -141,7 +145,7 @@ class TrellisWeightState:
     """
 
     codebook: str
-    bits: int
+    bits: int | float
     #: Set when the released container carries a UE8M0/K32 weight-scale plane
     #: (``procedural_npk``). The FC1 payload's N axis is gate-up while the
     #: stored plane is up-gate, so the FC1 lookup rotates the plane row by this
@@ -199,7 +203,7 @@ class PreparedW4A16MoeWeights:
         return None if self.trellis is None else self.trellis.codebook
 
     @property
-    def trellis_bits(self) -> int:
+    def trellis_bits(self) -> int | float:
         return 3 if self.trellis is None else self.trellis.bits
 
     @property
@@ -277,7 +281,7 @@ class PreparedTrellis256DenseWeight:
     in_features: int
     out_features: int
     params_dtype: torch.dtype
-    trellis_bits: int
+    trellis_bits: int | float
     trellis_codebook: str
     mcg: torch.Tensor | None = None
     mul1_e4m3: torch.Tensor | None = None
@@ -1469,29 +1473,33 @@ def _trellis256_random_native_tensor(
     return raw.to(torch.int32).contiguous()
 
 
-def _trellis256_bits_from_native_tensor(tensor: torch.Tensor, *, name: str) -> int:
-    """Recover the trellis bitrate from the native tile's final dimension."""
+def _trellis256_bits_from_native_tensor(
+    tensor: torch.Tensor, *, name: str
+) -> int | float:
+    """Recover the canonical trellis bitrate from the native tile's final dimension."""
     if tensor.ndim < 1:
         raise ValueError(f"trellis_t256 {name} must have at least one dimension")
-    words_per_bit = 16 if tensor.dtype == torch.int16 else 8
     if tensor.dtype not in (torch.int16, torch.int32):
         raise TypeError(
             f"trellis_t256 {name} must use native int16 or int32 storage, "
             f"got {tensor.dtype}"
         )
+    words_per_half_bit = 8 if tensor.dtype == torch.int16 else 4
     last = int(tensor.shape[-1])
-    if last % words_per_bit != 0:
+    if last % words_per_half_bit != 0:
         raise ValueError(
             f"trellis_t256 {name} final dimension {last} is not a native "
             f"{tensor.dtype} tile width"
         )
-    bits = last // words_per_bit
-    if bits not in (2, 3, 4, 5, 6):
+    half_bits = last // words_per_half_bit
+    raw_bits: int | float = half_bits // 2 if half_bits % 2 == 0 else half_bits / 2.0
+    try:
+        return normalize_trellis_bits(raw_bits, allowed=TRELLIS256_BITS)
+    except ValueError as exc:
         raise ValueError(
-            f"trellis_t256 {name} encodes unsupported {bits}-bpw storage; "
-            "expected 2, 3, 4, 5, or 6"
-        )
-    return bits
+            f"trellis_t256 {name} encodes unsupported {raw_bits}-bpw storage; "
+            f"expected one of {TRELLIS256_BITS}"
+        ) from exc
 
 
 def _trellis256_flat_native_view(
@@ -1499,12 +1507,14 @@ def _trellis256_flat_native_view(
     *,
     name: str,
     expected_prefix_shape: tuple[int, ...],
-    trellis_bits: int,
+    trellis_bits: int | float,
     device: torch.device,
 ) -> torch.Tensor:
-    trellis_bits = int(trellis_bits)
-    expected_i16_shape = (*expected_prefix_shape, 16 * trellis_bits)
-    expected_i32_shape = (*expected_prefix_shape, 8 * trellis_bits)
+    trellis_bits = normalize_trellis_bits(trellis_bits)
+    tile_i16 = trellis_tile_i16(trellis_bits)
+    tile_u32 = trellis_tile_u32(trellis_bits)
+    expected_i16_shape = (*expected_prefix_shape, tile_i16)
+    expected_i32_shape = (*expected_prefix_shape, tile_u32)
     if tensor.device != device:
         raise ValueError(
             f"trellis_t256 {name} must be on {device}, got {tensor.device}"
@@ -1515,8 +1525,8 @@ def _trellis256_flat_native_view(
         expected_shape = expected_i32_shape
     else:
         raise TypeError(
-            f"trellis_t256 {name} must be native int16 tiles ({16 * trellis_bits} words) "
-            f"or the identical int32 view ({8 * trellis_bits} words), got {tensor.dtype}"
+            f"trellis_t256 {name} must be native int16 tiles ({tile_i16} words) "
+            f"or the identical int32 view ({tile_u32} words), got {tensor.dtype}"
         )
     if tuple(tensor.shape) != expected_shape:
         raise ValueError(
@@ -1610,7 +1620,7 @@ def prepare_trellis256_moe_weights(
     seed: int = 0,
     params_dtype: torch.dtype = torch.bfloat16,
     w13_layout: str = "packed",
-    trellis_bits: int | None = None,
+    trellis_bits: int | float | None = None,
     dummy_scale: torch.Tensor | None = None,
     codebook: str | int = "mcg",
     w13_block_scale: torch.Tensor | None = None,
@@ -1646,18 +1656,18 @@ def prepare_trellis256_moe_weights(
     fc2_tile_n = int(fc2_tile_n)
     if params_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("trellis_t256 W4A16 weights require fp16 or bf16 activations")
-    requested_trellis_bits = None if trellis_bits is None else int(trellis_bits)
-    if requested_trellis_bits is not None and requested_trellis_bits not in (
-        2,
-        3,
-        4,
-        5,
-        6,
-    ):
-        raise ValueError(
-            "trellis_t256 bits must be one of 2, 3, 4, 5, or 6, "
-            f"got {requested_trellis_bits}"
-        )
+    if trellis_bits is None:
+        requested_trellis_bits: int | float | None = None
+    else:
+        try:
+            requested_trellis_bits = normalize_trellis_bits(
+                trellis_bits, allowed=TRELLIS256_BITS
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"trellis_t256 bits must be one of {TRELLIS256_BITS}, "
+                f"got {trellis_bits!r}"
+            ) from exc
     if num_experts <= 0:
         raise ValueError(f"trellis_t256 requires num_experts > 0, got {num_experts}")
     if hidden_size <= 0 or intermediate_size <= 0:
@@ -1738,26 +1748,27 @@ def prepare_trellis256_moe_weights(
             resolved_device = torch.device("cuda", torch.cuda.current_device())
         generator = torch.Generator(device=resolved_device)
         generator.manual_seed(int(seed))
+        tile_u32 = trellis_tile_u32(resolved_trellis_bits)
         if w13_layout == "trellis_t256_proj":
             w13_i32_shape = (
                 2,
                 num_experts,
                 hidden_size // 16,
                 intermediate_size // 16,
-                8 * resolved_trellis_bits,
+                tile_u32,
             )
         else:
             w13_i32_shape = (
                 num_experts,
                 hidden_size // 16,
                 w13_rows // 16,
-                8 * resolved_trellis_bits,
+                tile_u32,
             )
         w2_i32_shape = (
             num_experts,
             intermediate_size // 16,
             hidden_size // 16,
-            8 * resolved_trellis_bits,
+            tile_u32,
         )
         packed_w13 = _trellis256_random_native_tensor(
             w13_i32_shape, device=resolved_device, generator=generator
@@ -1774,10 +1785,10 @@ def prepare_trellis256_moe_weights(
                 f"trellis_t256 w13/w2 bitrate mismatch: {w13_bits} vs {w2_bits}"
             )
         resolved_trellis_bits = w13_bits
-        if resolved_trellis_bits not in (2, 3, 4, 5, 6):
+        if resolved_trellis_bits not in TRELLIS256_BITS:
             raise ValueError(
-                "trellis_t256 tensors must encode 2, 3, 4, 5, or "
-                f"6 bpw, got {resolved_trellis_bits}"
+                f"trellis_t256 tensors must encode one of {TRELLIS256_BITS} bpw, "
+                f"got {resolved_trellis_bits}"
             )
         if (
             requested_trellis_bits is not None

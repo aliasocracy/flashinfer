@@ -20,7 +20,7 @@ class W4A16GemmCompileResult:
     scale_format: str = "e4m3_k16"
     w13_layout: str = "w13"
     dense_route_fast_path: bool = False
-    trellis_bits: int = 3
+    trellis_bits: int | float = 3
     trellis_codebook: str = LUT_E4M3
     trellis_pair_kind: str | None = None
     trellis_rate_axis: str | None = None
@@ -90,7 +90,7 @@ class W4A16FusedMoeCompileResult:
     schedule_whole_tiles: bool = False
     intermediate_rotation: bool = False
     dual_a: bool = False
-    trellis_bits: int = 3
+    trellis_bits: int | float = 3
     trellis_codebook: str = LUT_E4M3
     fc1_trellis_pair_kind: str | None = None
     fc2_trellis_pair_kind: str | None = None

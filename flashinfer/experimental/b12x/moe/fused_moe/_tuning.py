@@ -9,6 +9,12 @@ from b12x.moe._shared.kernels.activations import (
     is_gated_moe_activation,
     moe_activation_w1_rows,
 )
+from b12x.moe._shared.trellis_codebooks import (
+    MUL1,
+    TRELLIS256_BITS,
+    is_canonical_trellis_bits,
+    is_half_bit_trellis,
+)
 
 from dataclasses import dataclass, replace
 
@@ -67,7 +73,7 @@ class MoeDecodeQuery:
     prequantized_input: bool = False
     reserve_sms: int = 0
     skip_zero_scatter: bool = False
-    trellis_bits: int | None = None
+    trellis_bits: int | float | None = None
     trellis_tile_config: tuple[int, int, int, int] | None = None
     intermediate_hadamard: bool = False
     trellis_codebook: str | None = None
@@ -121,7 +127,11 @@ class MoeDecodeQuery:
         if not self.csf_inline_scales_versioned:
             d["csf_inline_scales_versioned"] = False
         if self.trellis_bits is not None:
-            d["trellis_bits"] = int(self.trellis_bits)
+            d["trellis_bits"] = (
+                int(self.trellis_bits)
+                if type(self.trellis_bits) is int
+                else float(self.trellis_bits)
+            )
         if self.trellis_tile_config is not None:
             d["trellis_tile_config"] = tuple(int(v) for v in self.trellis_tile_config)
         if self.intermediate_hadamard:
@@ -499,10 +509,21 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
         or query.reserve_sms < 0
     ):
         raise ValueError("MoE reserve_sms must be a non-negative integer")
-    if query.trellis_bits is not None and (
-        type(query.trellis_bits) is not int or query.trellis_bits <= 0
-    ):
-        raise ValueError("MoE trellis_bits must be a positive integer or None")
+    if query.trellis_bits is not None:
+        if not is_canonical_trellis_bits(query.trellis_bits):
+            raise ValueError(
+                "MoE trellis_bits must be a canonical supported bitrate in "
+                f"{TRELLIS256_BITS} or None, got {query.trellis_bits!r}"
+            )
+        if (
+            is_half_bit_trellis(query.trellis_bits)
+            and query.trellis_codebook is not None
+            and query.trellis_codebook != MUL1
+        ):
+            raise ValueError(
+                f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                f"trellis_codebook='mul1', got {query.trellis_codebook!r}"
+            )
     if query.trellis_tile_config is not None and (
         not isinstance(query.trellis_tile_config, tuple)
         or len(query.trellis_tile_config) != 4

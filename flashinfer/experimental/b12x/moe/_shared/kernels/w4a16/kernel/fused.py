@@ -6,7 +6,11 @@ from b12x._lib.quant.block_codec import BLOCK_CODECS
 from b12x._lib.quant.block_codec import IQ2_CODECS
 from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
-from b12x.moe._shared.trellis_codebooks import LUT_E4M3
+from b12x.moe._shared.trellis_codebooks import (
+    LUT_E4M3,
+    is_half_bit_trellis,
+    normalize_trellis_bits,
+)
 from b12x.moe._shared.kernels.activations import GEGLU
 from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
 from b12x.moe._shared.kernels.activations import GEGLU_SQRT_2_OVER_PI
@@ -94,7 +98,7 @@ class W4A16FusedMoeKernel:
         weight_layout: str = "packed",
         scale_format: str = "e4m3_k16",
         w13_layout: str = "w13",
-        trellis_bits: int = 3,
+        trellis_bits: int | float = 3,
         trellis_codebook: str = LUT_E4M3,
         trellis_weight_scale_row_rotation: int | None = None,
         fc1_trellis_pair_kind: str | None = None,
@@ -249,7 +253,7 @@ class W4A16FusedMoeKernel:
         self.swiglu_alpha = float(swiglu_alpha)
         self.swiglu_beta = float(swiglu_beta)
         self.weight_layout = weight_layout
-        self.trellis_bits = int(trellis_bits)
+        self.trellis_bits = normalize_trellis_bits(trellis_bits)
         self.trellis_codebook = str(trellis_codebook).lower()
         self.trellis_weight_scale_row_rotation = (
             None
@@ -279,7 +283,7 @@ class W4A16FusedMoeKernel:
         if self.fc1_trellis_pair_kind is not None:
             if weight_layout != "trellis_t256":
                 raise ValueError("fused trellis pairs require trellis_t256 weights")
-            if self.trellis_bits != 3:
+            if self.trellis_bits != 3 or is_half_bit_trellis(self.trellis_bits):
                 raise ValueError(
                     "fused trellis pairs require the trellis_bits=3 base specialization"
                 )
