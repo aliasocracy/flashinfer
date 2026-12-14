@@ -643,7 +643,7 @@ def _lower_prefill_launch(
         )
         q_angles = (
             _fake((query.query_rows, 64), dtype=torch.float32, device=device)
-            if query.q_angles_present
+            if query.q_angles_present and not query.fused_mxfp8_wo
             else None
         )
         mxfp8_kw: dict[str, object] = {}
@@ -880,6 +880,7 @@ class _PreparedCompressedSparseMla:
     def uses_q_angles(self) -> bool:
         return bool(
             self.query.q_angles_present
+            and not self.query.fused_mxfp8_wo
             and (
                 self.config.single_pass
                 or bool(getattr(self.launch, "h24_q_rope", False))
@@ -901,12 +902,78 @@ class _PreparedCompressedSparseMla:
     def scratch_specs(self):
         return self.scratch_plan.scratch_specs()
 
+    def _validate_single_pass_index_widths(
+        self, binding: B12XCompressedSparseMLABinding
+    ) -> None:
+        if not self.config.single_pass:
+            return
+        if int(binding.swa_indices.shape[1]) != self.query.swa_width:
+            raise ValueError(
+                "compressed MLA single-pass swa_indices width "
+                f"{int(binding.swa_indices.shape[1])} must match prepared "
+                f"swa_width {self.query.swa_width}"
+            )
+        if (
+            bool(binding.indexed_indices is not None)
+            != self.query.indexed_cache_present
+        ):
+            raise ValueError(
+                "compressed MLA single-pass indexed_indices presence differs from the prepared plan"
+            )
+        if (
+            self.query.indexed_cache_present
+            and int(binding.indexed_indices.shape[1]) != self.query.indexed_width
+        ):
+            raise ValueError(
+                "compressed MLA single-pass indexed_indices width "
+                f"{int(binding.indexed_indices.shape[1])} must match prepared "
+                f"indexed_width {self.query.indexed_width}"
+            )
+
+    def _validate_q_angles(self, q_angles: torch.Tensor | None, *, rows: int) -> None:
+        if q_angles is None or not self.uses_q_angles:
+            return
+        if q_angles.dtype != torch.float32:
+            raise TypeError(
+                f"compressed MLA q_angles must be float32, got {q_angles.dtype}"
+            )
+        if q_angles.ndim == 3 and tuple(q_angles.shape) == (rows, 2, 32):
+            if not q_angles.is_contiguous() or tuple(
+                int(s) for s in q_angles.stride()
+            ) != (64, 32, 1):
+                raise ValueError(
+                    "compressed MLA retained q_angles must be contiguous with "
+                    f"shape ({rows}, 2, 32) and stride (64, 32, 1), got "
+                    f"shape {tuple(q_angles.shape)} and stride {tuple(q_angles.stride())}"
+                )
+            return
+        if q_angles.ndim != 2 or tuple(q_angles.shape) != (rows, 64):
+            raise ValueError(
+                "compressed MLA retained q_angles must have shape "
+                f"({rows}, 64) or ({rows}, 2, 32), got {tuple(q_angles.shape)}"
+            )
+        if not q_angles.is_contiguous() or tuple(int(s) for s in q_angles.stride()) != (
+            64,
+            1,
+        ):
+            raise ValueError(
+                "compressed MLA retained q_angles must be contiguous with "
+                f"shape ({rows}, 64) and stride (64, 1), got "
+                f"shape {tuple(q_angles.shape)} and stride {tuple(q_angles.stride())}"
+            )
+
     def bind_for_preparation(self, **kwargs) -> B12XCompressedSparseMLABinding:
+        raw_q = kwargs.get("q")
+        raw_q_angles = kwargs.get("q_angles")
+        if raw_q is not None and raw_q_angles is not None:
+            self._validate_q_angles(raw_q_angles, rows=int(raw_q.shape[0]))
         binding = self.scratch_plan.bind(**kwargs)
         if binding.q.numel() and _alignment(binding.q) < self.query.q_alignment:
             raise ValueError(
                 "compressed MLA Q alignment differs from the prepared plan"
             )
+        self._validate_single_pass_index_widths(binding)
+        self._validate_q_angles(binding.q_angles, rows=int(binding.q.shape[0]))
         return binding
 
     def bind(self, plan: Plan, **kwargs) -> B12XCompressedSparseMLABinding:
@@ -918,6 +985,7 @@ class _PreparedCompressedSparseMla:
             compressed_sparse_mla_decode_forward,
         )
 
+        self._validate_single_pass_index_widths(binding)
         kwargs.setdefault("swa_page_size", self.query.swa_page_size)
         if self.query.indexed_cache_present:
             kwargs.setdefault("indexed_page_size", self.query.indexed_page_size)
@@ -1044,6 +1112,7 @@ class _PreparedCompressedSparseMla:
                 raise ValueError(
                     "compressed MLA fused Q-RoPE plan requires q_angles at run time"
                 )
+            self._validate_q_angles(q_angles, rows=int(binding.q.shape[0]))
         else:
             q_angles = None
             if getattr(binding, "q_angles", None) is not None:

@@ -569,3 +569,681 @@ def test_sm121_single_pass_decode_parity_override_and_cudagraph(
             assert torch.equal(out_graph, out_sp)
         finally:
             g.reset()
+
+
+def test_sm121_single_pass_q_angles_precision_compatibility() -> None:
+    """Single-pass fused Q-RoPE (q_angles) is only admitted when BF16 compute mode is active."""
+    # DSV4 SWA-only FP8 widths (512, 1024, 2048) with q_angles_present=True stay on split decode.
+    for swa_width in (512, 1024, 2048):
+        q = replace(
+            _decode_query(
+                heads=64,
+                rows=16,
+                swa_width=swa_width,
+                indexed_width=0,
+                cache_format="deepseek_v4",
+            ),
+            q_angles_present=True,
+        )
+        assert _sm121_decode_single_pass_supported(q, SM121) is False
+        assert _single_pass(q, SM121) is False
+        cfg = TUNING.default_config(q, SM121)
+        assert cfg.single_pass is False
+        TUNING.validate_config(q, cfg, SM121)
+        choices = [c for _, c in TUNING.choices(q, SM121)]
+        assert cfg in choices
+        assert all(not c.single_pass for c in choices)
+        with pytest.raises(ValueError, match="BF16 compute mode|does not match"):
+            TUNING.validate_config(
+                q,
+                SparseMlaConfig(
+                    max_chunks_per_row=1,
+                    split_chunk_size=1,
+                    single_pass=True,
+                    v41_compute_mode="fp8",
+                ),
+                SM121,
+            )
+
+    # DSV4 dual-cache FP8 widths (1024, 2048) with q_angles_present=True stay on split decode.
+    for swa_width in (1024, 2048):
+        q_dual_fp8 = replace(
+            _decode_query(
+                heads=64,
+                rows=16,
+                swa_width=swa_width,
+                indexed_width=512,
+                cache_format="deepseek_v4",
+            ),
+            q_angles_present=True,
+        )
+        assert _sm121_decode_single_pass_supported(q_dual_fp8, SM121) is False
+        assert TUNING.default_config(q_dual_fp8, SM121).single_pass is False
+
+    # DSV4 BF16 single-pass widths (128 SWA-only; 128/512 dual-cache) still allow single-pass.
+    for swa_width, idx_width in ((128, 0), (128, 512), (512, 512)):
+        q_bf16 = replace(
+            _decode_query(
+                heads=64,
+                rows=16,
+                swa_width=swa_width,
+                indexed_width=idx_width,
+                cache_format="deepseek_v4",
+            ),
+            q_angles_present=True,
+        )
+        assert _sm121_decode_single_pass_supported(q_bf16, SM121) is True
+        cfg_bf16 = TUNING.default_config(q_bf16, SM121)
+        assert cfg_bf16.single_pass is True
+        TUNING.validate_config(q_bf16, cfg_bf16, SM121)
+
+    # DSV4.1 decode with q_angles_present=True and compute_mode="auto" only admits BF16 single-pass.
+    q_v41 = replace(
+        _decode_query(
+            heads=64,
+            rows=16,
+            swa_width=128,
+            indexed_width=512,
+            cache_format="deepseek_v41",
+        ),
+        q_angles_present=True,
+    )
+    cfg_v41 = TUNING.default_config(q_v41, SM121)
+    assert cfg_v41.single_pass is True
+    assert cfg_v41.v41_compute_mode == "bf16"
+    TUNING.validate_config(q_v41, cfg_v41, SM121)
+    choices_v41 = [c for _, c in TUNING.choices(q_v41, SM121)]
+    assert cfg_v41 in choices_v41
+    assert not any(c.single_pass and c.v41_compute_mode == "fp8" for c in choices_v41)
+    with pytest.raises(ValueError, match="BF16 compute mode"):
+        TUNING.validate_config(
+            q_v41,
+            SparseMlaConfig(
+                max_chunks_per_row=1,
+                split_chunk_size=1,
+                single_pass=True,
+                v41_compute_mode="fp8",
+            ),
+            SM121,
+        )
+
+
+@torch.inference_mode()
+def test_sm121_single_pass_index_width_guard_and_v4_q_angles_gpu() -> None:
+    """Verify narrow runtime indices fail fast (no OOB read) and V4 q_angles falls back to split decode."""
+    device = require_b12x()
+    identity = detect_device(device).identity
+    if identity.compute_capability != (12, 1):
+        pytest.skip(
+            "SM121 single-pass CUDA regression test requires compute capability 12.1"
+        )
+
+    torch.manual_seed(20261214)
+    rows, heads, page_size = 16, 64, 64
+    q = torch.randn((rows, heads, 512), dtype=torch.bfloat16, device=device) * 0.1
+    kv_nope = torch.randn((512, 448), dtype=torch.bfloat16, device=device) * 0.1
+    k_rope = torch.randn((512, 64), dtype=torch.bfloat16, device=device) * 0.1
+    swa_cache = pack_compressed_sparse_mla_kv_cache_reference(
+        kv_nope, k_rope, page_size=page_size
+    )
+
+    # 1. V4 SWA-only swa_width=512 with q_angles_present=True prepares on split decode cleanly.
+    caps_q = mla.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_width=512,
+        swa_width=512,
+        indexed_width=0,
+        swa_page_size=page_size,
+        cache_format="deepseek_v4",
+        mode="decode",
+        compute_mode="auto",
+    )
+    inv_q = mla.invocation_from_tensors(
+        q=q,
+        swa_k_cache=swa_cache,
+        out=torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device),
+        q_angles_present=True,
+    )
+    plan_q = mla.plan(caps_q, invocation=inv_q)
+    assert plan_q.contract.default_config(plan_q.query, identity).single_pass is False
+
+    # 2. V4 SWA-only swa_width=1024 single-pass rejects narrow (16, 512) indices at bind & run.
+    caps_sp = mla.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_width=1024,
+        swa_width=1024,
+        indexed_width=0,
+        swa_page_size=page_size,
+        cache_format="deepseek_v4",
+        mode="decode",
+        compute_mode="auto",
+    )
+    inv_sp = mla.invocation_from_tensors(
+        q=q,
+        swa_k_cache=swa_cache,
+        out=torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device),
+    )
+    plan_sp = mla.plan(caps_sp, invocation=inv_sp)
+    assert plan_sp.contract.default_config(plan_sp.query, identity).single_pass is True
+
+    # 3. Dual-cache V4.1 single-pass also rejects narrow indexed_indices at bind & run.
+    v41_swa_kv = torch.randn((128, 512), dtype=torch.bfloat16, device=device) * 0.1
+    v41_idx_kv = torch.randn((512, 512), dtype=torch.bfloat16, device=device) * 0.1
+    v41_swa_cache = pack_deepseek_v41_cache_reference(
+        v41_swa_kv, page_size=page_size, cache_kind="swa"
+    )
+    v41_idx_cache = pack_deepseek_v41_cache_reference(
+        v41_idx_kv, page_size=page_size, cache_kind="indexed"
+    )
+    caps_dual = mla.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_width=128 + 512,
+        swa_width=128,
+        indexed_width=512,
+        swa_page_size=page_size,
+        indexed_page_size=page_size,
+        max_page_table_width=8,
+        cache_format="deepseek_v41",
+        mode="decode",
+        compute_mode="auto",
+    )
+    inv_dual = mla.invocation_from_tensors(
+        q=q,
+        swa_k_cache=v41_swa_cache,
+        indexed_k_cache=v41_idx_cache,
+        out=torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device),
+    )
+    plan_dual = mla.plan(caps_dual, invocation=inv_dual)
+    assert (
+        plan_dual.contract.default_config(plan_dual.query, identity).single_pass is True
+    )
+
+    dummy = lambda _st: PreparedCall(run=lambda: None)
+    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+        sess.prepare(
+            (
+                plan_q.request(name="v4-q-angles-split", prepare_call=dummy),
+                plan_sp.request(name="v4-sp-width-guard", prepare_call=dummy),
+                plan_dual.request(name="v41-dual-width-guard", prepare_call=dummy),
+            )
+        )
+        st_q = plan_q.prepared.state
+        st_sp = plan_sp.prepared.state
+        st_dual = plan_dual.prepared.state
+        assert st_q.uses_q_angles is False
+        assert st_sp.config.single_pass is True
+        assert st_dual.config.single_pass is True
+
+        idx_512 = (
+            torch.arange(512, dtype=torch.int32, device=device)
+            .unsqueeze(0)
+            .expand(rows, 512)
+            .contiguous()
+        )
+        lens_512 = torch.full((rows,), 512, dtype=torch.int32, device=device)
+        sc_q = tuple(
+            torch.empty(sp.shape, dtype=sp.dtype, device=device)
+            for sp in st_q.scratch_specs()
+        )
+        out_q = torch.full(
+            (rows, heads, 512), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        b_q = st_q.bind(
+            plan_q, scratch=sc_q, q=q, swa_indices=idx_512, swa_lengths=lens_512
+        )
+        st_q.run(b_q, swa_k_cache=swa_cache, sm_scale=512**-0.5, out=out_q)
+
+        sc_sp = tuple(
+            torch.empty(sp.shape, dtype=sp.dtype, device=device)
+            for sp in st_sp.scratch_specs()
+        )
+        with pytest.raises(ValueError, match="must match prepared swa_width 1024"):
+            st_sp.bind(
+                plan_sp, scratch=sc_sp, q=q, swa_indices=idx_512, swa_lengths=lens_512
+            )
+        raw_sp = st_sp.scratch_plan.bind(
+            scratch=sc_sp, q=q, swa_indices=idx_512, swa_lengths=lens_512
+        )
+        out_sp = torch.full(
+            (rows, heads, 512), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        with pytest.raises(ValueError, match="must match prepared swa_width 1024"):
+            st_sp.run(raw_sp, swa_k_cache=swa_cache, sm_scale=512**-0.5, out=out_sp)
+
+        # Valid exact-width (16, 1024) indices with live length 512 match split decode.
+        idx_1024 = torch.full((rows, 1024), -1, dtype=torch.int32, device=device)
+        idx_1024[:, :512] = idx_512
+        b_sp = st_sp.bind(
+            plan_sp, scratch=sc_sp, q=q, swa_indices=idx_1024, swa_lengths=lens_512
+        )
+        st_sp.run(b_sp, swa_k_cache=swa_cache, sm_scale=512**-0.5, out=out_sp)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_q).all()
+        assert torch.isfinite(out_sp).all()
+        cos = torch.nn.functional.cosine_similarity(
+            out_sp.float().flatten(), out_q.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.999
+
+        # Dual-cache V4.1 rejects narrow indexed_indices (256 != 512) at bind and run.
+        sc_dual = tuple(
+            torch.empty(sp.shape, dtype=sp.dtype, device=device)
+            for sp in st_dual.scratch_specs()
+        )
+        idx_128 = (
+            torch.arange(128, dtype=torch.int32, device=device)
+            .unsqueeze(0)
+            .expand(rows, 128)
+            .contiguous()
+        )
+        lens_128 = torch.full((rows,), 128, dtype=torch.int32, device=device)
+        idx_256 = (
+            torch.arange(256, dtype=torch.int32, device=device)
+            .unsqueeze(0)
+            .expand(rows, 256)
+            .contiguous()
+        )
+        lens_256 = torch.full((rows,), 256, dtype=torch.int32, device=device)
+        with pytest.raises(ValueError, match="must match prepared indexed_width 512"):
+            st_dual.bind(
+                plan_dual,
+                scratch=sc_dual,
+                q=q,
+                swa_indices=idx_128,
+                swa_lengths=lens_128,
+                indexed_indices=idx_256,
+                indexed_lengths=lens_256,
+            )
+        raw_dual = st_dual.scratch_plan.bind(
+            scratch=sc_dual,
+            q=q,
+            swa_indices=idx_128,
+            swa_lengths=lens_128,
+            indexed_indices=idx_256,
+            indexed_lengths=lens_256,
+        )
+        with pytest.raises(ValueError, match="must match prepared indexed_width 512"):
+            st_dual.run(
+                raw_dual,
+                swa_k_cache=v41_swa_cache,
+                indexed_k_cache=v41_idx_cache,
+                sm_scale=512**-0.5,
+                out=out_sp,
+            )
+
+
+def test_dsv4_dual_cache_prefill_widened_swa_width_with_q_angles_cpu() -> None:
+    """Sub-512 DSV4 dual-cache prefill widths widen to 512 (BF16) and admit q_angles."""
+    from b12x.attention._shared.mla.prefill import dsv4_single_pass_q_angles_supported
+
+    assert dsv4_single_pass_q_angles_supported(swa_width=192, has_indexed=True) is True
+    assert dsv4_single_pass_q_angles_supported(swa_width=64, has_indexed=True) is True
+    assert dsv4_single_pass_q_angles_supported(swa_width=256, has_indexed=True) is True
+    assert dsv4_single_pass_q_angles_supported(swa_width=128, has_indexed=False) is True
+    assert dsv4_single_pass_q_angles_supported(swa_width=64, has_indexed=False) is False
+    assert (
+        dsv4_single_pass_q_angles_supported(swa_width=512, has_indexed=False) is False
+    )
+    assert (
+        dsv4_single_pass_q_angles_supported(swa_width=1024, has_indexed=True) is False
+    )
+
+    for dev in (SM121, SM120, SM103, None):
+        for mode in ("extend", "verify", "draft_extend"):
+            for swa_width in (64, 192, 256, 512):
+                q_dual = replace(
+                    _decode_query(
+                        heads=64,
+                        rows=16,
+                        swa_width=swa_width,
+                        indexed_width=512,
+                        cache_format="deepseek_v4",
+                    ),
+                    mode=mode,
+                    q_angles_present=True,
+                )
+                cfg = TUNING.default_config(q_dual, dev)
+                assert cfg.single_pass is True
+                TUNING.validate_config(q_dual, cfg, dev)
+                choices = [c for _, c in TUNING.choices(q_dual, dev)]
+                assert cfg in choices
+
+            # SWA-only sub-512 (other than 128) widens to 512 -> FP8 -> rejected with q_angles.
+            q_swa_fp8 = replace(
+                _decode_query(
+                    heads=64,
+                    rows=16,
+                    swa_width=192,
+                    indexed_width=0,
+                    cache_format="deepseek_v4",
+                ),
+                mode=mode,
+                q_angles_present=True,
+            )
+            with pytest.raises(ValueError, match="BF16 compute mode"):
+                TUNING.validate_config(
+                    q_swa_fp8, TUNING.default_config(q_swa_fp8, dev), dev
+                )
+
+            # DeepSeek V4.1 prefill with q_angles defaults to bf16 across all devices.
+            q_v41 = replace(
+                _decode_query(
+                    heads=64,
+                    rows=16,
+                    swa_width=192,
+                    indexed_width=512,
+                    cache_format="deepseek_v41",
+                ),
+                mode=mode,
+                q_angles_present=True,
+            )
+            cfg_v41 = TUNING.default_config(q_v41, dev)
+            assert cfg_v41.single_pass is True
+            assert cfg_v41.v41_compute_mode == "bf16"
+            TUNING.validate_config(q_v41, cfg_v41, dev)
+            choices_v41 = [c for _, c in TUNING.choices(q_v41, dev)]
+            assert cfg_v41 in choices_v41
+            assert not any(c.v41_compute_mode == "fp8" for c in choices_v41)
+
+
+def test_single_pass_index_width_guards_cpu() -> None:
+    """CI-executable CPU checks for single-pass index width guards in _preparation and compressed_api."""
+    from types import SimpleNamespace
+
+    from b12x.attention._shared.mla.compressed_api import _run_sm120_compressed_prefill
+    from b12x.attention.compressed_sparse_mla._preparation import (
+        _PreparedCompressedSparseMla,
+    )
+    from b12x.attention.compressed_sparse_mla._scratch import (
+        B12XCompressedSparseMLABinding,
+    )
+
+    q_dual = _decode_query(
+        heads=64,
+        rows=16,
+        swa_width=128,
+        indexed_width=512,
+        cache_format="deepseek_v41",
+    )
+    cfg_sp = SparseMlaConfig(
+        max_chunks_per_row=1,
+        split_chunk_size=1,
+        single_pass=True,
+        v41_compute_mode="bf16",
+    )
+    cfg_split = SparseMlaConfig(
+        max_chunks_per_row=1,
+        split_chunk_size=256,
+        single_pass=False,
+        v41_compute_mode="bf16",
+    )
+    st_sp = _PreparedCompressedSparseMla(
+        query=q_dual,
+        config=cfg_sp,
+        scratch_plan=None,
+        launch=None,
+        mapper=None,
+    )
+    st_split = _PreparedCompressedSparseMla(
+        query=q_dual,
+        config=cfg_split,
+        scratch_plan=None,
+        launch=None,
+        mapper=None,
+    )
+
+    q_t = torch.empty((16, 64, 512), dtype=torch.bfloat16)
+    lens = torch.full((16,), 128, dtype=torch.int32)
+    idx_128 = torch.zeros((16, 128), dtype=torch.int32)
+    idx_64 = torch.zeros((16, 64), dtype=torch.int32)
+    idx_512 = torch.zeros((16, 512), dtype=torch.int32)
+    idx_256 = torch.zeros((16, 256), dtype=torch.int32)
+
+    good = B12XCompressedSparseMLABinding(
+        scratch=None,
+        q=q_t,
+        swa_indices=idx_128,
+        swa_lengths=lens,
+        indexed_indices=idx_512,
+        indexed_lengths=lens,
+    )
+    st_sp._validate_single_pass_index_widths(good)
+
+    # Narrow swa_indices fails on single-pass, passes on split-decode wrapper.
+    bad_swa = replace(good, swa_indices=idx_64)
+    with pytest.raises(ValueError, match="must match prepared swa_width 128"):
+        st_sp._validate_single_pass_index_widths(bad_swa)
+    st_split._validate_single_pass_index_widths(bad_swa)
+
+    # Missing or narrow indexed_indices fails on dual-cache single-pass.
+    with pytest.raises(ValueError, match="indexed_indices presence"):
+        st_sp._validate_single_pass_index_widths(replace(good, indexed_indices=None))
+    with pytest.raises(ValueError, match="must match prepared indexed_width 512"):
+        st_sp._validate_single_pass_index_widths(replace(good, indexed_indices=idx_256))
+
+    # Direct _run_sm120_compressed_prefill rejects mismatched swa_indices / indexed_indices widths.
+    fake_ws = SimpleNamespace(
+        max_swa_width=128,
+        max_indexed_width=512,
+        output=torch.empty((16, 64, 512), dtype=torch.bfloat16),
+        execution_config=SimpleNamespace(
+            cache_format="deepseek_v41",
+            v41_compute_mode="bf16",
+            swa32_pipe=False,
+        ),
+    )
+    with pytest.raises(ValueError, match="must match prepared swa_width 128"):
+        _run_sm120_compressed_prefill(
+            q3=q_t,
+            swa_k_cache=torch.empty((1, 64, 656), dtype=torch.uint8),
+            swa_indices=idx_64,
+            swa_topk_lengths=lens,
+            indexed_k_cache=None,
+            indexed_indices=None,
+            indexed_topk_lengths=None,
+            sm_scale=1.0,
+            workspace=fake_ws,
+            out=fake_ws.output,
+            attn_sink=None,
+            return_lse=False,
+            lse_scale="base2",
+            swa_page_size=64,
+            indexed_page_size=64,
+            prepared=(object(),),
+        )
+    with pytest.raises(ValueError, match="must match prepared indexed_width 512"):
+        _run_sm120_compressed_prefill(
+            q3=q_t,
+            swa_k_cache=torch.empty((1, 64, 656), dtype=torch.uint8),
+            swa_indices=idx_128,
+            swa_topk_lengths=lens,
+            indexed_k_cache=torch.empty((1, 64, 656), dtype=torch.uint8),
+            indexed_indices=idx_256,
+            indexed_topk_lengths=lens,
+            sm_scale=1.0,
+            workspace=fake_ws,
+            out=fake_ws.output,
+            attn_sink=None,
+            return_lse=False,
+            lse_scale="base2",
+            swa_page_size=64,
+            indexed_page_size=64,
+            prepared=(object(),),
+        )
+
+
+def test_retained_q_angles_stride_validation_cpu() -> None:
+    """Retained q_angles must be contiguous with stride (64, 1); reject stride 68 and stride 0."""
+    from b12x.attention._shared.mla.prefill_mg import _normalize_q_angles
+    from b12x.attention.compressed_sparse_mla._preparation import (
+        _PreparedCompressedSparseMla,
+    )
+    from b12x.attention.compressed_sparse_mla._scratch import (
+        B12XCompressedSparseMLABinding,
+    )
+
+    rows = 16
+    q_t = torch.empty((rows, 64, 512), dtype=torch.bfloat16)
+    idx_128 = torch.zeros((rows, 128), dtype=torch.int32)
+    lens = torch.full((rows,), 128, dtype=torch.int32)
+
+    q_contig = torch.randn((rows, 64), dtype=torch.float32)
+    q_3d_contig = torch.randn((rows, 2, 32), dtype=torch.float32)
+    q_stride68 = torch.randn((rows, 68), dtype=torch.float32)[:, :64]
+    q_expanded = torch.randn((1, 64), dtype=torch.float32).expand(rows, 64)
+    q_3d_expanded = torch.randn((1, 2, 32), dtype=torch.float32).expand(rows, 2, 32)
+    assert q_stride68.stride() == (68, 1)
+    assert q_expanded.stride() == (0, 1)
+    assert q_3d_expanded.stride() == (0, 32, 1)
+
+    # _normalize_q_angles(require_contiguous=True) accepts contiguous, rejects stride 68 / 0.
+    _normalize_q_angles(
+        q_contig, num_tokens=rows, device=torch.device("cpu"), require_contiguous=True
+    )
+    _normalize_q_angles(
+        q_3d_contig,
+        num_tokens=rows,
+        device=torch.device("cpu"),
+        require_contiguous=True,
+    )
+    for bad in (q_stride68, q_expanded, q_3d_expanded):
+        with pytest.raises(ValueError, match="must be contiguous"):
+            _normalize_q_angles(
+                bad,
+                num_tokens=rows,
+                device=torch.device("cpu"),
+                require_contiguous=True,
+            )
+
+    # _PreparedCompressedSparseMla rejects stride 68 and expanded stride 0 at bind and run.
+    query = replace(
+        _decode_query(
+            heads=64,
+            rows=rows,
+            swa_width=128,
+            indexed_width=0,
+            cache_format="deepseek_v4",
+        ),
+        q_angles_present=True,
+    )
+    cfg = SparseMlaConfig(
+        max_chunks_per_row=1,
+        split_chunk_size=1,
+        single_pass=True,
+        v41_compute_mode="fp8",
+    )
+
+    class _StubScratchPlan:
+        def bind(self, **kwargs):
+            return B12XCompressedSparseMLABinding(
+                scratch=None,
+                q=kwargs["q"],
+                swa_indices=kwargs["swa_indices"],
+                swa_lengths=kwargs["swa_lengths"],
+                q_angles=kwargs.get("q_angles"),
+            )
+
+    st = _PreparedCompressedSparseMla(
+        query=query,
+        config=cfg,
+        scratch_plan=_StubScratchPlan(),
+        launch=None,
+        mapper=None,
+    )
+    assert st.uses_q_angles is True
+    st.bind_for_preparation(
+        q=q_t, swa_indices=idx_128, swa_lengths=lens, q_angles=q_contig
+    )
+    st.bind_for_preparation(
+        q=q_t, swa_indices=idx_128, swa_lengths=lens, q_angles=q_3d_contig
+    )
+    for bad in (q_stride68, q_expanded, q_3d_expanded):
+        with pytest.raises(ValueError, match="must be contiguous"):
+            st.bind_for_preparation(
+                q=q_t, swa_indices=idx_128, swa_lengths=lens, q_angles=bad
+            )
+        raw_binding = B12XCompressedSparseMLABinding(
+            scratch=None,
+            q=q_t,
+            swa_indices=idx_128,
+            swa_lengths=lens,
+            q_angles=bad,
+        )
+        out_t = torch.empty((rows, 64, 512), dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="must be contiguous"):
+            st.run(raw_binding, out=out_t)
+
+
+def test_fused_mxfp8_wo_does_not_advertise_or_drop_q_angles_cpu() -> None:
+    """Fused MXFP8 WO kernels hardcode fuse_q_rope=False, so uses_q_angles is False and direct calls reject q_angles."""
+    from types import SimpleNamespace
+
+    from b12x.attention._shared.mla.prefill_mg import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        run_unified_prefill_mg,
+    )
+    from b12x.attention.compressed_sparse_mla._preparation import (
+        _PreparedCompressedSparseMla,
+    )
+
+    query = replace(
+        _decode_query(
+            heads=64,
+            rows=16,
+            swa_width=128,
+            indexed_width=512,
+            cache_format="deepseek_v41",
+        ),
+        mode="extend",
+        output_mode="mxfp8_wo",
+        fused_mxfp8_wo=True,
+        mxfp8_heads_per_group=8,
+        mxfp8_positions_dtype="int32",
+        mxfp8_cos_sin_dtype="float32",
+        mxfp8_cos_sin_stride=64,
+        q_angles_present=True,
+    )
+    cfg = TUNING.default_config(query, SM121)
+    assert cfg.single_pass is True
+    TUNING.validate_config(query, cfg, SM121)
+    st = _PreparedCompressedSparseMla(
+        query=query,
+        config=cfg,
+        scratch_plan=None,
+        launch=None,
+        mapper=None,
+    )
+    assert st.uses_q_angles is False
+
+    # Direct run_unified_prefill_mg rejects combining mxfp8_wo_out with q_angles.
+    q_t = torch.empty((16, 64, 512), dtype=torch.bfloat16)
+    kv_t = torch.empty((1, 64, 656), dtype=torch.uint8)
+    idx_t = torch.zeros((16, 128), dtype=torch.int32)
+    lens_t = torch.full((16,), 128, dtype=torch.int32)
+    q_angles = torch.randn((16, 64), dtype=torch.float32)
+    with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+        run_unified_prefill_mg(
+            q=q_t,
+            kv_cache=kv_t,
+            topk_indices=idx_t,
+            sm_scale=512**-0.5,
+            compute_mode=ComputeMode.BF16,
+            model_type=ModelType.DSV41,
+            scale_format=ScaleFormat.NVFP4_E4M3,
+            topk_length=lens_t,
+            page_block_size=64,
+            q_angles=q_angles,
+            output=None,
+            mxfp8_wo_out=SimpleNamespace(),
+            positions=torch.zeros((16,), dtype=torch.int32),
+            cos_sin_cache=torch.zeros((16, 64), dtype=torch.float32),
+            mxfp8_heads_per_group=8,
+        )

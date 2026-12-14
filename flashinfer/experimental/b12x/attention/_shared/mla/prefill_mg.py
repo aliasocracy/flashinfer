@@ -15608,9 +15608,22 @@ def _extract_mxfp8_wo_buffers(
 
 
 def _normalize_q_angles(
-    q_angles: torch.Tensor, *, num_tokens: int, device: torch.device
+    q_angles: torch.Tensor,
+    *,
+    num_tokens: int,
+    device: torch.device,
+    require_contiguous: bool = False,
 ) -> torch.Tensor:
     if q_angles.ndim == 3 and tuple(q_angles.shape[1:]) == (2, 32):
+        if require_contiguous and (
+            not q_angles.is_contiguous()
+            or tuple(int(s) for s in q_angles.stride()) != (64, 32, 1)
+        ):
+            raise ValueError(
+                "retained SM120 sparse MLA MG q_angles must be contiguous with "
+                f"shape ({int(num_tokens)}, 2, 32) and stride (64, 32, 1), got "
+                f"shape {tuple(q_angles.shape)} and stride {tuple(q_angles.stride())}"
+            )
         q_angles = q_angles.reshape(int(q_angles.shape[0]), 64)
     if q_angles.ndim != 2 or int(q_angles.shape[1]) != 64:
         raise ValueError(
@@ -15628,7 +15641,17 @@ def _normalize_q_angles(
         raise ValueError(
             f"SM120 sparse MLA MG q_angles device {q_angles.device} != q device {device}"
         )
-    if int(q_angles.stride(1)) != 1 or int(q_angles.stride(0)) % 4 != 0:
+    if require_contiguous:
+        if not q_angles.is_contiguous() or tuple(int(s) for s in q_angles.stride()) != (
+            64,
+            1,
+        ):
+            raise ValueError(
+                "retained SM120 sparse MLA MG q_angles must be contiguous with "
+                f"shape ({int(num_tokens)}, 64) and stride (64, 1), got "
+                f"shape {tuple(q_angles.shape)} and stride {tuple(q_angles.stride())}"
+            )
+    elif int(q_angles.stride(1)) != 1 or int(q_angles.stride(0)) % 4 != 0:
         q_angles = q_angles.contiguous()
     return q_angles
 
@@ -15774,7 +15797,10 @@ def _sparse_mla_prefill_mg_flat_launch(
                 f"(got d_nope={traits.d_nope}, d_rope={traits.d_rope})"
             )
         q_angles_2d = _normalize_q_angles(
-            q_angles, num_tokens=int(q.shape[0]), device=q.device
+            q_angles,
+            num_tokens=int(q.shape[0]),
+            device=q.device,
+            require_contiguous=(prepared is not None),
         )
 
     fuse_mxfp8_out = out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
@@ -15797,6 +15823,10 @@ def _sparse_mla_prefill_mg_flat_launch(
     positions_t = None
     cos_sin_flat = None
     if fuse_mxfp8_wo:
+        if fuse_q_rope:
+            raise ValueError(
+                "fused MLA->MXFP8 WO output does not support fused Q-RoPE (q_angles)"
+            )
         if output is not None:
             raise ValueError(
                 "output and mxfp8_wo_out are mutually exclusive; pass output=None "
