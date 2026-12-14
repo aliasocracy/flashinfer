@@ -551,6 +551,113 @@ def test_validate_a16_tc_gemv_source_strides_plain_and_inv_rope_cpu():
         )
 
 
+def test_run_inv_rope_wo_a_rejects_invalid_positions_and_cos_sin_cache_cpu():
+    """Split run_inv_rope_wo_a validates positions and cos_sin_cache before kernel launch."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from b12x.gemm.wo_projection._preparation import _PreparedWO
+
+    class _DummyScratchState:
+        def scratch_specs(self):
+            return (SimpleNamespace(device=torch.device("cpu")),)
+
+    query = WoProjectionQuery(
+        max_tokens=2,
+        groups=2,
+        group_width=4096,
+        rank=1024,
+        hidden=5120,
+        dtype="bfloat16",
+        operation="inv_rope",
+        heads_per_group=8,
+        nope_dim=448,
+        rope_dim=64,
+        positions_dtype="int64",
+        cos_sin_dtype="float32",
+    )
+    wo_a = SimpleNamespace(
+        values=torch.empty((2, 1024, 4096), dtype=torch.uint8),
+        scale_mma=torch.empty((1,), dtype=torch.uint8),
+    )
+
+    def _never_called(*_args, **_kwargs):
+        raise AssertionError(
+            "kernel launcher must not be called on invalid aux tensors"
+        )
+
+    st_a16 = _PreparedWO(
+        _scratch_state=_DummyScratchState(),
+        query=query,
+        ordinary_a=None,
+        ordinary_b=None,
+        fused_b=None,
+        quantizers=None,
+        a16_wo_a=_never_called,
+        a16_wo_b=None,
+        a16_split_k=1,
+    )
+    st_ordinary = _PreparedWO(
+        _scratch_state=_DummyScratchState(),
+        query=query,
+        ordinary_a=None,
+        ordinary_b=None,
+        fused_b=None,
+        quantizers=SimpleNamespace(quantize_a_inv_rope=_never_called),
+        a16_wo_a=None,
+        a16_wo_b=None,
+        a16_split_k=1,
+    )
+    o = torch.empty((2, 16, 512), dtype=torch.bfloat16)
+    good_pos = torch.arange(2, dtype=torch.int64)
+    good_cs = torch.empty((8, 64), dtype=torch.float32)
+
+    short_pos = torch.arange(1, dtype=torch.int64)
+    strided_pos = torch.arange(4, dtype=torch.int64)[::2]
+    short_cs = torch.empty((8, 32), dtype=torch.float32)
+    non_unit_cs = torch.empty((8, 128), dtype=torch.float32)[:, ::2]
+    unaligned_row_cs = torch.empty((8, 66), dtype=torch.float32)[:, :64]
+
+    for st in (st_a16, st_ordinary):
+        for bad_pos in (short_pos, strided_pos):
+            with pytest.raises(ValueError, match="WO inverse-RoPE positions"):
+                st.run_inv_rope_wo_a(
+                    o=o,
+                    positions=bad_pos,
+                    cos_sin_cache=good_cs,
+                    wo_a=wo_a,
+                    heads_per_group=8,
+                    nope_dim=448,
+                    rope_dim=64,
+                    scratch=(),
+                )
+        for bad_cs in (short_cs, non_unit_cs):
+            with pytest.raises(ValueError, match="WO inverse-RoPE cos_sin_cache"):
+                st.run_inv_rope_wo_a(
+                    o=o,
+                    positions=good_pos,
+                    cos_sin_cache=bad_cs,
+                    wo_a=wo_a,
+                    heads_per_group=8,
+                    nope_dim=448,
+                    rope_dim=64,
+                    scratch=(),
+                )
+
+    with pytest.raises(ValueError, match="WO inverse-RoPE cos_sin_cache"):
+        st_a16.run_inv_rope_wo_a(
+            o=o,
+            positions=good_pos,
+            cos_sin_cache=unaligned_row_cs,
+            wo_a=wo_a,
+            heads_per_group=8,
+            nope_dim=448,
+            rope_dim=64,
+            scratch=(),
+        )
+
+
 def test_a16_tc_gemv_plain_strided_source_gpu_parity_and_rejection():
     """Plain A16 TC-GEMV honors 16B-aligned source strides and rejects unaligned ones."""
     import torch
@@ -759,6 +866,52 @@ def test_a16_tc_gemv_inv_rope_bind_and_run_wo_a_gpu():
                 o=wrong_shape,
                 positions=positions,
                 cos_sin_cache=cos_sin,
+                wo_a=weights.wo_a,
+                heads_per_group=8,
+                nope_dim=448,
+                rope_dim=64,
+                scratch=sc,
+            )
+        with pytest.raises(ValueError, match="WO inverse-RoPE positions"):
+            st.run_inv_rope_wo_a(
+                o=o_contig,
+                positions=positions[:1],
+                cos_sin_cache=cos_sin,
+                wo_a=weights.wo_a,
+                heads_per_group=8,
+                nope_dim=448,
+                rope_dim=64,
+                scratch=sc,
+            )
+        with pytest.raises(ValueError, match="WO inverse-RoPE positions"):
+            st.run_inv_rope_wo_a(
+                o=o_contig,
+                positions=torch.arange(4, device=device, dtype=torch.int32)[::2],
+                cos_sin_cache=cos_sin,
+                wo_a=weights.wo_a,
+                heads_per_group=8,
+                nope_dim=448,
+                rope_dim=64,
+                scratch=sc,
+            )
+        with pytest.raises(ValueError, match="WO inverse-RoPE cos_sin_cache"):
+            st.run_inv_rope_wo_a(
+                o=o_contig,
+                positions=positions,
+                cos_sin_cache=cos_sin[:, :32].contiguous(),
+                wo_a=weights.wo_a,
+                heads_per_group=8,
+                nope_dim=448,
+                rope_dim=64,
+                scratch=sc,
+            )
+        with pytest.raises(ValueError, match="WO inverse-RoPE cos_sin_cache"):
+            st.run_inv_rope_wo_a(
+                o=o_contig,
+                positions=positions,
+                cos_sin_cache=torch.empty((8, 66), dtype=torch.float32, device=device)[
+                    :, :64
+                ],
                 wo_a=weights.wo_a,
                 heads_per_group=8,
                 nope_dim=448,

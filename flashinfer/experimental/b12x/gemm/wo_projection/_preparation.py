@@ -771,6 +771,47 @@ class _WOScratchWithStreamK:
         return buf.view(torch.float32)
 
 
+def _validate_inv_rope_aux_tensors(
+    *,
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    tokens: int,
+    nope_dim: int,
+    rope_dim: int,
+    require_a16_alignment: bool = True,
+) -> None:
+    if (
+        positions.device != o.device
+        or positions.ndim != 1
+        or not positions.is_contiguous()
+        or positions.shape[0] < tokens
+    ):
+        raise ValueError(
+            "WO inverse-RoPE positions must be a contiguous 1D tensor on the input device with at least tokens entries"
+        )
+    if (
+        cos_sin_cache.device != o.device
+        or cos_sin_cache.ndim != 2
+        or cos_sin_cache.shape[1] < rope_dim
+        or cos_sin_cache.stride(1) != 1
+        or (
+            require_a16_alignment
+            and (
+                cos_sin_cache.data_ptr() % 16 != 0
+                or (cos_sin_cache.stride(0) * cos_sin_cache.element_size()) % 16 != 0
+                or rope_dim % 8 != 0
+                or nope_dim % 8 != 0
+            )
+        )
+    ):
+        raise ValueError(
+            "WO inverse-RoPE cos_sin_cache must be a 16-byte aligned 2D tensor with unit inner stride and 16-byte aligned row stride on the input device"
+            if require_a16_alignment
+            else "WO inverse-RoPE cos_sin_cache must be a 2D tensor with unit inner stride and at least rope_dim columns on the input device"
+        )
+
+
 class _A16WOScratchState:
     """Minimal scratch state for the A16 TC-GEMV WO backend."""
 
@@ -953,28 +994,15 @@ class _A16WOScratchState:
             fuse_inv_rope=True,
             head_dim=int(nope_dim) + int(rope_dim),
         )
-        if (
-            positions.device != o.device
-            or positions.ndim != 1
-            or not positions.is_contiguous()
-            or positions.shape[0] < tokens
-        ):
-            raise ValueError(
-                "WO inverse-RoPE positions must be a contiguous 1D tensor on the input device with at least tokens entries"
-            )
-        if (
-            cos_sin_cache.device != o.device
-            or cos_sin_cache.ndim != 2
-            or cos_sin_cache.shape[1] < rope_dim
-            or cos_sin_cache.stride(1) != 1
-            or cos_sin_cache.data_ptr() % 16 != 0
-            or (cos_sin_cache.stride(0) * cos_sin_cache.element_size()) % 16 != 0
-            or rope_dim % 8 != 0
-            or nope_dim % 8 != 0
-        ):
-            raise ValueError(
-                "WO inverse-RoPE cos_sin_cache must be a 16-byte aligned 2D tensor with unit inner stride and 16-byte aligned row stride on the input device"
-            )
+        _validate_inv_rope_aux_tensors(
+            o=o,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            tokens=tokens,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            require_a16_alignment=True,
+        )
         tmp, splitk_scratch, splitk_flags, output = self._slice_scratch(
             scratch, tokens, out
         )
@@ -1598,6 +1626,15 @@ class _PreparedWO:
         tokens = int(o.shape[0])
         self._check_tokens(tokens)
         self._check_wo_a(wo_a)
+        _validate_inv_rope_aux_tensors(
+            o=o,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            tokens=tokens,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            require_a16_alignment=self.a16_wo_a is not None,
+        )
         if self.a16_wo_a is not None:
             from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
 
