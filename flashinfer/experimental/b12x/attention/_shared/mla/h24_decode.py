@@ -30,6 +30,7 @@ Supports:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import functools
 import threading
 from typing import Literal
@@ -527,6 +528,23 @@ def _normalize_split_arrive(
             f"{None if split_arrive is None else (tuple(split_arrive.shape), split_arrive.dtype, split_arrive.stride())}"
         )
     return split_arrive
+
+
+@dataclass(frozen=True)
+class H24DecodeLaunch:
+    """Prepared native H24 decode executable handle for direct b12x replay."""
+
+    program: object
+    fuse_rope: bool
+    split_angles: bool = True
+
+    @property
+    def __b12x_programs__(self):
+        return getattr(self.program, "__b12x_programs__", ())
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self.program,)
 
 
 def _normalize_angles(
@@ -6784,11 +6802,21 @@ def launch_h24_decode(
         angles, rows, require_contiguous=retained_angles
     )
     fuse_rope = angles_2d is not None
-    if retained_angles and fuse_rope and not split_angles:
-        raise ValueError(
-            "retained H24 decode fused Q-RoPE requires split [rows, 64] or "
-            "[rows, 2, 32] FP32 angles"
-        )
+    if _prepared is not None:
+        if isinstance(_prepared, H24DecodeLaunch):
+            if _prepared.fuse_rope != fuse_rope:
+                raise ValueError(
+                    "H24 decode replay q_angles presence differs from prepared plan"
+                )
+            if fuse_rope and _prepared.split_angles != split_angles:
+                raise ValueError(
+                    "H24 decode replay q_angles layout differs from prepared plan"
+                )
+        elif fuse_rope and not split_angles:
+            raise ValueError(
+                "retained H24 decode fused Q-RoPE requires split [rows, 64] or "
+                "[rows, 2, 32] FP32 angles"
+            )
     split_swa_args = (
         None
         if split_swa is None
@@ -6824,7 +6852,10 @@ def launch_h24_decode(
         fused_merge=fused_merge,
     )
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        program = (
+            _prepared.program if isinstance(_prepared, H24DecodeLaunch) else _prepared
+        )
+        return run_compiled(program, args)
 
     traits = make_unified_traits(
         ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
@@ -7096,7 +7127,14 @@ def launch_h24_decode(
         entry = kernel.call_pertok_rope_split if fuse_rope else kernel.call_pertok_split
     else:
         entry = kernel.call_pertok_rope if fuse_rope else kernel.call_pertok
-    return launch(entry, compile_spec=spec, compile_args=args, runtime_args=args)
+    compiled = launch(entry, compile_spec=spec, compile_args=args, runtime_args=args)
+    if compile_only_launches_enabled():
+        return H24DecodeLaunch(
+            program=compiled,
+            fuse_rope=fuse_rope,
+            split_angles=split_angles,
+        )
+    return compiled
 
 
 def run_h24_decode(

@@ -9,7 +9,7 @@ from global/L2.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -15604,7 +15604,68 @@ def _extract_mxfp8_wo_buffers(
             f"{expected_sp_shape}, got {tuple(scale_phys_6d.shape)}"
         )
     scale_phys_u8 = scale_phys_6d.view(torch.uint8).reshape(-1)
+    if scale_rows_u8 is not None:
+        _require_disjoint_storage(
+            "mxfp8_wo_out.scale_rows",
+            scale_rows_u8,
+            "mxfp8_wo_out.scale_mma",
+            scale_phys_u8,
+        )
     return values_u8, scale_rows_u8, scale_phys_u8, hpg, m_tiles
+
+
+@dataclass(frozen=True)
+class PrefillMgLaunch:
+    """Prepared native MG prefill executable handle for direct b12x replay."""
+
+    program: object
+    fuse_q_rope: bool = False
+    fuse_mxfp8_out: bool = False
+    fuse_mxfp8_wo: bool = False
+    mxfp8_write_scale_rows: bool = True
+
+    @property
+    def __b12x_programs__(self):
+        return getattr(self.program, "__b12x_programs__", ())
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self.program,)
+
+
+def _tensor_byte_span(tensor: torch.Tensor) -> tuple[int, int] | None:
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    if (
+        tensor.numel() == 0
+        or isinstance(tensor, FakeTensor)
+        or getattr(tensor, "is_meta", False)
+        or hasattr(tensor, "fake_mode")
+    ):
+        return None
+    elem = int(tensor.element_size())
+    base = int(tensor.data_ptr())
+    if tensor.is_contiguous():
+        return base, base + int(tensor.numel()) * elem
+    max_offset = 0
+    for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
+        if int(size) > 1:
+            max_offset += (int(size) - 1) * abs(int(stride))
+    return base, base + (max_offset + 1) * elem
+
+
+def _require_disjoint_storage(
+    name_a: str, a: torch.Tensor, name_b: str, b: torch.Tensor
+) -> None:
+    span_a = _tensor_byte_span(a)
+    span_b = _tensor_byte_span(b)
+    if span_a is None or span_b is None:
+        return
+    if span_a[0] < span_b[1] and span_b[0] < span_a[1]:
+        raise ValueError(
+            f"{name_a} and {name_b} must not overlap in storage "
+            f"(byte ranges [{span_a[0]}, {span_a[1]}) and [{span_b[0]}, {span_b[1]}))"
+        )
 
 
 def _normalize_q_angles(
@@ -15904,10 +15965,6 @@ def _sparse_mla_prefill_mg_flat_launch(
             device=q.device,
             heads_per_group=mxfp8_heads_per_group,
         )
-        if retained_mode and mxfp8_scale_rows_u8 is None:
-            raise ValueError(
-                "retained SM120 sparse MLA MG fused MXFP8 WO requires mxfp8_wo_out.scale_rows"
-            )
         positions_t = positions
         flat_elems = (
             0
@@ -16389,10 +16446,47 @@ def _sparse_mla_prefill_mg_flat_launch(
     else:
         entry = kernel.call_dual if has_extra else kernel
     if prepared is not None:
+        if isinstance(prepared, PrefillMgLaunch):
+            if prepared.fuse_q_rope != fuse_q_rope:
+                raise ValueError(
+                    "SM120 sparse MLA MG replay q_angles presence differs from prepared plan"
+                )
+            if prepared.fuse_mxfp8_out != fuse_mxfp8_out:
+                raise ValueError(
+                    "SM120 sparse MLA MG replay MXFP8 output mode differs from prepared plan"
+                )
+            if prepared.fuse_mxfp8_wo != fuse_mxfp8_wo:
+                raise ValueError(
+                    "SM120 sparse MLA MG replay MXFP8 WO output mode differs from prepared plan"
+                )
+            if fuse_mxfp8_wo and (mxfp8_scale_rows_u8 is not None) != bool(
+                prepared.mxfp8_write_scale_rows
+            ):
+                raise ValueError(
+                    "SM120 sparse MLA MG replay mxfp8_wo_out.scale_rows presence "
+                    "differs from prepared plan"
+                )
+            return run_compiled(prepared.program, args)
+        if fuse_mxfp8_wo and mxfp8_scale_rows_u8 is None:
+            raise ValueError(
+                "retained SM120 sparse MLA MG fused MXFP8 WO without launch "
+                "metadata requires mxfp8_wo_out.scale_rows"
+            )
         return run_compiled(prepared, args)
-    return b12x_launch(
+    compiled = b12x_launch(
         entry, compile_spec=compile_spec, compile_args=args, runtime_args=args
     )
+    if compile_only_launches_enabled():
+        return PrefillMgLaunch(
+            program=compiled,
+            fuse_q_rope=fuse_q_rope,
+            fuse_mxfp8_out=fuse_mxfp8_out,
+            fuse_mxfp8_wo=fuse_mxfp8_wo,
+            mxfp8_write_scale_rows=(
+                True if not fuse_mxfp8_wo else (mxfp8_scale_rows_u8 is not None)
+            ),
+        )
+    return compiled
 
 
 @torch.library.custom_op(

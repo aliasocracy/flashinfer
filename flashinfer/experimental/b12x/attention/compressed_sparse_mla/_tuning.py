@@ -427,6 +427,12 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
     if query.q_alignment % 16:
         raise ValueError("compressed MLA Q requires 16-byte alignment")
     if (
+        query.cache_format == "deepseek_v41"
+        and query.mode in ("extend", "verify", "draft_extend")
+        and query.swa_width == 0
+    ):
+        raise ValueError("DeepSeek V4.1 single-pass prefill requires swa_width > 0")
+    if (
         query.fused_mxfp8_wo
         and query.q_angles_present
         and not _fused_mxfp8_wo_q_angles_supported(query)

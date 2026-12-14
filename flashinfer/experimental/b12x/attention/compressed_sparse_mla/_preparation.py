@@ -1198,13 +1198,26 @@ class _PreparedCompressedSparseMla:
             q_angles = None
             if bound_q_angles is not None:
                 binding = replace(binding, q_angles=None)
-        if (
-            self.query.fused_mxfp8_wo
-            and getattr(mxfp8_wo_out, "scale_rows", None) is None
-        ):
-            raise ValueError(
-                "prepared fused MLA->MXFP8 WO plan requires mxfp8_wo_out.scale_rows"
-            )
+        if self.query.fused_mxfp8_wo:
+            wo_scale_rows = getattr(mxfp8_wo_out, "scale_rows", None)
+            wo_scale_mma = getattr(mxfp8_wo_out, "scale_mma", None)
+            if wo_scale_rows is None:
+                raise ValueError(
+                    "prepared fused MLA->MXFP8 WO plan requires mxfp8_wo_out.scale_rows"
+                )
+            if isinstance(wo_scale_rows, torch.Tensor) and isinstance(
+                wo_scale_mma, torch.Tensor
+            ):
+                from b12x.attention._shared.mla.prefill_mg import (
+                    _require_disjoint_storage,
+                )
+
+                _require_disjoint_storage(
+                    "mxfp8_wo_out.scale_rows",
+                    wo_scale_rows,
+                    "mxfp8_wo_out.scale_mma",
+                    wo_scale_mma,
+                )
         if self.h24_split_arrive is not None and kwargs.get("split_arrive") is None:
             kwargs["split_arrive"] = self.h24_split_arrive
         caller_mxfp8_heads_per_group = kwargs.pop("mxfp8_heads_per_group", None)

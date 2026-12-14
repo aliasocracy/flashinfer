@@ -2241,20 +2241,39 @@ def test_prepared_fused_mxfp8_wo_rejects_absent_scale_rows_cpu(monkeypatch) -> N
             mxfp8_heads_per_group=8,
         )
 
-    # Retained MG fused-WO rejects scale_rows=None in both compile-only and prepared replay.
+    # Direct MG retained fused-WO preserves matching scale_rows=None specialization and rejects mismatches.
+    from b12x.attention._shared.mla.prefill_mg import PrefillMgLaunch
+
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda *a, **k: SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setattr(prefill_mg, "_to_cute", lambda t, *a, **k: t)
+    monkeypatch.setattr(prefill_mg, "sm120_consumer_pdl_enabled", lambda *a, **k: False)
+    monkeypatch.setattr(
+        prefill_mg,
+        "b12x_launch",
+        lambda _entry, *, compile_spec, compile_args, runtime_args: "compiled_mg",
+    )
+    monkeypatch.setattr(
+        prefill_mg, "run_compiled", lambda prog, args: ("replayed_mg", prog)
+    )
+
     q_mg = torch.empty((rows, 16, 512), dtype=torch.bfloat16)
     kv_mg = torch.empty((2, 64 * 528), dtype=torch.uint8)
     lse_mg = torch.empty((rows, 16), dtype=torch.float32)
-    mg_val_shape, _, mg_sm_shape = wo_mxfp8_row_storage_shapes(
+    mg_val_shape, mg_sr_shape, mg_sm_shape = wo_mxfp8_row_storage_shapes(
         tokens=rows, groups=2, group_width=group_width
     )
-    mg_vals, _, mg_scale_mma = wo_mxfp8_row_views_from_bases(
+    mg_vals, mg_scale_rows, mg_scale_mma = wo_mxfp8_row_views_from_bases(
         torch.empty(mg_val_shape, dtype=torch.float8_e4m3fn),
-        torch.empty((2, rows, group_width // 32), dtype=torch.uint8),
+        torch.empty(mg_sr_shape, dtype=torch.uint8),
         torch.empty(mg_sm_shape, dtype=torch.uint8),
         m=rows,
         k=group_width,
         num_groups=2,
+    )
+    mg_wo_with_rows = SimpleNamespace(
+        values=mg_vals, scale_rows=mg_scale_rows, scale_mma=mg_scale_mma
     )
     mg_wo_without_rows = SimpleNamespace(
         values=mg_vals, scale_rows=None, scale_mma=mg_scale_mma
@@ -2272,51 +2291,137 @@ def test_prepared_fused_mxfp8_wo_rejects_absent_scale_rows_cpu(monkeypatch) -> N
         page_block_size=64,
         output=None,
         lse_out=lse_mg,
-        mxfp8_wo_out=mg_wo_without_rows,
         positions=pos_t,
         cos_sin_cache=cs_t,
         mxfp8_heads_per_group=8,
     )
     with compile_only_launches():
-        with pytest.raises(ValueError, match="requires mxfp8_wo_out.scale_rows"):
-            run_unified_prefill_mg(**mg_wo_kw)
+        mg_prep_without = run_unified_prefill_mg(
+            mxfp8_wo_out=mg_wo_without_rows, **mg_wo_kw
+        )
+        assert isinstance(mg_prep_without, PrefillMgLaunch)
+        assert mg_prep_without.fuse_mxfp8_wo is True
+        assert mg_prep_without.mxfp8_write_scale_rows is False
+        mg_prep_with = run_unified_prefill_mg(mxfp8_wo_out=mg_wo_with_rows, **mg_wo_kw)
+        assert isinstance(mg_prep_with, PrefillMgLaunch)
+        assert mg_prep_with.mxfp8_write_scale_rows is True
+    assert (
+        run_unified_prefill_mg(
+            mxfp8_wo_out=mg_wo_without_rows, prepared=mg_prep_without, **mg_wo_kw
+        )
+        is not None
+    )
+    assert (
+        run_unified_prefill_mg(
+            mxfp8_wo_out=mg_wo_with_rows, prepared=mg_prep_with, **mg_wo_kw
+        )
+        is not None
+    )
+    with pytest.raises(ValueError, match="scale_rows presence differs"):
+        run_unified_prefill_mg(
+            mxfp8_wo_out=mg_wo_with_rows, prepared=mg_prep_without, **mg_wo_kw
+        )
+    with pytest.raises(ValueError, match="scale_rows presence differs"):
+        run_unified_prefill_mg(
+            mxfp8_wo_out=mg_wo_without_rows, prepared=mg_prep_with, **mg_wo_kw
+        )
     with pytest.raises(ValueError, match="requires mxfp8_wo_out.scale_rows"):
-        run_unified_prefill_mg(prepared=object(), **mg_wo_kw)
+        run_unified_prefill_mg(
+            mxfp8_wo_out=mg_wo_without_rows, prepared=object(), **mg_wo_kw
+        )
+
+    # Explicitly overlapping scale_rows and scale_mma views are rejected; disjoint slices of one backing tensor succeed.
+    phys_u8 = scale_mma.permute(5, 2, 4, 0, 1, 3).view(torch.uint8).reshape(-1)
+    sr_nbytes = int(scale_rows.numel())
+    overlapping_sr = phys_u8[:sr_nbytes].view(scale_rows.shape)
+    wo_overlapping = SimpleNamespace(
+        values=vals, scale_rows=overlapping_sr, scale_mma=scale_mma
+    )
+    with pytest.raises(ValueError, match="must not overlap in storage"):
+        launch_h24_prefill(
+            *h24_wo_args,
+            mxfp8_wo_out=wo_overlapping,
+            prepared=prep_with_rows,
+            **h24_wo_kw,
+        )
+    with pytest.raises(ValueError, match="must not overlap in storage"):
+        st_h24.run(
+            binding,
+            mxfp8_wo_out=wo_overlapping,
+            positions=pos_t,
+            cos_sin_cache=cs_t,
+            mxfp8_heads_per_group=8,
+        )
+    mg_phys_u8 = mg_scale_mma.permute(5, 2, 4, 0, 1, 3).view(torch.uint8).reshape(-1)
+    mg_overlap_sr = mg_phys_u8[: int(mg_scale_rows.numel())].view(mg_scale_rows.shape)
+    mg_wo_overlapping = SimpleNamespace(
+        values=mg_vals, scale_rows=mg_overlap_sr, scale_mma=mg_scale_mma
+    )
+    with pytest.raises(ValueError, match="must not overlap in storage"):
+        run_unified_prefill_mg(
+            mxfp8_wo_out=mg_wo_overlapping, prepared=mg_prep_with, **mg_wo_kw
+        )
+
+    # Disjoint slices from a single shared backing allocation are accepted on both H24 and MG.
+    sm_nbytes = int(scale_mma.numel())
+    shared_backing = torch.empty(sr_nbytes + sm_nbytes + 16, dtype=torch.uint8)
+    sr_disjoint_base = shared_backing[:sr_nbytes].view(sr_shape)
+    sm_offset = ((sr_nbytes + 15) // 16) * 16
+    sm_disjoint_base = shared_backing[sm_offset : sm_offset + sm_nbytes].view(sm_shape)
+    vals_s, sr_disjoint, sm_disjoint = wo_mxfp8_row_views_from_bases(
+        torch.empty(val_shape, dtype=torch.float8_e4m3fn),
+        sr_disjoint_base,
+        sm_disjoint_base,
+        m=rows,
+        k=group_width,
+        num_groups=groups,
+    )
+    wo_disjoint = SimpleNamespace(
+        values=vals_s, scale_rows=sr_disjoint, scale_mma=sm_disjoint
+    )
+    assert (
+        launch_h24_prefill(
+            *h24_wo_args,
+            mxfp8_wo_out=wo_disjoint,
+            prepared=prep_with_rows,
+            **h24_wo_kw,
+        )
+        is not None
+    )
 
 
 def test_h24_zero_swa_width_fused_mxfp8_wo_q_angles_rejected_cpu() -> None:
-    """H24 DSV4.1 fused_mxfp8_wo + q_angles rejects swa_width=0 because H24 requires num_main_tiles>=1."""
-    bad_q = replace(
-        _decode_query(
-            heads=24,
+    """DSV4.1 prefill rejects swa_width=0 across all heads and fusions while preserving split decode."""
+    for heads in (16, 24, 32, 64):
+        # DSV4.1 split decode with swa_width=0, indexed_width=512 remains valid.
+        dec_q = _decode_query(
+            heads=heads,
             rows=16,
             swa_width=0,
             indexed_width=512,
             cache_format="deepseek_v41",
-        ),
-        mode="extend",
-        output_mode="mxfp8_wo",
-        fused_mxfp8_wo=True,
-        mxfp8_heads_per_group=8,
-        mxfp8_positions_dtype="int32",
-        mxfp8_cos_sin_dtype="float32",
-        mxfp8_cos_sin_stride=64,
-        q_angles_present=True,
-    )
-    with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
-        contract_for_query(bad_q).validate_query(bad_q, None)
-    with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
-        _prefill_plan_cpu(
-            heads=24,
-            rows=16,
-            swa_width=0,
-            indexed_width=512,
-            cache_format="deepseek_v41",
-            mode="extend",
-            q_angles_present=True,
-            fused_mxfp8_wo=True,
-            mxfp8_heads_per_group=8,
         )
+        contract_for_query(dec_q).validate_query(dec_q, SM121)
+        assert (
+            contract_for_query(dec_q).default_config(dec_q, SM121).single_pass is False
+        )
+
+        # All DSV4.1 prefill modes reject swa_width=0 independently of fusion options.
+        for mode in ("extend", "verify", "draft_extend"):
+            for fused_mxfp8_wo in (False, True):
+                for q_angles_present in (False, True):
+                    with pytest.raises(ValueError, match="requires swa_width > 0"):
+                        _prefill_plan_cpu(
+                            heads=heads,
+                            rows=16,
+                            swa_width=0,
+                            indexed_width=512,
+                            cache_format="deepseek_v41",
+                            mode=mode,
+                            q_angles_present=q_angles_present,
+                            fused_mxfp8_wo=fused_mxfp8_wo,
+                            mxfp8_heads_per_group=8,
+                        )
 
 
 def test_retained_h24_decode_rejects_interleaved_angles_cpu(monkeypatch) -> None:
@@ -2384,12 +2489,67 @@ def test_retained_h24_decode_rejects_interleaved_angles_cpu(monkeypatch) -> None
         launch_h24_decode(*dec_args, has_extra=False, angles=a_interleaved) is not None
     )
 
-    # Compile-only and prepared replay reject interleaved (rows, 32, 2) while accepting split (rows, 64).
-    with compile_only_launches():
-        assert launch_h24_decode(*dec_args, has_extra=False, angles=a_split) is not None
-        with pytest.raises(ValueError, match="requires split"):
-            launch_h24_decode(*dec_args, has_extra=False, angles=a_interleaved)
+    # Compile-only retains fuse_rope + split_angles on H24DecodeLaunch for both split and interleaved layouts.
+    from b12x.attention._shared.mla.h24_decode import H24DecodeLaunch
 
+    with compile_only_launches():
+        prep_split = launch_h24_decode(*dec_args, has_extra=False, angles=a_split)
+        assert isinstance(prep_split, H24DecodeLaunch)
+        assert prep_split.fuse_rope is True
+        assert prep_split.split_angles is True
+
+        prep_interleaved = launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_interleaved
+        )
+        assert isinstance(prep_interleaved, H24DecodeLaunch)
+        assert prep_interleaved.fuse_rope is True
+        assert prep_interleaved.split_angles is False
+
+        prep_no_rope = launch_h24_decode(*dec_args, has_extra=False, angles=None)
+        assert isinstance(prep_no_rope, H24DecodeLaunch)
+        assert prep_no_rope.fuse_rope is False
+
+    # Matching retained replay succeeds for split, interleaved, and no-RoPE; layout or presence mismatches fail.
+    assert (
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_split, _prepared=prep_split
+        )
+        is not None
+    )
+    assert (
+        launch_h24_decode(
+            *dec_args,
+            has_extra=False,
+            angles=a_interleaved,
+            _prepared=prep_interleaved,
+        )
+        is not None
+    )
+    assert (
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=None, _prepared=prep_no_rope
+        )
+        is not None
+    )
+    with pytest.raises(ValueError, match="q_angles layout differs"):
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_interleaved, _prepared=prep_split
+        )
+    with pytest.raises(ValueError, match="q_angles layout differs"):
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_split, _prepared=prep_interleaved
+        )
+    with pytest.raises(ValueError, match="q_angles presence differs"):
+        launch_h24_decode(*dec_args, has_extra=False, angles=None, _prepared=prep_split)
+    with pytest.raises(ValueError, match="q_angles presence differs"):
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=None, _prepared=prep_interleaved
+        )
+    with pytest.raises(ValueError, match="q_angles presence differs"):
+        launch_h24_decode(
+            *dec_args, has_extra=False, angles=a_split, _prepared=prep_no_rope
+        )
+    # Raw launcher without H24DecodeLaunch metadata falls back to requiring split layout.
     assert (
         launch_h24_decode(
             *dec_args, has_extra=False, angles=a_split, _prepared=object()
