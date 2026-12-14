@@ -584,12 +584,6 @@ def _sm121_csf_small_m_band(query: MoeDecodeQuery, config: MoeDecodeConfig) -> b
                     or (query.num_tokens >= 4 and query.intermediate_size == 256)
                 )
             )
-            or (
-                query.io_dtype == "bfloat16"
-                and query.num_tokens >= 4
-                and 2560 <= query.hidden_size <= 4096
-                and query.intermediate_size == 192
-            )
         )
     )
 
@@ -619,9 +613,8 @@ def _sm121_w4a16_t256_m8_band(query: MoeDecodeQuery, config: MoeDecodeConfig) ->
         return False
     half_tile_n = (
         query.intermediate_size % 128 == 64
-        and 192 <= query.intermediate_size <= 704
+        and 320 <= query.intermediate_size <= 704
         and 4 <= query.num_tokens <= 32
-        and (query.intermediate_size >= 320 or query.hidden_size >= 2560)
     )
     narrow_i256_m16_32 = query.intermediate_size == 256 and 16 <= query.num_tokens <= 32
     return bool(half_tile_n or narrow_i256_m16_32)

@@ -508,17 +508,18 @@ def test_w4a16_small_m_occupancy_tuning_config_cuda_graph_parity(
 
 
 def test_sm121_csf_small_m_band_extended_bounds_and_arch_isolation() -> None:
-    # Measured SM121 NVFP4+CSF decode wins across H=2048..7168, I=256..2048
-    # (M=1..32) and H=2560..4096, I=192 (M=4..32).
+    # Measured SM121 NVFP4+CSF decode wins across H=2048..7168, I=320..2048
+    # (M=1..32) and I=256 (M=4..32).
     promoted_cases = (
-        (512, 2560, 640, 10, (1, 2, 4, 6, 8, 16, 32)),
-        (512, 2560, 320, 10, (1, 2, 4, 6, 8, 16, 32)),
+        (512, 2560, 640, 10, (1, 2, 3, 4, 6, 8, 16, 32)),
+        (512, 2560, 320, 10, (1, 2, 3, 4, 6, 8, 16, 32)),
+        (256, 2176, 320, 8, (1, 2, 3)),
         (256, 2048, 256, 8, (4, 6, 8, 16, 32)),
         (256, 2048, 512, 8, (1, 2, 4, 6, 8, 16, 32)),
-        (288, 4096, 1024, 8, (1,)),
+        (256, 4096, 1024, 8, (1,)),
+        (384, 5120, 1152, 6, (1,)),
         (256, 7168, 1024, 8, (1,)),
         (128, 7168, 2048, 8, (1,)),
-        (512, 2560, 192, 10, (4, 6, 8, 16, 32)),
     )
     for experts, hidden, inter, topk, ms in promoted_cases:
         for m in ms:
@@ -563,6 +564,8 @@ def test_sm121_csf_small_m_band_extended_bounds_and_arch_isolation() -> None:
         (256, 2048, 256, 8, 2, "bfloat16"),
         (512, 2560, 192, 10, 1, "bfloat16"),
         (512, 2560, 192, 10, 2, "bfloat16"),
+        (512, 2560, 192, 10, 4, "bfloat16"),
+        (512, 2560, 192, 10, 6, "bfloat16"),
         (256, 2048, 192, 8, 4, "bfloat16"),
         (256, 1920, 512, 8, 4, "bfloat16"),
         (256, 7296, 1024, 8, 1, "bfloat16"),
@@ -585,10 +588,9 @@ def test_sm121_csf_small_m_band_extended_bounds_and_arch_isolation() -> None:
 
 
 def test_sm121_w4a16_t256_m8_band_exact_bounds_and_fuzz() -> None:
-    # Half-tile I % 128 == 64 (192..704, M=4..32) and narrow I == 256 (M=16..32)
+    # Half-tile I % 128 == 64 (320..704, M=4..32) and narrow I == 256 (M=16..32)
     # promote to packed (128, 128, 64, 256) m8 3-stage occ=2 on SM121.
     promoted = (
-        (512, 2560, 192, 10, (4, 6, 8, 16, 32)),
         (256, 2048, 320, 8, (4, 8, 16, 32)),
         (512, 2560, 320, 10, (4, 6, 8, 16, 32)),
         (256, 2560, 448, 8, (4, 6, 8, 16, 32)),
@@ -656,11 +658,32 @@ def test_sm121_w4a16_t256_m8_band_exact_bounds_and_fuzz() -> None:
             num_tokens=33,
         ),
         dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=192,
+            top_k=10,
+            num_tokens=4,
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=192,
+            top_k=10,
+            num_tokens=8,
+        ),
+        dict(
             num_experts=256,
             hidden_size=2048,
             intermediate_size=192,
             top_k=8,
             num_tokens=8,
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=3,
         ),
         dict(
             num_experts=256,
@@ -793,12 +816,30 @@ def test_sm121_w4a16_t256_m8_band_exact_bounds_and_fuzz() -> None:
                 assert cfg.w4a16_tile_config == (128, 128, 64, 256)
                 assert cfg.w4a16_small_m_occupancy == 2
 
+    # Explicit w4a16_block_size_m=8 on high-density small-E stays valid and reachable.
+    for csf in (False, True):
+        q_dense = _w4a16_query(
+            num_tokens=32,
+            num_experts=8,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=8,
+            csf_inline_scales=csf,
+            a4_prefill=False,
+            w4a16_block_size_m=8,
+        )
+        cfg_dense = _assert_default_valid_and_reachable(q_dense, SM121)
+        assert cfg_dense.w4a16_tile_config == (128, 128, 64, 256)
+        assert cfg_dense.w4a16_small_m_occupancy == 2
+        assert cfg_dense.csf_inline_scales is False
+
 
 @pytest.mark.parametrize(
     ("hidden", "inter", "num_tokens", "use_csf"),
     [
         (2560, 320, 4, False),
         (2560, 320, 4, True),
+        (2560, 320, 6, True),
         (2560, 320, 8, True),
         (2048, 256, 16, False),
     ],
@@ -946,14 +987,20 @@ def test_sm121_w4a16_t256_m8_default_cuda_graph_parity(
         w4a16_small_m_occupancy=2,
         csf_inline_scales=use_csf,
     )
+    # Compare against the pre-promotion base default (direct routing for
+    # M <= 6, packed routing for M > 6, with occ=2 + inline CSF for M >= 8
+    # CSF workloads).
+    base_route_mode = "direct" if num_tokens <= 6 else "packed"
+    base_occ = 2 if (use_csf and num_tokens >= 8) else 1
+    base_inline = bool(use_csf and num_tokens >= 8)
     ref_cfg = replace(
         sel_def,
-        w4a16_route_mode="packed",
+        w4a16_route_mode=base_route_mode,
         w4a16_tile_config=None,
         w4a16_block_size_m=None,
         w4a16_pipeline_stages=None,
-        w4a16_small_m_occupancy=1,
-        csf_inline_scales=False,
+        w4a16_small_m_occupancy=base_occ,
+        csf_inline_scales=base_inline,
     )
     if torch.cuda.get_device_capability(device) == (12, 1):
         assert sel_def == t256_cfg
