@@ -91,6 +91,9 @@ def prepare_exl3_moe_weights(
                 (128, 128, 128, 128)
                 if manifest.hadamard.intermediate_hadamard and manifest.rates.bits == 2
                 else (64, 256, 64, 256)
+                if layer.local_intermediate_size % 256 == 0
+                and manifest.geometry.hidden_size % 256 == 0
+                else (64, 128, 64, 128)
             ),
             dummy_scale=dummy_scale,
             workspace=workspace,
