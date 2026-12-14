@@ -607,6 +607,10 @@ def dense_gemm(
     c_cutlass_dtype = get_cutlass_dtype(c_dtype)
     c_row_stride_bytes = n * c_cutlass_dtype.width // 8
     output_requires_swapped_store = (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
+    supports_swap_ab = l == 1 and (
+        (ab_dtype == "float4_e2m1fn" and sf_vec_size == 16)
+        or (is_mxfp8 and not block_fp8 and not is_mxfp6 and k % 128 == 0)
+    )
     use_default_mma_tiler = mma_tiler_mn is None
     use_default_output_storage = mma_tiler_mn is None and swap_ab is None
     if mma_tiler_mn is None or load_path is None or swap_ab is None:
@@ -623,8 +627,11 @@ def dense_gemm(
             expected_m=expected_m,
             select_swapped_output_storage=(
                 use_default_output_storage
-                and l == 1
-                and (n < 64 or output_requires_swapped_store)
+                and supports_swap_ab
+                and (
+                    output_requires_swapped_store
+                    or (is_mxfp8 and not block_fp8 and n < 64)
+                )
             ),
             batch=l,
         )
@@ -636,7 +643,10 @@ def dense_gemm(
             if use_default_mma_tiler:
                 swap_ab = default_plan.swap_ab
             else:
-                swap_ab = default_plan.swap_ab if mma_tiler_mn[1] < 64 else False
+                tile_requires_swap_ab = mma_tiler_mn[0] >= 64 and mma_tiler_mn[1] < 64
+                swap_ab = supports_swap_ab and (
+                    tile_requires_swap_ab or output_requires_swapped_store
+                )
     assert load_path is not None
     assert swap_ab is not None
     if ab_dtype == "float4_e2m1fn" and _tile_k_override is None:
@@ -851,7 +861,7 @@ def dense_gemm(
                 and allow_bf16_atomic_reduction
             ),
             large_m_unroll=policy.large_m_unroll,
-            preserve_raster=policy.preserve_raster,
+            preserve_raster=policy.preserve_raster and _split_k_slices_override == 1,
         )
     if _large_m_unroll_override is not None:
         if not is_mxfp8 or is_mxfp6:
@@ -865,7 +875,7 @@ def dense_gemm(
             split_k_slices=policy.split_k_slices,
             split_k_atomic_bf16=policy.split_k_atomic_bf16,
             large_m_unroll=_large_m_unroll_override,
-            preserve_raster=policy.preserve_raster,
+            preserve_raster=policy.preserve_raster and _large_m_unroll_override,
         )
     if _preserve_raster_override is not None:
         if not is_mxfp8 or is_mxfp6 or block_fp8 or plain_fp8:

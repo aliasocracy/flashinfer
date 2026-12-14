@@ -943,8 +943,13 @@ def _parameters(query, device):
             or (not p["swap_ab"] and query.in_features <= 256)
         )
 
+    output_requires_swapped_store = (query.max_rows > 1 or query.batch > 1) and (
+        query.out_features * 2
+    ) % 16 != 0
+
     def bounded_row_padding(p):
         row_tile = p["tile_n"] if p["swap_ab"] else p["tile_m"]
+        effective_m = max(query.max_rows, query.expected_m or 0)
         if query.recipe == "nvfp4":
             if (
                 query.out_features >= 32768
@@ -954,10 +959,9 @@ def _parameters(query, device):
                 and p["tile_n"] == 64
             ):
                 return True
-            effective_m = max(query.max_rows, query.expected_m or 0)
             return row_tile < 128 or effective_m >= 64 or query.in_features <= 512
         if query.recipe in ("mxfp8", "block_fp8", "tensor_fp8"):
-            return row_tile < 128 or query.max_rows >= 64 or p["tile_k"] == 64
+            return row_tile < 128 or effective_m >= 64 or p["tile_k"] == 64
         return True
 
     def narrow_output_swap(p):
@@ -965,6 +969,7 @@ def _parameters(query, device):
             query.recipe != "mxfp8"
             or not p["swap_ab"]
             or query.max_rows > 16
+            or output_requires_swapped_store
             or 2 * query.out_features <= query.in_features
         )
 
@@ -979,16 +984,21 @@ def _parameters(query, device):
 
     def reuse_rows(p):
         row_tile = p["tile_n"] if p["swap_ab"] else p["tile_m"]
+        plan_m = query.expected_m if query.expected_m is not None else query.max_rows
         if (
             query.recipe == "mxfp8"
-            and 25 <= query.max_rows <= 48
+            and 25 <= plan_m <= 48
             and query.in_features == 2048
             and query.out_features >= 20480
         ):
             # Exclude tile_m=16 (3x weight reload at M=36) while keeping
             # tile_m=32 and tile_m=64 raced.
             return row_tile >= 32
-        return query.recipe != "mxfp8" or query.max_rows <= 128 or row_tile >= 32
+        return (
+            query.recipe != "mxfp8"
+            or min(query.max_rows, plan_m) <= 128
+            or row_tile >= 32
+        )
 
     def valid_split_k(p):
         sk = p["split_k_slices"]
@@ -1118,16 +1128,21 @@ def _parameters(query, device):
         # On SM120 high-SM wide-M MXFP8 prefill (M >= 3072, K >= BK64_MIN_K,
         # N >= 1536, tile=(128, 128/256, 64)), large_m_unroll=True lowers register
         # pressure and improves throughput over False.
+        plan_m = query.expected_m if query.expected_m is not None else query.max_rows
         if (
             query.recipe != "mxfp8"
             or query.batch != 1
-            or query.max_rows < 3072
+            or plan_m < 3072
             or query.in_features < _module__lib_dense_gemm_config._DENSE_GEMM_BK64_MIN_K
             or query.out_features < 1536
             or (
-                device is not None
+                (
+                    effective_sm_count := query.sm_count
+                    or (device.sm_count if device is not None else None)
+                )
+                is not None
                 and _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
-                    device.sm_count
+                    effective_sm_count
                 )
             )
         ):
@@ -1194,7 +1209,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=50,
+    candidate_contract_version=51,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

@@ -470,3 +470,230 @@ def test_sm121_mxfp8_prefill_default_cudagraph_and_fp32_parity(
     ref = (a_deq @ b_deq.T).to(torch.bfloat16)
     actual = out_graph.squeeze(-1).index_select(0, sample_rows)
     torch.testing.assert_close(actual, ref, atol=2.0, rtol=2e-2)
+
+
+@pytest.mark.parametrize("device", (GB10, SM120_188, SM103))
+@pytest.mark.parametrize(
+    ("max_rows", "expected_m", "n", "k", "want_tile"),
+    [
+        (1536, 1536, 4224, 8256, (128, 128)),
+        (2048, 2048, 4096, 1984, (128, 128)),
+        (1, None, 32, 64, (128, 64)),
+        (32, 32, 1024, 192, (128, 64)),
+    ],
+)
+def test_k64_only_mxfp8_defaults_select_valid_bk64_tile_across_archs(
+    device: DeviceIdentity,
+    max_rows: int,
+    expected_m: int | None,
+    n: int,
+    k: int,
+    want_tile: tuple[int, int],
+) -> None:
+    q = _mxfp8_query(max_rows, n, k, expected_m=expected_m)
+    q = replace(q, entry_point="gemm.mm")
+    cfg = _assert_dense_contract(q, device)
+    assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (*want_tile, 64)
+    assert cfg.swap_ab is False
+
+
+def test_large_m_unroll_override_false_clears_automatic_preserve_raster() -> None:
+    base = replace(
+        _mxfp8_query(4096, 1024, 2048, expected_m=4096),
+        entry_point="gemm.mm",
+    )
+    base_cfg = _assert_dense_contract(base, GB10)
+    assert base_cfg.large_m_unroll is True
+    assert base_cfg.preserve_raster is True
+
+    overridden = replace(base, overrides={"_large_m_unroll_override": False})
+    cfg = _assert_dense_contract(overridden, GB10)
+    assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (128, 128, 64)
+    assert cfg.large_m_unroll is False
+    assert cfg.preserve_raster is False
+
+    contradictory = replace(
+        base,
+        overrides={
+            "_large_m_unroll_override": False,
+            "_preserve_raster_override": True,
+        },
+    )
+    bad_cfg = DENSE_TUNING.default_config(contradictory, GB10)
+    with pytest.raises(ValueError, match="preserve_raster=True"):
+        DENSE_TUNING.validate_config(contradictory, bad_cfg, GB10)
+
+
+@pytest.mark.parametrize(
+    (
+        "device",
+        "recipe",
+        "max_rows",
+        "expected_m",
+        "n",
+        "k",
+        "want_tile",
+        "want_tk",
+        "want_swap",
+    ),
+    [
+        (GB10, "mxfp8", 32, 2048, 4224, 10240, (128, 128), 128, False),
+        (GB10, "mxfp8", 32, 128, 4096, 4096, (128, 64), 128, False),
+        (GB10, "tensor_fp8", 32, 128, 4096, 4096, (128, 64), 128, False),
+        (GB10, "block_fp8", 32, 128, 1024, 8192, (128, 128), 128, False),
+        (GB10, "mxfp8", 8, None, 5121, 4096, (128, 16), 128, True),
+        (GB10, "mxfp8", 256, 8, 4096, 4096, (16, 128), 128, False),
+        (SM120_188, "mxfp8", 4096, 128, 4096, 8256, (128, 128), 64, False),
+    ],
+)
+def test_effective_row_geometry_and_swapped_store_membership(
+    device: DeviceIdentity,
+    recipe: str,
+    max_rows: int,
+    expected_m: int | None,
+    n: int,
+    k: int,
+    want_tile: tuple[int, int],
+    want_tk: int,
+    want_swap: bool,
+) -> None:
+    q = replace(
+        _mxfp8_query(max_rows, n, k, expected_m=expected_m, recipe=recipe),
+        entry_point="gemm.mm",
+    )
+    cfg = _assert_dense_contract(q, device)
+    assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (*want_tile, want_tk)
+    assert cfg.swap_ab is want_swap
+
+
+def test_sm121_mxfp8_k64_only_default_cudagraph_and_fp32_parity() -> None:
+    from b12x._lib.intrinsics.reference import swizzle_block_scale
+
+    device = require_b12x()
+    identity = detect_device(device).identity
+    if identity.sm_count > 64:
+        pytest.skip("low-SM SM121 MXFP8 K64-only default test requires sm_count <= 64")
+
+    m, n, k = 1536, 4224, 8256
+    torch.manual_seed(40801)
+    a_codes = (torch.randn(m, k, device=device) * 0.25).to(torch.float8_e4m3fn)
+    b_codes = (torch.randn(n, k, device=device) * 0.25).to(torch.float8_e4m3fn)
+    a_scales = torch.randint(124, 130, (m, k // 32), device=device, dtype=torch.uint8)
+    b_scales = torch.randint(124, 130, (n, k // 32), device=device, dtype=torch.uint8)
+    a_vals = a_codes.view(m, k, 1)
+    b_vals = b_codes.view(n, k, 1)
+    a_sf = swizzle_block_scale(a_scales.view(torch.float8_e8m0fnu).unsqueeze(0))
+    b_sf = swizzle_block_scale(b_scales.view(torch.float8_e8m0fnu).unsqueeze(0))
+
+    out_eager = torch.full((m, n, 1), float("nan"), device=device, dtype=torch.bfloat16)
+    out_graph = torch.full((m, n, 1), float("nan"), device=device, dtype=torch.bfloat16)
+    workspace = torch.empty((0,), device=device, dtype=torch.float32)
+
+    q = replace(_mxfp8_query(m, n, k, expected_m=m), entry_point="gemm.mm")
+    plan = gemm.plan(q)
+    with PreparationSession(device=device, autotune=False) as sess:
+        sess.prepare(
+            (
+                plan.request(
+                    name="k64_only_default",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            a_vals,
+                            a_sf,
+                            b_vals,
+                            b_sf,
+                            None,
+                            out_eager,
+                            workspace,
+                            torch.bfloat16,
+                            None,
+                        ),
+                        owners=(
+                            a_vals,
+                            a_sf,
+                            b_vals,
+                            b_sf,
+                            out_eager,
+                            workspace,
+                        ),
+                    ),
+                ),
+            )
+        )
+        cfg = plan.selection.config
+        assert (cfg.tile_m, cfg.tile_n, cfg.tile_k, cfg.swap_ab) == (
+            128,
+            128,
+            64,
+            False,
+        )
+        sess.freeze()
+
+        gemm.mm(
+            (a_vals, a_sf),
+            (b_vals, b_sf),
+            out=out_eager,
+            workspace=workspace,
+            plan=plan,
+        )
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_eager).all()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gemm.mm(
+                (a_vals, a_sf),
+                (b_vals, b_sf),
+                out=out_graph,
+                workspace=workspace,
+                plan=plan,
+            )
+        out_graph.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        graph.reset()
+        assert torch.isfinite(out_graph).all()
+        torch.testing.assert_close(out_graph, out_eager, atol=0.0, rtol=0.0)
+
+    sample_rows = torch.tensor(
+        [0, 1, 63, 127, 128, m // 2, m - 2, m - 1], device=device
+    )
+
+    def _deq(values_2d: torch.Tensor, scales_u8: torch.Tensor) -> torch.Tensor:
+        rows_cnt = values_2d.shape[0]
+        scale_f32 = scales_u8.view(torch.float8_e8m0fnu).to(torch.float32)
+        return (
+            values_2d.to(torch.float32).reshape(rows_cnt, k // 32, 32)
+            * scale_f32.unsqueeze(-1)
+        ).reshape(rows_cnt, k)
+
+    a_deq = _deq(
+        a_codes.index_select(0, sample_rows),
+        a_scales.index_select(0, sample_rows),
+    )
+    b_deq = _deq(b_codes, b_scales)
+    ref = (a_deq @ b_deq.T).to(torch.bfloat16)
+    actual = out_graph.squeeze(-1).index_select(0, sample_rows)
+    torch.testing.assert_close(actual, ref, atol=2.0, rtol=2e-2)
+
+
+@pytest.mark.parametrize("dev", [SM120_188, SM103])
+@pytest.mark.parametrize("effort", ["off", "default", "audit"])
+def test_mxfp8_bk64_force_unroll_uses_effective_query_sm_count(
+    dev: DeviceIdentity, effort: str
+) -> None:
+    """bk64_force_unroll uses query.sm_count (green-ctx partition) rather than physical device.sm_count."""
+    q = replace(
+        _mxfp8_query(
+            m=1024,
+            n=4096,
+            k=4096,
+            expected_m=4096,
+            autotune_effort=effort,
+        ),
+        sm_count=48,
+    )
+    cfg = DENSE_TUNING.default_config(q, dev)
+    DENSE_TUNING.validate_config(q, cfg, dev)
+    choices = [c for _, c in DENSE_TUNING.choices(q, dev)]
+    assert cfg in choices

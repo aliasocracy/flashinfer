@@ -622,6 +622,10 @@ def _select_default_dense_gemm_plan(
         # benefits from doubling tile M: it halves the number of CTAs that
         # reload each weight/scaling block without starving the large-M grid.
         tile = (128, 128)
+    if is_mxfp8 and not block_fp8 and k % 128 != 0 and k % 64 == 0:
+        # K64-only MXFP8 shapes require BK64 staging, which is only valid for
+        # unswapped 128-row tiles.
+        tile = (128, tile[1])
     if not is_mxfp8 and not is_mxfp6 and not allow_fp4_swap and tile[1] < 64:
         tile = (tile[0], 64)
     plan = _DenseGemmPlan(
@@ -629,7 +633,19 @@ def _select_default_dense_gemm_plan(
         load_path="tma",
         swap_ab=(not is_mxfp8 and not is_mxfp6 and tile[1] < 64),
     )
-    if not (is_mxfp8 and select_swapped_output_storage):
+    if (
+        not is_mxfp8
+        and not is_mxfp6
+        and allow_fp4_swap
+        and select_swapped_output_storage
+    ):
+        if plan.swap_ab:
+            return plan
+        swapped_tile = (128, 64) if tile == (64, 128) else tile
+        return _DenseGemmPlan(swapped_tile, plan.load_path, True)
+    if not (
+        is_mxfp8 and not block_fp8 and k % 128 == 0 and select_swapped_output_storage
+    ):
         return plan
 
     # Swapping operands reverses the logical MMA tile axes. Transpose the
