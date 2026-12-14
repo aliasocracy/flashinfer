@@ -764,3 +764,156 @@ def test_mxfp8_bk64_force_unroll_uses_effective_query_sm_count(
     )
     with pytest.raises(ValueError, match="high-SM prefill"):
         DENSE_TUNING.validate_config(q, bad_256, dev)
+
+
+def test_expected_m_smaller_than_max_rows_preserves_physical_row_scheduling_flags() -> (
+    None
+):
+    """Correctness-sensitive scheduling flags cover physical max_rows even when expected_m is smaller."""
+    from b12x.gemm._preparation import _default_lowering
+
+    # M=256, expected_m=8, N=4096, K=4096 -> (16, 128, 128) spans 512 output tiles across 48 SMs;
+    # single_work_tile_per_cta must be False so persistent CTAs cover every row.
+    q_m256 = replace(
+        _mxfp8_query(256, 4096, 4096, expected_m=8),
+        entry_point="gemm.mm",
+    )
+    low_m256 = _default_lowering(q_m256, GB10)
+    assert (low_m256.mma_tiler_mn, low_m256.tile_k) == ((16, 128), 128)
+    assert low_m256.policy.single_work_tile_per_cta is False
+    assert low_m256.policy.direct_one_m_tile_scheduler is False
+    assert low_m256.policy.use_m1_non_tma is False
+    assert low_m256.policy.split_k_slices == 1
+    _assert_dense_contract(q_m256, GB10)
+
+    # M=8, expected_m=1, N=1024, K=1984 -> (16, 64, 64) has 8 physical rows;
+    # use_m1_non_tma and direct_one_m_tile_scheduler must be False so rows 1..7 are written.
+    q_m8 = replace(
+        _mxfp8_query(8, 1024, 1984, expected_m=1),
+        entry_point="gemm.mm",
+    )
+    low_m8 = _default_lowering(q_m8, GB10)
+    assert (low_m8.mma_tiler_mn, low_m8.tile_k) == ((16, 64), 64)
+    assert low_m8.policy.direct_one_m_tile_scheduler is False
+    assert low_m8.policy.use_m1_non_tma is False
+    assert low_m8.policy.split_k_slices == 1
+    _assert_dense_contract(q_m8, GB10)
+
+    # Physical M=1, expected_m=1 retains the single-row non-TMA specialization.
+    q_m1 = replace(
+        _mxfp8_query(1, 1024, 1984, expected_m=1),
+        entry_point="gemm.mm",
+    )
+    low_m1 = _default_lowering(q_m1, GB10)
+    assert low_m1.policy.direct_one_m_tile_scheduler is True
+    assert low_m1.policy.use_m1_non_tma is True
+
+
+@pytest.mark.parametrize(
+    ("m", "expected_m", "n", "k", "want_tile", "want_tk"),
+    [
+        (256, 8, 4096, 4096, (16, 128), 128),
+        (8, 1, 1024, 1984, (16, 64), 64),
+    ],
+)
+def test_sm121_mxfp8_expected_m_smaller_than_max_rows_all_row_parity(
+    m: int,
+    expected_m: int,
+    n: int,
+    k: int,
+    want_tile: tuple[int, int],
+    want_tk: int,
+) -> None:
+    """Every physical row 0..M-1 matches FP32 reference with NaN-initialized output when expected_m < max_rows."""
+    from b12x._lib.intrinsics.reference import swizzle_block_scale
+
+    device = require_b12x()
+    identity = detect_device(device).identity
+    if identity.sm_count > 64:
+        pytest.skip(
+            "low-SM SM121 MXFP8 expected_m < max_rows test requires sm_count <= 64"
+        )
+
+    torch.manual_seed(40900 + m + expected_m)
+    a_codes = (torch.randn(m, k, device=device) * 0.25).to(torch.float8_e4m3fn)
+    b_codes = (torch.randn(n, k, device=device) * 0.25).to(torch.float8_e4m3fn)
+    a_scales = torch.randint(124, 130, (m, k // 32), device=device, dtype=torch.uint8)
+    b_scales = torch.randint(124, 130, (n, k // 32), device=device, dtype=torch.uint8)
+    a_vals = a_codes.view(m, k, 1)
+    b_vals = b_codes.view(n, k, 1)
+    a_sf = swizzle_block_scale(a_scales.view(torch.float8_e8m0fnu).unsqueeze(0))
+    b_sf = swizzle_block_scale(b_scales.view(torch.float8_e8m0fnu).unsqueeze(0))
+
+    out_eager = torch.full((m, n, 1), float("nan"), device=device, dtype=torch.bfloat16)
+    out_graph = torch.full((m, n, 1), float("nan"), device=device, dtype=torch.bfloat16)
+    workspace = torch.empty((0,), device=device, dtype=torch.float32)
+
+    q = replace(_mxfp8_query(m, n, k, expected_m=expected_m), entry_point="gemm.mm")
+    plan = gemm.plan(q)
+    with PreparationSession(device=device, autotune=False) as sess:
+        sess.prepare(
+            (
+                plan.request(
+                    name=f"mxfp8_m{m}_em{expected_m}",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            a_vals,
+                            a_sf,
+                            b_vals,
+                            b_sf,
+                            None,
+                            out_eager,
+                            workspace,
+                            torch.bfloat16,
+                            None,
+                        ),
+                        owners=(a_vals, a_sf, b_vals, b_sf, out_eager, workspace),
+                    ),
+                ),
+            )
+        )
+        cfg = plan.selection.config
+        assert (cfg.tile_m, cfg.tile_n, cfg.tile_k, cfg.swap_ab) == (
+            *want_tile,
+            want_tk,
+            False,
+        )
+        sess.freeze()
+
+        out_eager.fill_(float("nan"))
+        gemm.mm(
+            (a_vals, a_sf),
+            (b_vals, b_sf),
+            out=out_eager,
+            workspace=workspace,
+            plan=plan,
+        )
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_eager).all()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gemm.mm(
+                (a_vals, a_sf),
+                (b_vals, b_sf),
+                out=out_graph,
+                workspace=workspace,
+                plan=plan,
+            )
+        out_graph.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        graph.reset()
+        assert torch.isfinite(out_graph).all()
+        torch.testing.assert_close(out_graph, out_eager, atol=0.0, rtol=0.0)
+
+    def _deq(values_2d: torch.Tensor, scales_u8: torch.Tensor) -> torch.Tensor:
+        rows_cnt = values_2d.shape[0]
+        scale_f32 = scales_u8.view(torch.float8_e8m0fnu).to(torch.float32)
+        return (
+            values_2d.to(torch.float32).reshape(rows_cnt, k // 32, 32)
+            * scale_f32.unsqueeze(-1)
+        ).reshape(rows_cnt, k)
+
+    ref = (_deq(a_codes, a_scales) @ _deq(b_codes, b_scales).T).to(torch.bfloat16)
+    torch.testing.assert_close(out_graph.squeeze(-1), ref, atol=2.0, rtol=2e-2)
