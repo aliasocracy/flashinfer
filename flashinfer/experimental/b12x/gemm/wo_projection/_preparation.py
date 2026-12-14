@@ -793,6 +793,7 @@ def _validate_inv_rope_aux_tensors(
     if (
         cos_sin_cache.device != o.device
         or cos_sin_cache.ndim != 2
+        or cos_sin_cache.shape[0] <= 0
         or cos_sin_cache.shape[1] < rope_dim
         or cos_sin_cache.stride(1) != 1
         or (
@@ -806,9 +807,9 @@ def _validate_inv_rope_aux_tensors(
         )
     ):
         raise ValueError(
-            "WO inverse-RoPE cos_sin_cache must be a 16-byte aligned 2D tensor with unit inner stride and 16-byte aligned row stride on the input device"
+            "WO inverse-RoPE cos_sin_cache must be a non-empty 16-byte aligned 2D tensor with unit inner stride and 16-byte aligned row stride on the input device"
             if require_a16_alignment
-            else "WO inverse-RoPE cos_sin_cache must be a 2D tensor with unit inner stride and at least rope_dim columns on the input device"
+            else "WO inverse-RoPE cos_sin_cache must be a non-empty 2D tensor with unit inner stride and at least rope_dim columns on the input device"
         )
 
 

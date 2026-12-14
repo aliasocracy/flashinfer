@@ -551,13 +551,14 @@ def test_validate_a16_tc_gemv_source_strides_plain_and_inv_rope_cpu():
         )
 
 
-def test_run_inv_rope_wo_a_rejects_invalid_positions_and_cos_sin_cache_cpu():
-    """Split run_inv_rope_wo_a validates positions and cos_sin_cache before kernel launch."""
+def test_run_inv_rope_wo_a_rejects_invalid_positions_and_cos_sin_cache_cpu(monkeypatch):
+    """bind_inv_rope and split run_inv_rope_wo_a validate positions and cos_sin_cache."""
     from types import SimpleNamespace
 
     import torch
 
-    from b12x.gemm.wo_projection._preparation import _PreparedWO
+    from b12x.gemm._shared import wo_mxfp8
+    from b12x.gemm.wo_projection._preparation import _A16WOScratchState, _PreparedWO
 
     class _DummyScratchState:
         def scratch_specs(self):
@@ -615,6 +616,7 @@ def test_run_inv_rope_wo_a_rejects_invalid_positions_and_cos_sin_cache_cpu():
 
     short_pos = torch.arange(1, dtype=torch.int64)
     strided_pos = torch.arange(4, dtype=torch.int64)[::2]
+    zero_row_cs = torch.empty((0, 64), dtype=torch.float32)
     short_cs = torch.empty((8, 32), dtype=torch.float32)
     non_unit_cs = torch.empty((8, 128), dtype=torch.float32)[:, ::2]
     unaligned_row_cs = torch.empty((8, 66), dtype=torch.float32)[:, :64]
@@ -632,7 +634,7 @@ def test_run_inv_rope_wo_a_rejects_invalid_positions_and_cos_sin_cache_cpu():
                     rope_dim=64,
                     scratch=(),
                 )
-        for bad_cs in (short_cs, non_unit_cs):
+        for bad_cs in (zero_row_cs, short_cs, non_unit_cs):
             with pytest.raises(ValueError, match="WO inverse-RoPE cos_sin_cache"):
                 st.run_inv_rope_wo_a(
                     o=o,
@@ -656,6 +658,67 @@ def test_run_inv_rope_wo_a_rejects_invalid_positions_and_cos_sin_cache_cpu():
             rope_dim=64,
             scratch=(),
         )
+
+    caps = wo_mxfp8.WOProjectionScratchCaps(
+        device=torch.device("cpu"),
+        max_tokens=2,
+        groups=2,
+        group_width=4096,
+        rank=1024,
+        hidden=5120,
+    )
+    a16_scratch_state = _A16WOScratchState(caps, SimpleNamespace(wo_a_split_k=1))
+    a16_scratch = torch.empty(
+        a16_scratch_state.scratch_specs()[0].shape, dtype=torch.uint8
+    )
+    weights = SimpleNamespace(
+        groups=2,
+        group_width=4096,
+        rank=1024,
+        hidden=5120,
+        sfb_k_replicated=False,
+        wo_a=wo_a,
+        wo_b=None,
+    )
+    st_a16_bind = _PreparedWO(
+        _scratch_state=a16_scratch_state,
+        query=query,
+        ordinary_a=None,
+        ordinary_b=None,
+        fused_b=None,
+        quantizers=None,
+        a16_wo_a=_never_called,
+        a16_wo_b=None,
+        a16_split_k=1,
+    )
+    monkeypatch.setattr(
+        wo_mxfp8,
+        "_validate_wo_projection_inv_rope_inputs",
+        lambda *, o, **_kwargs: int(o.shape[0]),
+    )
+    binding = st_a16_bind.bind_inv_rope(
+        scratch=a16_scratch,
+        o=o,
+        positions=good_pos,
+        cos_sin_cache=good_cs,
+        weights=weights,
+        heads_per_group=8,
+        nope_dim=448,
+        rope_dim=64,
+    )
+    assert binding.cos_sin_cache is good_cs
+    for bad_cs in (zero_row_cs, short_cs, non_unit_cs, unaligned_row_cs):
+        with pytest.raises(ValueError, match="WO inverse-RoPE cos_sin_cache"):
+            st_a16_bind.bind_inv_rope(
+                scratch=a16_scratch,
+                o=o,
+                positions=good_pos,
+                cos_sin_cache=bad_cs,
+                weights=weights,
+                heads_per_group=8,
+                nope_dim=448,
+                rope_dim=64,
+            )
 
 
 def test_a16_tc_gemv_plain_strided_source_gpu_parity_and_rejection():
