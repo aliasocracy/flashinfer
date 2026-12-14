@@ -400,11 +400,13 @@ def _run_trellis256_dense_current_device(
     if int(launch.kernel.max_m_blocks) < route_blocks:
         raise ValueError("prepared Trellis launch cannot cover the requested rows")
     if (
+        launch.kernel.weight_layout,
         launch.kernel.trellis_bits,
         launch.kernel.trellis_codebook,
         launch.kernel.trellis_pair_kind,
         launch.kernel.trellis_rate_axis,
     ) != (
+        "trellis_t256",
         trellis_bits,
         trellis_codebook,
         trellis_pair_kind,

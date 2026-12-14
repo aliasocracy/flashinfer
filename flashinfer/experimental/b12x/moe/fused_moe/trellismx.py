@@ -144,15 +144,28 @@ def _field(
 def _int_field(
     metadata: Mapping[str, object], *names: str, default: object = ...
 ) -> int:
+    import math
+    import numbers
+
     value = _field(metadata, *names, default=default)
     if isinstance(value, bool):
         raise ValueError(f"TrellisMX metadata {names[0]!r} must be an integer")
-    try:
-        return int(str(value)) if isinstance(value, str) else int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"TrellisMX metadata {names[0]!r} must be an integer; got {value!r}"
-        ) from exc
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"TrellisMX metadata {names[0]!r} must be an integer; got {value!r}"
+            ) from exc
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        fval = float(value)
+        if math.isfinite(fval) and fval.is_integer():
+            return int(fval)
+    raise ValueError(
+        f"TrellisMX metadata {names[0]!r} must be an integer; got {value!r}"
+    )
 
 
 def _text_field(

@@ -66,7 +66,12 @@ def compile_w4a16_gemm(
     trellis_rate_axis: str | None = None,
     dense_route_fast_path: bool = False,
 ) -> W4A16GemmCompileResult:
-    trellis_bits = normalize_trellis_bits(trellis_bits)
+    if weight_layout == "trellis_t256":
+        trellis_bits = normalize_trellis_bits(trellis_bits)
+    else:
+        if type(trellis_bits) is not int or trellis_bits != 3:
+            raise ValueError("trellis_bits is only valid for trellis_t256 weights")
+        trellis_bits = 3
     scale_format = _normalize_scale_format(scale_format)
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     if torch.cuda.is_available():

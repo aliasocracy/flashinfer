@@ -189,15 +189,22 @@ def encode_trellis_rate_nibble(bits: TrellisBits) -> int:
 def decode_trellis_rate_nibble(nibble: int) -> int | float:
     """Decode one 4-bit rate-table nibble to its canonical bitrate."""
 
-    value = int(nibble) & 0xF
-    if value & 0x8:
-        half = value & 0x7
+    if (
+        isinstance(nibble, bool)
+        or not isinstance(nibble, int)
+        or not (0 <= nibble <= 0xF)
+    ):
+        raise ValueError(
+            f"trellis rate nibble must be an integer in 0..15, got {nibble!r}"
+        )
+    if nibble & 0x8:
+        half = nibble & 0x7
         if half in (3, 5, 7):
             return half / 2.0
-        raise ValueError(f"unsupported trellis rate nibble {value:#x}")
-    if value in TRELLIS256_INTEGER_BITS:
-        return value
-    raise ValueError(f"unsupported trellis rate nibble {value:#x}")
+        raise ValueError(f"unsupported trellis rate nibble {nibble:#x}")
+    if nibble in TRELLIS256_INTEGER_BITS:
+        return nibble
+    raise ValueError(f"unsupported trellis rate nibble {nibble:#x}")
 
 
 def trellis_uniform_rate_byte(bits: TrellisBits) -> int:
@@ -264,15 +271,54 @@ def validate_codebook_bits(codebook: str, bits: TrellisBits) -> None:
     codebooks are defined only on their construction ranges.
     """
 
+    if codebook == LUT_E4M3:
+        try:
+            canonical = normalize_trellis_bits(bits)
+        except ValueError as exc:
+            raise ValueError(
+                f"lut_e4m3 is defined only for K2/K3/K4, got {bits!r}"
+            ) from exc
+        if is_half_bit_trellis(canonical):
+            raise ValueError(
+                f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
+                f"got codebook {codebook!r}"
+            )
+        if canonical not in (2, 3, 4):
+            raise ValueError("lut_e4m3 is defined only for K2/K3/K4")
+        return
+    if codebook == LUT_FP16:
+        try:
+            canonical = normalize_trellis_bits(bits)
+        except ValueError as exc:
+            raise ValueError(
+                f"lut_fp16 is defined only for uniform K5/K6, got {bits!r}"
+            ) from exc
+        if is_half_bit_trellis(canonical):
+            raise ValueError(
+                f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
+                f"got codebook {codebook!r}"
+            )
+        if canonical not in (5, 6):
+            raise ValueError("lut_fp16 is defined only for uniform K5/K6")
+        return
+    if codebook == PROCEDURAL_NPK:
+        try:
+            canonical = normalize_trellis_bits(bits)
+        except ValueError as exc:
+            raise ValueError(
+                f"procedural_npk is defined only for K2/K3/K4/K5, got {bits!r}"
+            ) from exc
+        if is_half_bit_trellis(canonical):
+            raise ValueError(
+                f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
+                f"got codebook {codebook!r}"
+            )
+        if canonical not in (2, 3, 4, 5):
+            raise ValueError("procedural_npk is defined only for K2/K3/K4/K5")
+        return
     canonical = normalize_trellis_bits(bits)
     if is_half_bit_trellis(canonical) and codebook != MUL1:
         raise ValueError(
             f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
             f"got codebook {codebook!r}"
         )
-    if codebook == LUT_E4M3 and canonical not in (2, 3, 4):
-        raise ValueError("lut_e4m3 is defined only for K2/K3/K4")
-    if codebook == LUT_FP16 and canonical not in (5, 6):
-        raise ValueError("lut_fp16 is defined only for uniform K5/K6")
-    if codebook == PROCEDURAL_NPK and canonical not in (2, 3, 4, 5):
-        raise ValueError("procedural_npk is defined only for K2/K3/K4/K5")

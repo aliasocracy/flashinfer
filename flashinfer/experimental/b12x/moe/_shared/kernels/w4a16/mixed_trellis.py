@@ -42,7 +42,9 @@ from .host import (
     route_pack_warmup_token_counts,
 )
 from b12x.moe._shared.trellis_codebooks import (
+    MUL1,
     TRELLIS256_INTEGER_BITS,
+    is_half_bit_trellis,
     normalize_trellis_bits,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
@@ -211,6 +213,15 @@ class W4A16MixedTrellisKernel:
                 raise ValueError(f"mixed Trellis {name} requires native t256 weights")
             if moe.element_dtype != "fp16":
                 raise ValueError(f"mixed Trellis {name} requires fp16 GEMM operands")
+            if moe.trellis_codebook == MUL1:
+                raise ValueError(
+                    f"mixed Trellis {name} does not support codebook='mul1'"
+                )
+            if is_half_bit_trellis(moe.trellis_bits):
+                raise ValueError(
+                    f"mixed Trellis {name} does not support half-bit rate "
+                    f"{moe.trellis_bits}"
+                )
         for attr in (
             "size_m",
             "hidden_size",
@@ -969,6 +980,15 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
                 raise ValueError(f"mixed Trellis {name} requires native t256 weights")
             if moe.element_dtype != "fp16":
                 raise ValueError(f"mixed Trellis {name} requires fp16 GEMM operands")
+            if moe.trellis_codebook == MUL1:
+                raise ValueError(
+                    f"mixed Trellis {name} does not support codebook='mul1'"
+                )
+            if is_half_bit_trellis(moe.trellis_bits):
+                raise ValueError(
+                    f"mixed Trellis {name} does not support half-bit rate "
+                    f"{moe.trellis_bits}"
+                )
         for attr in (
             "size_m",
             "hidden_size",

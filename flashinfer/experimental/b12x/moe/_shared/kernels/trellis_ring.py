@@ -25,12 +25,29 @@ class TrellisRateDescriptor:
     symbol_bits: int
     operands_per_symbol: int
 
+    def __post_init__(self) -> None:
+        if (
+            type(self.symbol_bits) is not int
+            or type(self.operands_per_symbol) is not int
+            or (self.symbol_bits, self.operands_per_symbol)
+            not in ((2, 1), (3, 1), (4, 1), (5, 1), (5, 2))
+        ):
+            raise ValueError(
+                "TrellisRateDescriptor supports only scalar K2..K5 or pair25 (5, 2); "
+                f"got ({self.symbol_bits!r}, {self.operands_per_symbol!r})"
+            )
+
     @classmethod
     def scalar(cls, bits: int) -> "TrellisRateDescriptor":
-        bits = int(bits)
-        if bits not in (2, 3, 4, 5):
-            raise ValueError(f"scalar trellis rate must be K2..K5; got K{bits}")
-        return cls(bits, 1)
+        from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+        try:
+            canonical = int(normalize_trellis_bits(bits, allowed=(2, 3, 4, 5)))
+        except ValueError as exc:
+            raise ValueError(
+                f"scalar trellis rate must be K2..K5; got {bits!r}"
+            ) from exc
+        return cls(canonical, 1)
 
     @classmethod
     def pair25(cls) -> "TrellisRateDescriptor":

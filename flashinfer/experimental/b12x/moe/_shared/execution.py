@@ -411,6 +411,11 @@ class MoEWeightPreparationPlan:
                 if self.trellis_pair_kinds is None
                 else frozenset(str(kind).upper() for kind in self.trellis_pair_kinds)
             )
+            if _is_half_bit_trellis(bits) and granularity != "uniform":
+                raise ValueError(
+                    f"half-bit Trellis rate {bits} bpw requires uniform rate "
+                    f"granularity, got {granularity!r}"
+                )
             if granularity in {"uniform", "per_layer", "per_expert"}:
                 if pair_kinds is not None:
                     raise ValueError(

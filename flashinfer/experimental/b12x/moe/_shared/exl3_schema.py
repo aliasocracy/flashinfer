@@ -50,6 +50,7 @@ from .trellis_codebooks import (
     MCG_MULTIPLIER,
     MUL1,
     MUL1_MULTIPLIER,
+    decode_trellis_rate_nibble,
     encode_trellis_rate_nibble,
     is_canonical_trellis_bits,
     trellis_half_bits,
@@ -83,27 +84,19 @@ def layer_filename(layer_index: int) -> str:
     return f"exl3-layer-{int(layer_index):05d}.safetensors"
 
 
-def _encode_rate_nibble(bits: int | float) -> int:
-    if isinstance(bits, bool):
-        raise ValueError(f"rate_code bits cannot be bool, got {bits!r}")
-    if isinstance(bits, float):
-        return encode_trellis_rate_nibble(bits)
-    return int(bits)
-
-
-def _decode_rate_nibble(nibble: int) -> int | float:
-    nibble = int(nibble) & 0xF
-    if nibble in (0xB, 0xD, 0xF):
-        return (nibble & 0x7) / 2.0
-    return nibble
-
-
 def rate_code(low_bits: int | float, high_bits: int | float) -> int:
-    return (_encode_rate_nibble(low_bits) << 4) | _encode_rate_nibble(high_bits)
+    return (encode_trellis_rate_nibble(low_bits) << 4) | encode_trellis_rate_nibble(
+        high_bits
+    )
 
 
 def rate_code_bits(code: int) -> tuple[int | float, int | float]:
-    return _decode_rate_nibble(int(code) >> 4), _decode_rate_nibble(int(code))
+    if isinstance(code, bool) or not isinstance(code, int) or not (0 <= code <= 0xFF):
+        raise ValueError(f"rate_code must be an integer in 0..255, got {code!r}")
+    return (
+        decode_trellis_rate_nibble(code >> 4),
+        decode_trellis_rate_nibble(code & 0xF),
+    )
 
 
 def matrix_slot_bytes(

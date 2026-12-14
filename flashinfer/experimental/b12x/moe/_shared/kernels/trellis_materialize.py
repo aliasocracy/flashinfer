@@ -111,16 +111,21 @@ class IntermediateHadamardUniformMaterializer:
         hidden_axis: str,
         joined_upstream: bool = False,
     ) -> None:
+        from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
         self.experts = int(experts)
         self.k = int(k)
         self.n = int(n)
-        self.bits = int(bits)
+        try:
+            self.bits = int(normalize_trellis_bits(bits, allowed=(2, 3)))
+        except ValueError as exc:
+            raise ValueError(
+                f"uniform materialization supports K2 or K3, got {bits!r}"
+            ) from exc
         self.hidden_axis = str(hidden_axis)
         self.joined_upstream = bool(joined_upstream)
         if self.experts <= 0:
             raise ValueError("experts must be positive")
-        if self.bits not in (2, 3):
-            raise ValueError("uniform materialization supports K2 or K3")
         if self.k <= 0 or self.k % _TILE or self.n <= 0 or self.n % _TILE:
             raise ValueError("uniform materialization requires K,N multiples of 128")
         if self.hidden_axis not in {"k", "n"}:
@@ -854,7 +859,7 @@ def compile_intermediate_hadamard_uniform_upstream_materializer(
         experts=int(experts),
         k=int(hidden),
         n=int(intermediate),
-        bits=int(bits),
+        bits=bits,
         hidden_axis="k",
         joined_upstream=True,
     )
@@ -875,7 +880,7 @@ def compile_intermediate_hadamard_uniform_down_materializer(
         experts=int(experts),
         k=int(intermediate),
         n=int(hidden),
-        bits=int(bits),
+        bits=bits,
         hidden_axis="n",
     )
     return _compile_materializer(materializer, device=torch.device(device))

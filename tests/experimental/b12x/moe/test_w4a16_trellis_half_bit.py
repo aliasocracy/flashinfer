@@ -532,52 +532,103 @@ def test_half_bit_codebook_and_unsupported_paths_fail_closed() -> None:
                 trellis_alphabet="e4m3",
             )
 
-        # Trellis pair kinds reject half-bit in W4A16GemmKernel and W4A16FusedMoeKernel.
-        with pytest.raises(ValueError):
-            W4A16GemmKernel(
-                size_m=8,
-                size_n=256,
-                size_k=256,
-                num_experts=1,
-                top_k=1,
-                mul_topk_weights=False,
-                tile_n=256,
-                tile_k=64,
-                moe_block_size=8,
-                max_m_blocks=1,
-                element_dtype="fp16",
-                weight_layout="trellis_t256",
-                scale_format="e4m3_k32",
-                trellis_bits=bits,
-                trellis_codebook=MUL1,
-                trellis_pair_kind="P33",
-                trellis_rate_axis="n",
-            )
-        with pytest.raises(ValueError):
-            W4A16FusedMoeKernel(
-                size_m=8,
-                hidden_size=256,
-                intermediate_size=256,
-                num_experts=4,
-                top_k=2,
-                activation="silu",
-                apply_router_weight_on_input=False,
-                zero_fc2_output=True,
-                fc1_tile_n=128,
-                fc1_tile_k=64,
-                fc2_tile_n=128,
-                fc2_tile_k=64,
-                moe_block_size=8,
-                max_m_blocks=2,
-                element_dtype="fp16",
-                weight_layout="trellis_t256",
-                scale_format="e4m3_k32",
-                w13_layout="trellis_t256_proj",
-                trellis_bits=bits,
-                trellis_codebook=MUL1,
-                fc1_trellis_pair_kind="P33",
-                fc2_trellis_pair_kind="P33",
-            )
+        # Trellis pair kinds accept integer K3 (positive control) and reject half-bit
+        # across all 6 pair kinds with the pair-bitrate specialization error.
+        for pair_kind in ("P24", "P33", "P43", "P44", "PDYNAMIC", "P33_P43"):
+            if bits == TRELLIS256_HALF_BITS[0]:
+                k3_gemm = W4A16GemmKernel(
+                    size_m=8,
+                    size_n=256,
+                    size_k=256,
+                    num_experts=1,
+                    top_k=1,
+                    mul_topk_weights=False,
+                    tile_n=256,
+                    tile_k=64,
+                    moe_block_size=8,
+                    max_m_blocks=1,
+                    element_dtype="fp16",
+                    weight_layout="trellis_t256",
+                    scale_format="e4m3_k32",
+                    w13_layout="packed",
+                    trellis_bits=3,
+                    trellis_codebook=MUL1,
+                    trellis_pair_kind=pair_kind,
+                    trellis_rate_axis="n",
+                )
+                assert k3_gemm.trellis_bits == 3
+                k3_fused = W4A16FusedMoeKernel(
+                    size_m=8,
+                    hidden_size=256,
+                    intermediate_size=256,
+                    num_experts=4,
+                    top_k=2,
+                    activation="silu",
+                    apply_router_weight_on_input=False,
+                    zero_fc2_output=True,
+                    fc1_tile_n=256,
+                    fc1_tile_k=64,
+                    fc2_tile_n=256,
+                    fc2_tile_k=64,
+                    moe_block_size=8,
+                    max_m_blocks=2,
+                    element_dtype="fp16",
+                    weight_layout="trellis_t256",
+                    scale_format="e4m3_k32",
+                    w13_layout="trellis_t256_proj",
+                    trellis_bits=3,
+                    trellis_codebook=MUL1,
+                    fc1_trellis_pair_kind=pair_kind,
+                    fc2_trellis_pair_kind=pair_kind,
+                )
+                assert k3_fused.trellis_bits == 3
+
+            with pytest.raises(ValueError, match="trellis_bits=3"):
+                W4A16GemmKernel(
+                    size_m=8,
+                    size_n=256,
+                    size_k=256,
+                    num_experts=1,
+                    top_k=1,
+                    mul_topk_weights=False,
+                    tile_n=256,
+                    tile_k=64,
+                    moe_block_size=8,
+                    max_m_blocks=1,
+                    element_dtype="fp16",
+                    weight_layout="trellis_t256",
+                    scale_format="e4m3_k32",
+                    w13_layout="packed",
+                    trellis_bits=bits,
+                    trellis_codebook=MUL1,
+                    trellis_pair_kind=pair_kind,
+                    trellis_rate_axis="n",
+                )
+            with pytest.raises(ValueError, match="trellis_bits=3"):
+                W4A16FusedMoeKernel(
+                    size_m=8,
+                    hidden_size=256,
+                    intermediate_size=256,
+                    num_experts=4,
+                    top_k=2,
+                    activation="silu",
+                    apply_router_weight_on_input=False,
+                    zero_fc2_output=True,
+                    fc1_tile_n=256,
+                    fc1_tile_k=64,
+                    fc2_tile_n=256,
+                    fc2_tile_k=64,
+                    moe_block_size=8,
+                    max_m_blocks=2,
+                    element_dtype="fp16",
+                    weight_layout="trellis_t256",
+                    scale_format="e4m3_k32",
+                    w13_layout="trellis_t256_proj",
+                    trellis_bits=bits,
+                    trellis_codebook=MUL1,
+                    fc1_trellis_pair_kind=pair_kind,
+                    fc2_trellis_pair_kind=pair_kind,
+                )
 
         # Mixed-trellis compilers reject half-bit (even on MCG).
         with pytest.raises(ValueError):
@@ -801,6 +852,9 @@ def test_half_bit_exl3_checkpoint_cpu_roundtrip(tmp_path, bits: float) -> None:
         intermediate_hadamard=False,
         seed=300 + int(bits * 10),
     )
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
     write_exl3_checkpoint(tmp_path, cfg)
     manifest = read_exl3_manifest(tmp_path)
     assert manifest.codebook == MUL1
@@ -808,10 +862,41 @@ def test_half_bit_exl3_checkpoint_cpu_roundtrip(tmp_path, bits: float) -> None:
     assert manifest.rates.bits == bits
     assert manifest.rates.uniform_code() == trellis_uniform_rate_byte(bits)
 
+    # Stamp uniquely tagged gate/up/down slot payloads into the safetensors file
+    # and verify exact byte-for-byte roundtrip on full load and partial TP slice.
+    layer_file = tmp_path / "exl3-layer-00000.safetensors"
+    with safe_open(str(layer_file), framework="pt") as sf:
+        st_metadata = sf.metadata()
+        tensors = {k: sf.get_tensor(k) for k in sf.keys()}
+    section_bytes = matrix_slot_bytes(cfg.hidden_size, bits, bits)
+    assert section_bytes == (cfg.hidden_size // 16) * 32 * trellis_half_bits(bits)
+    tagged_codes = torch.zeros_like(tensors["codes"])
+    for slot in range(cfg.num_slots):
+        cursor = 0
+        for expert in range(cfg.num_experts):
+            for matrix in range(3):
+                idx = torch.arange(section_bytes, dtype=torch.int64)
+                pattern = (
+                    (slot * 37 + expert * 13 + matrix * 5 + idx * 3 + 1) & 0xFF
+                ).to(torch.uint8)
+                tagged_codes[slot, cursor : cursor + section_bytes] = pattern
+                cursor += section_bytes
+    tensors["codes"] = tagged_codes
+    save_file(tensors, str(layer_file), metadata=st_metadata)
+
+    logical_row_bytes = cfg.num_experts * 3 * section_bytes
     layer = read_exl3_layer(tmp_path, manifest, 0, first_slot=0, slot_count=8)
     source, weights = trellis_from_exl3(layer)
     assert source.uniform_bits == bits
     assert int(weights.rate.item()) == trellis_uniform_rate_byte(bits)
+    assert tuple(weights.codes.shape) == (8, logical_row_bytes)
+    assert torch.equal(weights.codes, tagged_codes[:, :logical_row_bytes])
+
+    tp_layer = read_exl3_layer(tmp_path, manifest, 0, first_slot=4, slot_count=4)
+    tp_source, tp_weights = trellis_from_exl3(tp_layer)
+    assert tp_source.uniform_bits == bits
+    assert tuple(tp_weights.codes.shape) == (4, logical_row_bytes)
+    assert torch.equal(tp_weights.codes, tagged_codes[4:8, :logical_row_bytes])
 
     import json
 
@@ -820,6 +905,387 @@ def test_half_bit_exl3_checkpoint_cpu_roundtrip(tmp_path, bits: float) -> None:
     bad_dict["codebook_seed"] = 0xCBAC1FED
     with pytest.raises(ValueError, match="half-bit"):
         Exl3Manifest.from_dict(bad_dict)
+
+
+def test_half_bit_fail_closed_regressions_across_all_boundaries() -> None:
+    """Regression coverage for fail-closed rate boundaries across W4A8, P8, NPK,
+    TrellisMX, exl3_schema, tuning/planning, fused/mixed/gemm constructors, and
+    dense launch validation.
+    """
+    from fractions import Fraction
+
+    from dataclasses import replace
+    from b12x.moe._shared.kernels.npk_state_law import packed_decode_npk_to_e4m3x8
+    from b12x.moe._shared.kernels.trellis_materialize import (
+        IntermediateHadamardUniformMaterializer,
+        compile_intermediate_hadamard_uniform_down_materializer,
+        compile_intermediate_hadamard_uniform_upstream_materializer,
+    )
+    from b12x.moe._shared.kernels.trellis_ring import (
+        TRELLIS_RATE_P25,
+        TrellisRateDescriptor,
+    )
+    from b12x.moe._shared.kernels.w4a16.kernel import (
+        fused_launch as w4a16_fused_launch,
+        gemm_launch as w4a16_gemm_launch,
+    )
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
+        W4A16MixedTrellis3Kernel,
+        W4A16MixedTrellisKernel,
+    )
+    from b12x.moe._shared.kernels.w4a8_phase1 import W4A8MaterializedPhase1Kernel
+    from b12x.moe._shared.kernels.w4a8_phase2 import W4A8MaterializedPhase2Kernel
+    from b12x.moe._shared.p8.plan import P8ProgramSpec
+    from b12x.moe.fused_moe.trellismx import TrellisMxMetadata
+
+    # #1: trellis_materialize rejects bool and half-bit before int() truncation.
+    for bad_bits in (True, 1.5, 2.5, 3.5):
+        with pytest.raises(ValueError, match="K2 or K3"):
+            IntermediateHadamardUniformMaterializer(
+                experts=2,
+                k=512,
+                n=128,
+                bits=bad_bits,  # type: ignore[arg-type]
+                hidden_axis="k",
+            )
+        with pytest.raises(ValueError, match="K2 or K3"):
+            compile_intermediate_hadamard_uniform_upstream_materializer(
+                experts=2,
+                hidden=512,
+                intermediate=128,
+                bits=bad_bits,  # type: ignore[arg-type]
+                device="cpu",
+            )
+        with pytest.raises(ValueError, match="K2 or K3"):
+            compile_intermediate_hadamard_uniform_down_materializer(
+                experts=2,
+                hidden=512,
+                intermediate=128,
+                bits=bad_bits,  # type: ignore[arg-type]
+                device="cpu",
+            )
+
+    # #2: TrellisRateDescriptor, W4A8 phase1/2, NPK, P8, TrellisMX reject half-bit;
+    # TRELLIS_RATE_P25 remains intact and distinct.
+    assert TRELLIS_RATE_P25 == TrellisRateDescriptor(5, 2)
+    assert TRELLIS_RATE_P25.tile_u32 == 20
+    assert (
+        W4A8MaterializedPhase1Kernel(trellis_bits=TRELLIS_RATE_P25).trellis_rate
+        == TRELLIS_RATE_P25
+    )
+    assert (
+        W4A8MaterializedPhase2Kernel(trellis_bits=TRELLIS_RATE_P25).trellis_rate
+        == TRELLIS_RATE_P25
+    )
+    for bad_bits in (True, 1.5, 2.5, 3.5):
+        with pytest.raises(ValueError, match="scalar trellis rate"):
+            TrellisRateDescriptor.scalar(bad_bits)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            TrellisRateDescriptor(bad_bits, 1)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="scalar trellis rate"):
+            W4A8MaterializedPhase1Kernel(
+                num_topk=2,
+                trellis_bits=bad_bits,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="scalar trellis rate"):
+            W4A8MaterializedPhase2Kernel(
+                trellis_bits=bad_bits,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="procedural_npk"):
+            packed_decode_npk_to_e4m3x8(0, 0, bits=bad_bits)  # type: ignore[arg-type]
+        p8_common = dict(
+            rate_set=None,
+            experts=8,
+            hidden=512,
+            intermediate=256,
+            topk=2,
+            swiglu_limit=0.0,
+            full_coupled=True,
+            scale_sandwich=False,
+            mac_override=None,
+            deterministic_output=False,
+            small_m_scheduler=False,
+            force_materialized=None,
+            rp2_direct_max_tokens=8,
+            rp2_skip_input_clear=False,
+            prefill_chunk_tokens=64,
+            compact_input_storage=False,
+            csf_inline_scales=False,
+            p8_down_remainder=False,
+            dx2_phases="both",
+            p8_dx2_rowpack=False,
+            p8_input_rowpack=False,
+            p8_epi_par=False,
+            fc1_tile_n=128,
+            rp2_direct_tile_m=8,
+            grouped_tile_m=64,
+            rp2_stride=1,
+            fc1_warps=8,
+            fc1_pipeline_stages=3,
+            fc1_broadcast_a=False,
+        )
+        assert P8ProgramSpec(trellis_bits=2, **p8_common).rate_set == ("k2",)
+        with pytest.raises(ValueError):
+            P8ProgramSpec(
+                trellis_bits=bad_bits,  # type: ignore[arg-type]
+                **p8_common,
+            )
+
+    base_sidecar = {
+        "law": "procedural-npk",
+        "compander_scale": "2.0",
+        "alphabet": "e4m3",
+        "scale": "ue8m0-k32",
+        "boundary": "coupled-h512-h128-suh-svh-v1",
+        "activation": "silu-cap10",
+        "hidden": "512",
+        "experts_start": "0",
+        "experts_end": "8",
+        "intermediate_per_rank": "256",
+        "topk": "2",
+        "world_size": "1",
+        "slice_begin": "0",
+        "slice_end": "256",
+        "schema": "test-trellismx-sidecar.v1",
+    }
+    assert (
+        TrellisMxMetadata.from_sidecar(
+            {**base_sidecar, "bits": 3},
+            num_experts=8,
+            hidden_size=512,
+            intermediate_size=256,
+            top_k=2,
+        ).bits
+        == 3
+    )
+    for bad_sidecar_bits in (2.5, "2.5", True):
+        with pytest.raises(ValueError, match="integer"):
+            TrellisMxMetadata.from_sidecar(
+                {**base_sidecar, "bits": bad_sidecar_bits},
+                num_experts=8,
+                hidden_size=512,
+                intermediate_size=256,
+                top_k=2,
+            )
+
+    # #3: rate_code / rate_code_bits / trellis_uniform_rate_byte share one canonical
+    # nibble codec and reject aliases (11/13/15) and out-of-range codes (-1, 0x1DD).
+    for alias in (11, 13, 15, 0, 1, 7, True):
+        with pytest.raises(ValueError):
+            rate_code(alias, alias)
+    assert rate_code(Fraction(5, 2), Fraction(5, 2)) == trellis_uniform_rate_byte(
+        Fraction(5, 2)
+    )
+    assert rate_code(Fraction(5, 2), Fraction(5, 2)) == 0xDD
+    for bad_code in (-1, 0x1DD, 0x100, True, 0x00, 0x11, 0x88, 0xAA):
+        with pytest.raises(ValueError):
+            rate_code_bits(bad_code)  # type: ignore[arg-type]
+
+    # #4: MoeDecodeQuery & MoEWeightPreparationPlan reject impossible half-bit combos.
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    base_moe = dict(
+        num_tokens=16,
+        routed_rows=32,
+        num_experts=8,
+        route_num_experts=8,
+        hidden_size=512,
+        intermediate_size=256,
+        top_k=2,
+        quant_mode="w4a16",
+        quant_modes=("w4a16",),
+        source_format="exl3",
+        io_dtype="bfloat16",
+        activation="silu",
+        route_logits_dtype="float32",
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        deterministic_output=False,
+        swiglu_limit=None,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        w13_layout="w31",
+        weight_layouts=("trellis_native",),
+        w4a16_weight_layout="trellis_t256",
+        w4a16_scale_format="e4m3_k32",
+        w4a16_block_size_m=None,
+        fast_math=True,
+        numerical_recipe=None,
+        controls=FrozenMapping({}),
+        trellis_codebook=MUL1,
+        trellis_bits=2.5,
+    )
+    MOE_TUNING.validate_query(MoeDecodeQuery(**base_moe), sm121)
+    for bad_override in (
+        {"trellis_codebook": None},
+        {"quant_mode": "w4a8", "quant_modes": ("w4a8",)},
+        {"quant_mode": "w4a16", "quant_modes": ("w4a16", "w4a8")},
+        {"trellis_rate_granularity": "per_expert"},
+        {"trellis_rate_granularity": "per_layer"},
+        {"trellis_rate_granularity": "per_expert_pair"},
+        {"trellis_pair_kinds": ("P33",)},
+        {"intermediate_hadamard": True},
+    ):
+        with pytest.raises(ValueError):
+            MOE_TUNING.validate_query(
+                MoeDecodeQuery(**{**base_moe, **bad_override}), sm121
+            )
+
+    valid_wp = plan_b12x_fp4_moe_weights(
+        num_experts=8,
+        hidden_size=512,
+        intermediate_size=256,
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        quant_modes="w4a16",
+        source_format="exl3",
+        trellis_bits=2.5,
+        trellis_codebook=MUL1,
+    )
+    for bad_gran in ("per_layer", "per_expert", "per_expert_pair"):
+        with pytest.raises(ValueError, match="uniform"):
+            replace(
+                valid_wp,
+                trellis_rate_granularity=bad_gran,
+                trellis_pair_kinds=(
+                    frozenset({"P33"}) if bad_gran == "per_expert_pair" else None
+                ),
+            )
+
+    # #5: Direct W4A16FusedMoeKernel, fused_launch, and mixed_trellis constructors
+    # reject mul1 + intermediate_hadamard and mul1 / half-bit mixed tiers.
+    with pytest.raises(ValueError, match="intermediate Hadamard"):
+        W4A16FusedMoeKernel(
+            size_m=8,
+            hidden_size=512,
+            intermediate_size=256,
+            num_experts=4,
+            top_k=2,
+            activation="silu",
+            apply_router_weight_on_input=False,
+            zero_fc2_output=True,
+            fc1_tile_n=256,
+            fc1_tile_k=64,
+            fc2_tile_n=256,
+            fc2_tile_k=64,
+            moe_block_size=8,
+            max_m_blocks=2,
+            element_dtype="fp16",
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            w13_layout="trellis_t256_proj",
+            trellis_bits=2.5,
+            trellis_codebook=MUL1,
+            intermediate_rotation=True,
+            full_rotation=True,
+            intermediate_hadamard=True,
+        )
+    with pytest.raises(ValueError, match="intermediate_hadamard"):
+        w4a16_fused_launch.compile_w4a16_fused_moe(
+            size_m=8,
+            hidden_size=512,
+            intermediate_size=256,
+            num_experts=4,
+            top_k=2,
+            activation="silu",
+            apply_router_weight_on_input=False,
+            zero_fc2_output=True,
+            moe_block_size=8,
+            max_m_blocks=2,
+            sms=48,
+            max_shared_mem=101376,
+            element_dtype="fp16",
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            w13_layout="trellis_t256_proj",
+            trellis_bits=2.5,
+            trellis_codebook=MUL1,
+            intermediate_rotation=True,
+            full_rotation=True,
+            intermediate_hadamard=True,
+        )
+
+    mul1_k25_moe = W4A16FusedMoeKernel(
+        size_m=8,
+        hidden_size=512,
+        intermediate_size=256,
+        num_experts=4,
+        top_k=2,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=True,
+        fc1_tile_n=128,
+        fc1_tile_k=64,
+        fc2_tile_n=128,
+        fc2_tile_k=64,
+        moe_block_size=8,
+        max_m_blocks=2,
+        element_dtype="fp16",
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="trellis_t256_proj",
+        trellis_bits=2.5,
+        trellis_codebook=MUL1,
+        intermediate_rotation=True,
+        full_rotation=True,
+    )
+    with pytest.raises(ValueError, match="mul1"):
+        W4A16MixedTrellisKernel(
+            driver=mul1_k25_moe, tier0=mul1_k25_moe, tier1=mul1_k25_moe
+        )
+    with pytest.raises(ValueError, match="mul1"):
+        W4A16MixedTrellis3Kernel(
+            driver=mul1_k25_moe,
+            tier0=mul1_k25_moe,
+            tier1=mul1_k25_moe,
+            tier2=mul1_k25_moe,
+        )
+
+    # #6: Non-trellis weight_layout rejects non-default trellis_bits in GEMM/Fused
+    # constructors & launchers, and dense execution checks launch.kernel.weight_layout.
+    for bad_bits in (2.5, 4, True):
+        with pytest.raises(ValueError, match="trellis_t256"):
+            W4A16GemmKernel(
+                size_m=8,
+                size_n=256,
+                size_k=256,
+                num_experts=1,
+                top_k=1,
+                mul_topk_weights=False,
+                tile_n=128,
+                tile_k=64,
+                moe_block_size=8,
+                max_m_blocks=1,
+                element_dtype="bf16",
+                weight_layout="packed",
+                scale_format="e4m3_k16",
+                trellis_bits=bad_bits,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="trellis_t256"):
+            w4a16_gemm_launch.compile_w4a16_gemm(
+                size_m=8,
+                size_n=256,
+                size_k=256,
+                num_experts=1,
+                top_k=1,
+                mul_topk_weights=False,
+                tile_n=128,
+                tile_k=64,
+                moe_block_size=8,
+                max_m_blocks=1,
+                element_dtype="bf16",
+                weight_layout="packed",
+                scale_format="e4m3_k16",
+                trellis_bits=bad_bits,  # type: ignore[arg-type]
+            )
+
+    # #7: Codebook-specific error messages stay intact for out-of-range integer rates.
+    for bad_npk in (1, 6):
+        with pytest.raises(ValueError, match="procedural_npk"):
+            validate_codebook_bits(PROCEDURAL_NPK, bad_npk)
+    with pytest.raises(ValueError, match="lut_e4m3"):
+        validate_codebook_bits(LUT_E4M3, 1)
+    with pytest.raises(ValueError, match="lut_fp16"):
+        validate_codebook_bits(LUT_FP16, 1)
 
 
 # =============================================================================
@@ -950,7 +1416,10 @@ def test_trellis_linear_half_bit_mul1_parity_and_cuda_graph(
             f"MUL1 dense linear must not allocate a LUT: {args} {kwargs}"
         )
 
+    from b12x.moe._shared.kernels.w4a16.kernel import fused_launch as w4a16_fused_launch
+
     monkeypatch.setattr(w4a16_config, "_trellis256_execution_lut", _forbid_lut)
+    monkeypatch.setattr(w4a16_fused_launch, "_trellis256_execution_lut", _forbid_lut)
 
     device = torch.device("cuda", torch.cuda.current_device())
     gen = torch.Generator(device="cpu").manual_seed(
@@ -1375,15 +1844,39 @@ def test_preparation_session_mixed_half_and_integer_bitrate_mul1_cuda() -> None:
             torch.cuda.synchronize(device)
             assert torch.isfinite(out).all()
 
-            from b12x.moe.fused_moe.trellis_layout import assemble_uniform_slots
-
-            w13_i16, w2_i16 = assemble_uniform_slots(
-                codes,
-                num_experts=num_experts,
-                hidden_size=hidden,
-                bits=bits,
+            # Independent slot unpack directly from raw uint8 codes (not reusing
+            # production assemble_uniform_slots).
+            hidden_tiles = hidden // 16
+            tile_i16 = trellis_tile_i16(bits)
+            section_bytes = hidden_tiles * 32 * trellis_half_bits(bits)
+            w13_i16 = torch.empty(
+                (2, num_experts, hidden_tiles, 2 * slots, tile_i16),
+                dtype=torch.int16,
                 device=device,
             )
+            w2_i16 = torch.empty(
+                (num_experts, 2 * slots, hidden_tiles, tile_i16),
+                dtype=torch.int16,
+                device=device,
+            )
+            for s_idx in range(slots):
+                cursor = 0
+                for e_idx in range(num_experts):
+                    for m_idx in range(3):
+                        raw_sec = (
+                            codes[s_idx, cursor : cursor + section_bytes]
+                            .contiguous()
+                            .view(torch.int16)
+                            .reshape(2, hidden_tiles, tile_i16)
+                            .to(device)
+                        )
+                        cursor += section_bytes
+                        if m_idx < 2:
+                            w13_i16[m_idx, e_idx, :, 2 * s_idx] = raw_sec[0]
+                            w13_i16[m_idx, e_idx, :, 2 * s_idx + 1] = raw_sec[1]
+                        else:
+                            w2_i16[e_idx, 2 * s_idx] = raw_sec[0]
+                            w2_i16[e_idx, 2 * s_idx + 1] = raw_sec[1]
             ref = _reference_full_rotation_mul1_moe(
                 x,
                 w13_proj=w13_i16,
@@ -1407,3 +1900,45 @@ def test_preparation_session_mixed_half_and_integer_bitrate_mul1_cuda() -> None:
             ).item()
             assert cos > 0.9999, f"mixed-session MUL1 {bits} bpw cosine={cos}"
             assert rel_l2 < 1.5e-2, f"mixed-session MUL1 {bits} bpw rel_l2={rel_l2}"
+
+
+@requires_sm12x
+def test_dense_launch_rejects_non_trellis_weight_layout_cuda() -> None:
+    """Verify _run_trellis256_dense_current_device checks launch.kernel.weight_layout."""
+    from types import SimpleNamespace
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    trellis = torch.zeros(
+        (8, 8, trellis_tile_i16(2.5)), dtype=torch.int16, device=device
+    )
+    scale = torch.ones((128,), dtype=torch.float16, device=device)
+    from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_dense_weight
+
+    prepared = prepare_trellis256_dense_weight(
+        trellis,
+        suh=scale,
+        svh=scale,
+        params_dtype=torch.float16,
+        codebook=MUL1,
+    )
+    fake_launch = SimpleNamespace(
+        kernel=SimpleNamespace(
+            weight_layout="packed",
+            moe_block_size=8,
+            max_m_blocks=1,
+            trellis_bits=2.5,
+            trellis_codebook=MUL1,
+            trellis_pair_kind=None,
+            trellis_rate_axis=None,
+            tile_n=128,
+        )
+    )
+    with pytest.raises(ValueError, match="launcher metadata"):
+        w4a16_execution._run_trellis256_dense_current_device(
+            torch.zeros((1, 128), dtype=torch.float16, device=device),
+            prepared,
+            launch=fake_launch,  # type: ignore[arg-type]
+            execution_lut=None,
+            grid_cap=1,
+            hadamard_128=lambda inp, out, *_args: out.copy_(inp),
+        )

@@ -515,15 +515,34 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
                 "MoE trellis_bits must be a canonical supported bitrate in "
                 f"{TRELLIS256_BITS} or None, got {query.trellis_bits!r}"
             )
-        if (
-            is_half_bit_trellis(query.trellis_bits)
-            and query.trellis_codebook is not None
-            and query.trellis_codebook != MUL1
-        ):
-            raise ValueError(
-                f"half-bit MoE trellis_bits={query.trellis_bits} requires "
-                f"trellis_codebook='mul1', got {query.trellis_codebook!r}"
-            )
+        if is_half_bit_trellis(query.trellis_bits):
+            if query.trellis_codebook != MUL1:
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    f"explicit trellis_codebook='mul1', got {query.trellis_codebook!r}"
+                )
+            if query.quant_mode != "w4a16" or query.quant_modes != ("w4a16",):
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    f"quant_mode='w4a16' and quant_modes=('w4a16',), got "
+                    f"quant_mode={query.quant_mode!r}, quant_modes={query.quant_modes!r}"
+                )
+            if query.trellis_rate_granularity not in (None, "uniform"):
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    "uniform rate granularity, got "
+                    f"{query.trellis_rate_granularity!r}"
+                )
+            if query.trellis_pair_kinds:
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} is "
+                    "incompatible with trellis_pair_kinds"
+                )
+            if query.intermediate_hadamard:
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} is "
+                    "incompatible with intermediate_hadamard"
+                )
     if query.trellis_tile_config is not None and (
         not isinstance(query.trellis_tile_config, tuple)
         or len(query.trellis_tile_config) != 4

@@ -92,7 +92,12 @@ class P8ProgramSpec:
         if self.rate_set is None:
             if self.trellis_bits is None:
                 raise ValueError("P8ProgramSpec requires rate_set or trellis_bits")
-            normalized = normalize_rate_set((f"k{int(self.trellis_bits)}",))
+            from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+            canonical_bits = int(
+                normalize_trellis_bits(self.trellis_bits, allowed=(2, 3, 4, 5))
+            )
+            normalized = normalize_rate_set((f"k{canonical_bits}",))
         else:
             normalized = normalize_rate_set(self.rate_set)
         if len(normalized) > 1 and "k5" in normalized:

@@ -210,7 +210,12 @@ class W4A16GemmKernel:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
         if weight_layout not in _WEIGHT_LAYOUTS:
             raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
-        trellis_bits = normalize_trellis_bits(trellis_bits)
+        if weight_layout == "trellis_t256":
+            trellis_bits = normalize_trellis_bits(trellis_bits)
+        else:
+            if type(trellis_bits) is not int or trellis_bits != 3:
+                raise ValueError("trellis_bits is only valid for trellis_t256 weights")
+            trellis_bits = 3
         trellis_codebook = str(trellis_codebook).lower()
         scale_format = _normalize_scale_format(scale_format)
         if weight_layout == "modelopt":

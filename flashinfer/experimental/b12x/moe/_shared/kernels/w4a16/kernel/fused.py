@@ -8,8 +8,10 @@ from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
 from b12x.moe._shared.trellis_codebooks import (
     LUT_E4M3,
+    MUL1,
     is_half_bit_trellis,
     normalize_trellis_bits,
+    validate_codebook_bits,
 )
 from b12x.moe._shared.kernels.activations import GEGLU
 from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
@@ -253,7 +255,12 @@ class W4A16FusedMoeKernel:
         self.swiglu_alpha = float(swiglu_alpha)
         self.swiglu_beta = float(swiglu_beta)
         self.weight_layout = weight_layout
-        self.trellis_bits = normalize_trellis_bits(trellis_bits)
+        if self.weight_layout == "trellis_t256":
+            self.trellis_bits = normalize_trellis_bits(trellis_bits)
+        else:
+            if type(trellis_bits) is not int or trellis_bits != 3:
+                raise ValueError("trellis_bits is only valid for trellis_t256 weights")
+            self.trellis_bits = 3
         self.trellis_codebook = str(trellis_codebook).lower()
         self.trellis_weight_scale_row_rotation = (
             None
@@ -266,6 +273,7 @@ class W4A16FusedMoeKernel:
                     "trellis_t256 codebook must be one of "
                     f"{sorted(_TRELLIS256_CODEBOOKS)}, got {self.trellis_codebook!r}"
                 )
+            validate_codebook_bits(self.trellis_codebook, self.trellis_bits)
         self.fc1_trellis_pair_kind = (
             None
             if fc1_trellis_pair_kind is None
@@ -381,6 +389,10 @@ class W4A16FusedMoeKernel:
         if self.intermediate_hadamard:
             if not self.full_rotation:
                 raise ValueError("intermediate Hadamard requires full rotation")
+            if self.trellis_codebook == MUL1 or is_half_bit_trellis(self.trellis_bits):
+                raise ValueError(
+                    "intermediate Hadamard is incompatible with mul1 and half-bit trellis weights"
+                )
             if int(hidden_size) % 512 != 0:
                 raise ValueError(
                     "intermediate Hadamard requires hidden_size % 512 == 0"

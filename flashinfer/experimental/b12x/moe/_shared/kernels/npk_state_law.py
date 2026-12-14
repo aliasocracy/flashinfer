@@ -254,11 +254,14 @@ def packed_decode_npk_to_e4m3x8(
     one body serves K2 through K5.
     """
 
-    bits = int(bits)
-    if bits not in NPK_RATES:
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    try:
+        bits = int(normalize_trellis_bits(bits, allowed=NPK_RATES))
+    except ValueError as exc:
         raise ValueError(
             f"procedural_npk decodes K2/K3/K4/K5 streams only, got K{bits}"
-        )
+        ) from exc
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
