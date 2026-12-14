@@ -878,8 +878,73 @@ def test_sm121_single_pass_index_width_guard_and_v4_q_angles_gpu() -> None:
             )
 
 
+def _prefill_plan_cpu(
+    *,
+    heads: int,
+    rows: int,
+    swa_width: int,
+    indexed_width: int,
+    cache_format: str,
+    mode: str = "extend",
+    compute_mode: str = "auto",
+    q_angles_present: bool = False,
+    fused_mxfp8_wo: bool = False,
+    mxfp8_heads_per_group: int = 8,
+):
+    from types import SimpleNamespace
+
+    q = torch.empty((rows, heads, 512), dtype=torch.bfloat16)
+    swa_stride = 64 * (528 if cache_format == "deepseek_v41" else 584)
+    idx_stride = 64 * (288 if cache_format == "deepseek_v41" else 584)
+    swa = torch.empty((2, swa_stride), dtype=torch.uint8)
+    idx = torch.empty((8, idx_stride), dtype=torch.uint8) if indexed_width > 0 else None
+    caps = mla.Caps(
+        device="cpu",
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_width=swa_width + indexed_width,
+        swa_width=swa_width,
+        indexed_width=indexed_width,
+        swa_page_size=64,
+        indexed_page_size=64 if indexed_width > 0 else None,
+        max_page_table_width=8
+        if (indexed_width > 0 and cache_format == "deepseek_v41")
+        else 0,
+        cache_format=cache_format,
+        mode=mode,
+        compute_mode=compute_mode,
+        fused_mxfp8_wo=fused_mxfp8_wo,
+    )
+    if fused_mxfp8_wo:
+        wo_out = SimpleNamespace(
+            values=torch.empty(
+                (rows, mxfp8_heads_per_group * 512), dtype=torch.float8_e4m3fn
+            )
+        )
+        inv = mla.invocation_from_tensors(
+            q=q,
+            swa_k_cache=swa,
+            indexed_k_cache=idx,
+            out=None,
+            mxfp8_wo_out=wo_out,
+            positions=torch.zeros((rows,), dtype=torch.int32),
+            cos_sin_cache=torch.zeros((rows, 64), dtype=torch.float32),
+            mxfp8_heads_per_group=mxfp8_heads_per_group,
+            q_angles_present=q_angles_present,
+        )
+    else:
+        inv = mla.invocation_from_tensors(
+            q=q,
+            swa_k_cache=swa,
+            indexed_k_cache=idx,
+            out=torch.empty_like(q),
+            q_angles_present=q_angles_present,
+        )
+    return mla.plan(caps, invocation=inv)
+
+
 def test_dsv4_dual_cache_prefill_widened_swa_width_with_q_angles_cpu() -> None:
-    """Sub-512 DSV4 dual-cache prefill widths widen to 512 (BF16) and admit q_angles."""
+    """DSV4 BF16-QK prefill widths admit q_angles; FP8-container widths fail query validation."""
     from b12x.attention._shared.mla.prefill import dsv4_single_pass_q_angles_supported
 
     assert dsv4_single_pass_q_angles_supported(swa_width=192, has_indexed=True) is True
@@ -896,60 +961,83 @@ def test_dsv4_dual_cache_prefill_widened_swa_width_with_q_angles_cpu() -> None:
 
     for dev in (SM121, SM120, SM103, None):
         for mode in ("extend", "verify", "draft_extend"):
-            for swa_width in (64, 192, 256, 512):
-                q_dual = replace(
+            # Valid DSV4 BF16-QK containers: SWA-only 128 and dual-cache <= 512.
+            valid_dsv4_specs = [
+                (128, 0),
+                (64, 512),
+                (192, 512),
+                (256, 512),
+                (512, 512),
+            ]
+            for swa_width, indexed_width in valid_dsv4_specs:
+                for effort in (AutotuneEffort.DEFAULT, AutotuneEffort.OFF):
+                    q_valid = replace(
+                        _decode_query(
+                            heads=64,
+                            rows=16,
+                            swa_width=swa_width,
+                            indexed_width=indexed_width,
+                            cache_format="deepseek_v4",
+                            effort=effort,
+                        ),
+                        mode=mode,
+                        q_angles_present=True,
+                    )
+                    TUNING.validate_query(q_valid, dev)
+                    cfg = TUNING.default_config(q_valid, dev)
+                    assert cfg.single_pass is True
+                    TUNING.validate_config(q_valid, cfg, dev)
+                    choices = [c for _, c in TUNING.choices(q_valid, dev)]
+                    assert cfg in choices
+
+            # Unsupported DSV4 FP8 containers: SWA-only != 128 (e.g. 192) and dual-cache > 512 (e.g. 1024).
+            for swa_width, indexed_width in ((192, 0), (1024, 512)):
+                q_fp8 = replace(
                     _decode_query(
                         heads=64,
                         rows=16,
                         swa_width=swa_width,
-                        indexed_width=512,
+                        indexed_width=indexed_width,
                         cache_format="deepseek_v4",
                     ),
                     mode=mode,
                     q_angles_present=True,
                 )
-                cfg = TUNING.default_config(q_dual, dev)
-                assert cfg.single_pass is True
-                TUNING.validate_config(q_dual, cfg, dev)
-                choices = [c for _, c in TUNING.choices(q_dual, dev)]
-                assert cfg in choices
+                with pytest.raises(ValueError, match="BF16-QK containers"):
+                    TUNING.validate_query(q_fp8, dev)
+                with pytest.raises(ValueError, match="BF16-QK containers"):
+                    _prefill_plan_cpu(
+                        heads=64,
+                        rows=16,
+                        swa_width=swa_width,
+                        indexed_width=indexed_width,
+                        cache_format="deepseek_v4",
+                        mode=mode,
+                        q_angles_present=True,
+                    )
 
-            # SWA-only sub-512 (other than 128) widens to 512 -> FP8 -> rejected with q_angles.
-            q_swa_fp8 = replace(
-                _decode_query(
-                    heads=64,
-                    rows=16,
-                    swa_width=192,
-                    indexed_width=0,
-                    cache_format="deepseek_v4",
-                ),
-                mode=mode,
-                q_angles_present=True,
-            )
-            with pytest.raises(ValueError, match="BF16 compute mode"):
-                TUNING.validate_config(
-                    q_swa_fp8, TUNING.default_config(q_swa_fp8, dev), dev
+            # DeepSeek V4.1 prefill with q_angles defaults to bf16 across all devices and efforts.
+            for effort in (AutotuneEffort.DEFAULT, AutotuneEffort.OFF):
+                q_v41 = replace(
+                    _decode_query(
+                        heads=64,
+                        rows=16,
+                        swa_width=192,
+                        indexed_width=512,
+                        cache_format="deepseek_v41",
+                        effort=effort,
+                    ),
+                    mode=mode,
+                    q_angles_present=True,
                 )
-
-            # DeepSeek V4.1 prefill with q_angles defaults to bf16 across all devices.
-            q_v41 = replace(
-                _decode_query(
-                    heads=64,
-                    rows=16,
-                    swa_width=192,
-                    indexed_width=512,
-                    cache_format="deepseek_v41",
-                ),
-                mode=mode,
-                q_angles_present=True,
-            )
-            cfg_v41 = TUNING.default_config(q_v41, dev)
-            assert cfg_v41.single_pass is True
-            assert cfg_v41.v41_compute_mode == "bf16"
-            TUNING.validate_config(q_v41, cfg_v41, dev)
-            choices_v41 = [c for _, c in TUNING.choices(q_v41, dev)]
-            assert cfg_v41 in choices_v41
-            assert not any(c.v41_compute_mode == "fp8" for c in choices_v41)
+                TUNING.validate_query(q_v41, dev)
+                cfg_v41 = TUNING.default_config(q_v41, dev)
+                assert cfg_v41.single_pass is True
+                assert cfg_v41.v41_compute_mode == "bf16"
+                TUNING.validate_config(q_v41, cfg_v41, dev)
+                choices_v41 = [c for _, c in TUNING.choices(q_v41, dev)]
+                assert cfg_v41 in choices_v41
+                assert not any(c.v41_compute_mode == "fp8" for c in choices_v41)
 
 
 def test_single_pass_index_width_guards_cpu() -> None:
@@ -1026,6 +1114,57 @@ def test_single_pass_index_width_guards_cpu() -> None:
         st_sp._validate_single_pass_index_widths(replace(good, indexed_indices=None))
     with pytest.raises(ValueError, match="must match prepared indexed_width 512"):
         st_sp._validate_single_pass_index_widths(replace(good, indexed_indices=idx_256))
+
+    # End-to-end wiring: bind_for_preparation and run invoke _validate_single_pass_index_widths.
+    class _StubScratchPlan:
+        def bind(self, **kwargs):
+            return B12XCompressedSparseMLABinding(
+                scratch=None,
+                q=kwargs["q"],
+                swa_indices=kwargs["swa_indices"],
+                swa_lengths=kwargs["swa_lengths"],
+                indexed_indices=kwargs.get("indexed_indices"),
+                indexed_lengths=kwargs.get("indexed_lengths"),
+            )
+
+    st_wired = _PreparedCompressedSparseMla(
+        query=q_dual,
+        config=cfg_sp,
+        scratch_plan=_StubScratchPlan(),
+        launch=None,
+        mapper=None,
+    )
+    out_t = torch.empty((16, 64, 512), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="must match prepared swa_width 128"):
+        st_wired.bind_for_preparation(
+            q=q_t,
+            swa_indices=idx_64,
+            swa_lengths=lens,
+            indexed_indices=idx_512,
+            indexed_lengths=lens,
+        )
+    with pytest.raises(ValueError, match="indexed_indices presence"):
+        st_wired.bind_for_preparation(
+            q=q_t,
+            swa_indices=idx_128,
+            swa_lengths=lens,
+            indexed_indices=None,
+            indexed_lengths=None,
+        )
+    with pytest.raises(ValueError, match="must match prepared indexed_width 512"):
+        st_wired.bind_for_preparation(
+            q=q_t,
+            swa_indices=idx_128,
+            swa_lengths=lens,
+            indexed_indices=idx_256,
+            indexed_lengths=lens,
+        )
+    with pytest.raises(ValueError, match="must match prepared swa_width 128"):
+        st_wired.run(bad_swa, out=out_t)
+    with pytest.raises(ValueError, match="indexed_indices presence"):
+        st_wired.run(replace(good, indexed_indices=None), out=out_t)
+    with pytest.raises(ValueError, match="must match prepared indexed_width 512"):
+        st_wired.run(replace(good, indexed_indices=idx_256), out=out_t)
 
     # Direct _run_sm120_compressed_prefill rejects mismatched swa_indices / indexed_indices widths.
     fake_ws = SimpleNamespace(
@@ -1180,10 +1319,14 @@ def test_retained_q_angles_stride_validation_cpu() -> None:
             st.run(raw_binding, out=out_t)
 
 
-def test_fused_mxfp8_wo_does_not_advertise_or_drop_q_angles_cpu() -> None:
-    """Fused MXFP8 WO kernels hardcode fuse_q_rope=False, so uses_q_angles is False and direct calls reject q_angles."""
-    from types import SimpleNamespace
-
+def test_retained_inv_rope_angles_stride_validation_cpu() -> None:
+    """Retained inv_rope_angles must be contiguous with stride (64, 1) across prepared MG and H24 paths."""
+    from b12x.attention._shared.mla.h24_decode import _normalize_angles
+    from b12x.attention._shared.mla.h24_prefill import (
+        H24PrefillLaunch,
+        _normalize_mxfp8_outputs,
+        launch_h24_prefill,
+    )
     from b12x.attention._shared.mla.prefill_mg import (
         ComputeMode,
         ModelType,
@@ -1193,27 +1336,41 @@ def test_fused_mxfp8_wo_does_not_advertise_or_drop_q_angles_cpu() -> None:
     from b12x.attention.compressed_sparse_mla._preparation import (
         _PreparedCompressedSparseMla,
     )
+    from b12x.attention.compressed_sparse_mla._scratch import (
+        B12XCompressedSparseMLABinding,
+    )
 
+    rows = 16
+    a_contig = torch.randn((rows, 64), dtype=torch.float32)
+    a_3d_contig = torch.randn((rows, 2, 32), dtype=torch.float32)
+    a_interleaved = torch.randn((rows, 32, 2), dtype=torch.float32)
+    a_stride68 = torch.randn((rows, 68), dtype=torch.float32)[:, :64]
+    a_expanded = torch.randn((1, 64), dtype=torch.float32).expand(rows, 64)
+    a_3d_expanded = torch.randn((1, 2, 32), dtype=torch.float32).expand(rows, 2, 32)
+    assert a_stride68.stride() == (68, 1)
+    assert a_expanded.stride() == (0, 1)
+    assert a_3d_expanded.stride() == (0, 32, 1)
+
+    # _PreparedCompressedSparseMla.run rejects non-contiguous inv_rope_angles even when q_angles_present=False.
     query = replace(
         _decode_query(
             heads=64,
-            rows=16,
+            rows=rows,
             swa_width=128,
-            indexed_width=512,
+            indexed_width=0,
             cache_format="deepseek_v41",
         ),
         mode="extend",
-        output_mode="mxfp8_wo",
-        fused_mxfp8_wo=True,
-        mxfp8_heads_per_group=8,
-        mxfp8_positions_dtype="int32",
-        mxfp8_cos_sin_dtype="float32",
-        mxfp8_cos_sin_stride=64,
-        q_angles_present=True,
+        output_mode="internal",
+        q_angles_present=False,
+        mxfp8_inv_rope_heads_per_group=8,
     )
-    cfg = TUNING.default_config(query, SM121)
-    assert cfg.single_pass is True
-    TUNING.validate_config(query, cfg, SM121)
+    cfg = SparseMlaConfig(
+        max_chunks_per_row=1,
+        split_chunk_size=1,
+        single_pass=True,
+        v41_compute_mode="bf16",
+    )
     st = _PreparedCompressedSparseMla(
         query=query,
         config=cfg,
@@ -1222,33 +1379,172 @@ def test_fused_mxfp8_wo_does_not_advertise_or_drop_q_angles_cpu() -> None:
         mapper=None,
     )
     assert st.uses_q_angles is False
+    assert st.uses_mxfp8_inv_rope_out is True
 
-    # Direct run_unified_prefill_mg rejects combining mxfp8_wo_out with q_angles.
-    q_t = torch.empty((16, 64, 512), dtype=torch.bfloat16)
-    kv_t = torch.empty((1, 64, 656), dtype=torch.uint8)
-    idx_t = torch.zeros((16, 128), dtype=torch.int32)
-    lens_t = torch.full((16,), 128, dtype=torch.int32)
-    q_angles = torch.randn((16, 64), dtype=torch.float32)
-    with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
-        run_unified_prefill_mg(
-            q=q_t,
-            kv_cache=kv_t,
-            topk_indices=idx_t,
+    q_t = torch.empty((rows, 64, 512), dtype=torch.bfloat16)
+    idx_t = torch.zeros((rows, 128), dtype=torch.int32)
+    lens_t = torch.full((rows,), 128, dtype=torch.int32)
+    binding = B12XCompressedSparseMLABinding(
+        scratch=None,
+        q=q_t,
+        swa_indices=idx_t,
+        swa_lengths=lens_t,
+    )
+    mxfp8_vals = torch.empty((8, rows, 8 * 512), dtype=torch.float8_e4m3fn)
+    mxfp8_sc = torch.empty((8, 1, 32, 32, 4, 4), dtype=torch.uint8)
+    for bad in (a_stride68, a_expanded, a_3d_expanded):
+        with pytest.raises(ValueError, match="must be contiguous"):
+            st.run(
+                binding,
+                out_mxfp8_values=mxfp8_vals,
+                out_mxfp8_scale_mma=mxfp8_sc,
+                inv_rope_angles=bad,
+            )
+
+    # Retained prefill_mg rejects non-contiguous inv_rope_angles when prepared is not None.
+    kv_t = torch.empty((2, 64 * 528), dtype=torch.uint8)
+    for bad in (a_stride68, a_expanded, a_3d_expanded):
+        with pytest.raises(ValueError, match="must be contiguous"):
+            run_unified_prefill_mg(
+                q=q_t,
+                kv_cache=kv_t,
+                topk_indices=idx_t,
+                sm_scale=512**-0.5,
+                compute_mode=ComputeMode.BF16,
+                model_type=ModelType.DSV41,
+                scale_format=ScaleFormat.NVFP4_E4M3,
+                topk_length=lens_t,
+                page_block_size=64,
+                output=None,
+                out_mxfp8_values=mxfp8_vals,
+                out_mxfp8_scale_mma=mxfp8_sc,
+                inv_rope_angles=bad,
+                mxfp8_heads_per_group=8,
+                prepared=(object(),),
+            )
+
+    # H24 angle normalization and prepared launch_h24_prefill enforce contiguous stride (64, 1).
+    _normalize_angles(a_contig, rows, require_contiguous=True)
+    _normalize_angles(a_3d_contig, rows, require_contiguous=True)
+    h24_vals = torch.empty((3, rows, 8 * 512), dtype=torch.float8_e4m3fn)
+    h24_sc = torch.empty((3, 1, 32, 32, 4, 4), dtype=torch.uint8)
+    _normalize_mxfp8_outputs(
+        h24_vals,
+        h24_sc,
+        a_contig,
+        num_tokens=rows,
+        device=torch.device("cpu"),
+        mxfp8_heads_per_group=8,
+        require_contiguous=True,
+    )
+    for bad in (a_stride68, a_expanded, a_3d_expanded):
+        with pytest.raises(ValueError, match="must be contiguous"):
+            _normalize_angles(bad, rows, require_contiguous=True)
+        with pytest.raises(ValueError, match="must be contiguous"):
+            _normalize_mxfp8_outputs(
+                h24_vals,
+                h24_sc,
+                bad,
+                num_tokens=rows,
+                device=torch.device("cpu"),
+                mxfp8_heads_per_group=8,
+                require_contiguous=True,
+            )
+
+    q_h24 = torch.empty((rows, 24, 512), dtype=torch.bfloat16)
+    lse_h24 = torch.empty((rows, 24), dtype=torch.float32)
+    sink_h24 = torch.zeros((24,), dtype=torch.float32)
+    kv_flat = torch.empty((2 * 64 * 528,), dtype=torch.uint8)
+    prep_mxfp8 = H24PrefillLaunch(
+        program=object(),
+        num_splits=1,
+        fuse_rope=False,
+        fuse_mxfp8_out=True,
+        fuse_mxfp8_wo=False,
+    )
+    for bad in (a_stride68, a_expanded, a_3d_expanded):
+        with pytest.raises(ValueError, match="must be contiguous"):
+            launch_h24_prefill(
+                q_h24,
+                kv_flat,
+                idx_t,
+                lens_t,
+                sink_h24,
+                None,
+                lse_h24,
+                kv_flat,
+                idx_t,
+                lens_t,
+                sm_scale=512**-0.5,
+                latent_scale=1.0,
+                page_block_size=64,
+                num_tiles=2,
+                topk=128,
+                stride_kv_block=64 * 528,
+                has_sink=True,
+                has_extra=False,
+                pbs_extra=64,
+                num_main_tiles=2,
+                extra_topk=0,
+                stride_extra_kv_block=0,
+                out_mxfp8_values=h24_vals,
+                out_mxfp8_scale_mma=h24_sc,
+                inv_rope_angles=bad,
+                mxfp8_heads_per_group=8,
+                prepared=prep_mxfp8,
+            )
+    prep_rope = H24PrefillLaunch(
+        program=object(),
+        num_splits=1,
+        fuse_rope=True,
+        fuse_mxfp8_out=False,
+        fuse_mxfp8_wo=False,
+        split_angles=True,
+    )
+    out_h24 = torch.empty((rows, 24, 512), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="q_angles layout differs"):
+        launch_h24_prefill(
+            q_h24,
+            kv_flat,
+            idx_t,
+            lens_t,
+            sink_h24,
+            out_h24,
+            lse_h24,
+            kv_flat,
+            idx_t,
+            lens_t,
             sm_scale=512**-0.5,
-            compute_mode=ComputeMode.BF16,
-            model_type=ModelType.DSV41,
-            scale_format=ScaleFormat.NVFP4_E4M3,
-            topk_length=lens_t,
+            latent_scale=1.0,
             page_block_size=64,
-            q_angles=q_angles,
-            output=None,
-            mxfp8_wo_out=SimpleNamespace(),
-            positions=torch.zeros((16,), dtype=torch.int32),
-            cos_sin_cache=torch.zeros((16, 64), dtype=torch.float32),
-            mxfp8_heads_per_group=8,
+            num_tiles=2,
+            topk=128,
+            stride_kv_block=64 * 528,
+            has_sink=True,
+            has_extra=False,
+            pbs_extra=64,
+            num_main_tiles=2,
+            extra_topk=0,
+            stride_extra_kv_block=0,
+            angles=a_interleaved,
+            prepared=prep_rope,
         )
 
-    # Prepared bind_for_preparation and run reject both explicit and bound q_angles on fused_mxfp8_wo plans.
+
+def test_fused_mxfp8_wo_does_not_advertise_or_drop_q_angles_cpu() -> None:
+    """Non-H24 fused MXFP8 WO rejects q_angles at plan/bind/run; H24 DSV4.1 BF16 preserves fused Q-RoPE."""
+    from types import SimpleNamespace
+
+    from b12x.attention._shared.mla.h24_prefill import H24PrefillLaunch
+    from b12x.attention._shared.mla.prefill_mg import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        run_unified_prefill_mg,
+    )
+    from b12x.attention.compressed_sparse_mla._preparation import (
+        _PreparedCompressedSparseMla,
+    )
     from b12x.attention.compressed_sparse_mla._scratch import (
         B12XCompressedSparseMLABinding,
     )
@@ -1260,42 +1556,100 @@ def test_fused_mxfp8_wo_does_not_advertise_or_drop_q_angles_cpu() -> None:
                 q=kwargs["q"],
                 swa_indices=kwargs["swa_indices"],
                 swa_lengths=kwargs["swa_lengths"],
+                indexed_indices=kwargs.get("indexed_indices"),
+                indexed_lengths=kwargs.get("indexed_lengths"),
                 q_angles=kwargs.get("q_angles"),
             )
 
+    # 1. Non-H24 (64-head DSV4.1 and 24-head DSV4) fused_mxfp8_wo + q_angles fails query validation and plan().
+    for cache_format, heads in (("deepseek_v41", 64), ("deepseek_v4", 24)):
+        bad_query = replace(
+            _decode_query(
+                heads=heads,
+                rows=16,
+                swa_width=128,
+                indexed_width=512,
+                cache_format=cache_format,
+            ),
+            mode="extend",
+            output_mode="mxfp8_wo",
+            fused_mxfp8_wo=True,
+            mxfp8_heads_per_group=8,
+            mxfp8_positions_dtype="int32",
+            mxfp8_cos_sin_dtype="float32",
+            mxfp8_cos_sin_stride=64,
+            q_angles_present=True,
+        )
+        contract = contract_for_query(bad_query)
+        with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+            contract.validate_query(bad_query, None)
+        with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+            _prefill_plan_cpu(
+                heads=heads,
+                rows=16,
+                swa_width=128,
+                indexed_width=512,
+                cache_format=cache_format,
+                mode="extend",
+                q_angles_present=True,
+                fused_mxfp8_wo=True,
+                mxfp8_heads_per_group=8,
+            )
+
+    # 2. Direct run_unified_prefill_mg reports the fused-WO Q-RoPE error in both BF16 and FP8 compute modes.
+    q_t = torch.empty((16, 64, 512), dtype=torch.bfloat16)
+    kv_t = torch.empty((1, 64, 656), dtype=torch.uint8)
+    idx_t = torch.zeros((16, 128), dtype=torch.int32)
+    lens_t = torch.full((16,), 128, dtype=torch.int32)
+    q_angles = torch.randn((16, 64), dtype=torch.float32)
+    for cmode in (ComputeMode.BF16, ComputeMode.FP8):
+        with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+            run_unified_prefill_mg(
+                q=q_t,
+                kv_cache=kv_t,
+                topk_indices=idx_t,
+                sm_scale=512**-0.5,
+                compute_mode=cmode,
+                model_type=ModelType.DSV41,
+                scale_format=ScaleFormat.NVFP4_E4M3,
+                topk_length=lens_t,
+                page_block_size=64,
+                q_angles=q_angles,
+                output=None,
+                mxfp8_wo_out=SimpleNamespace(),
+                positions=torch.zeros((16,), dtype=torch.int32),
+                cos_sin_cache=torch.zeros((16, 64), dtype=torch.float32),
+                mxfp8_heads_per_group=8,
+            )
+
+    # 3. Prepared non-H24 fused_mxfp8_wo plan (q_angles_present=False) rejects runtime explicit and bound q_angles.
+    non_h24_plan = _prefill_plan_cpu(
+        heads=64,
+        rows=16,
+        swa_width=128,
+        indexed_width=512,
+        cache_format="deepseek_v41",
+        mode="extend",
+        q_angles_present=False,
+        fused_mxfp8_wo=True,
+        mxfp8_heads_per_group=8,
+    )
+    q_plan = non_h24_plan.query
+    c_plan = contract_for_query(q_plan).default_config(q_plan, SM121)
+    st_plan = _PreparedCompressedSparseMla(
+        query=q_plan,
+        config=c_plan,
+        scratch_plan=_StubScratchPlan(),
+        launch=None,
+        mapper=None,
+    )
+    assert st_plan.uses_q_angles is False
     pos_t = torch.zeros((16,), dtype=torch.int32)
     cs_t = torch.zeros((16, 64), dtype=torch.float32)
     idx_k_t = torch.zeros((16, 512), dtype=torch.int32)
     idx_lens_t = torch.full((16,), 512, dtype=torch.int32)
-    for q_angles_present in (False, True):
-        q_plan = replace(query, q_angles_present=q_angles_present)
-        c_plan = TUNING.default_config(q_plan, SM121)
-        st_plan = _PreparedCompressedSparseMla(
-            query=q_plan,
-            config=c_plan,
-            scratch_plan=_StubScratchPlan(),
-            launch=None,
-            mapper=None,
-        )
-        assert st_plan.uses_q_angles is False
-        with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
-            st_plan.bind_for_preparation(
-                q=q_t,
-                swa_indices=idx_t,
-                swa_lengths=lens_t,
-                q_angles=q_angles,
-            )
-        binding_no_angles = B12XCompressedSparseMLABinding(
-            scratch=None,
-            q=q_t,
-            swa_indices=idx_t,
-            swa_lengths=lens_t,
-            indexed_indices=idx_k_t,
-            indexed_lengths=idx_lens_t,
-            q_angles=None,
-        )
-        binding_with_angles = B12XCompressedSparseMLABinding(
-            scratch=None,
+    with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+        st_plan.bind_for_preparation(
             q=q_t,
             swa_indices=idx_t,
             swa_lengths=lens_t,
@@ -1303,15 +1657,144 @@ def test_fused_mxfp8_wo_does_not_advertise_or_drop_q_angles_cpu() -> None:
             indexed_lengths=idx_lens_t,
             q_angles=q_angles,
         )
-        common_run_kwargs = dict(
-            mxfp8_wo_out=SimpleNamespace(),
-            positions=pos_t,
-            cos_sin_cache=cs_t,
+    binding_no_angles = B12XCompressedSparseMLABinding(
+        scratch=None,
+        q=q_t,
+        swa_indices=idx_t,
+        swa_lengths=lens_t,
+        indexed_indices=idx_k_t,
+        indexed_lengths=idx_lens_t,
+        q_angles=None,
+    )
+    binding_with_angles = B12XCompressedSparseMLABinding(
+        scratch=None,
+        q=q_t,
+        swa_indices=idx_t,
+        swa_lengths=lens_t,
+        indexed_indices=idx_k_t,
+        indexed_lengths=idx_lens_t,
+        q_angles=q_angles,
+    )
+    common_run_kwargs = dict(
+        mxfp8_wo_out=SimpleNamespace(),
+        positions=pos_t,
+        cos_sin_cache=cs_t,
+        mxfp8_heads_per_group=8,
+        indexed_k_cache=kv_t,
+        indexed_page_size=q_plan.indexed_page_size,
+    )
+    with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+        st_plan.run(binding_no_angles, q_angles=q_angles, **common_run_kwargs)
+    with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+        st_plan.run(binding_with_angles, **common_run_kwargs)
+
+    # 4. H24 (24-head DSV4.1) fused_mxfp8_wo + q_angles validates, selects BF16 across all devices, and preserves uses_q_angles.
+    for indexed_width in (0, 512):
+        h24_plan = _prefill_plan_cpu(
+            heads=24,
+            rows=16,
+            swa_width=128,
+            indexed_width=indexed_width,
+            cache_format="deepseek_v41",
+            mode="extend",
+            q_angles_present=True,
+            fused_mxfp8_wo=True,
             mxfp8_heads_per_group=8,
-            indexed_k_cache=kv_t,
-            indexed_page_size=q_plan.indexed_page_size,
         )
-        with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
-            st_plan.run(binding_no_angles, q_angles=q_angles, **common_run_kwargs)
-        with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
-            st_plan.run(binding_with_angles, **common_run_kwargs)
+        h24_contract = contract_for_query(h24_plan.query)
+        for dev in (SM121, SM120, SM103, None):
+            for effort in (AutotuneEffort.DEFAULT, AutotuneEffort.OFF):
+                h24_q = replace(h24_plan.query, autotune_effort=effort)
+                h24_contract.validate_query(h24_q, dev)
+                h24_cfg = h24_contract.default_config(h24_q, dev)
+                assert h24_cfg.single_pass is True
+                assert h24_cfg.v41_compute_mode == "bf16"
+                h24_contract.validate_config(h24_q, h24_cfg, dev)
+                h24_choices = [c for _, c in h24_contract.choices(h24_q, dev)]
+                assert h24_cfg in h24_choices
+                assert not any(c.v41_compute_mode == "fp8" for c in h24_choices)
+
+    h24_launch = H24PrefillLaunch(
+        program=object(),
+        num_splits=1,
+        fuse_rope=True,
+        fuse_mxfp8_out=False,
+        fuse_mxfp8_wo=True,
+    )
+    h24_q_dual = _prefill_plan_cpu(
+        heads=24,
+        rows=16,
+        swa_width=128,
+        indexed_width=512,
+        cache_format="deepseek_v41",
+        mode="extend",
+        q_angles_present=True,
+        fused_mxfp8_wo=True,
+        mxfp8_heads_per_group=8,
+    ).query
+    h24_cfg_dual = contract_for_query(h24_q_dual).default_config(h24_q_dual, SM120)
+    st_h24 = _PreparedCompressedSparseMla(
+        query=h24_q_dual,
+        config=h24_cfg_dual,
+        scratch_plan=_StubScratchPlan(),
+        launch=(h24_launch,),
+        mapper=None,
+    )
+    assert st_h24.uses_q_angles is True
+    q_h24 = torch.empty((16, 24, 512), dtype=torch.bfloat16)
+    st_h24.bind_for_preparation(
+        q=q_h24,
+        swa_indices=idx_t,
+        swa_lengths=lens_t,
+        indexed_indices=idx_k_t,
+        indexed_lengths=idx_lens_t,
+        q_angles=q_angles,
+    )
+    bad_q_angles = torch.randn((16, 68), dtype=torch.float32)[:, :64]
+    with pytest.raises(ValueError, match="must be contiguous"):
+        st_h24.bind_for_preparation(
+            q=q_h24,
+            swa_indices=idx_t,
+            swa_lengths=lens_t,
+            indexed_indices=idx_k_t,
+            indexed_lengths=idx_lens_t,
+            q_angles=bad_q_angles,
+        )
+    h24_binding_bad = B12XCompressedSparseMLABinding(
+        scratch=None,
+        q=q_h24,
+        swa_indices=idx_t,
+        swa_lengths=lens_t,
+        indexed_indices=idx_k_t,
+        indexed_lengths=idx_lens_t,
+        q_angles=bad_q_angles,
+    )
+    with pytest.raises(ValueError, match="must be contiguous"):
+        st_h24.run(h24_binding_bad, **common_run_kwargs)
+
+    # H24 fused_mxfp8_wo without q_angles_present rejects unexpected runtime q_angles.
+    h24_no_rope_q = replace(h24_q_dual, q_angles_present=False)
+    h24_no_rope_launch = H24PrefillLaunch(
+        program=object(),
+        num_splits=1,
+        fuse_rope=False,
+        fuse_mxfp8_out=False,
+        fuse_mxfp8_wo=True,
+    )
+    st_h24_no_rope = _PreparedCompressedSparseMla(
+        query=h24_no_rope_q,
+        config=h24_cfg_dual,
+        scratch_plan=_StubScratchPlan(),
+        launch=(h24_no_rope_launch,),
+        mapper=None,
+    )
+    assert st_h24_no_rope.uses_q_angles is False
+    with pytest.raises(ValueError, match="does not support fused Q-RoPE"):
+        st_h24_no_rope.bind_for_preparation(
+            q=q_h24,
+            swa_indices=idx_t,
+            swa_lengths=lens_t,
+            indexed_indices=idx_k_t,
+            indexed_lengths=idx_lens_t,
+            q_angles=q_angles,
+        )

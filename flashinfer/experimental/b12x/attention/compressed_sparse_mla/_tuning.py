@@ -220,12 +220,25 @@ def _split_config(query: SparseMlaQuery, max_chunks: int):
     )
 
 
+def _fused_mxfp8_wo_q_angles_supported(query: SparseMlaQuery) -> bool:
+    return (
+        query.cache_format == "deepseek_v41"
+        and query.mode in ("extend", "verify", "draft_extend")
+        and query.num_q_heads == 24
+        and query.qk_head_dim == 512
+        and bool(query.q_stride)
+        and query.q_stride[-1] == 1
+    )
+
+
 def _single_pass_q_angles_compatible(
     query: SparseMlaQuery,
     v41_compute_mode: str,
 ) -> bool:
-    if not query.q_angles_present or query.fused_mxfp8_wo:
+    if not query.q_angles_present:
         return True
+    if query.fused_mxfp8_wo:
+        return _fused_mxfp8_wo_q_angles_supported(query) and v41_compute_mode == "bf16"
     if query.cache_format == "deepseek_v41":
         return v41_compute_mode == "bf16"
     from b12x.attention._shared.mla.prefill import (
@@ -254,7 +267,14 @@ def _default_config(
             if query.cache_format == "deepseek_v41"
             and (
                 is_sm12x
-                or (single_pass and query.q_angles_present and not query.fused_mxfp8_wo)
+                or (
+                    single_pass
+                    and query.q_angles_present
+                    and (
+                        not query.fused_mxfp8_wo
+                        or _fused_mxfp8_wo_q_angles_supported(query)
+                    )
+                )
             )
             else "fp8"
         )
@@ -405,6 +425,35 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
         raise ValueError("compressed MLA tensor alignments must be positive")
     if query.q_alignment % 16:
         raise ValueError("compressed MLA Q requires 16-byte alignment")
+    if (
+        query.fused_mxfp8_wo
+        and query.q_angles_present
+        and not _fused_mxfp8_wo_q_angles_supported(query)
+    ):
+        raise ValueError(
+            "fused MLA->MXFP8 WO output does not support fused Q-RoPE (q_angles) "
+            "except on 24-head DeepSeek V4.1 BF16 H24 prefill"
+        )
+    if (
+        query.cache_format == "deepseek_v4"
+        and query.mode in ("extend", "verify", "draft_extend")
+        and query.q_angles_present
+        and not query.fused_mxfp8_wo
+    ):
+        from b12x.attention._shared.mla.prefill import (
+            dsv4_single_pass_q_angles_supported,
+        )
+
+        if not dsv4_single_pass_q_angles_supported(
+            swa_width=query.swa_width,
+            has_indexed=query.indexed_cache_present,
+        ):
+            raise ValueError(
+                "DeepSeek V4 single-pass prefill fused Q-RoPE (q_angles) requires "
+                "BF16-QK containers (SWA-only swa_width==128 or dual-cache "
+                f"0 < swa_width <= 512), got swa_width={query.swa_width} with "
+                f"indexed_cache_present={query.indexed_cache_present}"
+            )
 
 
 def _validate_config(

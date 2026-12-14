@@ -33,7 +33,13 @@ from ._scratch import (
     B12XCompressedSparseMLAScratchCaps,
     plan_compressed_sparse_mla_scratch,
 )
-from ._tuning import SparseMlaConfig, SparseMlaQuery, TUNING, contract_for_query
+from ._tuning import (
+    SparseMlaConfig,
+    SparseMlaQuery,
+    TUNING,
+    _fused_mxfp8_wo_q_angles_supported,
+    contract_for_query,
+)
 
 
 def _alignment(tensor: torch.Tensor) -> int:
@@ -643,7 +649,8 @@ def _lower_prefill_launch(
         )
         q_angles = (
             _fake((query.query_rows, 64), dtype=torch.float32, device=device)
-            if query.q_angles_present and not query.fused_mxfp8_wo
+            if query.q_angles_present
+            and (not query.fused_mxfp8_wo or _fused_mxfp8_wo_q_angles_supported(query))
             else None
         )
         mxfp8_kw: dict[str, object] = {}
@@ -876,15 +883,32 @@ class _PreparedCompressedSparseMla:
     mapper: object | None
     h24_split_arrive: torch.Tensor | None = None
 
+    def _h24_prefill_launch(self) -> object | None:
+        from b12x.attention._shared.mla.h24_prefill import H24PrefillLaunch
+
+        if isinstance(self.launch, H24PrefillLaunch):
+            return self.launch
+        if (
+            isinstance(self.launch, tuple)
+            and len(self.launch) == 1
+            and isinstance(self.launch[0], H24PrefillLaunch)
+        ):
+            return self.launch[0]
+        return None
+
     @property
     def uses_q_angles(self) -> bool:
-        return bool(
-            self.query.q_angles_present
-            and not self.query.fused_mxfp8_wo
-            and (
+        if not self.query.q_angles_present:
+            return False
+        if self.query.fused_mxfp8_wo:
+            h24_launch = self._h24_prefill_launch()
+            return bool(
                 self.config.single_pass
-                or bool(getattr(self.launch, "h24_q_rope", False))
+                and h24_launch is not None
+                and h24_launch.fuse_rope
             )
+        return bool(
+            self.config.single_pass or bool(getattr(self.launch, "h24_q_rope", False))
         )
 
     @property
@@ -930,42 +954,54 @@ class _PreparedCompressedSparseMla:
                 f"indexed_width {self.query.indexed_width}"
             )
 
-    def _validate_q_angles(self, q_angles: torch.Tensor | None, *, rows: int) -> None:
-        if q_angles is None or not self.uses_q_angles:
-            return
-        if q_angles.dtype != torch.float32:
+    @staticmethod
+    def _validate_retained_angles(
+        angles: torch.Tensor, *, rows: int, name: str
+    ) -> None:
+        if angles.dtype != torch.float32:
             raise TypeError(
-                f"compressed MLA q_angles must be float32, got {q_angles.dtype}"
+                f"compressed MLA {name} must be float32, got {angles.dtype}"
             )
-        if q_angles.ndim == 3 and tuple(q_angles.shape) == (rows, 2, 32):
-            if not q_angles.is_contiguous() or tuple(
-                int(s) for s in q_angles.stride()
-            ) != (64, 32, 1):
+        if angles.ndim == 3 and tuple(angles.shape) == (rows, 2, 32):
+            if not angles.is_contiguous() or tuple(int(s) for s in angles.stride()) != (
+                64,
+                32,
+                1,
+            ):
                 raise ValueError(
-                    "compressed MLA retained q_angles must be contiguous with "
+                    f"compressed MLA retained {name} must be contiguous with "
                     f"shape ({rows}, 2, 32) and stride (64, 32, 1), got "
-                    f"shape {tuple(q_angles.shape)} and stride {tuple(q_angles.stride())}"
+                    f"shape {tuple(angles.shape)} and stride {tuple(angles.stride())}"
                 )
             return
-        if q_angles.ndim != 2 or tuple(q_angles.shape) != (rows, 64):
+        if angles.ndim != 2 or tuple(angles.shape) != (rows, 64):
             raise ValueError(
-                "compressed MLA retained q_angles must have shape "
-                f"({rows}, 64) or ({rows}, 2, 32), got {tuple(q_angles.shape)}"
+                f"compressed MLA retained {name} must have shape "
+                f"({rows}, 64) or ({rows}, 2, 32), got {tuple(angles.shape)}"
             )
-        if not q_angles.is_contiguous() or tuple(int(s) for s in q_angles.stride()) != (
+        if not angles.is_contiguous() or tuple(int(s) for s in angles.stride()) != (
             64,
             1,
         ):
             raise ValueError(
-                "compressed MLA retained q_angles must be contiguous with "
+                f"compressed MLA retained {name} must be contiguous with "
                 f"shape ({rows}, 64) and stride (64, 1), got "
-                f"shape {tuple(q_angles.shape)} and stride {tuple(q_angles.stride())}"
+                f"shape {tuple(angles.shape)} and stride {tuple(angles.stride())}"
             )
+
+    def _validate_q_angles(self, q_angles: torch.Tensor | None, *, rows: int) -> None:
+        if q_angles is None or not self.uses_q_angles:
+            return
+        self._validate_retained_angles(q_angles, rows=rows, name="q_angles")
 
     def bind_for_preparation(self, **kwargs) -> B12XCompressedSparseMLABinding:
         raw_q = kwargs.get("q")
         raw_q_angles = kwargs.get("q_angles")
-        if self.query.fused_mxfp8_wo and raw_q_angles is not None:
+        if (
+            self.query.fused_mxfp8_wo
+            and not self.uses_q_angles
+            and raw_q_angles is not None
+        ):
             raise ValueError(
                 "fused MLA->MXFP8 WO output does not support fused Q-RoPE (q_angles)"
             )
@@ -1080,6 +1116,12 @@ class _PreparedCompressedSparseMla:
                 if out_mxfp8_values is None or out_mxfp8_scale_mma is None:
                     raise ValueError(
                         "compressed MLA fused MXFP8 inv-RoPE plan requires out_mxfp8_values and out_mxfp8_scale_mma"
+                    )
+                if inv_rope_angles is not None:
+                    self._validate_retained_angles(
+                        inv_rope_angles,
+                        rows=int(binding.q.shape[0]),
+                        name="inv_rope_angles",
                     )
             elif out_mxfp8_values is not None or out_mxfp8_scale_mma is not None:
                 raise ValueError(

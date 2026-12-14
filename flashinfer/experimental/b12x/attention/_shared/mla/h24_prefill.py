@@ -232,6 +232,7 @@ class H24PrefillLaunch:
     fuse_mxfp8_wo: bool = False
     mid_out_stride: tuple[int, ...] | None = None
     mid_lse_stride: tuple[int, ...] | None = None
+    split_angles: bool = True
 
     @property
     def __b12x_programs__(self):
@@ -6906,6 +6907,7 @@ def _normalize_mxfp8_outputs(
     device: torch.device | None = None,
     mxfp8_heads_per_group: int | None = None,
     fallback_angles: torch.Tensor | None = None,
+    require_contiguous: bool = False,
 ):
     """Validate and flatten MXFP8 TDG output buffers + split FP32 inv-RoPE angles."""
     if out_mxfp8_values is None or out_mxfp8_scale_mma is None:
@@ -6953,7 +6955,9 @@ def _normalize_mxfp8_outputs(
             f"inv_rope_angles must reside on q.device ({device}), got {angles_src.device}"
         )
     num_tok = int(num_tokens)
-    inv_rope_angles_2d, inv_split = _normalize_angles(angles_src, num_tok)
+    inv_rope_angles_2d, inv_split = _normalize_angles(
+        angles_src, num_tok, require_contiguous=require_contiguous
+    )
     if not inv_split:
         raise ValueError(
             "H24 prefill fused MXFP8 inv-RoPE requires split [rows, 64] FP32 inv_rope_angles"
@@ -7358,7 +7362,9 @@ def launch_h24_prefill(
         raise ValueError(
             f"H24 dual-cache prefill requires num_main_tiles>=1, got {num_main_tiles}"
         )
-    angles_2d, split_angles = _normalize_angles(angles, rows)
+    angles_2d, split_angles = _normalize_angles(
+        angles, rows, require_contiguous=(prepared is not None)
+    )
     fuse_rope = angles_2d is not None
     fuse_mxfp8_out = out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
     fuse_mxfp8_wo = mxfp8_wo_out is not None
@@ -7402,6 +7408,7 @@ def launch_h24_prefill(
             device=q.device,
             mxfp8_heads_per_group=mxfp8_heads_per_group,
             fallback_angles=angles,
+            require_contiguous=(prepared is not None),
         )
         mxfp8_pack = (
             val_flat,
@@ -7418,6 +7425,10 @@ def launch_h24_prefill(
         if prepared.fuse_rope != fuse_rope:
             raise RuntimeError(
                 "H24 prefill replay q_angles presence differs from prepared plan"
+            )
+        if fuse_rope and prepared.split_angles != split_angles:
+            raise ValueError(
+                "H24 prefill replay q_angles layout differs from prepared plan"
             )
         if prepared.fuse_mxfp8_out != fuse_mxfp8_out:
             raise RuntimeError(
@@ -7866,6 +7877,7 @@ def launch_h24_prefill(
             mid_lse_stride=(
                 tuple(int(s) for s in mid_lse_t.stride()) if num_splits_i > 1 else None
             ),
+            split_angles=split_angles,
         )
     return compiled
 

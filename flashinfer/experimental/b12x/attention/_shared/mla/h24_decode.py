@@ -530,7 +530,10 @@ def _normalize_split_arrive(
 
 
 def _normalize_angles(
-    angles: torch.Tensor | None, rows: int
+    angles: torch.Tensor | None,
+    rows: int,
+    *,
+    require_contiguous: bool = False,
 ) -> tuple[torch.Tensor | None, bool]:
     """Validate and normalize optional FP32 rotary angles to ``(angles_2d, split_angles)``."""
     if angles is None:
@@ -542,17 +545,37 @@ def _normalize_angles(
             f"H24 fused Q-RoPE expects FP32 angles for {rows} rows, got {tuple(angles.shape)} {angles.dtype}"
         )
     if angles.ndim == 2 and int(angles.shape[1]) == 64:
-        if int(angles.stride(1)) != 1 or int(angles.stride(0)) % 4 != 0:
+        if require_contiguous:
+            if not angles.is_contiguous() or tuple(int(s) for s in angles.stride()) != (
+                64,
+                1,
+            ):
+                raise ValueError(
+                    "retained H24 angles must be contiguous with "
+                    f"shape ({int(rows)}, 64) and stride (64, 1), got "
+                    f"shape {tuple(angles.shape)} and stride {tuple(angles.stride())}"
+                )
+        elif int(angles.stride(1)) != 1 or int(angles.stride(0)) % 4 != 0:
             raise ValueError(
                 f"H24 fused Q-RoPE requires 16B-aligned row stride and unit col stride, got {tuple(angles.stride())}"
             )
         angles_2d, split_angles = angles, True
     elif angles.ndim == 3 and tuple(angles.shape[1:]) == (2, 32):
-        if not angles.is_contiguous():
-            raise ValueError("H24 fused Q-RoPE [rows, 2, 32] angles must be contiguous")
+        if not angles.is_contiguous() or (
+            require_contiguous and tuple(int(s) for s in angles.stride()) != (64, 32, 1)
+        ):
+            raise ValueError(
+                "retained H24 [rows, 2, 32] angles must be contiguous with "
+                f"stride (64, 32, 1), got shape {tuple(angles.shape)} and "
+                f"stride {tuple(angles.stride())}"
+                if require_contiguous
+                else "H24 fused Q-RoPE [rows, 2, 32] angles must be contiguous"
+            )
         angles_2d, split_angles = angles.reshape(int(rows), 64), True
     elif angles.ndim == 3 and tuple(angles.shape[1:]) == (32, 2):
-        if not angles.is_contiguous():
+        if not angles.is_contiguous() or (
+            require_contiguous and tuple(int(s) for s in angles.stride()) != (64, 2, 1)
+        ):
             raise ValueError(
                 "H24 fused Q-RoPE interleaved [rows, 32, 2] angles must be contiguous"
             )
@@ -6754,7 +6777,9 @@ def launch_h24_decode(
         if split_arrive is None:
             split_arrive = shared_split_arrive(q_all.device, min_rows=rows, like=q_all)
         arrive_t = _normalize_split_arrive(split_arrive, rows)
-    angles_2d, split_angles = _normalize_angles(angles, rows)
+    angles_2d, split_angles = _normalize_angles(
+        angles, rows, require_contiguous=(_prepared is not None)
+    )
     fuse_rope = angles_2d is not None
     split_swa_args = (
         None
