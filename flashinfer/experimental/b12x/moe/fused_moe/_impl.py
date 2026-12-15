@@ -14913,10 +14913,9 @@ def _get_dynamic_kernel(
     if use_pdl:
         kernel_kwargs["use_pdl"] = True
     if is_w4a8 and trellis_bits:
-        w4a8_bits = int(normalize_trellis_bits(trellis_bits, allowed=(2, 3, 4)))
         kernel_kwargs["quant_recipe"] = "w4a8_trellis"
         kernel_kwargs["w4a8_repacked"] = True
-        kernel_kwargs["trellis_bits"] = w4a8_bits
+        kernel_kwargs["trellis_bits"] = int(trellis_bits)
         kernel_kwargs["trellis_intermediate_hadamard"] = bool(
             trellis_intermediate_hadamard
         )

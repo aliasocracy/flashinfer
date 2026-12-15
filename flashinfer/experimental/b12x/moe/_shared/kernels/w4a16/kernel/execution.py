@@ -50,10 +50,9 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _normalize_scale_format,
     _normalize_row_rotation,
     TrellisCompactSpanBinding,
-    _bind_p33_p43_descriptor_span,
-    _p33_p43_descriptor_required_bytes,
     _trellis256_payload_byte_bounds,
     _verify_p33_p43_compact_span,
+    _w4a16_stream_int_is_capturing,
     _validate_trellis256_payload_u32,
     _w4a16_tc_decode_preferred,
 )
@@ -575,23 +574,6 @@ def _resolve_route_block_size_m(
             f"planned_block_size_m={planned}, launch_block_size_m={compiled}"
         )
     return compiled
-
-
-def _w4a16_stream_is_capturing(
-    stream: cuda.CUstream,
-    *,
-    current_stream: cuda.CUstream,
-) -> bool:
-    """Observe capture on either Torch's current stream or an explicit stream."""
-    current_capturing = torch.cuda.is_current_stream_capturing()
-    if current_capturing or int(stream) == int(current_stream):
-        return current_capturing
-    result, status = cuda.cuStreamIsCapturing(stream)
-    if result != cuda.CUresult.CUDA_SUCCESS:
-        raise RuntimeError(
-            f"cuStreamIsCapturing failed for the selected W4A16 stream: {result}"
-        )
-    return int(status) != 0
 
 
 def run_w4a16_moe(
@@ -1370,9 +1352,10 @@ def run_w4a16_moe(
             rotation_input_dtype=rotation_input_dtype,
             broadcast_suh=full_rotation and suh_gate_table.numel() == hidden_size,
             force_tile_config=prepared_tile_config,
-            _require_cached=_w4a16_stream_is_capturing(
-                stream,
-                current_stream=current_stream,
+            _require_cached=_w4a16_stream_int_is_capturing(
+                int(stream),
+                device=a_input.device,
+                current_stream_handle=int(current_stream),
             ),
         )
     else:
@@ -1587,7 +1570,11 @@ def run_w4a16_moe(
     fc2_compact_span: TrellisCompactSpanBinding | None = None
     if weight_layout == "trellis_t256":
         trellis_state = getattr(prepared, "trellis", None)
-        is_capturing = _w4a16_stream_is_capturing(stream, current_stream=current_stream)
+        is_capturing = _w4a16_stream_int_is_capturing(
+            int(stream),
+            device=a_input.device,
+            current_stream_handle=int(current_stream),
+        )
         for tag, pair_kind, modes, payload_arg, size_k, size_n, proj_major in (
             (
                 "fc1",
@@ -1612,46 +1599,23 @@ def run_w4a16_moe(
                 continue
             assert modes is not None
             bound_span = getattr(trellis_state, f"{tag}_compact_span", None)
-            if bound_span is not None:
-                req_bytes, _ = _verify_p33_p43_compact_span(
-                    bound_span,
-                    modes,
-                    num_experts=int(prepared.num_experts),
-                    size_k=size_k,
-                    size_n=size_n,
-                    pair_kind=pair_kind,
-                    projection_major=proj_major,
-                    name=f"prepared {tag}",
-                )
-                resolved_span: TrellisCompactSpanBinding | None = bound_span
-            else:
+            if bound_span is None:
                 if is_capturing:
                     raise ValueError(
                         f"P33_P43 CUDA graph capture requires prepared {tag} "
                         "compact span binding"
                     )
-                if modes.is_inference():
-                    req_bytes = _p33_p43_descriptor_required_bytes(
-                        modes,
-                        num_experts=int(prepared.num_experts),
-                        size_k=size_k,
-                        size_n=size_n,
-                        projection_major=proj_major,
-                        name=f"prepared {tag} P33_P43 descriptors",
-                        stream_int=int(stream),
-                    )
-                    resolved_span = None
-                else:
-                    _, resolved_span = _bind_p33_p43_descriptor_span(
-                        modes,
-                        num_experts=int(prepared.num_experts),
-                        size_k=size_k,
-                        size_n=size_n,
-                        projection_major=proj_major,
-                        name=f"prepared {tag} P33_P43 descriptors",
-                        stream_int=int(stream),
-                    )
-                    req_bytes = resolved_span.required_bytes
+                continue
+            req_bytes, _ = _verify_p33_p43_compact_span(
+                bound_span,
+                modes,
+                num_experts=int(prepared.num_experts),
+                size_k=size_k,
+                size_n=size_n,
+                pair_kind=pair_kind,
+                projection_major=proj_major,
+                name=f"prepared {tag}",
+            )
             actual_bytes = int(payload_arg.numel()) * 4
             if actual_bytes < req_bytes:
                 raise ValueError(
@@ -1659,9 +1623,9 @@ def run_w4a16_moe(
                     f"than descriptor requirement ({req_bytes}B)"
                 )
             if tag == "fc1":
-                fc1_compact_span = resolved_span
+                fc1_compact_span = bound_span
             else:
-                fc2_compact_span = resolved_span
+                fc2_compact_span = bound_span
     w13_scale_or_pair_modes = (
         fc1_trellis_pair_modes
         if fc1_trellis_pair_kind in {"PDYNAMIC", "P33_P43"}

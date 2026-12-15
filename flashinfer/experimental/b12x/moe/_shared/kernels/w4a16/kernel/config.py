@@ -6,7 +6,6 @@ import contextlib
 from dataclasses import dataclass, field
 import hashlib
 import hmac
-import os
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3
@@ -1258,6 +1257,7 @@ def _w4a16_stream_int_is_capturing(
     stream_int: int,
     *,
     device: torch.device,
+    current_stream_handle: int | None = None,
 ) -> bool:
     """Observe capture on the current Torch stream or an explicit CUDA stream handle."""
 
@@ -1267,7 +1267,11 @@ def _w4a16_stream_int_is_capturing(
         return True
     import cuda.bindings.driver as cuda
 
-    current_handle = int(torch.cuda.current_stream(device).cuda_stream)
+    current_handle = (
+        int(torch.cuda.current_stream(device).cuda_stream)
+        if current_stream_handle is None
+        else int(current_stream_handle)
+    )
     selected_handle = int(stream_int)
     if selected_handle == current_handle:
         return False

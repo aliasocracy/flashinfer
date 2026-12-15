@@ -2885,6 +2885,183 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         ("exit", ("default", torch.device("cuda", 0))),
     ]
 
+    # execution.py shares _w4a16_stream_int_is_capturing with config.py and treats
+    # CUDA_ERROR_STREAM_CAPTURE_IMPLICIT on stream 0 as active capture.
+    import cuda.bindings.driver as cuda_drv
+
+    assert not hasattr(w4a16_execution, "_w4a16_stream_is_capturing")
+    assert (
+        w4a16_execution._w4a16_stream_int_is_capturing
+        is w4a16_kernel_config._w4a16_stream_int_is_capturing
+    )
+    orig_is_cur_cap = torch.cuda.is_current_stream_capturing
+    orig_cu_cap = cuda_drv.cuStreamIsCapturing
+    torch.cuda.is_current_stream_capturing = lambda: False  # type: ignore[assignment]
+    cuda_drv.cuStreamIsCapturing = lambda _stream: (  # type: ignore[assignment]
+        cuda_drv.CUresult.CUDA_ERROR_STREAM_CAPTURE_IMPLICIT,
+        0,
+    )
+    try:
+        assert w4a16_execution._w4a16_stream_int_is_capturing(
+            0,
+            device=torch.device("cuda", 0),
+            current_stream_handle=11,
+        )
+    finally:
+        torch.cuda.is_current_stream_capturing = orig_is_cur_cap
+        cuda_drv.cuStreamIsCapturing = orig_cu_cap
+
+    # _w4a16_fused_moe_launch_flat normalizes w13_layout for non-modelopt/non-trellis
+    # weight layouts and normalizes SwiGLU activation defaults before comparing against
+    # the compiled launcher specialization.
+    packed_launcher = replace(
+        base_launcher,
+        weight_layout="packed",
+        w13_layout="packed",
+        scale_format="e4m3_k16",
+        trellis_bits=3,
+        trellis_codebook=MCG,
+    )
+    spy_calls.clear()
+    w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+        **{
+            **common_flat,
+            "weight_layout": "packed",
+            "w13_layout": "w13",
+            "scale_format": "e4m3_k16",
+            "trellis_bits": 3,
+            "trellis_codebook": MCG,
+            "w13_arg": torch.zeros(128, dtype=torch.int32),
+            "w2_arg": torch.zeros(128, dtype=torch.int32),
+        },
+        launcher=packed_launcher,
+    )
+    assert len(spy_calls) == 1
+
+    swiglu_launcher = replace(
+        base_launcher,
+        activation="swigluoai_uninterleave",
+        swiglu_limit=7.0,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+    )
+    spy_calls.clear()
+    w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+        **{
+            **common_flat,
+            "activation": "swigluoai_uninterleave",
+            "has_swiglu_limit": False,
+            "swiglu_limit_value": 0.0,
+            "swiglu_alpha": 1.0,
+            "swiglu_beta": 0.0,
+        },
+        launcher=swiglu_launcher,
+    )
+    assert len(spy_calls) == 1
+
+    # Unbound P33_P43 run_w4a16_moe fallback with inference-mode descriptors delegates
+    # validation to _w4a16_fused_moe_launch_flat once per projection (no double sync).
+    from b12x.moe._shared.kernels.w4a16.prepare import (
+        PreparedW4A16MoeWeights,
+        TrellisWeightState,
+    )
+
+    assert not hasattr(w4a16_execution, "_p33_p43_descriptor_required_bytes")
+    with torch.inference_mode():
+        unbound_inf_fc1_desc = p33_p43_fc1_desc.clone()
+        unbound_inf_fc2_desc = p33_p43_fc2_desc.clone()
+    assert unbound_inf_fc1_desc.is_inference()
+    assert unbound_inf_fc2_desc.is_inference()
+    unbound_inf_prepared = PreparedW4A16MoeWeights(
+        w13=p33_p43_w13_full,
+        w13_scale=torch.empty(0, dtype=torch.int32),
+        w13_global_scale=torch.ones(2, dtype=torch.float32),
+        w2=p33_p43_w2_full,
+        w2_scale=torch.empty(0, dtype=torch.int32),
+        w2_global_scale=torch.ones(2, dtype=torch.float32),
+        workspace=valid_ws,
+        num_experts=2,
+        hidden_size=256,
+        intermediate_size=256,
+        is_gated=True,
+        params_dtype=torch.float16,
+        fc1_tile_n=256,
+        fc2_tile_n=256,
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="trellis_t256_proj",
+        trellis=TrellisWeightState(
+            bits=3,
+            codebook=MCG,
+            fc1_pair_kind="P33_P43",
+            fc2_pair_kind="P33_P43",
+            fc1_pair_modes=unbound_inf_fc1_desc,
+            fc2_pair_modes=unbound_inf_fc2_desc,
+            fc1_compact_span=None,
+            fc2_compact_span=None,
+        ),
+    )
+    desc_validation_names: list[str] = []
+    orig_req_bytes = w4a16_fused_launch._p33_p43_descriptor_required_bytes
+    orig_dev_props = torch.cuda.get_device_properties
+    orig_cur_stream = w4a16_execution.current_cuda_stream
+    orig_sm_count = w4a16_execution.get_active_sm_count
+    orig_c_tmp = w4a16_execution._get_c_tmp
+    orig_topk_sum = w4a16_execution._w4a16_topk_sum_launch_flat
+
+    def _counting_req_bytes(*args, **kwargs):
+        desc_validation_names.append(str(kwargs.get("name", "")))
+        return orig_req_bytes(*args, **kwargs)
+
+    unbound_p33_launcher = replace(
+        p33_p43_launcher,
+        tc_decode_fused_sum=False,
+        zero_fc2_output=False,
+    )
+    w4a16_fused_launch._p33_p43_descriptor_required_bytes = _counting_req_bytes
+    torch.cuda.get_device_properties = lambda _dev: SimpleNamespace(  # type: ignore[assignment]
+        shared_memory_per_block_optin=101376
+    )
+    w4a16_execution.current_cuda_stream = lambda: cuda_drv.CUstream(0)  # type: ignore[assignment]
+    w4a16_execution.get_active_sm_count = lambda _dev, stream=None: 48  # type: ignore[assignment]
+    w4a16_execution._get_c_tmp = lambda n, **_kw: torch.zeros(  # type: ignore[assignment]
+        n, dtype=torch.float32
+    )
+    w4a16_execution._w4a16_topk_sum_launch_flat = lambda *_a, **_kw: None  # type: ignore[assignment]
+    try:
+        spy_calls.clear()
+        w4a16_execution.run_w4a16_moe(
+            torch.zeros((1, 256), dtype=torch.float16),
+            unbound_inf_prepared,
+            torch.ones((1, 1), dtype=torch.float32),
+            torch.zeros((1, 1), dtype=torch.int32),
+            activation="silu",
+            route_mode="packed",
+            routes_packed=True,
+            packed_route_indices=torch.zeros(8, dtype=torch.int32),
+            block_expert_ids=torch.zeros(1, dtype=torch.int32),
+            packed_route_count=torch.ones(1, dtype=torch.int32),
+            intermediate_cache13=torch.zeros(512, dtype=torch.float16),
+            intermediate_cache2=torch.zeros(256, dtype=torch.float16),
+            output=torch.zeros((1, 256), dtype=torch.float16),
+            fused_launch=unbound_p33_launcher,
+            topk_sum_launch=SimpleNamespace(topk=1, hidden_size=256),
+            route_pack_launches=SimpleNamespace(max_packed_routes=8),
+            fast_math=True,
+        )
+        assert len(spy_calls) == 1
+        assert desc_validation_names == [
+            "trellis_t256 w13 P33_P43 descriptors",
+            "trellis_t256 w2 P33_P43 descriptors",
+        ]
+    finally:
+        w4a16_fused_launch._p33_p43_descriptor_required_bytes = orig_req_bytes
+        torch.cuda.get_device_properties = orig_dev_props
+        w4a16_execution.current_cuda_stream = orig_cur_stream
+        w4a16_execution.get_active_sm_count = orig_sm_count
+        w4a16_execution._get_c_tmp = orig_c_tmp
+        w4a16_execution._w4a16_topk_sum_launch_flat = orig_topk_sum
+
 
 # =============================================================================
 # Live SM12x GPU tests

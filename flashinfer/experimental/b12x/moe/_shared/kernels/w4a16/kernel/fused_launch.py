@@ -1022,6 +1022,22 @@ def _w4a16_fused_moe_launch_flat(
         raise ValueError("full_rotation launch requires the raw rotation input")
     if rotation_input is None:
         rotation_input = a_input
+    norm_activation = normalize_moe_activation(activation)
+    swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_activation_swiglu_params(
+        norm_activation,
+        swiglu_limit,
+        swiglu_alpha,
+        swiglu_beta,
+    )
+    norm_scale_format = _normalize_scale_format(scale_format)
+    norm_w13_layout = (
+        w13_layout if weight_layout in ("modelopt", "trellis_t256") else "packed"
+    )
+    norm_element_dtype = (
+        _normalize_element_dtype(element_dtype)
+        if isinstance(element_dtype, torch.dtype)
+        else str(element_dtype).lower()
+    )
     broadcast_suh = False
     if full_rotation:
         if suh_gate_table is None or suh_up_table is None:
@@ -1039,14 +1055,7 @@ def _w4a16_fused_moe_launch_flat(
     else:
         suh_gate_arg = _rot_scales_dummy(w13_global_scale.device)
         suh_up_arg = suh_gate_arg
-        rotation_input_dtype = element_dtype
-    norm_activation = normalize_moe_activation(activation)
-    norm_scale_format = _normalize_scale_format(scale_format)
-    norm_element_dtype = (
-        _normalize_element_dtype(element_dtype)
-        if isinstance(element_dtype, torch.dtype)
-        else str(element_dtype).lower()
-    )
+        rotation_input_dtype = norm_element_dtype
     norm_codebook = str(trellis_codebook).lower()
     norm_fc1_pair = fc1_trellis_pair_kind
     norm_fc2_pair = fc2_trellis_pair_kind
@@ -1090,7 +1099,7 @@ def _w4a16_fused_moe_launch_flat(
             int(moe_block_size),
             weight_layout,
             norm_scale_format,
-            w13_layout,
+            norm_w13_layout,
             bool(direct_topk_routes),
             use_expert_map,
             bool(tc_decode_fused_sum),
