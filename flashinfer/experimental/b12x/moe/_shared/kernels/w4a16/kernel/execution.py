@@ -1583,6 +1583,8 @@ def run_w4a16_moe(
         w2_arg = prepared.w2.view(torch.int32).view(-1)
     fc1_min_payload_bytes: int | None = None
     fc2_min_payload_bytes: int | None = None
+    fc1_pair_modes_binding: tuple[int, int, int] | None = None
+    fc2_pair_modes_binding: tuple[int, int, int] | None = None
     if weight_layout == "trellis_t256":
         trellis_state = getattr(prepared, "trellis", None)
         is_capturing = _w4a16_stream_is_capturing(stream, current_stream=current_stream)
@@ -1623,6 +1625,7 @@ def run_w4a16_moe(
                         f"{tag}_min_payload_bytes"
                     )
                 req_bytes = int(bound_min)
+                resolved_binding: tuple[int, int, int] | None = binding
             else:
                 if is_capturing:
                     raise ValueError(
@@ -1637,6 +1640,9 @@ def run_w4a16_moe(
                     projection_major=proj_major,
                     name=f"prepared {tag} P33_P43 descriptors",
                 )
+                resolved_binding = (
+                    None if modes.is_inference() else _trellis_pair_modes_binding(modes)
+                )
             actual_bytes = int(payload_arg.numel()) * 4
             if actual_bytes < req_bytes:
                 raise ValueError(
@@ -1644,9 +1650,15 @@ def run_w4a16_moe(
                     f"than descriptor requirement ({req_bytes}B)"
                 )
             if tag == "fc1":
-                fc1_min_payload_bytes = req_bytes
+                fc1_min_payload_bytes = (
+                    req_bytes if resolved_binding is not None else None
+                )
+                fc1_pair_modes_binding = resolved_binding
             else:
-                fc2_min_payload_bytes = req_bytes
+                fc2_min_payload_bytes = (
+                    req_bytes if resolved_binding is not None else None
+                )
+                fc2_pair_modes_binding = resolved_binding
     w13_scale_or_pair_modes = (
         fc1_trellis_pair_modes
         if fc1_trellis_pair_kind in {"PDYNAMIC", "P33_P43"}
@@ -1885,6 +1897,8 @@ def run_w4a16_moe(
             launcher=fused,
             fc1_min_payload_bytes=fc1_min_payload_bytes,
             fc2_min_payload_bytes=fc2_min_payload_bytes,
+            fc1_pair_modes_binding=fc1_pair_modes_binding,
+            fc2_pair_modes_binding=fc2_pair_modes_binding,
         )
     else:
         torch.ops.b12x.w4a16_fused_moe_launch(

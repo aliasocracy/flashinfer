@@ -2557,6 +2557,7 @@ def _finalize_prepared_trellis_weights(
         raise ValueError("workspace must be contiguous int32 on the weight device")
 
     from .kernel.config import (
+        _materialize_versioned_descriptor,
         _p33_p43_descriptor_required_bytes,
         _trellis_pair_modes_binding,
     )
@@ -2566,6 +2567,7 @@ def _finalize_prepared_trellis_weights(
     fc1_binding: tuple[int, int, int] | None = None
     fc2_binding: tuple[int, int, int] | None = None
     if norm_fc1_pk == "P33_P43" and fc1_pair_modes is not None:
+        fc1_pair_modes = _materialize_versioned_descriptor(fc1_pair_modes)
         if fc1_min_payload_bytes is None:
             fc1_min_payload_bytes = _p33_p43_descriptor_required_bytes(
                 fc1_pair_modes,
@@ -2577,6 +2579,7 @@ def _finalize_prepared_trellis_weights(
             )
         fc1_binding = _trellis_pair_modes_binding(fc1_pair_modes)
     if norm_fc2_pk == "P33_P43" and fc2_pair_modes is not None:
+        fc2_pair_modes = _materialize_versioned_descriptor(fc2_pair_modes)
         if fc2_min_payload_bytes is None:
             fc2_min_payload_bytes = _p33_p43_descriptor_required_bytes(
                 fc2_pair_modes,

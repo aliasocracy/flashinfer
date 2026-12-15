@@ -242,7 +242,8 @@ def _prepare_exl3_pair_extent(
             offsets[1:] = torch.cumsum(lengths[:-1], dim=0)
             max_end_u32 = int((offsets + lengths).max().item())
             modes = (codes == high_code).to(torch.int64)
-            descriptors = ((offsets << 1) | modes).to(device)
+            with torch.inference_mode(False):
+                descriptors = ((offsets << 1) | modes).to(device).clone()
             return max_end_u32, descriptors
 
         gate = _restore(fc1_codes, 0, fc1=True)

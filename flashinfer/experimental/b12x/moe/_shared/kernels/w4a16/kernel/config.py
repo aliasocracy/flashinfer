@@ -1128,10 +1128,50 @@ def _normalize_row_rotation(value: object) -> int | None:
     return _exact_trellis_int(value, name="trellis_weight_scale_row_rotation")
 
 
+def _materialize_versioned_descriptor(modes: torch.Tensor) -> torch.Tensor:
+    """Ensure compact pair-mode descriptors are version-tracked tensors."""
+
+    if modes.is_inference():
+        with torch.inference_mode(False):
+            return modes.clone()
+    return modes
+
+
 def _trellis_pair_modes_binding(modes: torch.Tensor) -> tuple[int, int, int]:
     """Return an identity/storage/version token for a prepared pair-mode tensor."""
 
+    if modes.is_inference():
+        raise ValueError(
+            "P33_P43 descriptor binding requires a version-tracked tensor "
+            "materialized outside torch.inference_mode()"
+        )
     return (id(modes), int(modes.data_ptr()), int(modes._version))
+
+
+def _w4a16_stream_int_is_capturing(
+    stream_int: int,
+    *,
+    device: torch.device,
+) -> bool:
+    """Observe capture on Torch's current stream or an explicit CUDA stream handle."""
+
+    if device.type != "cuda":
+        return False
+    if torch.cuda.is_current_stream_capturing():
+        return True
+    if int(stream_int) == 0:
+        return False
+    import cuda.bindings.driver as cuda
+    from b12x._lib.utils.device import current_cuda_stream
+
+    if int(stream_int) == int(current_cuda_stream()):
+        return False
+    result, status = cuda.cuStreamIsCapturing(cuda.CUstream(int(stream_int)))
+    if result != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(
+            f"cuStreamIsCapturing failed for the selected W4A16 stream: {result}"
+        )
+    return int(status) != 0
 
 
 def _p33_p43_descriptor_required_bytes(

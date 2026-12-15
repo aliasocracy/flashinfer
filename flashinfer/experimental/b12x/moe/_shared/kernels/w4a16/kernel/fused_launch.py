@@ -56,6 +56,8 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _trellis256_execution_lut,
     _normalize_row_rotation,
     _p33_p43_descriptor_required_bytes,
+    _trellis_pair_modes_binding,
+    _w4a16_stream_int_is_capturing,
     _trellis256_payload_byte_bounds,
     _validate_trellis256_payload_u32,
     _w4a16_small_m_occupancy,
@@ -938,6 +940,8 @@ def _w4a16_fused_moe_launch_flat(
     launcher: W4A16FusedMoeCompileResult | None = None,
     fc1_min_payload_bytes: int | None = None,
     fc2_min_payload_bytes: int | None = None,
+    fc1_pair_modes_binding: tuple[int, int, int] | None = None,
+    fc2_pair_modes_binding: tuple[int, int, int] | None = None,
 ) -> None:
     swiglu_limit = float(swiglu_limit_value) if has_swiglu_limit else None
     collect_activation_amax = bool(collect_activation_amax)
@@ -979,7 +983,23 @@ def _w4a16_fused_moe_launch_flat(
     if intermediate_rotation:
         if rot_scales is None:
             raise ValueError("intermediate_rotation launch requires rot_scales")
-        rot_scales_arg = rot_scales.view(-1)
+        if (
+            not isinstance(rot_scales, torch.Tensor)
+            or rot_scales.dtype != torch.float16
+            or rot_scales.device != a_input.device
+            or not rot_scales.is_contiguous()
+        ):
+            raise ValueError("rot_scales must be contiguous fp16 on the input device")
+        rot_rows = int(num_experts) if full_rotation else int(m) * int(topk)
+        rot_width = (6 if intermediate_hadamard else 3) * int(intermediate_size)
+        min_rot_elems = rot_rows * rot_width
+        if int(rot_scales.numel()) < min_rot_elems:
+            raise ValueError(
+                f"rot_scales length ({int(rot_scales.numel())}) is smaller than "
+                f"required {min_rot_elems} fp16 elements "
+                f"(rows={rot_rows}, width={rot_width})"
+            )
+        rot_scales_arg = rot_scales.reshape(-1)
     else:
         rot_scales_arg = _rot_scales_dummy(w13_global_scale.device)
     if dual_a and not full_rotation and a_input_up is None:
@@ -1188,53 +1208,97 @@ def _w4a16_fused_moe_launch_flat(
             step_bytes=w2_step,
             expected_device=a_input.device,
         )
-        if norm_fc1_pair == "P33_P43":
-            if fc1_min_payload_bytes is None:
-                if (
-                    w13_scale_i32.device.type == "cuda"
-                    and torch.cuda.is_current_stream_capturing()
+        for (
+            tag,
+            pair_kind,
+            desc_tensor,
+            payload_arg,
+            size_k,
+            size_n,
+            proj_major,
+            bound_min_bytes,
+            bound_modes,
+        ) in (
+            (
+                "w13",
+                norm_fc1_pair,
+                w13_scale_i32,
+                w13_arg,
+                int(hidden_size),
+                fc1_n,
+                w13_layout == "trellis_t256_proj",
+                fc1_min_payload_bytes,
+                fc1_pair_modes_binding,
+            ),
+            (
+                "w2",
+                norm_fc2_pair,
+                w2_scale_i32,
+                w2_arg,
+                int(intermediate_size),
+                int(hidden_size),
+                False,
+                fc2_min_payload_bytes,
+                fc2_pair_modes_binding,
+            ),
+        ):
+            if pair_kind not in {"PDYNAMIC", "P33_P43"}:
+                continue
+            expected_desc_dtype = torch.int64 if pair_kind == "P33_P43" else torch.int32
+            if (
+                not isinstance(desc_tensor, torch.Tensor)
+                or desc_tensor.dtype != expected_desc_dtype
+                or desc_tensor.device != a_input.device
+                or tuple(desc_tensor.shape) != (int(num_experts),)
+                or not desc_tensor.is_contiguous()
+            ):
+                raise ValueError(
+                    f"trellis_t256 {tag} {pair_kind} descriptors must be contiguous "
+                    f"{expected_desc_dtype}[{int(num_experts)}] on {a_input.device}"
+                )
+            if (
+                not desc_tensor.is_meta
+                and int(desc_tensor.numel()) > 0
+                and int(desc_tensor.data_ptr()) % 16 != 0
+            ):
+                raise ValueError(
+                    f"trellis_t256 {tag} {pair_kind} descriptors must be 16-byte aligned"
+                )
+            if pair_kind != "P33_P43":
+                continue
+            if bound_min_bytes is not None or bound_modes is not None:
+                if bound_min_bytes is None or bound_modes is None:
+                    raise ValueError(
+                        f"trellis_t256 {tag} P33_P43 min_payload_bytes and "
+                        "pair_modes_binding must be supplied together"
+                    )
+                if _trellis_pair_modes_binding(desc_tensor) != bound_modes:
+                    raise ValueError(
+                        f"trellis_t256 {tag} P33_P43 descriptors do not match the "
+                        "supplied binding or were mutated"
+                    )
+                req_bytes = int(bound_min_bytes)
+            else:
+                if _w4a16_stream_int_is_capturing(
+                    int(stream_int), device=a_input.device
                 ):
                     raise ValueError(
-                        "P33_P43 CUDA graph capture requires pre-validated "
-                        "fc1_min_payload_bytes"
+                        f"P33_P43 CUDA graph capture on stream {int(stream_int)} "
+                        f"requires pre-bound {tag} descriptor span and binding"
                     )
-                fc1_min_payload_bytes = _p33_p43_descriptor_required_bytes(
-                    w13_scale_i32,
+                req_bytes = _p33_p43_descriptor_required_bytes(
+                    desc_tensor,
                     num_experts=int(num_experts),
-                    size_k=int(hidden_size),
-                    size_n=fc1_n,
-                    projection_major=(w13_layout == "trellis_t256_proj"),
-                    name="trellis_t256 w13 P33_P43 descriptors",
+                    size_k=size_k,
+                    size_n=size_n,
+                    projection_major=proj_major,
+                    name=f"trellis_t256 {tag} P33_P43 descriptors",
                 )
-            w13_nbytes = int(w13_arg.numel()) * 4
-            if w13_nbytes < int(fc1_min_payload_bytes):
+            actual_nbytes = int(payload_arg.numel()) * 4
+            if actual_nbytes < req_bytes:
                 raise ValueError(
-                    f"trellis_t256 w13 payload ({w13_nbytes}B) is smaller than "
-                    f"P33_P43 descriptor requirement ({int(fc1_min_payload_bytes)}B)"
-                )
-        if norm_fc2_pair == "P33_P43":
-            if fc2_min_payload_bytes is None:
-                if (
-                    w2_scale_i32.device.type == "cuda"
-                    and torch.cuda.is_current_stream_capturing()
-                ):
-                    raise ValueError(
-                        "P33_P43 CUDA graph capture requires pre-validated "
-                        "fc2_min_payload_bytes"
-                    )
-                fc2_min_payload_bytes = _p33_p43_descriptor_required_bytes(
-                    w2_scale_i32,
-                    num_experts=int(num_experts),
-                    size_k=int(intermediate_size),
-                    size_n=int(hidden_size),
-                    projection_major=False,
-                    name="trellis_t256 w2 P33_P43 descriptors",
-                )
-            w2_nbytes = int(w2_arg.numel()) * 4
-            if w2_nbytes < int(fc2_min_payload_bytes):
-                raise ValueError(
-                    f"trellis_t256 w2 payload ({w2_nbytes}B) is smaller than "
-                    f"P33_P43 descriptor requirement ({int(fc2_min_payload_bytes)}B)"
+                    f"trellis_t256 {tag} payload ({actual_nbytes}B) is smaller than "
+                    f"P33_P43 descriptor requirement ({req_bytes}B)"
                 )
     fused = launcher or compile_w4a16_fused_moe(
         size_m=size_m,
