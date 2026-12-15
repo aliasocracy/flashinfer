@@ -99,6 +99,7 @@ from b12x.moe._shared.trellis_codebooks import trellis_unit_bytes
 from b12x.moe._shared.trellis_codebooks import validate_codebook_bits
 from b12x.moe._shared.kernels.w4a8_npk_decode import packed_decode_npk_to_e4m3x8
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
+    _normalize_row_rotation,
     _ALLOWED_ROUTED_SIZES,
     _DEFAULT_MAX_SHARED_MEM,
     _E8M0_K32_BF16_GLOBAL_COMPENSATION,
@@ -264,9 +265,9 @@ class W4A16GemmKernel:
                         "the procedural_npk weight block scale requires N % 256 "
                         f"== 0 and K % 128 == 0; got N={size_n}, K={size_k}"
                     )
-                trellis_weight_scale_row_rotation = int(
-                    trellis_weight_scale_row_rotation
-                ) % int(size_n)
+                norm_rr = _normalize_row_rotation(trellis_weight_scale_row_rotation)
+                assert norm_rr is not None
+                trellis_weight_scale_row_rotation = norm_rr % int(size_n)
             elif trellis_weight_scale_row_rotation is not None:
                 raise ValueError(
                     "trellis_weight_scale_row_rotation is only defined for "

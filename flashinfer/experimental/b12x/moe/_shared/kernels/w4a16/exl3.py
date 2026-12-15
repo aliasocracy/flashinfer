@@ -228,6 +228,8 @@ def _prepare_exl3_pair_extent(
         w2 = torch.cat(down, dim=0).reshape(-1)
         fc1_pair_modes: torch.Tensor = fc1_modes.contiguous()
         fc2_pair_modes: torch.Tensor = fc2_modes.contiguous()
+        fc1_min_payload_bytes: int | None = None
+        fc2_min_payload_bytes: int | None = None
     else:
         # Compact gap-free pools with per-expert descriptors, matching the
         # fused kernel's P33_P43 addressing.
@@ -238,15 +240,18 @@ def _prepare_exl3_pair_extent(
             )
             offsets = torch.zeros_like(lengths)
             offsets[1:] = torch.cumsum(lengths[:-1], dim=0)
+            max_end_u32 = int((offsets + lengths).max().item())
             modes = (codes == high_code).to(torch.int64)
             descriptors = ((offsets << 1) | modes).to(device)
-            return offsets, descriptors
+            return max_end_u32, descriptors
 
         gate = _restore(fc1_codes, 0, fc1=True)
         up = _restore(fc1_codes, 1, fc1=True)
         down = _restore(fc2_codes, 2, fc1=False)
-        _, fc1_descriptors = _compact(fc1_codes, gate)
-        _, fc2_descriptors = _compact(fc2_codes, down)
+        fc1_end_u32, fc1_descriptors = _compact(fc1_codes, gate)
+        fc2_end_u32, fc2_descriptors = _compact(fc2_codes, down)
+        fc1_min_payload_bytes = 2 * fc1_end_u32 * 4
+        fc2_min_payload_bytes = fc2_end_u32 * 4
         w13 = torch.cat([torch.cat(gate, dim=1), torch.cat(up, dim=1)]).reshape(-1)
         w2 = torch.cat(down, dim=1).reshape(-1)
         fc1_pair_modes = fc1_descriptors.contiguous()
@@ -277,6 +282,8 @@ def _prepare_exl3_pair_extent(
         fc1_pair_modes=fc1_pair_modes,
         fc2_pair_modes=fc2_pair_modes,
         intermediate_hadamard=manifest.hadamard.intermediate_hadamard,
+        fc1_min_payload_bytes=fc1_min_payload_bytes,
+        fc2_min_payload_bytes=fc2_min_payload_bytes,
     )
 
 

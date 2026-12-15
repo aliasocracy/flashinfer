@@ -49,6 +49,7 @@ from b12x._lib.intrinsics.memory import u32_as_f32
 from b12x.moe._shared.kernels.w4a16.host import validate_activation
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
+    _normalize_row_rotation,
     _ALLOWED_ROUTED_SIZES,
     _FP32_TOPK_WEIGHTS,
     _LUT_E4M3_SMEM_REGION_BYTES,
@@ -262,10 +263,8 @@ class W4A16FusedMoeKernel:
                 raise ValueError("trellis_bits is only valid for trellis_t256 weights")
             self.trellis_bits = 3
         self.trellis_codebook = str(trellis_codebook).lower()
-        self.trellis_weight_scale_row_rotation = (
-            None
-            if trellis_weight_scale_row_rotation is None
-            else int(trellis_weight_scale_row_rotation)
+        self.trellis_weight_scale_row_rotation = _normalize_row_rotation(
+            trellis_weight_scale_row_rotation
         )
         if self.weight_layout == "trellis_t256":
             if self.trellis_codebook not in _TRELLIS256_CODEBOOKS:

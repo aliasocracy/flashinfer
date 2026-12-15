@@ -48,7 +48,10 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _normalize_activation_swiglu_params,
     _normalize_element_dtype,
     _normalize_scale_format,
+    _normalize_row_rotation,
+    _p33_p43_descriptor_required_bytes,
     _trellis256_payload_byte_bounds,
+    _trellis_pair_modes_binding,
     _validate_trellis256_payload_u32,
     _w4a16_tc_decode_preferred,
 )
@@ -1399,11 +1402,7 @@ def run_w4a16_moe(
             w13_layout,
             trellis_bits,
             trellis_codebook,
-            (
-                None
-                if trellis_weight_scale_row_rotation is None
-                else int(trellis_weight_scale_row_rotation)
-            ),
+            _normalize_row_rotation(trellis_weight_scale_row_rotation),
             fc1_trellis_pair_kind,
             fc2_trellis_pair_kind,
             bool(use_direct_topk_routes),
@@ -1582,6 +1581,72 @@ def run_w4a16_moe(
     else:
         w13_arg = prepared.w13.view(torch.int32).view(-1)
         w2_arg = prepared.w2.view(torch.int32).view(-1)
+    fc1_min_payload_bytes: int | None = None
+    fc2_min_payload_bytes: int | None = None
+    if weight_layout == "trellis_t256":
+        trellis_state = getattr(prepared, "trellis", None)
+        is_capturing = _w4a16_stream_is_capturing(stream, current_stream=current_stream)
+        for tag, pair_kind, modes, payload_arg, size_k, size_n, proj_major in (
+            (
+                "fc1",
+                fc1_trellis_pair_kind,
+                fc1_trellis_pair_modes,
+                w13_arg,
+                hidden_size,
+                fc1_cols,
+                w13_layout == "trellis_t256_proj",
+            ),
+            (
+                "fc2",
+                fc2_trellis_pair_kind,
+                fc2_trellis_pair_modes,
+                w2_arg,
+                intermediate_size,
+                hidden_size,
+                False,
+            ),
+        ):
+            if pair_kind != "P33_P43":
+                continue
+            assert modes is not None
+            binding = getattr(trellis_state, f"{tag}_pair_modes_binding", None)
+            bound_min = getattr(trellis_state, f"{tag}_min_payload_bytes", None)
+            if binding is not None:
+                if _trellis_pair_modes_binding(modes) != binding:
+                    raise ValueError(
+                        f"prepared {tag} P33_P43 descriptors were replaced or mutated "
+                        "after preparation"
+                    )
+                if bound_min is None:
+                    raise ValueError(
+                        f"prepared {tag} P33_P43 descriptor binding is missing "
+                        f"{tag}_min_payload_bytes"
+                    )
+                req_bytes = int(bound_min)
+            else:
+                if is_capturing:
+                    raise ValueError(
+                        f"P33_P43 CUDA graph capture requires prepared {tag} "
+                        "descriptor binding"
+                    )
+                req_bytes = _p33_p43_descriptor_required_bytes(
+                    modes,
+                    num_experts=int(prepared.num_experts),
+                    size_k=size_k,
+                    size_n=size_n,
+                    projection_major=proj_major,
+                    name=f"prepared {tag} P33_P43 descriptors",
+                )
+            actual_bytes = int(payload_arg.numel()) * 4
+            if actual_bytes < req_bytes:
+                raise ValueError(
+                    f"prepared {tag} P33_P43 payload ({actual_bytes}B) is smaller "
+                    f"than descriptor requirement ({req_bytes}B)"
+                )
+            if tag == "fc1":
+                fc1_min_payload_bytes = req_bytes
+            else:
+                fc2_min_payload_bytes = req_bytes
     w13_scale_or_pair_modes = (
         fc1_trellis_pair_modes
         if fc1_trellis_pair_kind in {"PDYNAMIC", "P33_P43"}
@@ -1818,6 +1883,8 @@ def run_w4a16_moe(
             suh_gate_table=suh_gate_table,
             suh_up_table=suh_up_table,
             launcher=fused,
+            fc1_min_payload_bytes=fc1_min_payload_bytes,
+            fc2_min_payload_bytes=fc2_min_payload_bytes,
         )
     else:
         torch.ops.b12x.w4a16_fused_moe_launch(

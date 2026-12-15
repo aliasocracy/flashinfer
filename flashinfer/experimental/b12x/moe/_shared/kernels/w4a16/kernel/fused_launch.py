@@ -54,6 +54,8 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _normalize_scale_format,
     _select_tile_config,
     _trellis256_execution_lut,
+    _normalize_row_rotation,
+    _p33_p43_descriptor_required_bytes,
     _trellis256_payload_byte_bounds,
     _validate_trellis256_payload_u32,
     _w4a16_small_m_occupancy,
@@ -127,6 +129,15 @@ def compile_w4a16_fused_moe(
     if small_m_occupancy is None:
         small_m_occupancy = _w4a16_small_m_occupancy()
     scale_format = _normalize_scale_format(scale_format)
+    fc1_trellis_pair_kind = (
+        None if fc1_trellis_pair_kind is None else str(fc1_trellis_pair_kind).upper()
+    )
+    fc2_trellis_pair_kind = (
+        None if fc2_trellis_pair_kind is None else str(fc2_trellis_pair_kind).upper()
+    )
+    trellis_weight_scale_row_rotation = _normalize_row_rotation(
+        trellis_weight_scale_row_rotation
+    )
     intermediate_rotation = bool(intermediate_rotation)
     full_rotation = bool(full_rotation)
     intermediate_hadamard = bool(intermediate_hadamard)
@@ -925,6 +936,8 @@ def _w4a16_fused_moe_launch_flat(
     suh_gate_table: torch.Tensor | None = None,
     suh_up_table: torch.Tensor | None = None,
     launcher: W4A16FusedMoeCompileResult | None = None,
+    fc1_min_payload_bytes: int | None = None,
+    fc2_min_payload_bytes: int | None = None,
 ) -> None:
     swiglu_limit = float(swiglu_limit_value) if has_swiglu_limit else None
     collect_activation_amax = bool(collect_activation_amax)
@@ -932,6 +945,20 @@ def _w4a16_fused_moe_launch_flat(
     full_rotation = bool(full_rotation)
     external_input_boundary = bool(external_input_boundary)
     intermediate_hadamard = bool(intermediate_hadamard)
+    fc1_trellis_pair_kind = (
+        None if fc1_trellis_pair_kind is None else str(fc1_trellis_pair_kind).upper()
+    )
+    fc2_trellis_pair_kind = (
+        None if fc2_trellis_pair_kind is None else str(fc2_trellis_pair_kind).upper()
+    )
+    trellis_weight_scale_row_rotation = _normalize_row_rotation(
+        trellis_weight_scale_row_rotation
+    )
+    dual_a = bool(
+        intermediate_rotation
+        and weight_layout == "trellis_t256"
+        and w13_layout == "trellis_t256_proj"
+    )
     use_expert_map = expert_map is not None
     if use_expert_map:
         if not direct_topk_routes:
@@ -955,7 +982,7 @@ def _w4a16_fused_moe_launch_flat(
         rot_scales_arg = rot_scales.view(-1)
     else:
         rot_scales_arg = _rot_scales_dummy(w13_global_scale.device)
-    if intermediate_rotation and not full_rotation and a_input_up is None:
+    if dual_a and not full_rotation and a_input_up is None:
         raise ValueError(
             "exact projection-major trellis_t256 rotation requires a_input_up"
         )
@@ -1000,22 +1027,9 @@ def _w4a16_fused_moe_launch_flat(
         else str(element_dtype).lower()
     )
     norm_codebook = str(trellis_codebook).lower()
-    norm_fc1_pair = (
-        None if fc1_trellis_pair_kind is None else str(fc1_trellis_pair_kind).upper()
-    )
-    norm_fc2_pair = (
-        None if fc2_trellis_pair_kind is None else str(fc2_trellis_pair_kind).upper()
-    )
-    norm_row_rotation = (
-        None
-        if trellis_weight_scale_row_rotation is None
-        else int(trellis_weight_scale_row_rotation)
-    )
-    dual_a = bool(
-        intermediate_rotation
-        and weight_layout == "trellis_t256"
-        and w13_layout == "trellis_t256_proj"
-    )
+    norm_fc1_pair = fc1_trellis_pair_kind
+    norm_fc2_pair = fc2_trellis_pair_kind
+    norm_row_rotation = trellis_weight_scale_row_rotation
     if weight_layout == "trellis_t256":
         trellis_bits = normalize_trellis_bits(trellis_bits, allowed=_TRELLIS256_BITS)
         validate_codebook_bits(norm_codebook, trellis_bits)
@@ -1174,6 +1188,54 @@ def _w4a16_fused_moe_launch_flat(
             step_bytes=w2_step,
             expected_device=a_input.device,
         )
+        if norm_fc1_pair == "P33_P43":
+            if fc1_min_payload_bytes is None:
+                if (
+                    w13_scale_i32.device.type == "cuda"
+                    and torch.cuda.is_current_stream_capturing()
+                ):
+                    raise ValueError(
+                        "P33_P43 CUDA graph capture requires pre-validated "
+                        "fc1_min_payload_bytes"
+                    )
+                fc1_min_payload_bytes = _p33_p43_descriptor_required_bytes(
+                    w13_scale_i32,
+                    num_experts=int(num_experts),
+                    size_k=int(hidden_size),
+                    size_n=fc1_n,
+                    projection_major=(w13_layout == "trellis_t256_proj"),
+                    name="trellis_t256 w13 P33_P43 descriptors",
+                )
+            w13_nbytes = int(w13_arg.numel()) * 4
+            if w13_nbytes < int(fc1_min_payload_bytes):
+                raise ValueError(
+                    f"trellis_t256 w13 payload ({w13_nbytes}B) is smaller than "
+                    f"P33_P43 descriptor requirement ({int(fc1_min_payload_bytes)}B)"
+                )
+        if norm_fc2_pair == "P33_P43":
+            if fc2_min_payload_bytes is None:
+                if (
+                    w2_scale_i32.device.type == "cuda"
+                    and torch.cuda.is_current_stream_capturing()
+                ):
+                    raise ValueError(
+                        "P33_P43 CUDA graph capture requires pre-validated "
+                        "fc2_min_payload_bytes"
+                    )
+                fc2_min_payload_bytes = _p33_p43_descriptor_required_bytes(
+                    w2_scale_i32,
+                    num_experts=int(num_experts),
+                    size_k=int(intermediate_size),
+                    size_n=int(hidden_size),
+                    projection_major=False,
+                    name="trellis_t256 w2 P33_P43 descriptors",
+                )
+            w2_nbytes = int(w2_arg.numel()) * 4
+            if w2_nbytes < int(fc2_min_payload_bytes):
+                raise ValueError(
+                    f"trellis_t256 w2 payload ({w2_nbytes}B) is smaller than "
+                    f"P33_P43 descriptor requirement ({int(fc2_min_payload_bytes)}B)"
+                )
     fused = launcher or compile_w4a16_fused_moe(
         size_m=size_m,
         hidden_size=hidden_size,

@@ -718,7 +718,7 @@ class TrellisMxBoundaryOps:
 
         from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 
-        canonical_bits = int(normalize_trellis_bits(self.bits, allowed=SUPPORTED_BITS))
+        canonical_bits = int(normalize_trellis_bits(self.bits, allowed=(2, 3, 4, 5)))
         TrellisMxBoundarySpec(
             hidden_size=int(self.hidden_size),
             intermediate_size=int(self.intermediate_size),

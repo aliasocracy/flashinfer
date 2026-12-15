@@ -10,6 +10,7 @@ from b12x.moe._shared.trellis_codebooks import MUL1
 from b12x.moe._shared.trellis_codebooks import PROCEDURAL_NPK
 from b12x.moe._shared.trellis_codebooks import TRELLIS256_BITS
 from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
+from b12x.moe._shared.kernels.trellis_ring import _exact_trellis_int
 from cutlass.cutlass_dsl import T
 from cutlass.cutlass_dsl import Uint32
 from b12x.moe._shared.kernels.w4a16.host import _W4A16_ALLOWED_ROUTED_SIZES
@@ -1119,3 +1120,65 @@ def _validate_trellis256_payload_u32(
         if nbytes > 0 and int(tensor.data_ptr()) % 16 != 0:
             raise ValueError(f"{name} data pointer must be 16-byte aligned")
     return tensor.reshape(-1).view(torch.int32)
+
+
+def _normalize_row_rotation(value: object) -> int | None:
+    if value is None:
+        return None
+    return _exact_trellis_int(value, name="trellis_weight_scale_row_rotation")
+
+
+def _trellis_pair_modes_binding(modes: torch.Tensor) -> tuple[int, int, int]:
+    """Return an identity/storage/version token for a prepared pair-mode tensor."""
+
+    return (id(modes), int(modes.data_ptr()), int(modes._version))
+
+
+def _p33_p43_descriptor_required_bytes(
+    descriptors: torch.Tensor,
+    *,
+    num_experts: int,
+    size_k: int,
+    size_n: int,
+    projection_major: bool,
+    name: str,
+) -> int:
+    """Compute the exact minimum payload byte span addressed by P33_P43 descriptors."""
+
+    experts = int(num_experts)
+    k = int(size_k)
+    n = int(size_n)
+    if (
+        not isinstance(descriptors, torch.Tensor)
+        or descriptors.dtype != torch.int64
+        or not descriptors.is_contiguous()
+        or tuple(descriptors.shape) != (experts,)
+    ):
+        raise ValueError(
+            f"{name} must be contiguous int64[{experts}], got "
+            f"{type(descriptors).__name__}"
+            + (
+                f" {descriptors.dtype}{tuple(descriptors.shape)}"
+                if isinstance(descriptors, torch.Tensor)
+                else ""
+            )
+        )
+    if experts <= 0 or k <= 0 or k % 16 != 0 or n <= 0 or n % 16 != 0:
+        raise ValueError(
+            f"invalid P33_P43 geometry: num_experts={experts}, size_k={k}, size_n={n}"
+        )
+    if projection_major and n % 32 != 0:
+        raise ValueError(f"projection-major P33_P43 requires size_n % 32 == 0, got {n}")
+    plane_n = n // 2 if projection_major else n
+    tiles_per_plane = (k // 16) * (plane_n // 16)
+    desc_values = descriptors.detach().cpu().tolist()
+    max_end_u32 = 0
+    for expert, desc in enumerate(desc_values):
+        if desc < 0:
+            raise ValueError(f"{name}[{expert}] must be non-negative, got {desc}")
+        offset_u32 = desc >> 1
+        bit_sum = 7 if (desc & 1) else 6
+        end_u32 = offset_u32 + tiles_per_plane * (4 * bit_sum)
+        if end_u32 > max_end_u32:
+            max_end_u32 = end_u32
+    return (2 if projection_major else 1) * max_end_u32 * 4

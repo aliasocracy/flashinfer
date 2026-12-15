@@ -2232,6 +2232,115 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         with pytest.raises(ValueError, match="exact integer"):
             _exact_trellis_int(bad_hb, name="half-bit trellis half_bits")
 
+    # Compact P33_P43 descriptor span rejects a truncated W2 pool (49,152B < 53,248B
+    # addressed by descriptors [0, 12289]) and canonicalizes lowercase "p33_p43" to Int64 ABI.
+    p33_p43_fc1_desc = torch.tensor([0, (6144 << 1) | 1], dtype=torch.int64)
+    p33_p43_fc2_desc = torch.tensor([0, (6144 << 1) | 1], dtype=torch.int64)
+    assert p33_p43_fc2_desc.tolist() == [0, 12289]
+    p33_p43_w13_full = torch.zeros((2 * (6144 + 7168),), dtype=torch.int32)
+    p33_p43_w2_trunc = torch.zeros((49152 // 4,), dtype=torch.int32)
+    p33_p43_w2_full = torch.zeros((53248 // 4,), dtype=torch.int32)
+    p33_p43_launcher = replace(
+        base_launcher,
+        trellis_bits=3,
+        trellis_codebook=MCG,
+        fc1_trellis_pair_kind="P33_P43",
+        fc2_trellis_pair_kind="P33_P43",
+        barrier_workspace_words=48 * 4 + 2,
+    )
+    with pytest.raises(ValueError, match="descriptor requirement"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{
+                **common_flat,
+                "trellis_bits": 3,
+                "trellis_codebook": MCG,
+                "fc1_trellis_pair_kind": "P33_P43",
+                "fc2_trellis_pair_kind": "P33_P43",
+                "w13_arg": p33_p43_w13_full,
+                "w2_arg": p33_p43_w2_trunc,
+                "w13_scale_i32": p33_p43_fc1_desc,
+                "w2_scale_i32": p33_p43_fc2_desc,
+            },
+            launcher=p33_p43_launcher,
+        )
+    # Lowercase "p33_p43" succeeds with full pool and binds Int64 descriptor pointers.
+    import cutlass
+
+    spy_calls.clear()
+    w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+        **{
+            **common_flat,
+            "trellis_bits": 3,
+            "trellis_codebook": MCG,
+            "fc1_trellis_pair_kind": "p33_p43",
+            "fc2_trellis_pair_kind": "p33_p43",
+            "w13_arg": p33_p43_w13_full,
+            "w2_arg": p33_p43_w2_full,
+            "w13_scale_i32": p33_p43_fc1_desc,
+            "w2_scale_i32": p33_p43_fc2_desc,
+        },
+        launcher=p33_p43_launcher,
+    )
+    assert len(spy_calls) == 1
+    assert spy_calls[0][10].dtype == cutlass.Int64
+    assert spy_calls[0][11].dtype == cutlass.Int64
+
+    # Fractional trellis_weight_scale_row_rotation fails closed.
+    for bad_rr in (0.5, True, Fraction(1, 2)):
+        with pytest.raises(ValueError, match="exact integer"):
+            w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+                **{
+                    **common_flat,
+                    "trellis_weight_scale_row_rotation": bad_rr,  # type: ignore[arg-type]
+                },
+                launcher=base_launcher,
+            )
+
+    # Single-A packed layout with intermediate_rotation=True, full_rotation=False
+    # accepts a_input_up=None cleanly (while projection-major still requires a_input_up).
+    packed_rot_launcher = replace(
+        base_launcher,
+        w13_layout="packed",
+        intermediate_rotation=True,
+        dual_a=False,
+        full_rotation=False,
+        barrier_workspace_words=48 * 4 + 2,
+    )
+    spy_calls.clear()
+    w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+        **{
+            **common_flat,
+            "w13_layout": "packed",
+            "intermediate_rotation": True,
+            "full_rotation": False,
+            "rot_scales": torch.ones((2, 256), dtype=torch.float16),
+            "a_input_up": None,
+        },
+        launcher=packed_rot_launcher,
+    )
+    assert len(spy_calls) == 1
+
+    # TrellisMxBoundaryOps accepts K5 (matching TrellisMxBoundarySpec) and rejects 2.5.
+    from b12x.moe.fused_moe.trellismx import TrellisMxBoundaryOps
+
+    suh_512 = torch.ones((512,), dtype=torch.float16)
+    ops_k5 = TrellisMxBoundaryOps(
+        hidden_size=512,
+        intermediate_size=256,
+        bits=5,
+        gate_up_suh=suh_512,
+        down_svh=suh_512,
+    )
+    assert ops_k5.bits == 5
+    with pytest.raises(ValueError, match="unsupported trellis bitrate"):
+        TrellisMxBoundaryOps(
+            hidden_size=512,
+            intermediate_size=256,
+            bits=2.5,  # type: ignore[arg-type]
+            gate_up_suh=suh_512,
+            down_svh=suh_512,
+        )
+
 
 # =============================================================================
 # Live SM12x GPU tests
@@ -3010,6 +3119,9 @@ def test_half_bit_gpu_payload_boundaries_and_npk_k5_funnel_cuda() -> None:
     topk_w = torch.full((1, 2), 0.5, dtype=torch.float32, device=device)
     topk_ids = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
     out_f32 = torch.zeros((1, 256), dtype=torch.float32, device=device)
+    from b12x._lib.utils.device import get_active_sm_count
+
+    active_sms = get_active_sm_count(device)
     launcher_ext_false = compile_w4a16_fused_moe(
         size_m=1,
         hidden_size=256,
@@ -3023,7 +3135,7 @@ def test_half_bit_gpu_payload_boundaries_and_npk_k5_funnel_cuda() -> None:
         max_m_blocks=4,
         element_dtype="fp16",
         fast_math=True,
-        sms=48,
+        sms=active_sms,
         max_shared_mem=101376,
         weight_layout="trellis_t256",
         scale_format="e4m3_k32",
@@ -3167,11 +3279,11 @@ def test_half_bit_gpu_payload_boundaries_and_npk_k5_funnel_cuda() -> None:
         _launch_bad_lane_geom(from_dlpack(out_wins))
 
     # Compiled launcher barrier workspace requirement is enforced in run_w4a16_moe.
-    assert launcher_ext_false.barrier_workspace_words == 48 * 4 + 2
+    assert launcher_ext_false.barrier_workspace_words == active_sms * 4 + 2
     oversized_ws_launcher = replace(
         launcher_ext_false,
         barrier_workspace_words=max(
-            int(prepared_moe.workspace.numel()) + 64, 48 * 4 + 2
+            int(prepared_moe.workspace.numel()) + 64, active_sms * 4 + 2
         ),
     )
     with pytest.raises(ValueError, match="workspace is too small"):
@@ -3220,3 +3332,114 @@ def test_half_bit_gpu_payload_boundaries_and_npk_k5_funnel_cuda() -> None:
 
         with pytest.raises((ValueError, RuntimeError), match="exact integer"):
             _launch_bad_half_geom(from_dlpack(out_wins))
+
+    # P33_P43 prepared weights bind descriptor identity/version and reject truncated W2
+    # or mutated/replaced descriptors in run_w4a16_moe without device sync.
+    import tempfile
+
+    from b12x.moe._shared.kernels.w4a16.exl3 import (
+        prepare_exl3_moe_weights,
+        read_exl3_layer,
+    )
+
+    p33_p43_rates = torch.tensor(
+        [[rate_code(3, 3), rate_code(4, 3)]], dtype=torch.uint8
+    )
+    cfg_p33_p43 = Exl3SynthConfig(
+        num_experts=2,
+        hidden_size=256,
+        intermediate_size=256,
+        moe_layer_indices=(0,),
+        codebook=MCG,
+        bits=None,
+        rate_tables={0: (p33_p43_rates, p33_p43_rates.clone())},
+        intermediate_hadamard=False,
+        seed=23,
+    )
+    with tempfile.TemporaryDirectory() as td:
+        m_p33_p43 = write_exl3_checkpoint(td, cfg_p33_p43)
+        l_p33_p43 = read_exl3_layer(td, m_p33_p43, 0, first_slot=0, slot_count=8)
+    prep_p33_p43 = prepare_exl3_moe_weights(
+        l_p33_p43,
+        activation="silu",
+        device=device,
+        params_dtype=torch.float16,
+        tile_config=(64, 256, 64, 256),
+    )
+    assert prep_p33_p43.trellis is not None
+    assert prep_p33_p43.trellis.fc2_min_payload_bytes == 53248
+    assert prep_p33_p43.trellis.fc2_pair_modes_binding is not None
+    topk_w_p33 = torch.ones((1, 1), dtype=torch.float32, device=device)
+    topk_ids_p33 = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    p33_p43_bufs = make_w4a16_packed_buffers(
+        prep_p33_p43,
+        m=1,
+        topk=1,
+        dtype=torch.float16,
+        device=device,
+        full_rotation=True,
+    )
+    trunc_p33_p43 = replace(
+        prep_p33_p43,
+        w2=torch.zeros((49152 // 4,), dtype=torch.int32, device=device),
+    )
+    with pytest.raises(ValueError, match="descriptor requirement"):
+        w4a16_execution.run_w4a16_moe(
+            x_fp16,
+            trunc_p33_p43,
+            topk_w_p33,
+            topk_ids_p33,
+            activation="silu",
+            intermediate_cache13=p33_p43_bufs.intermediate_cache13,
+            intermediate_cache2=p33_p43_bufs.intermediate_cache2,
+            output=out_f32,
+            fc1_c_tmp=p33_p43_bufs.fc1_c_tmp,
+            fc2_c_tmp=p33_p43_bufs.fc2_c_tmp,
+            packed_route_indices=p33_p43_bufs.packed_route_indices,
+            block_expert_ids=p33_p43_bufs.block_expert_ids,
+            packed_route_count=p33_p43_bufs.packed_route_count,
+            expert_offsets=p33_p43_bufs.expert_offsets,
+            expert_counts=p33_p43_bufs.expert_counts,
+            intermediate_rotation_scales=trunc_p33_p43.intermediate_rotations,
+            full_rotation=True,
+            suh_gate_table=trunc_p33_p43.gate_suh,
+            suh_up_table=trunc_p33_p43.up_suh,
+            svh_table=trunc_p33_p43.down_svh,
+            rotation_a_gate=p33_p43_bufs.rotation_a_gate,
+            rotation_a_up=p33_p43_bufs.rotation_a_up,
+            route_mode="packed",
+        )
+    # Replacing or mutating fc2_pair_modes after preparation fails closed.
+    replaced_desc_moe = replace(
+        prep_p33_p43,
+        trellis=replace(
+            prep_p33_p43.trellis,
+            fc2_pair_modes=prep_p33_p43.trellis.fc2_pair_modes.clone(),
+        ),
+    )
+    with pytest.raises(ValueError, match="replaced or mutated"):
+        w4a16_execution.run_w4a16_moe(
+            x_fp16,
+            replaced_desc_moe,
+            topk_w_p33,
+            topk_ids_p33,
+            activation="silu",
+            intermediate_cache13=p33_p43_bufs.intermediate_cache13,
+            intermediate_cache2=p33_p43_bufs.intermediate_cache2,
+            output=out_f32,
+            fc1_c_tmp=p33_p43_bufs.fc1_c_tmp,
+            fc2_c_tmp=p33_p43_bufs.fc2_c_tmp,
+            packed_route_indices=p33_p43_bufs.packed_route_indices,
+            block_expert_ids=p33_p43_bufs.block_expert_ids,
+            packed_route_count=p33_p43_bufs.packed_route_count,
+            expert_offsets=p33_p43_bufs.expert_offsets,
+            expert_counts=p33_p43_bufs.expert_counts,
+            intermediate_rotation_scales=replaced_desc_moe.intermediate_rotations,
+            full_rotation=True,
+            suh_gate_table=replaced_desc_moe.gate_suh,
+            suh_up_table=replaced_desc_moe.up_suh,
+            svh_table=replaced_desc_moe.down_svh,
+            rotation_a_gate=p33_p43_bufs.rotation_a_gate,
+            rotation_a_up=p33_p43_bufs.rotation_a_up,
+            route_mode="packed",
+        )
