@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 import hashlib
 import hmac
 import os
-import weakref
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3
@@ -1136,7 +1135,6 @@ def _normalize_row_rotation(value: object) -> int | None:
 
 
 _COMPACT_SPAN_SECRET = os.urandom(32)
-_COMPACT_SPAN_EXEC_DESCRIPTORS: dict[bytes, torch.Tensor] = {}
 
 
 def _compact_span_tag(
@@ -1144,6 +1142,9 @@ def _compact_span_tag(
     tensor_id: int,
     data_ptr: int,
     version: int,
+    exec_tensor_id: int,
+    exec_data_ptr: int,
+    exec_version: int,
     required_bytes: int,
     num_experts: int,
     size_k: int,
@@ -1153,8 +1154,10 @@ def _compact_span_tag(
     nonce: bytes,
 ) -> bytes:
     payload = (
-        f"{tensor_id}:{data_ptr}:{version}:{required_bytes}:"
-        f"{num_experts}:{size_k}:{size_n}:{pair_kind}:{int(projection_major)}:"
+        f"{tensor_id}:{data_ptr}:{version}:"
+        f"{exec_tensor_id}:{exec_data_ptr}:{exec_version}:"
+        f"{required_bytes}:{num_experts}:{size_k}:{size_n}:"
+        f"{pair_kind}:{int(projection_major)}:"
     ).encode("ascii") + nonce
     return hashlib.blake2s(payload, key=_COMPACT_SPAN_SECRET).digest()
 
@@ -1165,12 +1168,10 @@ class TrellisCompactSpanBinding:
 
     Instances are minted only by ``_bind_p33_p43_descriptor_span`` after
     validating descriptor offsets, alignment, and payload requirements.
-    Each binding owns a private unshared validated execution descriptor tensor
-    stored in ``_COMPACT_SPAN_EXEC_DESCRIPTORS`` (reclaimed via
-    ``weakref.finalize``) and sealed by a per-process MAC tag so external
-    construction, ``dataclasses.replace`` tampering, cross-geometry reuse, or
-    in-place ``inference_mode`` view mutations on the caller-exposed descriptor
-    tensor cannot alter the descriptors passed to the kernel.
+    Each binding carries its own private unshared validated execution
+    descriptor tensor ``_exec_descriptors`` whose identity, storage pointer,
+    and version are sealed into the per-process MAC tag alongside the
+    caller-exposed tensor binding and launch geometry.
     """
 
     tensor_id: int
@@ -1182,6 +1183,7 @@ class TrellisCompactSpanBinding:
     size_n: int
     pair_kind: str
     projection_major: bool
+    _exec_descriptors: torch.Tensor = field(repr=False, compare=False)
     _nonce: bytes = field(repr=False, compare=False)
     _tag: bytes = field(repr=False, compare=False)
 
@@ -1250,6 +1252,19 @@ def _w4a16_launch_stream_context(
     )
     with torch.cuda.stream(target_stream):
         yield
+
+
+def _record_cuda_launch_stream(tensor: torch.Tensor, stream_int: int) -> None:
+    """Record consumption of ``tensor`` on ``stream_int`` before passing its raw pointer."""
+
+    if tensor.device.type != "cuda":
+        return
+    launch_stream = (
+        torch.cuda.default_stream(tensor.device)
+        if int(stream_int) == 0
+        else torch.cuda.ExternalStream(int(stream_int), device=tensor.device)
+    )
+    tensor.record_stream(launch_stream)
 
 
 def _p33_p43_descriptor_required_bytes(
@@ -1354,6 +1369,7 @@ def _bind_p33_p43_descriptor_span(
             stream_int=stream_int,
         )
     tid, ptr, ver = _trellis_pair_modes_binding(versioned)
+    exec_tid, exec_ptr, exec_ver = _trellis_pair_modes_binding(exec_desc)
     experts = int(num_experts)
     k = int(size_k)
     n = int(size_n)
@@ -1363,6 +1379,9 @@ def _bind_p33_p43_descriptor_span(
         tensor_id=tid,
         data_ptr=ptr,
         version=ver,
+        exec_tensor_id=exec_tid,
+        exec_data_ptr=exec_ptr,
+        exec_version=exec_ver,
         required_bytes=req_bytes,
         num_experts=experts,
         size_k=k,
@@ -1381,11 +1400,10 @@ def _bind_p33_p43_descriptor_span(
         size_n=n,
         pair_kind="P33_P43",
         projection_major=proj,
+        _exec_descriptors=exec_desc,
         _nonce=nonce,
         _tag=tag,
     )
-    _COMPACT_SPAN_EXEC_DESCRIPTORS[tag] = exec_desc
-    weakref.finalize(binding, _COMPACT_SPAN_EXEC_DESCRIPTORS.pop, tag, None)
     return versioned, binding
 
 
@@ -1406,12 +1424,19 @@ def _verify_p33_p43_compact_span(
         raise ValueError(
             f"{name} compact span binding must be a TrellisCompactSpanBinding"
         )
+    exec_desc = binding._exec_descriptors
+    if not isinstance(exec_desc, torch.Tensor) or exec_desc.is_inference():
+        raise ValueError(f"{name} compact span binding failed authentication")
     if not isinstance(binding._nonce, bytes) or len(binding._nonce) != 16:
         raise ValueError(f"{name} compact span binding failed authentication")
+    exec_tid, exec_ptr, exec_ver = _trellis_pair_modes_binding(exec_desc)
     expected_tag = _compact_span_tag(
         tensor_id=binding.tensor_id,
         data_ptr=binding.data_ptr,
         version=binding.version,
+        exec_tensor_id=exec_tid,
+        exec_data_ptr=exec_ptr,
+        exec_version=exec_ver,
         required_bytes=binding.required_bytes,
         num_experts=binding.num_experts,
         size_k=binding.size_k,
@@ -1451,9 +1476,9 @@ def _verify_p33_p43_compact_span(
         raise ValueError(
             f"{name} P33_P43 descriptors were replaced or mutated after binding"
         )
-    exec_desc = _COMPACT_SPAN_EXEC_DESCRIPTORS.get(binding._tag)
-    if exec_desc is None or exec_desc.device != descriptors.device:
+    if exec_desc.device != descriptors.device:
         raise ValueError(
-            f"{name} compact span execution descriptor is missing or on the wrong device"
+            f"{name} compact span execution descriptor resides on {exec_desc.device}, "
+            f"expected {descriptors.device}"
         )
     return int(binding.required_bytes), exec_desc

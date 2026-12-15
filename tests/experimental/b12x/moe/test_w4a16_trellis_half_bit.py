@@ -2410,6 +2410,7 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         size_n=256,
         pair_kind="P33_P43",
         projection_major=False,
+        _exec_descriptors=p33_p43_fc2_desc,
         _nonce=b"\x00" * 16,
         _tag=b"\x00" * 32,
     )
@@ -2628,14 +2629,11 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
     assert not desc_called
 
     # inference_mode view mutations on the exposed descriptor tensor cannot alter
-    # the private unshared validated descriptor passed to the kernel, and GC
-    # reclaims the private copy via weakref.finalize.
-    import gc
+    # the private unshared validated descriptor owned directly by TrellisCompactSpanBinding,
+    # and _record_cuda_launch_stream is invoked on both bound and unbound private descriptors.
+    from b12x.moe._shared.kernels.w4a16.kernel import config as w4a16_kernel_config
 
-    from b12x.moe._shared.kernels.w4a16.kernel.config import (
-        _COMPACT_SPAN_EXEC_DESCRIPTORS,
-    )
-
+    assert not hasattr(w4a16_kernel_config, "_COMPACT_SPAN_EXEC_DESCRIPTORS")
     exposed_fc2_desc = torch.tensor([0, 6144 << 1], dtype=torch.int64)
     _, isolated_fc2_span = _bind_p33_p43_descriptor_span(
         exposed_fc2_desc,
@@ -2645,9 +2643,7 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         projection_major=False,
         name="isolated fc2",
     )
-    isolated_tag = isolated_fc2_span._tag
-    assert isolated_tag in _COMPACT_SPAN_EXEC_DESCRIPTORS
-    private_exec_desc = _COMPACT_SPAN_EXEC_DESCRIPTORS[isolated_tag]
+    private_exec_desc = isolated_fc2_span._exec_descriptors
     assert private_exec_desc.data_ptr() != exposed_fc2_desc.data_ptr()
     assert private_exec_desc.tolist() == [0, 12288]
 
@@ -2658,34 +2654,96 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
             torch.tensor([0, 12290], dtype=torch.int64).view(torch.uint8)
         )
     assert exposed_fc2_desc.tolist() == [0, 12290]
-    spy_calls.clear()
-    w4a16_fused_launch._w4a16_fused_moe_launch_flat(
-        **{
-            **common_flat,
-            "trellis_bits": 3,
-            "trellis_codebook": MCG,
-            "fc1_trellis_pair_kind": "P33_P43",
-            "fc2_trellis_pair_kind": "P33_P43",
-            "w13_arg": p33_p43_w13_full,
-            "w2_arg": p33_p43_w2_trunc,
-            "w13_scale_i32": p33_p43_fc1_desc,
-            "w2_scale_i32": exposed_fc2_desc,
-            "fc1_compact_span": fc1_span,
-            "fc2_compact_span": isolated_fc2_span,
-        },
-        launcher=p33_p43_launcher,
-    )
-    assert len(spy_calls) == 1
-    launched_w2_ptr = int(str(spy_calls[0][11]).split("<", 1)[1].split("@", 1)[0], 16)
-    assert launched_w2_ptr == int(private_exec_desc.data_ptr())
-    assert launched_w2_ptr != int(exposed_fc2_desc.data_ptr())
-    assert private_exec_desc.tolist() == [0, 12288]
 
-    # Weakref finalizer reclaims private descriptor when binding is garbage-collected.
-    del isolated_fc2_span
-    del private_exec_desc
-    gc.collect()
-    assert isolated_tag not in _COMPACT_SPAN_EXEC_DESCRIPTORS
+    recorded_bound: list[tuple[int, int]] = []
+    orig_rec = w4a16_fused_launch._record_cuda_launch_stream
+
+    def _spy_rec(tensor: torch.Tensor, stream_int: int) -> None:
+        recorded_bound.append((int(tensor.data_ptr()), int(stream_int)))
+
+    w4a16_fused_launch._record_cuda_launch_stream = _spy_rec
+    try:
+        spy_calls.clear()
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{
+                **common_flat,
+                "trellis_bits": 3,
+                "trellis_codebook": MCG,
+                "fc1_trellis_pair_kind": "P33_P43",
+                "fc2_trellis_pair_kind": "P33_P43",
+                "w13_arg": p33_p43_w13_full,
+                "w2_arg": p33_p43_w2_trunc,
+                "w13_scale_i32": p33_p43_fc1_desc,
+                "w2_scale_i32": exposed_fc2_desc,
+                "stream_int": 777,
+                "fc1_compact_span": fc1_span,
+                "fc2_compact_span": isolated_fc2_span,
+            },
+            launcher=p33_p43_launcher,
+        )
+        assert len(spy_calls) == 1
+        launched_w2_ptr = int(
+            str(spy_calls[0][11]).split("<", 1)[1].split("@", 1)[0], 16
+        )
+        assert launched_w2_ptr == int(private_exec_desc.data_ptr())
+        assert launched_w2_ptr != int(exposed_fc2_desc.data_ptr())
+        assert private_exec_desc.tolist() == [0, 12288]
+        assert (int(private_exec_desc.data_ptr()), 777) in recorded_bound
+
+        # Unbound eager launch also records launch stream on its private snapshot.
+        recorded_bound.clear()
+        spy_calls.clear()
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{
+                **common_flat,
+                "trellis_bits": 3,
+                "trellis_codebook": MCG,
+                "fc1_trellis_pair_kind": "P33_P43",
+                "fc2_trellis_pair_kind": "P33_P43",
+                "w13_arg": p33_p43_w13_full,
+                "w2_arg": p33_p43_w2_full,
+                "w13_scale_i32": p33_p43_fc1_desc,
+                "w2_scale_i32": p33_p43_fc2_desc,
+                "stream_int": 888,
+            },
+            launcher=p33_p43_launcher,
+        )
+        assert len(spy_calls) == 1
+        unbound_w2_ptr = int(
+            str(spy_calls[0][11]).split("<", 1)[1].split("@", 1)[0], 16
+        )
+        assert unbound_w2_ptr != int(p33_p43_fc2_desc.data_ptr())
+        assert (unbound_w2_ptr, 888) in recorded_bound
+    finally:
+        w4a16_fused_launch._record_cuda_launch_stream = orig_rec
+
+    # Verify _record_cuda_launch_stream calls tensor.record_stream with ExternalStream / default_stream.
+    rec_stream_calls: list[object] = []
+
+    class _FakeCudaTensor:
+        device = torch.device("cuda", 0)
+
+        def record_stream(self, stream_obj) -> None:
+            rec_stream_calls.append(stream_obj)
+
+    orig_ext_s = torch.cuda.ExternalStream
+    orig_def_s = torch.cuda.default_stream
+    torch.cuda.ExternalStream = lambda handle, *, device=None: (
+        "ext",
+        int(handle),
+        device,
+    )  # type: ignore[assignment]
+    torch.cuda.default_stream = lambda device=None: ("def", device)  # type: ignore[assignment]
+    try:
+        w4a16_kernel_config._record_cuda_launch_stream(_FakeCudaTensor(), 777)  # type: ignore[arg-type]
+        w4a16_kernel_config._record_cuda_launch_stream(_FakeCudaTensor(), 0)  # type: ignore[arg-type]
+    finally:
+        torch.cuda.ExternalStream = orig_ext_s
+        torch.cuda.default_stream = orig_def_s
+    assert rec_stream_calls == [
+        ("ext", 777, torch.device("cuda", 0)),
+        ("def", torch.device("cuda", 0)),
+    ]
 
     # Unbound CUDA descriptor reads enter torch.cuda.stream(selected_stream) before .to("cpu").
     import contextlib

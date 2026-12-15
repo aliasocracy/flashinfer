@@ -57,6 +57,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _normalize_row_rotation,
     TrellisCompactSpanBinding,
     _p33_p43_descriptor_required_bytes,
+    _record_cuda_launch_stream,
     _verify_p33_p43_compact_span,
     _w4a16_launch_stream_context,
     _w4a16_stream_int_is_capturing,
@@ -1302,6 +1303,7 @@ def _w4a16_fused_moe_launch_flat(
                     f"trellis_t256 {tag} payload ({actual_nbytes}B) is smaller than "
                     f"P33_P43 descriptor requirement ({req_bytes}B)"
                 )
+            _record_cuda_launch_stream(exec_desc, int(stream_int))
             if tag == "w13":
                 w13_scale_exec = exec_desc
             else:
