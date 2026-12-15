@@ -625,6 +625,7 @@ def _w4a16_pipeline_stages(
     scale_format: str = "e4m3_k16",
     small_m_occupancy: int | None = None,
     cta_m_blocks: int = 1,
+    dense_route_fast_path: bool = False,
 ) -> int:
     if pipeline_stages is not None:
         if type(pipeline_stages) is not int or pipeline_stages not in (2, 3, 4, 5):
@@ -643,6 +644,7 @@ def _w4a16_pipeline_stages(
         return 3
     if (
         weight_layout == "trellis_t256"
+        and not dense_route_fast_path
         and int(cta_m_blocks) >= 4
         and tile_n == 128
         and tile_k in (64, 128)

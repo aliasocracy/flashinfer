@@ -671,6 +671,7 @@ class W4A16GemmKernel:
             scale_format=scale_format,
             small_m_occupancy=small_m_occupancy,
             cta_m_blocks=self.cta_m_blocks,
+            dense_route_fast_path=self.dense_route_fast_path,
         )
         self.preload_all_tiles = bool(preload_all_tiles and self.k_tiles <= self.stages)
         if self.preload_all_tiles:
