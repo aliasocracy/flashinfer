@@ -1613,7 +1613,7 @@ def run_w4a16_moe(
             assert modes is not None
             bound_span = getattr(trellis_state, f"{tag}_compact_span", None)
             if bound_span is not None:
-                req_bytes = _verify_p33_p43_compact_span(
+                req_bytes, _ = _verify_p33_p43_compact_span(
                     bound_span,
                     modes,
                     num_experts=int(prepared.num_experts),
@@ -1638,6 +1638,7 @@ def run_w4a16_moe(
                         size_n=size_n,
                         projection_major=proj_major,
                         name=f"prepared {tag} P33_P43 descriptors",
+                        stream_int=int(stream),
                     )
                     resolved_span = None
                 else:
@@ -1648,6 +1649,7 @@ def run_w4a16_moe(
                         size_n=size_n,
                         projection_major=proj_major,
                         name=f"prepared {tag} P33_P43 descriptors",
+                        stream_int=int(stream),
                     )
                     req_bytes = resolved_span.required_bytes
             actual_bytes = int(payload_arg.numel()) * 4

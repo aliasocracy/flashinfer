@@ -2410,6 +2410,7 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         size_n=256,
         pair_kind="P33_P43",
         projection_major=False,
+        _nonce=b"\x00" * 16,
         _tag=b"\x00" * 32,
     )
     with pytest.raises(ValueError, match="failed authentication"):
@@ -2560,19 +2561,19 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
     assert not inf_prepared.trellis.fc2_pair_modes.is_inference()
     assert isinstance(inf_prepared.trellis.fc2_compact_span, TrellisCompactSpanBinding)
     assert inf_prepared.trellis.fc2_compact_span.required_bytes == 53248
-    assert (
-        _verify_p33_p43_compact_span(
-            inf_prepared.trellis.fc2_compact_span,
-            inf_prepared.trellis.fc2_pair_modes,
-            num_experts=2,
-            size_k=256,
-            size_n=256,
-            pair_kind="P33_P43",
-            projection_major=False,
-            name="inf fc2",
-        )
-        == 53248
+    inf_req_bytes, inf_exec_desc = _verify_p33_p43_compact_span(
+        inf_prepared.trellis.fc2_compact_span,
+        inf_prepared.trellis.fc2_pair_modes,
+        num_experts=2,
+        size_k=256,
+        size_n=256,
+        pair_kind="P33_P43",
+        projection_major=False,
+        name="inf fc2",
     )
+    assert inf_req_bytes == 53248
+    assert inf_exec_desc.data_ptr() != inf_prepared.trellis.fc2_pair_modes.data_ptr()
+    assert inf_exec_desc.tolist() == [0, 12289]
     inf_prepared.trellis.fc2_pair_modes[0] = 2
     with pytest.raises(ValueError, match="replaced or mutated"):
         _verify_p33_p43_compact_span(
@@ -2625,6 +2626,115 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         w4a16_fused_launch._p33_p43_descriptor_required_bytes = orig_desc_bytes
     assert seen_streams == [12345]
     assert not desc_called
+
+    # inference_mode view mutations on the exposed descriptor tensor cannot alter
+    # the private unshared validated descriptor passed to the kernel, and GC
+    # reclaims the private copy via weakref.finalize.
+    import gc
+
+    from b12x.moe._shared.kernels.w4a16.kernel.config import (
+        _COMPACT_SPAN_EXEC_DESCRIPTORS,
+    )
+
+    exposed_fc2_desc = torch.tensor([0, 6144 << 1], dtype=torch.int64)
+    _, isolated_fc2_span = _bind_p33_p43_descriptor_span(
+        exposed_fc2_desc,
+        num_experts=2,
+        size_k=256,
+        size_n=256,
+        projection_major=False,
+        name="isolated fc2",
+    )
+    isolated_tag = isolated_fc2_span._tag
+    assert isolated_tag in _COMPACT_SPAN_EXEC_DESCRIPTORS
+    private_exec_desc = _COMPACT_SPAN_EXEC_DESCRIPTORS[isolated_tag]
+    assert private_exec_desc.data_ptr() != exposed_fc2_desc.data_ptr()
+    assert private_exec_desc.tolist() == [0, 12288]
+
+    # Mutate exposed descriptor via inference_mode view without bumping _version.
+    with torch.inference_mode():
+        exposed_fc2_desc.view(torch.int64)[1] = 12289
+        exposed_fc2_desc.view(torch.uint8).copy_(
+            torch.tensor([0, 12290], dtype=torch.int64).view(torch.uint8)
+        )
+    assert exposed_fc2_desc.tolist() == [0, 12290]
+    spy_calls.clear()
+    w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+        **{
+            **common_flat,
+            "trellis_bits": 3,
+            "trellis_codebook": MCG,
+            "fc1_trellis_pair_kind": "P33_P43",
+            "fc2_trellis_pair_kind": "P33_P43",
+            "w13_arg": p33_p43_w13_full,
+            "w2_arg": p33_p43_w2_trunc,
+            "w13_scale_i32": p33_p43_fc1_desc,
+            "w2_scale_i32": exposed_fc2_desc,
+            "fc1_compact_span": fc1_span,
+            "fc2_compact_span": isolated_fc2_span,
+        },
+        launcher=p33_p43_launcher,
+    )
+    assert len(spy_calls) == 1
+    launched_w2_ptr = int(str(spy_calls[0][11]).split("<", 1)[1].split("@", 1)[0], 16)
+    assert launched_w2_ptr == int(private_exec_desc.data_ptr())
+    assert launched_w2_ptr != int(exposed_fc2_desc.data_ptr())
+    assert private_exec_desc.tolist() == [0, 12288]
+
+    # Weakref finalizer reclaims private descriptor when binding is garbage-collected.
+    del isolated_fc2_span
+    del private_exec_desc
+    gc.collect()
+    assert isolated_tag not in _COMPACT_SPAN_EXEC_DESCRIPTORS
+
+    # Unbound CUDA descriptor reads enter torch.cuda.stream(selected_stream) before .to("cpu").
+    import contextlib
+
+    stream_events: list[tuple[str, object]] = []
+
+    orig_stream_ctx = torch.cuda.stream
+    orig_ext_stream = torch.cuda.ExternalStream
+    orig_def_stream = torch.cuda.default_stream
+
+    @contextlib.contextmanager
+    def _rec_stream(stream_obj):
+        stream_events.append(("enter", stream_obj))
+        try:
+            yield
+        finally:
+            stream_events.append(("exit", stream_obj))
+
+    def _fake_ext_stream(handle, *, device=None):
+        return ("external", int(handle), device)
+
+    def _fake_def_stream(device=None):
+        return ("default", device)
+
+    # Verify _w4a16_launch_stream_context orders work on ExternalStream(777) and default_stream(0).
+    from b12x.moe._shared.kernels.w4a16.kernel.config import (
+        _w4a16_launch_stream_context,
+    )
+
+    torch.cuda.stream = _rec_stream  # type: ignore[assignment]
+    torch.cuda.ExternalStream = _fake_ext_stream  # type: ignore[assignment]
+    torch.cuda.default_stream = _fake_def_stream  # type: ignore[assignment]
+    try:
+        with _w4a16_launch_stream_context(torch.device("cuda", 0), 777):
+            stream_events.append(("copy", 777))
+        with _w4a16_launch_stream_context(torch.device("cuda", 0), 0):
+            stream_events.append(("copy", 0))
+    finally:
+        torch.cuda.stream = orig_stream_ctx
+        torch.cuda.ExternalStream = orig_ext_stream
+        torch.cuda.default_stream = orig_def_stream
+    assert stream_events == [
+        ("enter", ("external", 777, torch.device("cuda", 0))),
+        ("copy", 777),
+        ("exit", ("external", 777, torch.device("cuda", 0))),
+        ("enter", ("default", torch.device("cuda", 0))),
+        ("copy", 0),
+        ("exit", ("default", torch.device("cuda", 0))),
+    ]
 
 
 # =============================================================================
