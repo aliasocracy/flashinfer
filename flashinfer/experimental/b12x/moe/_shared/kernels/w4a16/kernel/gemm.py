@@ -670,6 +670,7 @@ class W4A16GemmKernel:
             pipeline_stages=pipeline_stages,
             scale_format=scale_format,
             small_m_occupancy=small_m_occupancy,
+            cta_m_blocks=self.cta_m_blocks,
         )
         self.preload_all_tiles = bool(preload_all_tiles and self.k_tiles <= self.stages)
         if self.preload_all_tiles:

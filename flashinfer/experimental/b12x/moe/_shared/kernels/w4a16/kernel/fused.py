@@ -148,6 +148,20 @@ class W4A16FusedMoeKernel:
         elif weight_layout == "trellis_t256":
             if w13_layout not in _TRELLIS256_W13_LAYOUTS:
                 raise ValueError(f"unsupported trellis_t256 w13_layout {w13_layout!r}")
+            trellis_double_occ_allowed = (
+                not bool(intermediate_hadamard)
+                and fc1_trellis_pair_kind is None
+                and fc2_trellis_pair_kind is None
+                and trellis_decode_table != "full"
+            )
+            if small_m_occupancy is None:
+                if not trellis_double_occ_allowed:
+                    small_m_occupancy = 1
+            elif int(small_m_occupancy) == 2 and not trellis_double_occ_allowed:
+                raise ValueError(
+                    "small_m_occupancy=2 is only supported for uniform trellis_t256 "
+                    "without intermediate_hadamard, pair extents, or full decode tables"
+                )
         else:
             w13_layout = "packed"
         self.tc_decode_fused_sum = bool(tc_decode_fused_sum)

@@ -1,0 +1,877 @@
+"""Contract and CUDA parity tests for uniform trellis_t256 occupancy and tiles."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+import torch
+
+from b12x.moe._shared.kernels.w4a16.kernel.config import (
+    _DEFAULT_MAX_SHARED_MEM,
+    _determine_blocks_per_sm,
+    _shared_memory_footprint,
+    _w4a16_pipeline_stages,
+    _w4a16_small_m_double_occupancy,
+)
+from b12x.moe.fused_moe._tuning import MoeDecodeConfig, MoeDecodeQuery, TUNING
+from b12x.preparation import DeviceIdentity, FrozenMapping
+
+
+SM121 = DeviceIdentity(
+    vendor="nvidia",
+    product_name="NVIDIA GB10",
+    compute_capability=(12, 1),
+    sm_count=48,
+)
+SM120 = DeviceIdentity(
+    vendor="nvidia",
+    product_name="NVIDIA RTX PRO 6000",
+    compute_capability=(12, 0),
+    sm_count=188,
+)
+
+
+def _trellis_query(
+    *,
+    num_tokens: int = 6,
+    hidden_size: int = 5120,
+    intermediate_size: int = 1152,
+    num_experts: int = 384,
+    top_k: int = 8,
+    trellis_bits: int | float = 2.5,
+    trellis_codebook: str = "mul1",
+    trellis_rate_granularity: str = "uniform",
+    trellis_pair_kinds: tuple[str, ...] | None = None,
+    intermediate_hadamard: bool = False,
+    w4a16_block_size_m: int | None = None,
+    autotune_effort: str = "default",
+    controls: dict[str, object] | None = None,
+) -> MoeDecodeQuery:
+    default_tile = (
+        (64, 256, 64, 256)
+        if hidden_size % 256 == 0 and intermediate_size % 256 == 0
+        else (64, 128, 64, 128)
+    )
+    return MoeDecodeQuery(
+        num_tokens=num_tokens,
+        routed_rows=num_tokens * top_k,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+        top_k=top_k,
+        quant_mode="w4a16",
+        quant_modes=("w4a16",),
+        io_dtype="bfloat16",
+        activation="silu",
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        deterministic_output=False,
+        route_num_experts=num_experts,
+        route_logits_dtype="float32",
+        source_format="b12x_trellis",
+        swiglu_limit=None,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        w13_layout="w31",
+        weight_layouts=("trellis_native",),
+        w4a16_weight_layout="trellis_t256",
+        w4a16_scale_format="e4m3_k32",
+        w4a16_block_size_m=w4a16_block_size_m,
+        fast_math=True,
+        numerical_recipe=None,
+        controls=FrozenMapping(controls or {}),
+        autotune_effort=autotune_effort,
+        trellis_bits=trellis_bits,
+        trellis_tile_config=default_tile,
+        intermediate_hadamard=intermediate_hadamard,
+        trellis_codebook=trellis_codebook,
+        trellis_rate_granularity=trellis_rate_granularity,
+        trellis_pair_kinds=trellis_pair_kinds,
+    )
+
+
+def test_trellis_t256_m64_pipeline_stages_restores_two_ctas_per_sm() -> None:
+    assert (
+        _w4a16_pipeline_stages(
+            weight_layout="trellis_t256",
+            tile_n=128,
+            tile_k=64,
+            uses_m_block_8=False,
+            scale_format="e4m3_k32",
+            cta_m_blocks=4,
+        )
+        == 3
+    )
+    assert (
+        _w4a16_pipeline_stages(
+            weight_layout="trellis_t256",
+            tile_n=128,
+            tile_k=128,
+            uses_m_block_8=False,
+            scale_format="e4m3_k32",
+            cta_m_blocks=4,
+        )
+        == 3
+    )
+    assert (
+        _w4a16_pipeline_stages(
+            weight_layout="trellis_t256",
+            tile_n=256,
+            tile_k=64,
+            uses_m_block_8=False,
+            scale_format="e4m3_k32",
+            cta_m_blocks=4,
+        )
+        == 4
+    )
+    assert (
+        _w4a16_pipeline_stages(
+            weight_layout="trellis_t256",
+            tile_n=128,
+            tile_k=64,
+            uses_m_block_8=False,
+            scale_format="e4m3_k32",
+            cta_m_blocks=3,
+        )
+        == 4
+    )
+    assert (
+        _w4a16_pipeline_stages(
+            weight_layout="trellis_t256",
+            tile_n=128,
+            tile_k=64,
+            uses_m_block_8=False,
+            pipeline_stages=4,
+            scale_format="e4m3_k32",
+            cta_m_blocks=4,
+        )
+        == 4
+    )
+
+    for weight_bits in (4, 5, 6):
+        smem_default = _shared_memory_footprint(
+            cta_m_blocks=4,
+            tile_n=128,
+            tile_k=64,
+            scale_format="e4m3_k32",
+            weight_layout="trellis_t256",
+            weight_bits=weight_bits,
+        )
+        assert smem_default <= (_DEFAULT_MAX_SHARED_MEM // 2) - 1536
+        bpsm = _determine_blocks_per_sm(
+            problem_m=4096,
+            problem_n=2304,
+            top_k=8,
+            cta_threads=128,
+            cta_m_blocks=4,
+            tile_n=128,
+            tile_k=64,
+            uses_m_block_8=False,
+            sms=48,
+            max_shared_mem=_DEFAULT_MAX_SHARED_MEM,
+            scale_format="e4m3_k32",
+            weight_layout="trellis_t256",
+            weight_bits=weight_bits,
+        )
+        assert bpsm == 2
+
+    smem_128 = _shared_memory_footprint(
+        cta_m_blocks=4,
+        tile_n=128,
+        tile_k=128,
+        scale_format="e4m3_k32",
+        weight_layout="trellis_t256",
+        weight_bits=4,
+    )
+    assert smem_128 <= _DEFAULT_MAX_SHARED_MEM - 512
+
+
+def test_trellis_t256_small_m_double_occupancy_and_hadamard_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
+
+    assert _w4a16_small_m_double_occupancy(
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        uses_m_block_8=True,
+        small_m_occupancy=2,
+    )
+    assert not _w4a16_small_m_double_occupancy(
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        uses_m_block_8=False,
+        small_m_occupancy=2,
+    )
+    assert not _w4a16_small_m_double_occupancy(
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        uses_m_block_8=True,
+        small_m_occupancy=1,
+    )
+
+    # B12X_W4A16_SMALL_M_OCCUPANCY=2 must not leak into intermediate-Hadamard
+    # full-table kernels, which require 1 CTA/SM.
+    monkeypatch.setenv("B12X_W4A16_SMALL_M_OCCUPANCY", "2")
+    kernel = W4A16FusedMoeKernel(
+        size_m=6,
+        hidden_size=5120,
+        intermediate_size=1024,
+        num_experts=384,
+        top_k=8,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        fc1_tile_n=128,
+        fc1_tile_k=128,
+        fc2_tile_n=128,
+        fc2_tile_k=128,
+        moe_block_size=8,
+        max_m_blocks=64,
+        element_dtype="fp16",
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="trellis_t256_proj",
+        trellis_bits=2,
+        trellis_codebook="lut_e4m3",
+        intermediate_rotation=True,
+        full_rotation=True,
+        intermediate_hadamard=True,
+        rotation_input_dtype="bf16",
+        trellis_decode_table="full",
+    )
+    assert kernel.blocks_per_sm == 1
+    assert kernel.fc1.stages == 4
+    assert kernel.trellis_direct_lut is True
+
+    with pytest.raises(ValueError, match="small_m_occupancy=2"):
+        W4A16FusedMoeKernel(
+            size_m=6,
+            hidden_size=5120,
+            intermediate_size=1024,
+            num_experts=384,
+            top_k=8,
+            activation="silu",
+            apply_router_weight_on_input=False,
+            zero_fc2_output=False,
+            fc1_tile_n=128,
+            fc1_tile_k=128,
+            fc2_tile_n=128,
+            fc2_tile_k=128,
+            moe_block_size=8,
+            max_m_blocks=64,
+            element_dtype="fp16",
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            w13_layout="trellis_t256_proj",
+            trellis_bits=2,
+            trellis_codebook="lut_e4m3",
+            intermediate_rotation=True,
+            full_rotation=True,
+            intermediate_hadamard=True,
+            rotation_input_dtype="bf16",
+            trellis_decode_table="full",
+            small_m_occupancy=2,
+        )
+
+
+def test_uniform_trellis_tuning_defaults_audit_and_representability() -> None:
+    for dev in (SM121, SM120):
+        for hidden_size, inter_size, bits in (
+            (5120, 1152, 2.5),
+            (5120, 1152, 3),
+            (5248, 1152, 3),
+            (5120, 2304, 3),
+            (5120, 1152, 6),
+        ):
+            for m in (1, 6, 96, 346, 512, 4096):
+                for effort in ("off", "default", "audit"):
+                    q = _trellis_query(
+                        num_tokens=m,
+                        hidden_size=hidden_size,
+                        intermediate_size=inter_size,
+                        trellis_bits=bits,
+                        autotune_effort=effort,
+                    )
+                    cfg = TUNING.default_config(q, dev)
+                    TUNING.validate_config(q, cfg, dev)
+                    choices = [c for _, c in TUNING.choices(q, dev)]
+                    assert cfg in choices
+                    if dev is SM121 and inter_size % 256 != 0 and m <= 96:
+                        expected_tile = (
+                            (128, 128, 64, 256)
+                            if hidden_size % 256 == 0
+                            else (128, 128, 128, 128)
+                        )
+                        assert cfg.w4a16_tile_config == expected_tile
+                        assert cfg.w4a16_block_size_m == 8
+                        assert cfg.w4a16_pipeline_stages == 3
+                        assert cfg.w4a16_small_m_occupancy == 2
+                    else:
+                        assert cfg.w4a16_tile_config is None
+                        assert cfg.w4a16_small_m_occupancy == 1
+
+    # When the heuristic route block is M16 (M=346), audit mode still admits
+    # explicit M8 occ=2 candidates while keeping effort=off default representable.
+    q_m346_audit = _trellis_query(
+        num_tokens=346,
+        autotune_effort="audit",
+        controls={"w4a16_small_m_occupancy": 2, "w4a16_small_m_occupancy_pinned": True},
+    )
+    audit_choices = [c for _, c in TUNING.choices(q_m346_audit, SM121)]
+    target_m8_occ2 = replace(
+        TUNING.default_config(q_m346_audit, SM121),
+        w4a16_route_mode="packed",
+        w4a16_tile_config=(128, 128, 64, 256),
+        w4a16_block_size_m=8,
+        w4a16_pipeline_stages=3,
+        w4a16_small_m_occupancy=2,
+    )
+    TUNING.validate_config(q_m346_audit, target_m8_occ2, SM121)
+    assert target_m8_occ2 in audit_choices
+    assert all(
+        c.w4a16_block_size_m == 8
+        for c in audit_choices
+        if c.w4a16_small_m_occupancy == 2
+    )
+    assert all(
+        c.w4a16_small_m_occupancy == 2
+        for c in audit_choices
+        if c.w4a16_block_size_m == 8
+    )
+
+    q_m346_off = replace(q_m346_audit, autotune_effort="off")
+    off_default = TUNING.default_config(q_m346_off, SM121)
+    assert off_default.w4a16_small_m_occupancy == 1
+    assert off_default in [c for _, c in TUNING.choices(q_m346_off, SM121)]
+
+
+def test_uniform_trellis_respects_pins_rejects_conflicts_and_invalid_tiles() -> None:
+    from b12x.moe.fused_moe import (
+        ActivationSpec,
+        MoEGeometry,
+        TrellisConfig,
+        TrellisSource,
+        plan_weights,
+    )
+    from b12x.moe.fused_moe._impl import (
+        TPMoEScratchCaps,
+        _resolve_trellis_route_block_size,
+        _resolve_uniform_trellis_launch_overrides,
+    )
+
+    q = _trellis_query(
+        num_tokens=6, hidden_size=5120, intermediate_size=1152, trellis_bits=2.5
+    )
+    base = TUNING.default_config(q, SM120)
+
+    with pytest.raises(ValueError, match="geometry or shared-memory"):
+        TUNING.validate_config(
+            q,
+            replace(
+                base,
+                w4a16_tile_config=(64, 256, 64, 256),
+                w4a16_block_size_m=8,
+                w4a16_pipeline_stages=4,
+            ),
+            SM121,
+        )
+
+    with pytest.raises(ValueError, match="w4a16_fc1_pipeline_stages"):
+        TUNING.validate_config(
+            q,
+            replace(
+                base,
+                w4a16_tile_config=(128, 128, 64, 256),
+                w4a16_block_size_m=8,
+                w4a16_pipeline_stages=3,
+                w4a16_fc1_pipeline_stages=3,
+            ),
+            SM121,
+        )
+
+    q_bsm16 = _trellis_query(num_tokens=6, w4a16_block_size_m=16)
+    cfg_bsm16 = TUNING.default_config(q_bsm16, SM121)
+    assert cfg_bsm16.w4a16_block_size_m in (None, 16)
+    assert cfg_bsm16.w4a16_small_m_occupancy == 1
+    assert cfg_bsm16 in [c for _, c in TUNING.choices(q_bsm16, SM121)]
+
+    q_pin1 = _trellis_query(
+        num_tokens=6,
+        controls={"w4a16_small_m_occupancy": 1, "w4a16_small_m_occupancy_pinned": True},
+    )
+    cfg_pin1 = TUNING.default_config(q_pin1, SM121)
+    assert cfg_pin1.w4a16_small_m_occupancy == 1
+    assert cfg_pin1 in [c for _, c in TUNING.choices(q_pin1, SM121)]
+
+    for extra in (
+        {
+            "intermediate_hadamard": True,
+            "trellis_bits": 2,
+            "trellis_codebook": "lut_e4m3",
+        },
+        {
+            "trellis_pair_kinds": ("P33",),
+            "trellis_bits": 3,
+            "trellis_codebook": "lut_e4m3",
+            "intermediate_size": 256,
+        },
+    ):
+        q_excl = _trellis_query(num_tokens=6, **extra)
+        cfg_excl = TUNING.default_config(q_excl, SM121)
+        assert cfg_excl.w4a16_tile_config is None
+        assert cfg_excl.w4a16_small_m_occupancy == 1
+        assert len(list(TUNING.choices(q_excl, SM121))) == 1
+
+    # Direct TPMoEScratchCaps callers supplying configuration only through
+    # decode_config propagate block size, tile, stages, and occupancy cleanly,
+    # and conflicting block sizes fail closed.
+    trellis_cfg = TrellisConfig.from_dict(
+        {
+            "version": 2,
+            "codebook": "mul1",
+            "rate": {"granularity": "uniform"},
+            "scale": {
+                "input_scales": {"vectors": "per_expert", "gains": "none"},
+                "intermediate_scales": {"vectors": "per_expert", "gains": "none"},
+                "output_scales": {"vectors": "per_expert", "gains": "none"},
+            },
+            "transform": {
+                "projection": {"kind": "scaled_hadamard", "block_size": 128},
+                "expert": {"kind": "none"},
+            },
+        }
+    )
+    wp = plan_weights(
+        source=TrellisSource(config=trellis_cfg, uniform_bits=2.5),
+        activation=ActivationSpec(
+            mode="a16",
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+            rotation_dtype=torch.float16,
+        ),
+        geometry=MoEGeometry(num_experts=384, hidden_size=5120, intermediate_size=1152),
+    )
+    cfg_m16 = MoeDecodeConfig(
+        backend="w4a16",
+        route_planner="internal",
+        max_active_clusters=None,
+        w4a16_route_mode="packed",
+        w4a16_tile_config=(64, 128, 64, 128),
+        w4a16_block_size_m=16,
+        w4a16_pipeline_stages=3,
+        w4a16_small_m_occupancy=1,
+    )
+    caps_direct = TPMoEScratchCaps(
+        max_tokens=6,
+        num_topk=8,
+        device="cpu",
+        weight_plan=wp._impl,
+        quant_mode="w4a16",
+        decode_config=cfg_m16,
+        core_token_counts=(6,),
+    )
+    assert _resolve_trellis_route_block_size(caps_direct) == 16
+    assert _resolve_uniform_trellis_launch_overrides(caps_direct) == (
+        True,
+        (64, 128, 64, 128),
+        16,
+        3,
+        1,
+    )
+
+    caps_conflict = TPMoEScratchCaps(
+        max_tokens=6,
+        num_topk=8,
+        device="cpu",
+        weight_plan=wp._impl,
+        quant_mode="w4a16",
+        decode_config=cfg_m16,
+        core_token_counts=(6,),
+        w4a16_block_size_m=8,
+    )
+    with pytest.raises(
+        ValueError, match="conflicts with decode_config.w4a16_block_size_m"
+    ):
+        _resolve_trellis_route_block_size(caps_conflict)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_trellis_t256_cuda_parity_and_scratch_plan_wiring() -> None:
+    if torch.cuda.get_device_capability()[0] < 12:
+        pytest.skip("SM120+ required")
+
+    from b12x.moe._shared.kernels.w4a16.host import (
+        plan_w4a16_buffers,
+        route_pack_capacity,
+    )
+    from b12x.moe._shared.kernels.w4a16.kernel.execution import run_w4a16_moe
+    from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import (
+        compile_w4a16_fused_moe,
+    )
+    from b12x.moe._shared.kernels.w4a16.prepare import (
+        prepare_trellis256_moe_weights,
+    )
+    from b12x.moe.fused_moe import (
+        ActivationSpec,
+        MoEGeometry,
+        TrellisConfig,
+        TrellisSource,
+        plan_weights,
+    )
+    from b12x.moe.fused_moe._impl import TPMoEScratchCaps, plan_tp_moe_scratch
+
+    device = torch.device("cuda:0")
+    props = torch.cuda.get_device_properties(device)
+    sms = props.multi_processor_count
+    max_smem = props.shared_memory_per_block_optin
+
+    num_experts, hidden_size, inter_size, top_k = 32, 2048, 384, 8
+    gen_s = torch.Generator(device=device).manual_seed(17)
+    suh = (
+        torch.randn(
+            (num_experts, hidden_size),
+            dtype=torch.float16,
+            device=device,
+            generator=gen_s,
+        )
+        * 0.05
+        + 0.25
+    )
+    svh = (
+        torch.randn(
+            (num_experts, hidden_size),
+            dtype=torch.float16,
+            device=device,
+            generator=gen_s,
+        )
+        * 0.05
+        + 0.25
+    )
+    irot = (
+        torch.randn(
+            (num_experts, 3 * inter_size),
+            dtype=torch.float16,
+            device=device,
+            generator=gen_s,
+        )
+        * 0.05
+        + 0.25
+    )
+
+    def run_cfg(prep, a, ids, weights, bsm, tile, stages, occ):
+        m = a.shape[0]
+        _, _, max_mb = route_pack_capacity(
+            m * top_k, bsm, num_experts, topk=top_k, bucket_tokens=True
+        )
+        launch = compile_w4a16_fused_moe(
+            size_m=m,
+            hidden_size=hidden_size,
+            intermediate_size=inter_size,
+            num_experts=num_experts,
+            top_k=top_k,
+            activation="silu",
+            apply_router_weight_on_input=False,
+            zero_fc2_output=False,
+            moe_block_size=bsm,
+            max_m_blocks=max_mb,
+            element_dtype="fp16",
+            fast_math=True,
+            sms=sms,
+            max_shared_mem=max_smem,
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            w13_layout="trellis_t256_proj",
+            trellis_bits=prep.trellis.bits,
+            trellis_codebook=prep.trellis.codebook,
+            force_tile_config=tile,
+            pipeline_stages=stages,
+            small_m_occupancy=occ,
+            intermediate_rotation=True,
+            full_rotation=True,
+            rotation_input_dtype="bf16",
+        )
+        buf = plan_w4a16_buffers(
+            prep,
+            m=m,
+            topk=top_k,
+            route_num_experts=num_experts,
+            sms=sms,
+            dtype=torch.float16,
+            full_rotation=True,
+            block_size_m=bsm,
+            weight_layout="trellis_t256",
+        )
+        out = torch.empty((m, hidden_size), dtype=torch.float32, device=device)
+        run_w4a16_moe(
+            a,
+            prep,
+            weights,
+            ids,
+            activation="silu",
+            intermediate_cache13=torch.empty(
+                buf.intermediate_cache13_elements, dtype=torch.float16, device=device
+            ),
+            intermediate_cache2=torch.empty(
+                buf.intermediate_cache2_elements, dtype=torch.float16, device=device
+            ),
+            output=out,
+            route_block_size_m=bsm,
+            fused_launch=launch,
+            full_rotation=True,
+            intermediate_rotation_scales=prep.trellis.intermediate_rotations,
+            suh_gate_table=prep.trellis.gate_suh,
+            suh_up_table=prep.trellis.up_suh,
+            svh_table=prep.trellis.down_svh,
+            rotation_a_gate=torch.empty(
+                (m * top_k, hidden_size), dtype=torch.float16, device=device
+            ),
+            rotation_a_up=torch.empty(
+                (m * top_k, hidden_size), dtype=torch.float16, device=device
+            ),
+        )
+        torch.cuda.synchronize()
+        return launch, out
+
+    for codebook, bits in (("mul1", 2.5), ("mul1", 3), ("mcg", 3)):
+        prep = prepare_trellis256_moe_weights(
+            hidden_size=hidden_size,
+            intermediate_size=inter_size,
+            num_experts=num_experts,
+            activation="silu",
+            fc1_tile_n=128,
+            fc2_tile_n=128,
+            device=device,
+            seed=7,
+            params_dtype=torch.float16,
+            w13_layout="trellis_t256_proj",
+            trellis_bits=bits,
+            codebook=codebook,
+            gate_suh=suh,
+            up_suh=suh,
+            down_svh=svh,
+            intermediate_rotations=irot,
+            tile_config=(64, 128, 64, 128),
+        )
+        gen = torch.Generator(device=device).manual_seed(42)
+        a_dec = (
+            torch.randn((6, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+        )
+        ids_dec = (
+            torch.argsort(
+                torch.rand((6, num_experts), device=device, generator=gen), dim=-1
+            )[:, :top_k]
+            .to(torch.int32)
+            .contiguous()
+        )
+        w_dec = torch.softmax(
+            torch.randn((6, top_k), dtype=torch.float32, device=device, generator=gen),
+            dim=-1,
+        )
+        l_ref, out_ref = run_cfg(
+            prep, a_dec, ids_dec, w_dec, 8, (64, 128, 64, 128), 4, 1
+        )
+        assert l_ref.blocks_per_sm == 1
+        assert out_ref.abs().max().item() > 0.1
+
+        l_occ2_64, out_occ2_64 = run_cfg(
+            prep, a_dec, ids_dec, w_dec, 8, (64, 128, 64, 128), 3, 2
+        )
+        assert l_occ2_64.blocks_per_sm == 2
+        assert torch.equal(out_occ2_64, out_ref)
+
+        l_occ2_256, out_occ2_256 = run_cfg(
+            prep, a_dec, ids_dec, w_dec, 8, (128, 128, 64, 256), 3, 2
+        )
+        assert l_occ2_256.blocks_per_sm == 2
+        assert l_occ2_256.cta_threads == 256
+        rel = (out_occ2_256 - out_ref).abs().max().item() / out_ref.abs().max().item()
+        assert rel < 2e-3, f"codebook={codebook} bits={bits} rel={rel}"
+
+        a_pre = (
+            torch.randn((256, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+        )
+        ids_pre = (
+            torch.argsort(
+                torch.rand((256, num_experts), device=device, generator=gen), dim=-1
+            )[:, :top_k]
+            .to(torch.int32)
+            .contiguous()
+        )
+        w_pre = torch.softmax(
+            torch.randn(
+                (256, top_k), dtype=torch.float32, device=device, generator=gen
+            ),
+            dim=-1,
+        )
+        l_pre4, out_pre4 = run_cfg(
+            prep, a_pre, ids_pre, w_pre, 64, (64, 128, 64, 128), 4, 1
+        )
+        l_pre_def, out_pre_def = run_cfg(
+            prep, a_pre, ids_pre, w_pre, 64, (64, 128, 64, 128), None, 1
+        )
+        assert l_pre4.blocks_per_sm == 1
+        assert l_pre_def.blocks_per_sm == 2
+        assert torch.equal(out_pre_def, out_pre4)
+
+    # Verify plan_tp_moe_scratch propagates decode_config alone (without
+    # duplicating w4a16_block_size_m or w4a16_small_m_occupancy on caps).
+    trellis_cfg = TrellisConfig.from_dict(
+        {
+            "version": 2,
+            "codebook": "mul1",
+            "rate": {"granularity": "uniform"},
+            "scale": {
+                "input_scales": {"vectors": "per_expert", "gains": "none"},
+                "intermediate_scales": {"vectors": "per_expert", "gains": "none"},
+                "output_scales": {"vectors": "per_expert", "gains": "none"},
+            },
+            "transform": {
+                "projection": {"kind": "scaled_hadamard", "block_size": 128},
+                "expert": {"kind": "none"},
+            },
+        }
+    )
+    weight_plan = plan_weights(
+        source=TrellisSource(config=trellis_cfg, uniform_bits=2.5),
+        activation=ActivationSpec(
+            mode="a16",
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+            rotation_dtype=torch.float16,
+        ),
+        geometry=MoEGeometry(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=inter_size,
+        ),
+    )
+    cfg = MoeDecodeConfig(
+        backend="w4a16",
+        route_planner="internal",
+        max_active_clusters=None,
+        w4a16_route_mode="packed",
+        w4a16_tile_config=(128, 128, 64, 256),
+        w4a16_block_size_m=8,
+        w4a16_pipeline_stages=3,
+        w4a16_small_m_occupancy=2,
+    )
+    caps = TPMoEScratchCaps(
+        max_tokens=6,
+        num_topk=top_k,
+        device=device,
+        weight_plan=weight_plan._impl,
+        quant_mode="w4a16",
+        decode_config=cfg,
+        core_token_counts=(6,),
+    )
+    scratch = plan_tp_moe_scratch(caps, prewarm_launches=True)
+    assert scratch._prewarmed_fused_launches
+    _, fused = scratch._prewarmed_fused_launches[-1]
+    assert (fused.fc1_tile_k, fused.fc1_tile_n, fused.fc2_tile_k, fused.fc2_tile_n) == (
+        128,
+        128,
+        64,
+        256,
+    )
+    assert fused.moe_block_size == 8
+    assert fused.cta_threads == 256
+    # M=6, H=2048, top_k=8 gives 6*8*(2048/256)*4 = 1536 work units >= 2*sms
+    # on both SM121 (48 SMs) and SM120 (188 SMs).
+    assert fused.blocks_per_sm == 2
+
+    # Verify frozen pool materialization + lookup agree when decode_config
+    # overrides weight_plan.trellis_tile_config, and mapped-direct prewarming
+    # carries pipeline_stages + small_m_occupancy through.
+    from b12x.moe.fused_moe._impl import (
+        _resolve_workspace,
+        allocate_tp_moe_workspace_pool,
+        plan_tp_moe_execution,
+        materialize_tp_moe_arena_workspaces,
+    )
+
+    wp_overridden = replace(
+        weight_plan._impl,
+        trellis_tile_config=(64, 128, 64, 128),
+    )
+    caps_pool = replace(caps, weight_plan=wp_overridden)
+    pool = allocate_tp_moe_workspace_pool()
+    materialize_tp_moe_arena_workspaces(pool, caps=caps_pool)
+    pool.frozen = True
+    exec_plan = plan_tp_moe_execution(
+        num_tokens=6,
+        num_topk=top_k,
+        device=device,
+        weight_plan=wp_overridden,
+        quant_mode="w4a16",
+        decode_config=cfg,
+    )
+    assert exec_plan.trellis_tile_config == (128, 128, 64, 256)
+    ws = _resolve_workspace(
+        pool,
+        plan=exec_plan,
+        a1_gscale=None,
+        a2_gscale=None,
+        input_scales_static=True,
+        apply_router_weight_on_input=False,
+        swiglu_limit=None,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        collect_activation_amax=False,
+    )
+    assert ws.trellis_tile_config == (128, 128, 64, 256)
+    assert ws.planned_pipeline_stages == 3
+    assert ws.planned_small_m_occupancy == 2
+    assert ws.planned_mapped_direct_launches
+    mapped_direct = ws.planned_mapped_direct_launches[1]
+    assert (
+        mapped_direct.fc1_tile_k,
+        mapped_direct.fc1_tile_n,
+        mapped_direct.fc2_tile_k,
+        mapped_direct.fc2_tile_n,
+    ) == (128, 128, 64, 256)
+
+    # 6-bpw M48 (128,128,128,128) needs pipeline_stages=3 to fit the SMEM budget;
+    # mapped-direct prewarming must forward pipeline_stages instead of dropping to 4.
+    wp_6bit = plan_weights(
+        source=TrellisSource(config=trellis_cfg, uniform_bits=6),
+        activation=ActivationSpec(
+            mode="a16",
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+            rotation_dtype=torch.float16,
+        ),
+        geometry=MoEGeometry(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=inter_size,
+        ),
+    )
+    cfg_6bit = MoeDecodeConfig(
+        backend="w4a16",
+        route_planner="internal",
+        max_active_clusters=None,
+        w4a16_route_mode="packed",
+        w4a16_tile_config=(128, 128, 128, 128),
+        w4a16_block_size_m=48,
+        w4a16_pipeline_stages=3,
+        w4a16_small_m_occupancy=1,
+    )
+    caps_6bit = TPMoEScratchCaps(
+        max_tokens=64,
+        num_topk=top_k,
+        device=device,
+        weight_plan=wp_6bit._impl,
+        quant_mode="w4a16",
+        decode_config=cfg_6bit,
+        core_token_counts=(64,),
+    )
+    pool_6bit = allocate_tp_moe_workspace_pool()
+    materialize_tp_moe_arena_workspaces(pool_6bit, caps=caps_6bit)
+    pool_6bit.frozen = True
+    ws_6bit = next(iter(pool_6bit.workspaces.values()))
+    assert ws_6bit.planned_pipeline_stages == 3
+    assert ws_6bit.planned_mapped_direct_launches[1].fc1_tile_k == 128

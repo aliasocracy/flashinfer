@@ -57,12 +57,13 @@ def _w4a16_small_m_double_occupancy(
     small_m_occupancy: int | None = None,
 ) -> bool:
     """Whether a small-M plan runs two CTAs per SM with three stages: opted in,
-    and packed NVFP4 weights with E4M3 scales, the measured
-    geometry."""
+    and packed NVFP4 (E4M3 K16) or native Trellis (E4M3 K32) weights."""
+    supported_layout = (weight_layout == "packed" and scale_format == "e4m3_k16") or (
+        weight_layout == "trellis_t256" and scale_format == "e4m3_k32"
+    )
     return (
         uses_m_block_8
-        and weight_layout == "packed"
-        and scale_format == "e4m3_k16"
+        and supported_layout
         and (
             _w4a16_small_m_occupancy()
             if small_m_occupancy is None
@@ -623,6 +624,7 @@ def _w4a16_pipeline_stages(
     pipeline_stages: int | None = None,
     scale_format: str = "e4m3_k16",
     small_m_occupancy: int | None = None,
+    cta_m_blocks: int = 1,
 ) -> int:
     if pipeline_stages is not None:
         if type(pipeline_stages) is not int or pipeline_stages not in (2, 3, 4, 5):
@@ -638,6 +640,17 @@ def _w4a16_pipeline_stages(
         and tile_n == 64
         and tile_k == 128
     ):
+        return 3
+    if (
+        weight_layout == "trellis_t256"
+        and int(cta_m_blocks) >= 4
+        and tile_n == 128
+        and tile_k in (64, 128)
+    ):
+        # At M=64 route blocks (cta_m_blocks==4), four stages push 64x128 over
+        # half of SM120/SM121 shared memory (1 CTA/SM instead of 2) and push
+        # 128x128 over the opt-in limit. Three stages restore 2 CTAs/SM for
+        # 64x128 and fit 128x128 within opt-in shared memory.
         return 3
     if _w4a16_small_m_double_occupancy(
         weight_layout=weight_layout,
@@ -690,6 +703,7 @@ def _shared_memory_footprint(
         pipeline_stages=pipeline_stages,
         scale_format=scale_format,
         small_m_occupancy=small_m_occupancy,
+        cta_m_blocks=cta_m_blocks,
     )
     activation_rows = (
         8
