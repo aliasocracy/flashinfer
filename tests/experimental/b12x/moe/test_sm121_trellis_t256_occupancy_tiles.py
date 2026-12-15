@@ -875,3 +875,154 @@ def test_trellis_t256_cuda_parity_and_scratch_plan_wiring() -> None:
     ws_6bit = next(iter(pool_6bit.workspaces.values()))
     assert ws_6bit.planned_pipeline_stages == 3
     assert ws_6bit.planned_mapped_direct_launches[1].fc1_tile_k == 128
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_uniform_trellis_shared_arena_replays_clear_grid_barrier_workspace() -> None:
+    """Sibling candidates sharing one arena must not deadlock on stale barrier locks."""
+    if torch.cuda.get_device_capability()[0] < 12:
+        pytest.skip("SM120+ required")
+
+    from types import SimpleNamespace
+
+    from b12x.moe import fused_moe
+    from b12x.moe._shared.trellis_codebooks import encode_trellis_rate_nibble
+    from b12x.moe.fused_moe import (
+        ActivationMode,
+        ActivationSpec,
+        ExecutionCapacity,
+        MoEGeometry,
+        RoutingSpec,
+        TrellisConfig,
+        TrellisSource,
+    )
+
+    device = torch.device("cuda:0")
+    hidden_size, inter_size, num_experts, top_k, m = 2048, 384, 32, 8, 256
+    cfg = TrellisConfig.from_dict(
+        {
+            "version": 2,
+            "codebook": "mul1",
+            "rate": {"granularity": "uniform"},
+            "scale": {
+                "input_scales": {"vectors": "per_expert", "gains": "none"},
+                "intermediate_scales": {"vectors": "per_expert", "gains": "none"},
+                "output_scales": {"vectors": "per_expert", "gains": "none"},
+            },
+            "transform": {
+                "projection": {"kind": "scaled_hadamard", "block_size": 128},
+                "expert": {"kind": "none"},
+            },
+        }
+    )
+    wp = fused_moe.plan_weights(
+        source=TrellisSource(config=cfg, uniform_bits=3),
+        activation=ActivationSpec(
+            mode=ActivationMode.A16, nonlinearity="silu", io_dtype=torch.bfloat16
+        ),
+        geometry=MoEGeometry(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=inter_size,
+        ),
+    )
+    gen = torch.Generator(device="cpu").manual_seed(101)
+    slots = inter_size // 32
+    section = (hidden_size // 16) * 64 * 3
+    nib = encode_trellis_rate_nibble(3)
+    tw = fused_moe.TrellisWeights(
+        codes=torch.randint(
+            0, 256, (slots, num_experts * 3 * section), generator=gen, dtype=torch.uint8
+        ),
+        rate=torch.tensor([(nib << 4) | nib], dtype=torch.uint8),
+        input_scales=fused_moe.ScaleFactors(
+            vectors=(
+                0.75 + 0.5 * torch.rand((num_experts, 2, hidden_size), generator=gen)
+            ).to(device=device, dtype=torch.float16)
+        ),
+        intermediate_scales=fused_moe.ScaleFactors(
+            vectors=(
+                0.75 + 0.5 * torch.rand((num_experts, 3, inter_size), generator=gen)
+            ).to(device=device, dtype=torch.float16)
+        ),
+        output_scales=fused_moe.ScaleFactors(
+            vectors=(
+                0.75 + 0.5 * torch.rand((num_experts, hidden_size), generator=gen)
+            ).to(device=device, dtype=torch.float16)
+        ),
+    )
+    experts = fused_moe.prepare_weights(plan=wp, weights=tw, device=device)
+    exec_plan = fused_moe.plan_execution(
+        experts=experts,
+        capacity=ExecutionCapacity(max_tokens=m, top_k=top_k),
+        routing=RoutingSpec(
+            score_func="sigmoid",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            logits_dtype=torch.float32,
+            deterministic_output=False,
+        ),
+    )
+
+    cfg_48 = MoeDecodeConfig(
+        backend="w4a16",
+        route_planner="internal",
+        max_active_clusters=None,
+        w4a16_route_mode="packed",
+        w4a16_tile_config=(64, 128, 64, 128),
+        w4a16_block_size_m=48,
+        w4a16_pipeline_stages=3,
+        w4a16_small_m_occupancy=1,
+    )
+    cfg_64 = replace(cfg_48, w4a16_block_size_m=64)
+    states = [
+        exec_plan._materialize(
+            SimpleNamespace(config=dec_cfg), SimpleNamespace(ordinal=0)
+        )
+        for dec_cfg in (cfg_48, cfg_64)
+    ]
+
+    max_bytes = max(st.scratch.scratch_specs()[0].nbytes for st in states)
+    shared_arena = torch.empty(max_bytes, dtype=torch.uint8, device=device)
+    a = torch.randn((m, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+    ids = torch.randint(0, num_experts, (m, top_k), dtype=torch.int32, device=device)
+    weights = torch.full((m, top_k), 1.0 / top_k, dtype=torch.float32, device=device)
+    outs = [
+        torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+        for _ in states
+    ]
+
+    bindings = [
+        st.bind(
+            scratch=(shared_arena[: st.scratch.scratch_specs()[0].nbytes],),
+            a=a,
+            topk_weights=weights,
+            topk_ids=ids,
+            output=out,
+        )
+        for st, out in zip(states, outs, strict=True)
+    ]
+    assert (
+        bindings[0].kernel_workspace.data_ptr()
+        != bindings[1].kernel_workspace.data_ptr()
+    )
+
+    # Capture both candidates on the shared arena, dirty the arena with nonzero
+    # bytes (simulating another candidate/layer writing over the lock offset),
+    # and replay both graphs back-to-back without synchronizing between them.
+    graphs = []
+    for st, binding in zip(states, bindings, strict=True):
+        st.run(binding)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            st.run(binding)
+        graphs.append(graph)
+
+    shared_arena.fill_(0xA5)
+    for graph in graphs:
+        graph.replay()
+    torch.cuda.synchronize()
+    assert torch.isfinite(outs[0]).all()
+    assert torch.isfinite(outs[1]).all()
+    assert torch.allclose(outs[0], outs[1], atol=1e-2, rtol=1e-2)

@@ -19757,10 +19757,14 @@ def b12x_moe_fp4(
         expert_offsets = _require_binding_field(binding, "expert_offsets")
         if full_rotation:
             # Persistent weights retain only a zero-copy placeholder. The live
-            # barrier/counter storage is part of the caller-owned scratch plan.
+            # barrier/counter storage is part of the caller-owned scratch plan
+            # and may be overwritten by sibling candidates or layers sharing an
+            # arena between bind() and replay, so zero it on each execution.
+            kernel_workspace = _require_binding_field(binding, "kernel_workspace")
+            kernel_workspace.zero_()
             prepared = replace(
                 prepared,
-                workspace=_require_binding_field(binding, "kernel_workspace"),
+                workspace=kernel_workspace,
             )
         fused_launch = binding.fused_launch
         topk_sum_launch = binding.topk_sum_launch
