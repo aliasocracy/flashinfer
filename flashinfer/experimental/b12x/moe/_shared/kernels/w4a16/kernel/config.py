@@ -1142,7 +1142,7 @@ def _compact_span_tag(
     tensor_id: int,
     data_ptr: int,
     version: int,
-    exec_tensor_id: int,
+    handle_id: int,
     exec_data_ptr: int,
     exec_version: int,
     required_bytes: int,
@@ -1155,11 +1155,47 @@ def _compact_span_tag(
 ) -> bytes:
     payload = (
         f"{tensor_id}:{data_ptr}:{version}:"
-        f"{exec_tensor_id}:{exec_data_ptr}:{exec_version}:"
+        f"{handle_id}:{exec_data_ptr}:{exec_version}:"
         f"{required_bytes}:{num_experts}:{size_k}:{size_n}:"
         f"{pair_kind}:{int(projection_major)}:"
     ).encode("ascii") + nonce
     return hashlib.blake2s(payload, key=_COMPACT_SPAN_SECRET).digest()
+
+
+class _OpaqueCompactDescriptor:
+    """Opaque handle owning a private validated P33_P43 descriptor tensor."""
+
+    __slots__ = ("_acquire", "_device")
+
+    def __init__(
+        self,
+        exec_desc: torch.Tensor,
+        *,
+        expected_ptr: int,
+        expected_version: int,
+    ) -> None:
+        self._device = exec_desc.device
+
+        def _acquire(stream_int: int) -> int:
+            if (
+                exec_desc.is_inference()
+                or int(exec_desc.data_ptr()) != expected_ptr
+                or int(exec_desc._version) != expected_version
+            ):
+                raise ValueError(
+                    "compact span execution descriptor failed integrity verification"
+                )
+            _record_cuda_launch_stream(exec_desc, int(stream_int))
+            return expected_ptr
+
+        self._acquire = _acquire
+
+    @property
+    def device(self) -> torch.device:
+        return self._device
+
+    def acquire_launch_ptr(self, stream_int: int) -> int:
+        return self._acquire(int(stream_int))
 
 
 @dataclass(frozen=True)
@@ -1168,10 +1204,11 @@ class TrellisCompactSpanBinding:
 
     Instances are minted only by ``_bind_p33_p43_descriptor_span`` after
     validating descriptor offsets, alignment, and payload requirements.
-    Each binding carries its own private unshared validated execution
-    descriptor tensor ``_exec_descriptors`` whose identity, storage pointer,
-    and version are sealed into the per-process MAC tag alongside the
-    caller-exposed tensor binding and launch geometry.
+    Each binding owns an opaque ``_exec_handle`` that encapsulates the private
+    unshared execution descriptor tensor without exposing a writable tensor
+    attribute; its handle identity, storage pointer, and version are sealed
+    into the per-process MAC tag alongside the caller-exposed tensor binding
+    and launch geometry.
     """
 
     tensor_id: int
@@ -1183,7 +1220,9 @@ class TrellisCompactSpanBinding:
     size_n: int
     pair_kind: str
     projection_major: bool
-    _exec_descriptors: torch.Tensor = field(repr=False, compare=False)
+    _exec_handle: _OpaqueCompactDescriptor = field(repr=False, compare=False)
+    _exec_data_ptr: int = field(repr=False, compare=False)
+    _exec_version: int = field(repr=False, compare=False)
     _nonce: bytes = field(repr=False, compare=False)
     _tag: bytes = field(repr=False, compare=False)
 
@@ -1369,7 +1408,12 @@ def _bind_p33_p43_descriptor_span(
             stream_int=stream_int,
         )
     tid, ptr, ver = _trellis_pair_modes_binding(versioned)
-    exec_tid, exec_ptr, exec_ver = _trellis_pair_modes_binding(exec_desc)
+    _, exec_ptr, exec_ver = _trellis_pair_modes_binding(exec_desc)
+    exec_handle = _OpaqueCompactDescriptor(
+        exec_desc,
+        expected_ptr=exec_ptr,
+        expected_version=exec_ver,
+    )
     experts = int(num_experts)
     k = int(size_k)
     n = int(size_n)
@@ -1379,7 +1423,7 @@ def _bind_p33_p43_descriptor_span(
         tensor_id=tid,
         data_ptr=ptr,
         version=ver,
-        exec_tensor_id=exec_tid,
+        handle_id=id(exec_handle),
         exec_data_ptr=exec_ptr,
         exec_version=exec_ver,
         required_bytes=req_bytes,
@@ -1400,7 +1444,9 @@ def _bind_p33_p43_descriptor_span(
         size_n=n,
         pair_kind="P33_P43",
         projection_major=proj,
-        _exec_descriptors=exec_desc,
+        _exec_handle=exec_handle,
+        _exec_data_ptr=exec_ptr,
+        _exec_version=exec_ver,
         _nonce=nonce,
         _tag=tag,
     )
@@ -1417,26 +1463,25 @@ def _verify_p33_p43_compact_span(
     pair_kind: str,
     projection_major: bool,
     name: str,
-) -> tuple[int, torch.Tensor]:
-    """Authenticate a compact P33_P43 span and return ``(required_bytes, exec_desc)``."""
+) -> tuple[int, _OpaqueCompactDescriptor]:
+    """Authenticate a compact P33_P43 span and return ``(required_bytes, exec_handle)``."""
 
     if not isinstance(binding, TrellisCompactSpanBinding):
         raise ValueError(
             f"{name} compact span binding must be a TrellisCompactSpanBinding"
         )
-    exec_desc = binding._exec_descriptors
-    if not isinstance(exec_desc, torch.Tensor) or exec_desc.is_inference():
+    exec_handle = binding._exec_handle
+    if not isinstance(exec_handle, _OpaqueCompactDescriptor):
         raise ValueError(f"{name} compact span binding failed authentication")
     if not isinstance(binding._nonce, bytes) or len(binding._nonce) != 16:
         raise ValueError(f"{name} compact span binding failed authentication")
-    exec_tid, exec_ptr, exec_ver = _trellis_pair_modes_binding(exec_desc)
     expected_tag = _compact_span_tag(
         tensor_id=binding.tensor_id,
         data_ptr=binding.data_ptr,
         version=binding.version,
-        exec_tensor_id=exec_tid,
-        exec_data_ptr=exec_ptr,
-        exec_version=exec_ver,
+        handle_id=id(exec_handle),
+        exec_data_ptr=binding._exec_data_ptr,
+        exec_version=binding._exec_version,
         required_bytes=binding.required_bytes,
         num_experts=binding.num_experts,
         size_k=binding.size_k,
@@ -1476,9 +1521,9 @@ def _verify_p33_p43_compact_span(
         raise ValueError(
             f"{name} P33_P43 descriptors were replaced or mutated after binding"
         )
-    if exec_desc.device != descriptors.device:
+    if exec_handle.device != descriptors.device:
         raise ValueError(
-            f"{name} compact span execution descriptor resides on {exec_desc.device}, "
+            f"{name} compact span execution descriptor resides on {exec_handle.device}, "
             f"expected {descriptors.device}"
         )
-    return int(binding.required_bytes), exec_desc
+    return int(binding.required_bytes), exec_handle

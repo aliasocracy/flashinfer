@@ -1173,8 +1173,9 @@ def _w4a16_fused_moe_launch_flat(
                 f"launcher: required>={required_ws} int32 words on {a_input.device}, "
                 f"got {int(workspace.numel())} {workspace.dtype} on {workspace.device}"
             )
-    w13_scale_exec = w13_scale_i32
-    w2_scale_exec = w2_scale_i32
+    w13_scale_ptr = int(w13_scale_i32.data_ptr())
+    w2_scale_ptr = int(w2_scale_i32.data_ptr())
+    _exec_descriptor_keepalive: list[object] = []
     if weight_layout == "trellis_t256":
         fc1_n = (
             2 * int(intermediate_size)
@@ -1267,7 +1268,7 @@ def _w4a16_fused_moe_launch_flat(
             if pair_kind != "P33_P43":
                 continue
             if bound_span is not None:
-                req_bytes, exec_desc = _verify_p33_p43_compact_span(
+                req_bytes, exec_handle = _verify_p33_p43_compact_span(
                     bound_span,
                     desc_tensor,
                     num_experts=int(num_experts),
@@ -1277,6 +1278,14 @@ def _w4a16_fused_moe_launch_flat(
                     projection_major=proj_major,
                     name=f"trellis_t256 {tag}",
                 )
+                actual_nbytes = int(payload_arg.numel()) * 4
+                if actual_nbytes < req_bytes:
+                    raise ValueError(
+                        f"trellis_t256 {tag} payload ({actual_nbytes}B) is smaller than "
+                        f"P33_P43 descriptor requirement ({req_bytes}B)"
+                    )
+                exec_ptr = exec_handle.acquire_launch_ptr(int(stream_int))
+                _exec_descriptor_keepalive.append(exec_handle)
             else:
                 if _w4a16_stream_int_is_capturing(
                     int(stream_int), device=a_input.device
@@ -1297,17 +1306,19 @@ def _w4a16_fused_moe_launch_flat(
                     name=f"trellis_t256 {tag} P33_P43 descriptors",
                     stream_int=int(stream_int),
                 )
-            actual_nbytes = int(payload_arg.numel()) * 4
-            if actual_nbytes < req_bytes:
-                raise ValueError(
-                    f"trellis_t256 {tag} payload ({actual_nbytes}B) is smaller than "
-                    f"P33_P43 descriptor requirement ({req_bytes}B)"
-                )
-            _record_cuda_launch_stream(exec_desc, int(stream_int))
+                actual_nbytes = int(payload_arg.numel()) * 4
+                if actual_nbytes < req_bytes:
+                    raise ValueError(
+                        f"trellis_t256 {tag} payload ({actual_nbytes}B) is smaller than "
+                        f"P33_P43 descriptor requirement ({req_bytes}B)"
+                    )
+                _record_cuda_launch_stream(exec_desc, int(stream_int))
+                exec_ptr = int(exec_desc.data_ptr())
+                _exec_descriptor_keepalive.append(exec_desc)
             if tag == "w13":
-                w13_scale_exec = exec_desc
+                w13_scale_ptr = exec_ptr
             else:
-                w2_scale_exec = exec_desc
+                w2_scale_ptr = exec_ptr
     fused = launcher or compile_w4a16_fused_moe(
         size_m=size_m,
         hidden_size=hidden_size,
@@ -1427,13 +1438,13 @@ def _w4a16_fused_moe_launch_flat(
         fc2_out,
         make_ptr(
             cutlass.Int64 if fc1_trellis_pair_kind == "P33_P43" else cutlass.Int32,
-            w13_scale_exec.data_ptr(),
+            w13_scale_ptr,
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
         make_ptr(
             cutlass.Int64 if fc2_trellis_pair_kind == "P33_P43" else cutlass.Int32,
-            w2_scale_exec.data_ptr(),
+            w2_scale_ptr,
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),

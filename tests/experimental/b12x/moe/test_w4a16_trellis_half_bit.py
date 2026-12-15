@@ -2357,6 +2357,7 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
     # cross-geometry reuse, and post-binding descriptor mutation.
     from b12x.moe._shared.kernels.w4a16.kernel.config import (
         TrellisCompactSpanBinding,
+        _OpaqueCompactDescriptor,
         _bind_p33_p43_descriptor_span,
         _trellis_pair_modes_binding,
         _verify_p33_p43_compact_span,
@@ -2400,6 +2401,11 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
             launcher=p33_p43_launcher,
         )
     # Externally forged TrellisCompactSpanBinding fails MAC authentication.
+    forged_exec_handle = _OpaqueCompactDescriptor(
+        p33_p43_fc2_desc,
+        expected_ptr=int(p33_p43_fc2_desc.data_ptr()),
+        expected_version=int(p33_p43_fc2_desc._version),
+    )
     forged_ext_span = TrellisCompactSpanBinding(
         tensor_id=id(p33_p43_fc2_desc),
         data_ptr=int(p33_p43_fc2_desc.data_ptr()),
@@ -2410,7 +2416,9 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         size_n=256,
         pair_kind="P33_P43",
         projection_major=False,
-        _exec_descriptors=p33_p43_fc2_desc,
+        _exec_handle=forged_exec_handle,
+        _exec_data_ptr=int(p33_p43_fc2_desc.data_ptr()),
+        _exec_version=int(p33_p43_fc2_desc._version),
         _nonce=b"\x00" * 16,
         _tag=b"\x00" * 32,
     )
@@ -2562,7 +2570,7 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
     assert not inf_prepared.trellis.fc2_pair_modes.is_inference()
     assert isinstance(inf_prepared.trellis.fc2_compact_span, TrellisCompactSpanBinding)
     assert inf_prepared.trellis.fc2_compact_span.required_bytes == 53248
-    inf_req_bytes, inf_exec_desc = _verify_p33_p43_compact_span(
+    inf_req_bytes, inf_exec_handle = _verify_p33_p43_compact_span(
         inf_prepared.trellis.fc2_compact_span,
         inf_prepared.trellis.fc2_pair_modes,
         num_experts=2,
@@ -2573,8 +2581,12 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         name="inf fc2",
     )
     assert inf_req_bytes == 53248
-    assert inf_exec_desc.data_ptr() != inf_prepared.trellis.fc2_pair_modes.data_ptr()
-    assert inf_exec_desc.tolist() == [0, 12289]
+    import ctypes
+    import dataclasses
+
+    inf_exec_ptr = inf_exec_handle.acquire_launch_ptr(0)
+    assert inf_exec_ptr != int(inf_prepared.trellis.fc2_pair_modes.data_ptr())
+    assert list((ctypes.c_int64 * 2).from_address(inf_exec_ptr)) == [0, 12289]
     inf_prepared.trellis.fc2_pair_modes[0] = 2
     with pytest.raises(ValueError, match="replaced or mutated"):
         _verify_p33_p43_compact_span(
@@ -2629,7 +2641,8 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
     assert not desc_called
 
     # inference_mode view mutations on the exposed descriptor tensor cannot alter
-    # the private unshared validated descriptor owned directly by TrellisCompactSpanBinding,
+    # the opaque private validated descriptor owned by TrellisCompactSpanBinding,
+    # neither the binding nor its opaque handle exposes a writable torch.Tensor field,
     # and _record_cuda_launch_stream is invoked on both bound and unbound private descriptors.
     from b12x.moe._shared.kernels.w4a16.kernel import config as w4a16_kernel_config
 
@@ -2643,9 +2656,18 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         projection_major=False,
         name="isolated fc2",
     )
-    private_exec_desc = isolated_fc2_span._exec_descriptors
-    assert private_exec_desc.data_ptr() != exposed_fc2_desc.data_ptr()
-    assert private_exec_desc.tolist() == [0, 12288]
+    assert not hasattr(isolated_fc2_span, "_exec_descriptors")
+    assert not any(
+        isinstance(getattr(isolated_fc2_span, f.name), torch.Tensor)
+        for f in dataclasses.fields(isolated_fc2_span)
+    )
+    assert not any(
+        isinstance(getattr(isolated_fc2_span._exec_handle, s), torch.Tensor)
+        for s in isolated_fc2_span._exec_handle.__slots__
+    )
+    expected_private_ptr = isolated_fc2_span._exec_data_ptr
+    assert expected_private_ptr != int(exposed_fc2_desc.data_ptr())
+    assert list((ctypes.c_int64 * 2).from_address(expected_private_ptr)) == [0, 12288]
 
     # Mutate exposed descriptor via inference_mode view without bumping _version.
     with torch.inference_mode():
@@ -2656,11 +2678,13 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
     assert exposed_fc2_desc.tolist() == [0, 12290]
 
     recorded_bound: list[tuple[int, int]] = []
-    orig_rec = w4a16_fused_launch._record_cuda_launch_stream
+    orig_rec_cfg = w4a16_kernel_config._record_cuda_launch_stream
+    orig_rec_fl = w4a16_fused_launch._record_cuda_launch_stream
 
     def _spy_rec(tensor: torch.Tensor, stream_int: int) -> None:
         recorded_bound.append((int(tensor.data_ptr()), int(stream_int)))
 
+    w4a16_kernel_config._record_cuda_launch_stream = _spy_rec
     w4a16_fused_launch._record_cuda_launch_stream = _spy_rec
     try:
         spy_calls.clear()
@@ -2685,10 +2709,10 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         launched_w2_ptr = int(
             str(spy_calls[0][11]).split("<", 1)[1].split("@", 1)[0], 16
         )
-        assert launched_w2_ptr == int(private_exec_desc.data_ptr())
+        assert launched_w2_ptr == expected_private_ptr
         assert launched_w2_ptr != int(exposed_fc2_desc.data_ptr())
-        assert private_exec_desc.tolist() == [0, 12288]
-        assert (int(private_exec_desc.data_ptr()), 777) in recorded_bound
+        assert list((ctypes.c_int64 * 2).from_address(launched_w2_ptr)) == [0, 12288]
+        assert (expected_private_ptr, 777) in recorded_bound
 
         # Unbound eager launch also records launch stream on its private snapshot.
         recorded_bound.clear()
@@ -2715,7 +2739,8 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         assert unbound_w2_ptr != int(p33_p43_fc2_desc.data_ptr())
         assert (unbound_w2_ptr, 888) in recorded_bound
     finally:
-        w4a16_fused_launch._record_cuda_launch_stream = orig_rec
+        w4a16_kernel_config._record_cuda_launch_stream = orig_rec_cfg
+        w4a16_fused_launch._record_cuda_launch_stream = orig_rec_fl
 
     # Verify _record_cuda_launch_stream calls tensor.record_stream with ExternalStream / default_stream.
     rec_stream_calls: list[object] = []
