@@ -55,8 +55,9 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _select_tile_config,
     _trellis256_execution_lut,
     _normalize_row_rotation,
+    TrellisCompactSpanBinding,
     _p33_p43_descriptor_required_bytes,
-    _trellis_pair_modes_binding,
+    _verify_p33_p43_compact_span,
     _w4a16_stream_int_is_capturing,
     _trellis256_payload_byte_bounds,
     _validate_trellis256_payload_u32,
@@ -938,10 +939,8 @@ def _w4a16_fused_moe_launch_flat(
     suh_gate_table: torch.Tensor | None = None,
     suh_up_table: torch.Tensor | None = None,
     launcher: W4A16FusedMoeCompileResult | None = None,
-    fc1_min_payload_bytes: int | None = None,
-    fc2_min_payload_bytes: int | None = None,
-    fc1_pair_modes_binding: tuple[int, int, int] | None = None,
-    fc2_pair_modes_binding: tuple[int, int, int] | None = None,
+    fc1_compact_span: TrellisCompactSpanBinding | None = None,
+    fc2_compact_span: TrellisCompactSpanBinding | None = None,
 ) -> None:
     swiglu_limit = float(swiglu_limit_value) if has_swiglu_limit else None
     collect_activation_amax = bool(collect_activation_amax)
@@ -1216,8 +1215,7 @@ def _w4a16_fused_moe_launch_flat(
             size_k,
             size_n,
             proj_major,
-            bound_min_bytes,
-            bound_modes,
+            bound_span,
         ) in (
             (
                 "w13",
@@ -1227,8 +1225,7 @@ def _w4a16_fused_moe_launch_flat(
                 int(hidden_size),
                 fc1_n,
                 w13_layout == "trellis_t256_proj",
-                fc1_min_payload_bytes,
-                fc1_pair_modes_binding,
+                fc1_compact_span,
             ),
             (
                 "w2",
@@ -1238,8 +1235,7 @@ def _w4a16_fused_moe_launch_flat(
                 int(intermediate_size),
                 int(hidden_size),
                 False,
-                fc2_min_payload_bytes,
-                fc2_pair_modes_binding,
+                fc2_compact_span,
             ),
         ):
             if pair_kind not in {"PDYNAMIC", "P33_P43"}:
@@ -1266,25 +1262,24 @@ def _w4a16_fused_moe_launch_flat(
                 )
             if pair_kind != "P33_P43":
                 continue
-            if bound_min_bytes is not None or bound_modes is not None:
-                if bound_min_bytes is None or bound_modes is None:
-                    raise ValueError(
-                        f"trellis_t256 {tag} P33_P43 min_payload_bytes and "
-                        "pair_modes_binding must be supplied together"
-                    )
-                if _trellis_pair_modes_binding(desc_tensor) != bound_modes:
-                    raise ValueError(
-                        f"trellis_t256 {tag} P33_P43 descriptors do not match the "
-                        "supplied binding or were mutated"
-                    )
-                req_bytes = int(bound_min_bytes)
+            if bound_span is not None:
+                req_bytes = _verify_p33_p43_compact_span(
+                    bound_span,
+                    desc_tensor,
+                    num_experts=int(num_experts),
+                    size_k=size_k,
+                    size_n=size_n,
+                    pair_kind=pair_kind,
+                    projection_major=proj_major,
+                    name=f"trellis_t256 {tag}",
+                )
             else:
                 if _w4a16_stream_int_is_capturing(
                     int(stream_int), device=a_input.device
                 ):
                     raise ValueError(
                         f"P33_P43 CUDA graph capture on stream {int(stream_int)} "
-                        f"requires pre-bound {tag} descriptor span and binding"
+                        f"requires pre-bound {tag} compact span"
                     )
                 req_bytes = _p33_p43_descriptor_required_bytes(
                     desc_tensor,

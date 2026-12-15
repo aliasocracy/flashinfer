@@ -164,10 +164,8 @@ class TrellisWeightState:
     down_svh: torch.Tensor | None = None
     intermediate_hadamard: bool = False
     tile_config: tuple[int, int, int, int] | None = None
-    fc1_min_payload_bytes: int | None = None
-    fc2_min_payload_bytes: int | None = None
-    fc1_pair_modes_binding: tuple[int, int, int] | None = None
-    fc2_pair_modes_binding: tuple[int, int, int] | None = None
+    fc1_compact_span: object | None = None
+    fc2_compact_span: object | None = None
 
 
 @dataclass(frozen=True)
@@ -2490,8 +2488,8 @@ def _finalize_prepared_trellis_weights(
     fc1_pair_modes: torch.Tensor | None,
     fc2_pair_modes: torch.Tensor | None,
     intermediate_hadamard: bool = False,
-    fc1_min_payload_bytes: int | None = None,
-    fc2_min_payload_bytes: int | None = None,
+    fc1_cpu_descriptors: torch.Tensor | None = None,
+    fc2_cpu_descriptors: torch.Tensor | None = None,
 ) -> PreparedW4A16MoeWeights:
     """Shared validation and construction tail of the trellis preparers."""
 
@@ -2557,39 +2555,34 @@ def _finalize_prepared_trellis_weights(
         raise ValueError("workspace must be contiguous int32 on the weight device")
 
     from .kernel.config import (
-        _materialize_versioned_descriptor,
-        _p33_p43_descriptor_required_bytes,
-        _trellis_pair_modes_binding,
+        TrellisCompactSpanBinding,
+        _bind_p33_p43_descriptor_span,
     )
 
     norm_fc1_pk = None if fc1_pair_kind is None else str(fc1_pair_kind).upper()
     norm_fc2_pk = None if fc2_pair_kind is None else str(fc2_pair_kind).upper()
-    fc1_binding: tuple[int, int, int] | None = None
-    fc2_binding: tuple[int, int, int] | None = None
+    fc1_compact_span: TrellisCompactSpanBinding | None = None
+    fc2_compact_span: TrellisCompactSpanBinding | None = None
     if norm_fc1_pk == "P33_P43" and fc1_pair_modes is not None:
-        fc1_pair_modes = _materialize_versioned_descriptor(fc1_pair_modes)
-        if fc1_min_payload_bytes is None:
-            fc1_min_payload_bytes = _p33_p43_descriptor_required_bytes(
-                fc1_pair_modes,
-                num_experts=num_experts,
-                size_k=hidden_size,
-                size_n=2 * intermediate_size,
-                projection_major=True,
-                name="fc1 P33_P43 descriptors",
-            )
-        fc1_binding = _trellis_pair_modes_binding(fc1_pair_modes)
+        fc1_pair_modes, fc1_compact_span = _bind_p33_p43_descriptor_span(
+            fc1_pair_modes,
+            num_experts=num_experts,
+            size_k=hidden_size,
+            size_n=2 * intermediate_size,
+            projection_major=True,
+            name="fc1 P33_P43 descriptors",
+            cpu_descriptors=fc1_cpu_descriptors,
+        )
     if norm_fc2_pk == "P33_P43" and fc2_pair_modes is not None:
-        fc2_pair_modes = _materialize_versioned_descriptor(fc2_pair_modes)
-        if fc2_min_payload_bytes is None:
-            fc2_min_payload_bytes = _p33_p43_descriptor_required_bytes(
-                fc2_pair_modes,
-                num_experts=num_experts,
-                size_k=intermediate_size,
-                size_n=hidden_size,
-                projection_major=False,
-                name="fc2 P33_P43 descriptors",
-            )
-        fc2_binding = _trellis_pair_modes_binding(fc2_pair_modes)
+        fc2_pair_modes, fc2_compact_span = _bind_p33_p43_descriptor_span(
+            fc2_pair_modes,
+            num_experts=num_experts,
+            size_k=intermediate_size,
+            size_n=hidden_size,
+            projection_major=False,
+            name="fc2 P33_P43 descriptors",
+            cpu_descriptors=fc2_cpu_descriptors,
+        )
     global_scale = torch.ones((num_experts,), dtype=torch.float32, device=device)
     return PreparedW4A16MoeWeights(
         w13=w13.view(torch.int32) if w13.dtype == torch.int16 else w13,
@@ -2623,10 +2616,8 @@ def _finalize_prepared_trellis_weights(
             down_svh=down_svh,
             intermediate_hadamard=intermediate_hadamard,
             tile_config=tile_config,
-            fc1_min_payload_bytes=fc1_min_payload_bytes,
-            fc2_min_payload_bytes=fc2_min_payload_bytes,
-            fc1_pair_modes_binding=fc1_binding,
-            fc2_pair_modes_binding=fc2_binding,
+            fc1_compact_span=fc1_compact_span,
+            fc2_compact_span=fc2_compact_span,
         ),
     )
 

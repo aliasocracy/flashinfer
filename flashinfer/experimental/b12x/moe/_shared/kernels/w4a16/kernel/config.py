@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+import hashlib
+import hmac
+import os
+
 from b12x._lib.quant.block_codec import BLOCK_CODECS
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3
 from b12x.moe._shared.trellis_codebooks import LUT_FP16
@@ -1128,6 +1133,50 @@ def _normalize_row_rotation(value: object) -> int | None:
     return _exact_trellis_int(value, name="trellis_weight_scale_row_rotation")
 
 
+_COMPACT_SPAN_SECRET = os.urandom(32)
+
+
+def _compact_span_tag(
+    *,
+    tensor_id: int,
+    data_ptr: int,
+    version: int,
+    required_bytes: int,
+    num_experts: int,
+    size_k: int,
+    size_n: int,
+    pair_kind: str,
+    projection_major: bool,
+) -> bytes:
+    payload = (
+        f"{tensor_id}:{data_ptr}:{version}:{required_bytes}:"
+        f"{num_experts}:{size_k}:{size_n}:{pair_kind}:{int(projection_major)}"
+    ).encode("ascii")
+    return hashlib.blake2s(payload, key=_COMPACT_SPAN_SECRET).digest()
+
+
+@dataclass(frozen=True)
+class TrellisCompactSpanBinding:
+    """Authenticated compact P33_P43 descriptor span and geometry binding.
+
+    Instances are minted only by ``_bind_p33_p43_descriptor_span`` after
+    validating descriptor offsets, alignment, and payload requirements.
+    An unforgeable per-process MAC tag prevents external construction or
+    ``dataclasses.replace`` tampering of ``required_bytes`` or geometry.
+    """
+
+    tensor_id: int
+    data_ptr: int
+    version: int
+    required_bytes: int
+    num_experts: int
+    size_k: int
+    size_n: int
+    pair_kind: str
+    projection_major: bool
+    _tag: bytes = field(repr=False, compare=False)
+
+
 def _materialize_versioned_descriptor(modes: torch.Tensor) -> torch.Tensor:
     """Ensure compact pair-mode descriptors are version-tracked tensors."""
 
@@ -1159,14 +1208,15 @@ def _w4a16_stream_int_is_capturing(
         return False
     if torch.cuda.is_current_stream_capturing():
         return True
-    if int(stream_int) == 0:
-        return False
     import cuda.bindings.driver as cuda
-    from b12x._lib.utils.device import current_cuda_stream
 
-    if int(stream_int) == int(current_cuda_stream()):
+    current_handle = int(torch.cuda.current_stream(device).cuda_stream)
+    selected_handle = int(stream_int)
+    if selected_handle == current_handle:
         return False
-    result, status = cuda.cuStreamIsCapturing(cuda.CUstream(int(stream_int)))
+    result, status = cuda.cuStreamIsCapturing(cuda.CUstream(selected_handle))
+    if result == cuda.CUresult.CUDA_ERROR_STREAM_CAPTURE_IMPLICIT:
+        return True
     if result != cuda.CUresult.CUDA_SUCCESS:
         raise RuntimeError(
             f"cuStreamIsCapturing failed for the selected W4A16 stream: {result}"
@@ -1217,8 +1267,127 @@ def _p33_p43_descriptor_required_bytes(
         if desc < 0:
             raise ValueError(f"{name}[{expert}] must be non-negative, got {desc}")
         offset_u32 = desc >> 1
+        if offset_u32 % 4 != 0:
+            raise ValueError(
+                f"{name}[{expert}] offset ({offset_u32} u32 words) must be a "
+                "multiple of 4 for 16-byte cp.async alignment"
+            )
         bit_sum = 7 if (desc & 1) else 6
         end_u32 = offset_u32 + tiles_per_plane * (4 * bit_sum)
         if end_u32 > max_end_u32:
             max_end_u32 = end_u32
     return (2 if projection_major else 1) * max_end_u32 * 4
+
+
+def _bind_p33_p43_descriptor_span(
+    descriptors: torch.Tensor,
+    *,
+    num_experts: int,
+    size_k: int,
+    size_n: int,
+    projection_major: bool,
+    name: str,
+    cpu_descriptors: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, TrellisCompactSpanBinding]:
+    """Validate descriptors, materialize a version-tracked tensor, and mint a binding."""
+
+    versioned = _materialize_versioned_descriptor(descriptors)
+    source_for_check = versioned if cpu_descriptors is None else cpu_descriptors
+    req_bytes = _p33_p43_descriptor_required_bytes(
+        source_for_check,
+        num_experts=num_experts,
+        size_k=size_k,
+        size_n=size_n,
+        projection_major=projection_major,
+        name=name,
+    )
+    tid, ptr, ver = _trellis_pair_modes_binding(versioned)
+    experts = int(num_experts)
+    k = int(size_k)
+    n = int(size_n)
+    proj = bool(projection_major)
+    tag = _compact_span_tag(
+        tensor_id=tid,
+        data_ptr=ptr,
+        version=ver,
+        required_bytes=req_bytes,
+        num_experts=experts,
+        size_k=k,
+        size_n=n,
+        pair_kind="P33_P43",
+        projection_major=proj,
+    )
+    return versioned, TrellisCompactSpanBinding(
+        tensor_id=tid,
+        data_ptr=ptr,
+        version=ver,
+        required_bytes=req_bytes,
+        num_experts=experts,
+        size_k=k,
+        size_n=n,
+        pair_kind="P33_P43",
+        projection_major=proj,
+        _tag=tag,
+    )
+
+
+def _verify_p33_p43_compact_span(
+    binding: object,
+    descriptors: torch.Tensor,
+    *,
+    num_experts: int,
+    size_k: int,
+    size_n: int,
+    pair_kind: str,
+    projection_major: bool,
+    name: str,
+) -> int:
+    """Authenticate a compact P33_P43 span binding against descriptors and geometry."""
+
+    if not isinstance(binding, TrellisCompactSpanBinding):
+        raise ValueError(
+            f"{name} compact span binding must be a TrellisCompactSpanBinding"
+        )
+    expected_tag = _compact_span_tag(
+        tensor_id=binding.tensor_id,
+        data_ptr=binding.data_ptr,
+        version=binding.version,
+        required_bytes=binding.required_bytes,
+        num_experts=binding.num_experts,
+        size_k=binding.size_k,
+        size_n=binding.size_n,
+        pair_kind=binding.pair_kind,
+        projection_major=binding.projection_major,
+    )
+    if not isinstance(binding._tag, bytes) or not hmac.compare_digest(
+        binding._tag, expected_tag
+    ):
+        raise ValueError(f"{name} compact span binding failed authentication")
+    norm_pair = str(pair_kind).upper()
+    if (
+        binding.num_experts,
+        binding.size_k,
+        binding.size_n,
+        binding.pair_kind,
+        binding.projection_major,
+    ) != (
+        int(num_experts),
+        int(size_k),
+        int(size_n),
+        norm_pair,
+        bool(projection_major),
+    ):
+        raise ValueError(
+            f"{name} compact span binding geometry/layout does not match launch: "
+            f"bound={(binding.num_experts, binding.size_k, binding.size_n, binding.pair_kind, binding.projection_major)}, "
+            f"requested={(int(num_experts), int(size_k), int(size_n), norm_pair, bool(projection_major))}"
+        )
+    if (
+        binding.tensor_id,
+        binding.data_ptr,
+        binding.version,
+    ) != _trellis_pair_modes_binding(descriptors):
+        raise ValueError(
+            f"{name} P33_P43 descriptors were replaced or mutated after binding"
+        )
+    return int(binding.required_bytes)

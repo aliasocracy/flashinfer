@@ -2353,17 +2353,36 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
             down_svh=suh_512,
         )
 
-    # Direct flat launch requires matching descriptor binding whenever min_payload_bytes
-    # is supplied, and catches in-place mutation of bound P33_P43 descriptors.
+    # Authenticated TrellisCompactSpanBinding prevents forged required_bytes,
+    # cross-geometry reuse, and post-binding descriptor mutation.
     from b12x.moe._shared.kernels.w4a16.kernel.config import (
+        TrellisCompactSpanBinding,
+        _bind_p33_p43_descriptor_span,
         _trellis_pair_modes_binding,
+        _verify_p33_p43_compact_span,
+        _w4a16_stream_int_is_capturing,
     )
 
+    _, fc1_span = _bind_p33_p43_descriptor_span(
+        p33_p43_fc1_desc,
+        num_experts=2,
+        size_k=256,
+        size_n=512,
+        projection_major=True,
+        name="test fc1",
+    )
     mutable_fc2_desc = torch.tensor([0, 6144 << 1], dtype=torch.int64)
-    old_fc2_binding = _trellis_pair_modes_binding(mutable_fc2_desc)
-    fc1_binding = _trellis_pair_modes_binding(p33_p43_fc1_desc)
-    # Bare fc2_min_payload_bytes without binding fails closed.
-    with pytest.raises(ValueError, match="supplied together"):
+    _, valid_fc2_span = _bind_p33_p43_descriptor_span(
+        mutable_fc2_desc,
+        num_experts=2,
+        size_k=256,
+        size_n=256,
+        projection_major=False,
+        name="test fc2",
+    )
+    # Tampering required_bytes via dataclasses.replace fails MAC authentication.
+    forged_replace_span = replace(valid_fc2_span, required_bytes=49152 - 4096)
+    with pytest.raises(ValueError, match="failed authentication"):
         w4a16_fused_launch._w4a16_fused_moe_launch_flat(
             **{
                 **common_flat,
@@ -2375,15 +2394,70 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
                 "w2_arg": p33_p43_w2_trunc,
                 "w13_scale_i32": p33_p43_fc1_desc,
                 "w2_scale_i32": mutable_fc2_desc,
-                "fc1_min_payload_bytes": p33_p43_w13_full.numel() * 4,
-                "fc1_pair_modes_binding": fc1_binding,
-                "fc2_min_payload_bytes": 49152,
+                "fc1_compact_span": fc1_span,
+                "fc2_compact_span": forged_replace_span,
             },
             launcher=p33_p43_launcher,
         )
-    # Mutating mutable_fc2_desc to [0, 12289] invalidates old_fc2_binding and fails closed.
+    # Externally forged TrellisCompactSpanBinding fails MAC authentication.
+    forged_ext_span = TrellisCompactSpanBinding(
+        tensor_id=id(p33_p43_fc2_desc),
+        data_ptr=int(p33_p43_fc2_desc.data_ptr()),
+        version=int(p33_p43_fc2_desc._version),
+        required_bytes=49152,
+        num_experts=2,
+        size_k=256,
+        size_n=256,
+        pair_kind="P33_P43",
+        projection_major=False,
+        _tag=b"\x00" * 32,
+    )
+    with pytest.raises(ValueError, match="failed authentication"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{
+                **common_flat,
+                "trellis_bits": 3,
+                "trellis_codebook": MCG,
+                "fc1_trellis_pair_kind": "P33_P43",
+                "fc2_trellis_pair_kind": "P33_P43",
+                "w13_arg": p33_p43_w13_full,
+                "w2_arg": p33_p43_w2_trunc,
+                "w13_scale_i32": p33_p43_fc1_desc,
+                "w2_scale_i32": p33_p43_fc2_desc,
+                "fc1_compact_span": fc1_span,
+                "fc2_compact_span": forged_ext_span,
+            },
+            launcher=p33_p43_launcher,
+        )
+    # Reusing a legitimate span minted for H=128 on H=256 fails geometry verification.
+    _, small_h_span = _bind_p33_p43_descriptor_span(
+        p33_p43_fc2_desc,
+        num_experts=2,
+        size_k=256,
+        size_n=128,
+        projection_major=False,
+        name="small h fc2",
+    )
+    with pytest.raises(ValueError, match="geometry/layout does not match"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{
+                **common_flat,
+                "trellis_bits": 3,
+                "trellis_codebook": MCG,
+                "fc1_trellis_pair_kind": "P33_P43",
+                "fc2_trellis_pair_kind": "P33_P43",
+                "w13_arg": p33_p43_w13_full,
+                "w2_arg": p33_p43_w2_trunc,
+                "w13_scale_i32": p33_p43_fc1_desc,
+                "w2_scale_i32": p33_p43_fc2_desc,
+                "fc1_compact_span": fc1_span,
+                "fc2_compact_span": small_h_span,
+            },
+            launcher=p33_p43_launcher,
+        )
+    # Mutating mutable_fc2_desc to [0, 12289] invalidates valid_fc2_span and fails closed.
     mutable_fc2_desc[1] = 12289
-    with pytest.raises(ValueError, match="binding or were mutated"):
+    with pytest.raises(ValueError, match="replaced or mutated"):
         w4a16_fused_launch._w4a16_fused_moe_launch_flat(
             **{
                 **common_flat,
@@ -2395,13 +2469,55 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
                 "w2_arg": p33_p43_w2_trunc,
                 "w13_scale_i32": p33_p43_fc1_desc,
                 "w2_scale_i32": mutable_fc2_desc,
-                "fc1_min_payload_bytes": p33_p43_w13_full.numel() * 4,
-                "fc1_pair_modes_binding": fc1_binding,
-                "fc2_min_payload_bytes": 49152,
-                "fc2_pair_modes_binding": old_fc2_binding,
+                "fc1_compact_span": fc1_span,
+                "fc2_compact_span": valid_fc2_span,
             },
             launcher=p33_p43_launcher,
         )
+
+    # Compact P33_P43 descriptor with misaligned offset (offset_u32 = 6145, not % 4 == 0)
+    # fails closed for 16-byte cp.async alignment.
+    misaligned_fc2_desc = torch.tensor([0, 12290], dtype=torch.int64)
+    assert (int(misaligned_fc2_desc[1].item()) >> 1) == 6145
+    with pytest.raises(ValueError, match="multiple of 4"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{
+                **common_flat,
+                "trellis_bits": 3,
+                "trellis_codebook": MCG,
+                "fc1_trellis_pair_kind": "P33_P43",
+                "fc2_trellis_pair_kind": "P33_P43",
+                "w13_arg": p33_p43_w13_full,
+                "w2_arg": p33_p43_w2_full,
+                "w13_scale_i32": p33_p43_fc1_desc,
+                "w2_scale_i32": misaligned_fc2_desc,
+            },
+            launcher=p33_p43_launcher,
+        )
+
+    # stream_int == 0 still queries cuStreamIsCapturing when the current Torch stream
+    # is non-default, failing closed on CUDA_ERROR_STREAM_CAPTURE_IMPLICIT.
+    import cuda.bindings.driver as cuda_driver
+
+    orig_cur_cap = torch.cuda.is_current_stream_capturing
+    orig_cur_stream = torch.cuda.current_stream
+    orig_cu_cap = cuda_driver.cuStreamIsCapturing
+    queried_handles: list[int] = []
+
+    def _fake_cu_cap(handle):
+        queried_handles.append(int(handle))
+        return (cuda_driver.CUresult.CUDA_ERROR_STREAM_CAPTURE_IMPLICIT, 0)
+
+    torch.cuda.is_current_stream_capturing = lambda: False  # type: ignore[assignment]
+    torch.cuda.current_stream = lambda _dev=None: SimpleNamespace(cuda_stream=999)  # type: ignore[assignment]
+    cuda_driver.cuStreamIsCapturing = _fake_cu_cap  # type: ignore[assignment]
+    try:
+        assert _w4a16_stream_int_is_capturing(0, device=torch.device("cuda", 0)) is True
+    finally:
+        torch.cuda.is_current_stream_capturing = orig_cur_cap
+        torch.cuda.current_stream = orig_cur_stream
+        cuda_driver.cuStreamIsCapturing = orig_cu_cap
+    assert queried_handles == [0]
 
     # Compact preparation inside torch.inference_mode() materializes version-tracked
     # descriptors without RuntimeError and still detects subsequent mutation.
@@ -2442,16 +2558,33 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
     assert inf_prepared.trellis is not None
     assert inf_prepared.trellis.fc2_pair_modes is not None
     assert not inf_prepared.trellis.fc2_pair_modes.is_inference()
-    assert inf_prepared.trellis.fc2_min_payload_bytes == 53248
-    saved_inf_binding = inf_prepared.trellis.fc2_pair_modes_binding
-    assert saved_inf_binding == _trellis_pair_modes_binding(
-        inf_prepared.trellis.fc2_pair_modes
+    assert isinstance(inf_prepared.trellis.fc2_compact_span, TrellisCompactSpanBinding)
+    assert inf_prepared.trellis.fc2_compact_span.required_bytes == 53248
+    assert (
+        _verify_p33_p43_compact_span(
+            inf_prepared.trellis.fc2_compact_span,
+            inf_prepared.trellis.fc2_pair_modes,
+            num_experts=2,
+            size_k=256,
+            size_n=256,
+            pair_kind="P33_P43",
+            projection_major=False,
+            name="inf fc2",
+        )
+        == 53248
     )
     inf_prepared.trellis.fc2_pair_modes[0] = 2
-    assert (
-        _trellis_pair_modes_binding(inf_prepared.trellis.fc2_pair_modes)
-        != saved_inf_binding
-    )
+    with pytest.raises(ValueError, match="replaced or mutated"):
+        _verify_p33_p43_compact_span(
+            inf_prepared.trellis.fc2_compact_span,
+            inf_prepared.trellis.fc2_pair_modes,
+            num_experts=2,
+            size_k=256,
+            size_n=256,
+            pair_kind="P33_P43",
+            projection_major=False,
+            name="inf fc2",
+        )
 
     # Explicit capturing stream_int blocks unbound P33_P43 without calling descriptor sync.
     orig_stream_cap = w4a16_fused_launch._w4a16_stream_int_is_capturing
@@ -3519,8 +3652,8 @@ def test_half_bit_gpu_payload_boundaries_and_npk_k5_funnel_cuda() -> None:
         tile_config=(64, 256, 64, 256),
     )
     assert prep_p33_p43.trellis is not None
-    assert prep_p33_p43.trellis.fc2_min_payload_bytes == 53248
-    assert prep_p33_p43.trellis.fc2_pair_modes_binding is not None
+    assert prep_p33_p43.trellis.fc2_compact_span is not None
+    assert prep_p33_p43.trellis.fc2_compact_span.required_bytes == 53248
     topk_w_p33 = torch.ones((1, 1), dtype=torch.float32, device=device)
     topk_ids_p33 = torch.zeros((1, 1), dtype=torch.int32, device=device)
     p33_p43_bufs = make_w4a16_packed_buffers(

@@ -49,9 +49,11 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _normalize_element_dtype,
     _normalize_scale_format,
     _normalize_row_rotation,
+    TrellisCompactSpanBinding,
+    _bind_p33_p43_descriptor_span,
     _p33_p43_descriptor_required_bytes,
     _trellis256_payload_byte_bounds,
-    _trellis_pair_modes_binding,
+    _verify_p33_p43_compact_span,
     _validate_trellis256_payload_u32,
     _w4a16_tc_decode_preferred,
 )
@@ -1581,10 +1583,8 @@ def run_w4a16_moe(
     else:
         w13_arg = prepared.w13.view(torch.int32).view(-1)
         w2_arg = prepared.w2.view(torch.int32).view(-1)
-    fc1_min_payload_bytes: int | None = None
-    fc2_min_payload_bytes: int | None = None
-    fc1_pair_modes_binding: tuple[int, int, int] | None = None
-    fc2_pair_modes_binding: tuple[int, int, int] | None = None
+    fc1_compact_span: TrellisCompactSpanBinding | None = None
+    fc2_compact_span: TrellisCompactSpanBinding | None = None
     if weight_layout == "trellis_t256":
         trellis_state = getattr(prepared, "trellis", None)
         is_capturing = _w4a16_stream_is_capturing(stream, current_stream=current_stream)
@@ -1611,38 +1611,45 @@ def run_w4a16_moe(
             if pair_kind != "P33_P43":
                 continue
             assert modes is not None
-            binding = getattr(trellis_state, f"{tag}_pair_modes_binding", None)
-            bound_min = getattr(trellis_state, f"{tag}_min_payload_bytes", None)
-            if binding is not None:
-                if _trellis_pair_modes_binding(modes) != binding:
-                    raise ValueError(
-                        f"prepared {tag} P33_P43 descriptors were replaced or mutated "
-                        "after preparation"
-                    )
-                if bound_min is None:
-                    raise ValueError(
-                        f"prepared {tag} P33_P43 descriptor binding is missing "
-                        f"{tag}_min_payload_bytes"
-                    )
-                req_bytes = int(bound_min)
-                resolved_binding: tuple[int, int, int] | None = binding
-            else:
-                if is_capturing:
-                    raise ValueError(
-                        f"P33_P43 CUDA graph capture requires prepared {tag} "
-                        "descriptor binding"
-                    )
-                req_bytes = _p33_p43_descriptor_required_bytes(
+            bound_span = getattr(trellis_state, f"{tag}_compact_span", None)
+            if bound_span is not None:
+                req_bytes = _verify_p33_p43_compact_span(
+                    bound_span,
                     modes,
                     num_experts=int(prepared.num_experts),
                     size_k=size_k,
                     size_n=size_n,
+                    pair_kind=pair_kind,
                     projection_major=proj_major,
-                    name=f"prepared {tag} P33_P43 descriptors",
+                    name=f"prepared {tag}",
                 )
-                resolved_binding = (
-                    None if modes.is_inference() else _trellis_pair_modes_binding(modes)
-                )
+                resolved_span: TrellisCompactSpanBinding | None = bound_span
+            else:
+                if is_capturing:
+                    raise ValueError(
+                        f"P33_P43 CUDA graph capture requires prepared {tag} "
+                        "compact span binding"
+                    )
+                if modes.is_inference():
+                    req_bytes = _p33_p43_descriptor_required_bytes(
+                        modes,
+                        num_experts=int(prepared.num_experts),
+                        size_k=size_k,
+                        size_n=size_n,
+                        projection_major=proj_major,
+                        name=f"prepared {tag} P33_P43 descriptors",
+                    )
+                    resolved_span = None
+                else:
+                    _, resolved_span = _bind_p33_p43_descriptor_span(
+                        modes,
+                        num_experts=int(prepared.num_experts),
+                        size_k=size_k,
+                        size_n=size_n,
+                        projection_major=proj_major,
+                        name=f"prepared {tag} P33_P43 descriptors",
+                    )
+                    req_bytes = resolved_span.required_bytes
             actual_bytes = int(payload_arg.numel()) * 4
             if actual_bytes < req_bytes:
                 raise ValueError(
@@ -1650,15 +1657,9 @@ def run_w4a16_moe(
                     f"than descriptor requirement ({req_bytes}B)"
                 )
             if tag == "fc1":
-                fc1_min_payload_bytes = (
-                    req_bytes if resolved_binding is not None else None
-                )
-                fc1_pair_modes_binding = resolved_binding
+                fc1_compact_span = resolved_span
             else:
-                fc2_min_payload_bytes = (
-                    req_bytes if resolved_binding is not None else None
-                )
-                fc2_pair_modes_binding = resolved_binding
+                fc2_compact_span = resolved_span
     w13_scale_or_pair_modes = (
         fc1_trellis_pair_modes
         if fc1_trellis_pair_kind in {"PDYNAMIC", "P33_P43"}
@@ -1895,10 +1896,8 @@ def run_w4a16_moe(
             suh_gate_table=suh_gate_table,
             suh_up_table=suh_up_table,
             launcher=fused,
-            fc1_min_payload_bytes=fc1_min_payload_bytes,
-            fc2_min_payload_bytes=fc2_min_payload_bytes,
-            fc1_pair_modes_binding=fc1_pair_modes_binding,
-            fc2_pair_modes_binding=fc2_pair_modes_binding,
+            fc1_compact_span=fc1_compact_span,
+            fc2_compact_span=fc2_compact_span,
         )
     else:
         torch.ops.b12x.w4a16_fused_moe_launch(
