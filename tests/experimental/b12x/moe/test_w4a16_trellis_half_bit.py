@@ -1365,6 +1365,7 @@ def test_half_bit_launcher_plan_and_rate_boundaries(tmp_path) -> None:
     # Direct fused launch validates explicit launcher metadata and
     # uniform trellis payload byte lengths, and registered custom ops reject trellis_t256.
     dummy_i32 = torch.zeros((4,), dtype=torch.int32)
+    valid_ws = torch.zeros((48 * 4 + 2,), dtype=torch.int32)
     dummy_f16 = torch.zeros((1, 256), dtype=torch.float16)
     dummy_f32 = torch.zeros((4,), dtype=torch.float32)
     valid_w13 = torch.zeros(
@@ -1398,7 +1399,7 @@ def test_half_bit_launcher_plan_and_rate_boundaries(tmp_path) -> None:
         topk_weights=dummy_f32,
         fc1_scratch=dummy_f32,
         fc2_scratch=dummy_f32,
-        workspace=dummy_i32,
+        workspace=valid_ws,
         m=1,
         size_m=1,
         hidden_size=256,
@@ -1809,6 +1810,7 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         spy_calls.append(args)
 
     dummy_i32 = torch.zeros((4,), dtype=torch.int32)
+    valid_ws = torch.zeros((48 * 4 + 2,), dtype=torch.int32)
     dummy_f16 = torch.zeros((1, 256), dtype=torch.float16)
     dummy_f32 = torch.zeros((4,), dtype=torch.float32)
     valid_w13 = torch.zeros(
@@ -1880,7 +1882,7 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         topk_weights=dummy_f32,
         fc1_scratch=dummy_f32,
         fc2_scratch=dummy_f32,
-        workspace=dummy_i32,
+        workspace=valid_ws,
         m=1,
         size_m=1,
         hidden_size=256,
@@ -2078,6 +2080,157 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
         write_exl3_checkpoint(
             tmp_path / "mismatched_ckpt", cfg_2p5, layer_payloads={0: payloads_1p5}
         )
+
+    # Paired dense and MoE payloads enforce exact/bounded byte lengths (never bypassing capacity).
+    dense_2p5_u32 = (256 // 16) * (256 // 16) * trellis_tile_u32(2.5)
+    dense_2p5 = PreparedTrellis256DenseWeight(
+        trellis=torch.zeros((dense_2p5_u32,), dtype=torch.int32),
+        suh=torch.ones((256,), dtype=torch.float16),
+        svh=torch.ones((256,), dtype=torch.float16),
+        scale=torch.zeros((4,), dtype=torch.int32),
+        global_scale=torch.ones((1,), dtype=torch.float32),
+        workspace=torch.zeros((4,), dtype=torch.int32),
+        in_features=256,
+        out_features=256,
+        params_dtype=torch.float16,
+        trellis_bits=2.5,
+        trellis_codebook=MUL1,
+    )
+    with pytest.raises(ValueError, match="byte size"):
+        replace(
+            dense_2p5,
+            trellis_bits=3,
+            trellis_pair_kind="P33",
+            trellis_rate_axis="n",
+        )
+    # Valid P33 dense weight succeeds.
+    dense_p33_u32 = (256 // 16) * (256 // 16) * 24
+    dense_p33 = replace(
+        dense_2p5,
+        trellis=torch.zeros((dense_p33_u32,), dtype=torch.int32),
+        trellis_bits=3,
+        trellis_pair_kind="P33",
+        trellis_rate_axis="n",
+    )
+    assert dense_p33.trellis_pair_kind == "P33"
+
+    # Empty W2 payload with matching P33 flat launcher fails closed.
+    p33_w13 = torch.zeros((2 * 2 * (256 // 16) * (256 // 16) * 24,), dtype=torch.int32)
+    p33_launcher = replace(
+        base_launcher,
+        trellis_bits=3,
+        trellis_codebook=MCG,
+        fc1_trellis_pair_kind="P33",
+        fc2_trellis_pair_kind="P33",
+        barrier_workspace_words=48 * 4 + 2,
+    )
+    with pytest.raises(ValueError, match="byte size"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{
+                **common_flat,
+                "trellis_bits": 3,
+                "trellis_codebook": MCG,
+                "fc1_trellis_pair_kind": "P33",
+                "fc2_trellis_pair_kind": "P33",
+                "w13_arg": p33_w13,
+                "w2_arg": torch.empty((0,), dtype=torch.int32),
+            },
+            launcher=p33_launcher,
+        )
+
+    # 16-byte alignment check rejects 4-byte-shifted int32 slices for cp.async.
+    unaligned_dense = torch.empty((dense_2p5_u32 + 1,), dtype=torch.int32)[1:]
+    assert int(unaligned_dense.data_ptr()) % 16 == 4
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        replace(dense_2p5, trellis=unaligned_dense)
+    unaligned_w13 = torch.empty((valid_w13.numel() + 1,), dtype=torch.int32)[1:]
+    assert int(unaligned_w13.data_ptr()) % 16 == 4
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{**common_flat, "w13_arg": unaligned_w13},
+            launcher=base_launcher,
+        )
+
+    # trellis_weight_scale_row_rotation mismatch fails closed on explicit flat launcher.
+    for compiled_rot, req_rot in ((None, 0), (0, 256), (256, None)):
+        rot_launcher = replace(
+            base_launcher,
+            trellis_weight_scale_row_rotation=compiled_rot,
+            barrier_workspace_words=48 * 4 + 2,
+        )
+        with pytest.raises(ValueError, match="Trellis launcher metadata"):
+            w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+                **{
+                    **common_flat,
+                    "trellis_weight_scale_row_rotation": req_rot,
+                },
+                launcher=rot_launcher,
+            )
+
+    # Compiled 48-SM launcher reused under 16-SM stream with 66-word workspace fails closed.
+    launcher_48sm = replace(base_launcher, barrier_workspace_words=48 * 4 + 2)
+    ws_16sm = torch.zeros((16 * 4 + 2,), dtype=torch.int32)
+    with pytest.raises(ValueError, match="barrier workspace"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{**common_flat, "sms": 16, "workspace": ws_16sm},
+            launcher=launcher_48sm,
+        )
+
+    # Flat launch rejects missing a_input_up when intermediate_rotation=True, full_rotation=False.
+    with pytest.raises(ValueError, match="a_input_up"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{
+                **common_flat,
+                "intermediate_rotation": True,
+                "full_rotation": False,
+                "rot_scales": torch.ones((2, 256), dtype=torch.float16),
+                "a_input_up": None,
+            },
+            launcher=replace(
+                base_launcher,
+                intermediate_rotation=True,
+                dual_a=True,
+                barrier_workspace_words=48 * 4 + 2,
+            ),
+        )
+
+    # exl3_synth rejects reversed rate tables and extra plane keys on overridden layer_payloads.
+    p33_p24_rates = torch.tensor(
+        [[rate_code(3, 3), rate_code(2, 4)]], dtype=torch.uint8
+    )
+    p24_p33_rates = torch.tensor(
+        [[rate_code(2, 4), rate_code(3, 3)]], dtype=torch.uint8
+    )
+    cfg_mixed_pair = Exl3SynthConfig(
+        num_experts=2,
+        hidden_size=256,
+        intermediate_size=256,
+        moe_layer_indices=(0,),
+        codebook=MCG,
+        bits=None,
+        rate_tables={0: (p33_p24_rates, p33_p24_rates)},
+        intermediate_hadamard=False,
+        seed=13,
+    )
+    payloads_mixed = synth_layer_payloads(cfg_mixed_pair, 0)
+    reversed_payloads = replace(
+        payloads_mixed, rates_fc1=p24_p33_rates, rates_fc2=p24_p33_rates
+    )
+    with pytest.raises(ValueError, match="rates_fc1"):
+        assemble_code_rows(cfg_mixed_pair, 0, reversed_payloads)
+    extra_planes = dict(payloads_mixed.planes)
+    extra_planes[(99, 0, 0)] = next(iter(payloads_mixed.planes.values()))
+    with pytest.raises(ValueError, match="keys mismatch"):
+        assemble_code_rows(
+            cfg_mixed_pair, 0, replace(payloads_mixed, planes=extra_planes)
+        )
+
+    # _exact_trellis_int rejects fractional/bool/near-integer Rational values for half_bits.
+    from b12x.moe._shared.kernels.trellis_ring import _exact_trellis_int
+
+    for bad_hb in (3.5, True, False, Fraction(3, 1) + Fraction(1, 2**64), float("nan")):
+        with pytest.raises(ValueError, match="exact integer"):
+            _exact_trellis_int(bad_hb, name="half-bit trellis half_bits")
 
 
 # =============================================================================
@@ -3012,3 +3165,58 @@ def test_half_bit_gpu_payload_boundaries_and_npk_k5_funnel_cuda() -> None:
 
     with pytest.raises((ValueError, RuntimeError), match="unsupported trellis bitrate"):
         _launch_bad_lane_geom(from_dlpack(out_wins))
+
+    # Compiled launcher barrier workspace requirement is enforced in run_w4a16_moe.
+    assert launcher_ext_false.barrier_workspace_words == 48 * 4 + 2
+    oversized_ws_launcher = replace(
+        launcher_ext_false,
+        barrier_workspace_words=max(
+            int(prepared_moe.workspace.numel()) + 64, 48 * 4 + 2
+        ),
+    )
+    with pytest.raises(ValueError, match="workspace is too small"):
+        w4a16_execution.run_w4a16_moe(
+            x_fp16,
+            prepared_moe,
+            topk_w,
+            topk_ids,
+            activation="silu",
+            intermediate_cache13=buffers.intermediate_cache13,
+            intermediate_cache2=buffers.intermediate_cache2,
+            output=out_f32,
+            fc1_c_tmp=buffers.fc1_c_tmp,
+            fc2_c_tmp=buffers.fc2_c_tmp,
+            packed_route_indices=buffers.packed_route_indices,
+            block_expert_ids=buffers.block_expert_ids,
+            packed_route_count=buffers.packed_route_count,
+            expert_offsets=buffers.expert_offsets,
+            expert_counts=buffers.expert_counts,
+            intermediate_rotation_scales=prepared_moe.intermediate_rotations,
+            full_rotation=True,
+            suh_gate_table=prepared_moe.gate_suh,
+            suh_up_table=prepared_moe.up_suh,
+            svh_table=prepared_moe.down_svh,
+            rotation_a_gate=buffers.rotation_a_gate,
+            rotation_a_up=buffers.rotation_a_up,
+            fused_launch=oversized_ws_launcher,
+            route_mode="packed",
+        )
+
+    # trellis256_half_lane_geom_bits rejects fractional and near-integer Rational half_bits.
+    from fractions import Fraction
+
+    from b12x.moe._shared.kernels.trellis_ring import trellis256_half_lane_geom_bits
+
+    for bad_hb in (3.5, Fraction(3, 1) + Fraction(1, 2**64)):
+
+        @cute.kernel
+        def _bad_half_geom(out):
+            ia, _, _ = trellis256_half_lane_geom_bits(Int32(0), 0, bad_hb)
+            out[0] = Uint32(ia)
+
+        @cute.jit
+        def _launch_bad_half_geom(out):
+            _bad_half_geom(out).launch(grid=(1, 1, 1), block=(1, 1, 1))
+
+        with pytest.raises((ValueError, RuntimeError), match="exact integer"):
+            _launch_bad_half_geom(from_dlpack(out_wins))

@@ -314,21 +314,41 @@ class PreparedTrellis256DenseWeight:
     mul1: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
-        from .kernel.config import _validate_trellis256_payload_u32
+        from .kernel.config import (
+            _trellis256_payload_byte_bounds,
+            _validate_trellis256_payload_u32,
+        )
 
         bits = normalize_trellis_bits(self.trellis_bits)
         object.__setattr__(self, "trellis_bits", bits)
-        if self.trellis_pair_kind is None and int(self.trellis.numel()) > 0:
-            expected_bytes = (
-                (int(self.in_features) // 16)
-                * (int(self.out_features) // 16)
-                * trellis_tile_u32(bits)
-                * 4
+        if (self.trellis_pair_kind is None) != (self.trellis_rate_axis is None):
+            raise ValueError(
+                "trellis_pair_kind and trellis_rate_axis must be supplied together"
+            )
+        if self.trellis_pair_kind is not None:
+            if bits != 3:
+                raise ValueError(
+                    f"trellis_pair_kind={self.trellis_pair_kind!r} requires trellis_bits=3, "
+                    f"got {bits!r}"
+                )
+            if str(self.trellis_rate_axis).lower() not in {"k", "n"}:
+                raise ValueError(
+                    f"trellis_rate_axis must be 'k' or 'n', got {self.trellis_rate_axis!r}"
+                )
+        if int(self.trellis.numel()) > 0:
+            min_bytes, max_bytes, step_bytes = _trellis256_payload_byte_bounds(
+                num_experts=int(self.num_experts),
+                size_k=int(self.in_features),
+                size_n=int(self.out_features),
+                trellis_bits=bits,
+                pair_kind=self.trellis_pair_kind,
             )
             _validate_trellis256_payload_u32(
                 self.trellis,
                 name="PreparedTrellis256DenseWeight.trellis",
-                expected_bytes=expected_bytes,
+                min_bytes=min_bytes,
+                max_bytes=max_bytes,
+                step_bytes=step_bytes,
             )
 
 

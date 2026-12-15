@@ -192,6 +192,41 @@ def assemble_code_rows(
     """Pack plane words into the expert-major, zero-padded ``codes`` tensor."""
 
     rates_fc1, rates_fc2 = _layer_rate_codes(config, layer)
+    if config.bits is not None:
+        if payloads.rates_fc1 is not None or payloads.rates_fc2 is not None:
+            raise ValueError(
+                "uniform EXL3 config does not allow per-layer rate tables on layer_payloads"
+            )
+    else:
+        if payloads.rates_fc1 is None or payloads.rates_fc2 is None:
+            raise ValueError(
+                "non-uniform EXL3 config requires rates_fc1 and rates_fc2 on layer_payloads"
+            )
+        for name, actual, expected in (
+            ("rates_fc1", payloads.rates_fc1, rates_fc1),
+            ("rates_fc2", payloads.rates_fc2, rates_fc2),
+        ):
+            if (
+                actual.dtype != expected.dtype
+                or tuple(actual.shape) != tuple(expected.shape)
+                or not bool(torch.equal(actual, expected))
+            ):
+                raise ValueError(
+                    f"EXL3 layer_payloads.{name} does not match config.rate_tables[{layer}]"
+                )
+    expected_keys = {
+        (expert, slot, matrix)
+        for expert in range(config.num_experts)
+        for slot in range(config.num_slots)
+        for matrix in range(3)
+    }
+    actual_keys = set(payloads.planes.keys())
+    if actual_keys != expected_keys:
+        missing = sorted(expected_keys - actual_keys)
+        extra = sorted(actual_keys - expected_keys)
+        raise ValueError(
+            f"EXL3 layer_payloads.planes keys mismatch: missing={missing[:4]}, extra={extra[:4]}"
+        )
     slots = config.num_slots
     row_bytes = []
     for slot in range(slots):

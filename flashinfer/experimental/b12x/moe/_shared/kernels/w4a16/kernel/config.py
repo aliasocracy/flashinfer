@@ -9,6 +9,7 @@ from b12x.moe._shared.trellis_codebooks import MCG
 from b12x.moe._shared.trellis_codebooks import MUL1
 from b12x.moe._shared.trellis_codebooks import PROCEDURAL_NPK
 from b12x.moe._shared.trellis_codebooks import TRELLIS256_BITS
+from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
 from cutlass.cutlass_dsl import T
 from cutlass.cutlass_dsl import Uint32
 from b12x.moe._shared.kernels.w4a16.host import _W4A16_ALLOWED_ROUTED_SIZES
@@ -1004,18 +1005,70 @@ def _cutlass_element_dtype(element_dtype: str):
     raise ValueError(f"unsupported element_dtype {element_dtype!r}")
 
 
+_TRELLIS256_FIXED_PAIR_BIT_SUMS: dict[str, int] = {
+    "P24": 6,
+    "P33": 6,
+    "P43": 7,
+    "P44": 8,
+    "PDYNAMIC": 6,
+}
+
+
+def _trellis256_payload_byte_bounds(
+    *,
+    num_experts: int,
+    size_k: int,
+    size_n: int,
+    trellis_bits: int | float,
+    pair_kind: str | None = None,
+) -> tuple[int, int, int]:
+    """Return ``(min_bytes, max_bytes, step_bytes)`` for a trellis_t256 payload.
+
+    Uniform and fixed-sum pair layouts (P24, P33, P43, P44, PDYNAMIC) return an
+    exact byte size (``min_bytes == max_bytes``). Variable-rate P33_P43 pools
+    return the tight per-expert range and step between all-P33 and all-P43.
+    """
+
+    experts = int(num_experts)
+    k = int(size_k)
+    n = int(size_n)
+    if experts <= 0 or k <= 0 or k % 16 != 0 or n <= 0 or n % 16 != 0:
+        raise ValueError(
+            f"invalid trellis_t256 geometry: num_experts={experts}, size_k={k}, size_n={n}"
+        )
+    tiles_per_expert = (k // 16) * (n // 16)
+    if pair_kind is None:
+        exact = experts * tiles_per_expert * trellis_tile_u32(trellis_bits) * 4
+        return exact, exact, exact
+    norm_pair = str(pair_kind).upper()
+    if norm_pair in _TRELLIS256_FIXED_PAIR_BIT_SUMS:
+        bit_sum = _TRELLIS256_FIXED_PAIR_BIT_SUMS[norm_pair]
+        exact = experts * tiles_per_expert * (4 * bit_sum) * 4
+        return exact, exact, exact
+    if norm_pair == "P33_P43":
+        min_bytes = experts * tiles_per_expert * (4 * 6) * 4
+        max_bytes = experts * tiles_per_expert * (4 * 7) * 4
+        step_bytes = tiles_per_expert * 4 * 4
+        return min_bytes, max_bytes, step_bytes
+    raise ValueError(f"unsupported trellis pair kind {pair_kind!r}")
+
+
 def _validate_trellis256_payload_u32(
     tensor: torch.Tensor,
     *,
     name: str,
-    expected_bytes: int | None,
+    expected_bytes: int | None = None,
+    min_bytes: int | None = None,
+    max_bytes: int | None = None,
+    step_bytes: int | None = None,
     expected_device: torch.device | None = None,
 ) -> torch.Tensor:
-    """Validate contiguous 4-byte-aligned backing storage and return a 1D int32 view.
+    """Validate contiguous 16-byte-aligned backing storage and return a 1D int32 view.
 
     Rejects non-contiguous/expanded views, non-32-bit element dtypes (such as
-    ``int16`` views whose element count doubles the word count), unaligned
-    pointers, out-of-bounds storage spans, and mismatched exact byte sizes.
+    ``int16`` views whose element count doubles the word count), pointers that
+    are not 16-byte aligned for ``cp.async``, out-of-bounds storage spans, and
+    byte sizes outside the declared uniform or paired payload contract.
     """
     if not isinstance(tensor, torch.Tensor):
         raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
@@ -1032,10 +1085,29 @@ def _validate_trellis256_payload_u32(
     nbytes = int(tensor.numel()) * int(tensor.element_size())
     if nbytes % 4 != 0:
         raise ValueError(f"{name} byte size ({nbytes}) must be divisible by 4")
-    if expected_bytes is not None and nbytes != int(expected_bytes):
-        raise ValueError(
-            f"{name} byte size ({nbytes}B) does not match expected {int(expected_bytes)}B"
-        )
+    if expected_bytes is not None:
+        if nbytes != int(expected_bytes):
+            raise ValueError(
+                f"{name} byte size ({nbytes}B) does not match expected {int(expected_bytes)}B"
+            )
+    elif min_bytes is not None or max_bytes is not None:
+        lo = 0 if min_bytes is None else int(min_bytes)
+        hi = nbytes if max_bytes is None else int(max_bytes)
+        if lo == hi:
+            if nbytes != lo:
+                raise ValueError(
+                    f"{name} byte size ({nbytes}B) does not match expected {lo}B"
+                )
+        elif nbytes < lo or nbytes > hi:
+            raise ValueError(
+                f"{name} byte size ({nbytes}B) must be within [{lo}B, {hi}B]"
+            )
+        elif step_bytes is not None and int(step_bytes) > 0:
+            if (nbytes - lo) % int(step_bytes) != 0:
+                raise ValueError(
+                    f"{name} byte size ({nbytes}B) does not align to pair step "
+                    f"{int(step_bytes)}B from {lo}B"
+                )
     if not tensor.is_meta:
         offset_bytes = int(tensor.storage_offset()) * int(tensor.element_size())
         storage_nbytes = int(tensor.untyped_storage().nbytes())
@@ -1044,6 +1116,6 @@ def _validate_trellis256_payload_u32(
                 f"{name} backing storage ({storage_nbytes}B) cannot cover "
                 f"[{offset_bytes}, {offset_bytes + nbytes})"
             )
-        if int(tensor.data_ptr()) % 4 != 0:
-            raise ValueError(f"{name} data pointer must be 4-byte aligned")
+        if nbytes > 0 and int(tensor.data_ptr()) % 16 != 0:
+            raise ValueError(f"{name} data pointer must be 16-byte aligned")
     return tensor.reshape(-1).view(torch.int32)

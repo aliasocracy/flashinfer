@@ -95,6 +95,7 @@ class W4A16FusedMoeCompileResult:
     dual_a: bool = False
     trellis_bits: int | float = 3
     trellis_codebook: str = LUT_E4M3
+    trellis_weight_scale_row_rotation: int | None = None
     fc1_trellis_pair_kind: str | None = None
     fc2_trellis_pair_kind: str | None = None
     full_rotation: bool = False
@@ -109,6 +110,7 @@ class W4A16FusedMoeCompileResult:
     reserve_sms: int = 0
     # The kernel decodes compressed CSF scale planes inline.
     csf_inline_scales: bool = False
+    barrier_workspace_words: int = 0
 
 
 @dataclass(frozen=True)

@@ -12,6 +12,8 @@ hoist it out of their decode loops and feed the resulting word indices to a
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+import numbers
 
 import cutlass
 import cutlass.cute as cute
@@ -96,6 +98,22 @@ def trellis256_lane_geom_bits(
     return ia, ib, s2, i2 - i0
 
 
+def _exact_trellis_int(value: object, *, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an exact integer, got {value!r}")
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{name} must be an exact integer, got {value!r}")
+        return int(value)
+    if isinstance(value, numbers.Rational):
+        if value.denominator != 1:
+            raise ValueError(f"{name} must be an exact integer, got {value!r}")
+        return int(value.numerator)
+    raise ValueError(f"{name} must be an exact integer, got {value!r}")
+
+
 @cute.jit
 def trellis256_half_lane_geom_bits(
     lane: Int32,
@@ -117,19 +135,24 @@ def trellis256_half_lane_geom_bits(
     merged 64-bit read on the final window (``w3`` or ``w7``).
     """
 
-    if cutlass.const_expr(int(weight_offset) not in (0, 4)):
+    wo = cutlass.const_expr(
+        _exact_trellis_int(weight_offset, name="half-bit trellis weight_offset")
+    )
+    if cutlass.const_expr(wo not in (0, 4)):
         raise ValueError(
-            f"half-bit trellis weight_offset must be 0 or 4; got {weight_offset}"
+            f"half-bit trellis weight_offset must be 0 or 4; got {weight_offset!r}"
         )
-    if cutlass.const_expr(int(half_bits) not in (3, 5, 7)):
+    hb = cutlass.const_expr(
+        _exact_trellis_int(half_bits, name="half-bit trellis half_bits")
+    )
+    if cutlass.const_expr(hb not in (3, 5, 7)):
         raise ValueError(
-            f"half-bit trellis half_bits must be 3, 5, or 7; got {half_bits}"
+            f"half-bit trellis half_bits must be 3, 5, or 7; got {half_bits!r}"
         )
-    hb = int(half_bits)
     ka = hb // 2
     gspan = 18 + 3 * ka
     ring_u32 = Int32(4 * hb)
-    pair_end_offset = 2 if int(weight_offset) == 0 else 4
+    pair_end_offset = 2 if wo == 0 else 4
     e = (Int32(4) * lane + Int32(pair_end_offset + 128)) * Int32(hb)
     i0 = (e - Int32(gspan)) >> Int32(5)
     i2 = (e - Int32(1)) >> Int32(5)

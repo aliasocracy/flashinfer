@@ -54,6 +54,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _normalize_scale_format,
     _select_tile_config,
     _trellis256_execution_lut,
+    _trellis256_payload_byte_bounds,
     _validate_trellis256_payload_u32,
     _w4a16_small_m_occupancy,
     _w4a16_small_m_splitk_enabled,
@@ -833,6 +834,7 @@ def compile_w4a16_fused_moe(
         dual_a=kernel.dual_a,
         trellis_bits=trellis_bits,
         trellis_codebook=kernel.trellis_codebook,
+        trellis_weight_scale_row_rotation=kernel.trellis_weight_scale_row_rotation,
         fc1_trellis_pair_kind=kernel.fc1_trellis_pair_kind,
         fc2_trellis_pair_kind=kernel.fc2_trellis_pair_kind,
         full_rotation=full_rotation,
@@ -846,6 +848,7 @@ def compile_w4a16_fused_moe(
         trellis_direct_lut=kernel.trellis_direct_lut,
         reserve_sms=reserve_sms,
         csf_inline_scales=bool(csf_inline_scales),
+        barrier_workspace_words=int(kernel.barrier_sense_off) + 1,
     )
     attach_programs(
         result, compiled, *(launch.compiled for launch in small_m_direct_launches)
@@ -952,6 +955,10 @@ def _w4a16_fused_moe_launch_flat(
         rot_scales_arg = rot_scales.view(-1)
     else:
         rot_scales_arg = _rot_scales_dummy(w13_global_scale.device)
+    if intermediate_rotation and not full_rotation and a_input_up is None:
+        raise ValueError(
+            "exact projection-major trellis_t256 rotation requires a_input_up"
+        )
     if full_rotation and not external_input_boundary and a_input_up is None:
         raise ValueError("full_rotation launch requires a distinct up A scratch")
     if a_input_up is None:
@@ -999,6 +1006,16 @@ def _w4a16_fused_moe_launch_flat(
     norm_fc2_pair = (
         None if fc2_trellis_pair_kind is None else str(fc2_trellis_pair_kind).upper()
     )
+    norm_row_rotation = (
+        None
+        if trellis_weight_scale_row_rotation is None
+        else int(trellis_weight_scale_row_rotation)
+    )
+    dual_a = bool(
+        intermediate_rotation
+        and weight_layout == "trellis_t256"
+        and w13_layout == "trellis_t256_proj"
+    )
     if weight_layout == "trellis_t256":
         trellis_bits = normalize_trellis_bits(trellis_bits, allowed=_TRELLIS256_BITS)
         validate_codebook_bits(norm_codebook, trellis_bits)
@@ -1045,6 +1062,7 @@ def _w4a16_fused_moe_launch_flat(
             bool(prefill_fused_sum_fp32),
             collect_activation_amax,
             intermediate_rotation,
+            dual_a,
             full_rotation,
             external_input_boundary,
             intermediate_hadamard,
@@ -1078,6 +1096,7 @@ def _w4a16_fused_moe_launch_flat(
             bool(launcher.prefill_fused_sum_fp32),
             bool(launcher.collect_activation_amax),
             bool(launcher.intermediate_rotation),
+            bool(launcher.dual_a),
             bool(launcher.full_rotation),
             bool(getattr(launcher, "external_input_boundary", False)),
             bool(launcher.intermediate_hadamard),
@@ -1091,52 +1110,68 @@ def _w4a16_fused_moe_launch_flat(
         if weight_layout == "trellis_t256" and (
             launcher.trellis_bits,
             str(launcher.trellis_codebook).lower(),
+            getattr(launcher, "trellis_weight_scale_row_rotation", None),
             launcher.fc1_trellis_pair_kind,
             launcher.fc2_trellis_pair_kind,
         ) != (
             trellis_bits,
             norm_codebook,
+            norm_row_rotation,
             norm_fc1_pair,
             norm_fc2_pair,
         ):
             raise ValueError(
                 "prepared W4A16 Trellis launcher metadata differs from the weight"
             )
+        required_ws = max(
+            int(sms) * 4 + 2,
+            int(getattr(launcher, "barrier_workspace_words", 0)),
+        )
+        if (
+            workspace.dtype != torch.int32
+            or not workspace.is_contiguous()
+            or workspace.device != a_input.device
+            or int(workspace.numel()) < required_ws
+        ):
+            raise ValueError(
+                "W4A16 barrier workspace is invalid or too small for the compiled "
+                f"launcher: required>={required_ws} int32 words on {a_input.device}, "
+                f"got {int(workspace.numel())} {workspace.dtype} on {workspace.device}"
+            )
     if weight_layout == "trellis_t256":
-        if norm_fc1_pair is None and norm_fc2_pair is None:
-            tile_u32 = trellis_tile_u32(trellis_bits)
-            fc1_n = (
-                2 * int(intermediate_size)
-                if is_gated_moe_activation(norm_activation)
-                else int(intermediate_size)
-            )
-            expected_w13_bytes: int | None = (
-                int(num_experts)
-                * (int(hidden_size) // 16)
-                * (fc1_n // 16)
-                * tile_u32
-                * 4
-            )
-            expected_w2_bytes: int | None = (
-                int(num_experts)
-                * (int(intermediate_size) // 16)
-                * (int(hidden_size) // 16)
-                * tile_u32
-                * 4
-            )
-        else:
-            expected_w13_bytes = None
-            expected_w2_bytes = None
+        fc1_n = (
+            2 * int(intermediate_size)
+            if is_gated_moe_activation(norm_activation)
+            else int(intermediate_size)
+        )
+        w13_min, w13_max, w13_step = _trellis256_payload_byte_bounds(
+            num_experts=int(num_experts),
+            size_k=int(hidden_size),
+            size_n=fc1_n,
+            trellis_bits=trellis_bits,
+            pair_kind=norm_fc1_pair,
+        )
+        w2_min, w2_max, w2_step = _trellis256_payload_byte_bounds(
+            num_experts=int(num_experts),
+            size_k=int(intermediate_size),
+            size_n=int(hidden_size),
+            trellis_bits=trellis_bits,
+            pair_kind=norm_fc2_pair,
+        )
         w13_arg = _validate_trellis256_payload_u32(
             w13_arg,
             name="trellis_t256 w13 payload",
-            expected_bytes=expected_w13_bytes,
+            min_bytes=w13_min,
+            max_bytes=w13_max,
+            step_bytes=w13_step,
             expected_device=a_input.device,
         )
         w2_arg = _validate_trellis256_payload_u32(
             w2_arg,
             name="trellis_t256 w2 payload",
-            expected_bytes=expected_w2_bytes,
+            min_bytes=w2_min,
+            max_bytes=w2_max,
+            step_bytes=w2_step,
             expected_device=a_input.device,
         )
     fused = launcher or compile_w4a16_fused_moe(
@@ -1205,6 +1240,21 @@ def _w4a16_fused_moe_launch_flat(
         # Non-trellis and table-free trellis kernels never dereference this ABI slot.
         fc1_trellis_lut_addr = w13_scale_i32.data_ptr()
         fc2_trellis_lut_addr = w13_scale_i32.data_ptr()
+    required_ws = max(
+        int(sms) * 4 + 2,
+        int(getattr(fused, "barrier_workspace_words", 0)),
+    )
+    if (
+        workspace.dtype != torch.int32
+        or not workspace.is_contiguous()
+        or workspace.device != a_input.device
+        or int(workspace.numel()) < required_ws
+    ):
+        raise ValueError(
+            "W4A16 barrier workspace is invalid or too small for the compiled "
+            f"launcher: required>={required_ws} int32 words on {a_input.device}, "
+            f"got {int(workspace.numel())} {workspace.dtype} on {workspace.device}"
+        )
     fused.compiled(
         make_ptr(
             _cutlass_element_dtype(element_dtype),

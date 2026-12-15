@@ -48,6 +48,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _normalize_activation_swiglu_params,
     _normalize_element_dtype,
     _normalize_scale_format,
+    _trellis256_payload_byte_bounds,
     _validate_trellis256_payload_u32,
     _w4a16_tc_decode_preferred,
 )
@@ -428,15 +429,19 @@ def _run_trellis256_dense_current_device(
     tile_n = int(launch.kernel.tile_n)
     n_tiles = size_n // tile_n
     grid_x = min(int(grid_cap), max(route_blocks * n_tiles, 1))
-    expected_dense_bytes = (
-        (size_k // 16) * (size_n // 16) * trellis_tile_u32(trellis_bits) * 4
-        if trellis_pair_kind is None
-        else None
+    dense_min, dense_max, dense_step = _trellis256_payload_byte_bounds(
+        num_experts=1,
+        size_k=size_k,
+        size_n=size_n,
+        trellis_bits=trellis_bits,
+        pair_kind=trellis_pair_kind,
     )
     trellis_payload = _validate_trellis256_payload_u32(
         prepared_dense.trellis,
         name="prepared_dense.trellis",
-        expected_bytes=expected_dense_bytes,
+        min_bytes=dense_min,
+        max_bytes=dense_max,
+        step_bytes=dense_step,
         expected_device=x.device,
     )
     if codebook_requires_lut(trellis_codebook) and execution_lut is None:
@@ -1394,6 +1399,11 @@ def run_w4a16_moe(
             w13_layout,
             trellis_bits,
             trellis_codebook,
+            (
+                None
+                if trellis_weight_scale_row_rotation is None
+                else int(trellis_weight_scale_row_rotation)
+            ),
             fc1_trellis_pair_kind,
             fc2_trellis_pair_kind,
             bool(use_direct_topk_routes),
@@ -1440,6 +1450,7 @@ def run_w4a16_moe(
                     LUT_E4M3,
                 )
             ).lower(),
+            getattr(fused_launch, "trellis_weight_scale_row_rotation", None),
             getattr(fused_launch, "fc1_trellis_pair_kind", None),
             getattr(fused_launch, "fc2_trellis_pair_kind", None),
             bool(getattr(fused_launch, "direct_topk_routes", False)),
@@ -1464,6 +1475,15 @@ def run_w4a16_moe(
                 f"planned={actual_fused + (int(fused_launch.max_m_blocks),)}"
             )
         fused = fused_launch
+    required_ws = max(
+        sms * 4 + 2,
+        int(getattr(fused, "barrier_workspace_words", 0)),
+    )
+    if int(prepared.workspace.numel()) < required_ws:
+        raise ValueError(
+            "prepared W4A16 workspace is too small for the compiled fused FC1+FC2 "
+            f"launcher: required>={required_ws}, got {int(prepared.workspace.numel())}"
+        )
     capacity_m = int(fused.size_m)
     capacity_routed_rows = capacity_m * topk
     required_cache13_elements = (
@@ -1529,35 +1549,34 @@ def run_w4a16_moe(
         w13_arg = prepared.w13.view(torch.uint8).view(-1)
         w2_arg = prepared.w2.view(torch.uint8).view(-1)
     elif weight_layout == "trellis_t256":
-        if fc1_trellis_pair_kind is None and fc2_trellis_pair_kind is None:
-            tile_u32 = trellis_tile_u32(trellis_bits)
-            exp_w13_b: int | None = (
-                int(prepared.num_experts)
-                * (hidden_size // 16)
-                * (fc1_cols // 16)
-                * tile_u32
-                * 4
-            )
-            exp_w2_b: int | None = (
-                int(prepared.num_experts)
-                * (intermediate_size // 16)
-                * (hidden_size // 16)
-                * tile_u32
-                * 4
-            )
-        else:
-            exp_w13_b = None
-            exp_w2_b = None
+        w13_min, w13_max, w13_step = _trellis256_payload_byte_bounds(
+            num_experts=int(prepared.num_experts),
+            size_k=hidden_size,
+            size_n=fc1_cols,
+            trellis_bits=trellis_bits,
+            pair_kind=fc1_trellis_pair_kind,
+        )
+        w2_min, w2_max, w2_step = _trellis256_payload_byte_bounds(
+            num_experts=int(prepared.num_experts),
+            size_k=intermediate_size,
+            size_n=hidden_size,
+            trellis_bits=trellis_bits,
+            pair_kind=fc2_trellis_pair_kind,
+        )
         w13_arg = _validate_trellis256_payload_u32(
             prepared.w13,
             name="prepared.w13",
-            expected_bytes=exp_w13_b,
+            min_bytes=w13_min,
+            max_bytes=w13_max,
+            step_bytes=w13_step,
             expected_device=a_input.device,
         )
         w2_arg = _validate_trellis256_payload_u32(
             prepared.w2,
             name="prepared.w2",
-            expected_bytes=exp_w2_b,
+            min_bytes=w2_min,
+            max_bytes=w2_max,
+            step_bytes=w2_step,
             expected_device=a_input.device,
         )
     else:
