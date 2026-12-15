@@ -2669,6 +2669,72 @@ def test_half_bit_storage_specialization_and_payload_boundaries(tmp_path) -> Non
     assert expected_private_ptr != int(exposed_fc2_desc.data_ptr())
     assert list((ctypes.c_int64 * 2).from_address(expected_private_ptr)) == [0, 12288]
 
+    # _OpaqueCompactDescriptor rejects attribute mutation/deletion, and even a
+    # forced object.__setattr__ callback swap is rejected by MAC authentication
+    # and the launch-time execution pointer check.
+    with pytest.raises(AttributeError, match="immutable"):
+        isolated_fc2_span._exec_handle._acquire = fc1_span._exec_handle._acquire  # type: ignore[misc]
+    with pytest.raises(AttributeError, match="immutable"):
+        del isolated_fc2_span._exec_handle._acquire  # type: ignore[misc]
+
+    swap_desc = torch.tensor([0, 6144 << 1], dtype=torch.int64)
+    _, swap_span = _bind_p33_p43_descriptor_span(
+        swap_desc,
+        num_experts=2,
+        size_k=256,
+        size_n=256,
+        projection_major=False,
+        name="swap fc2",
+    )
+    object.__setattr__(
+        swap_span._exec_handle, "_acquire", fc1_span._exec_handle._acquire
+    )
+    with pytest.raises(ValueError, match="failed authentication"):
+        w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+            **{
+                **common_flat,
+                "trellis_bits": 3,
+                "trellis_codebook": MCG,
+                "fc1_trellis_pair_kind": "P33_P43",
+                "fc2_trellis_pair_kind": "P33_P43",
+                "w13_arg": p33_p43_w13_full,
+                "w2_arg": p33_p43_w2_trunc,
+                "w13_scale_i32": p33_p43_fc1_desc,
+                "w2_scale_i32": swap_desc,
+                "fc1_compact_span": fc1_span,
+                "fc2_compact_span": swap_span,
+            },
+            launcher=p33_p43_launcher,
+        )
+    orig_verify = w4a16_fused_launch._verify_p33_p43_compact_span
+
+    def _stub_mismatched_handle(binding, descriptors, **kwargs):
+        if kwargs.get("name") == "trellis_t256 w2":
+            return int(binding.required_bytes), fc1_span._exec_handle
+        return orig_verify(binding, descriptors, **kwargs)
+
+    w4a16_fused_launch._verify_p33_p43_compact_span = _stub_mismatched_handle
+    try:
+        with pytest.raises(ValueError, match="execution pointer mismatch"):
+            w4a16_fused_launch._w4a16_fused_moe_launch_flat(
+                **{
+                    **common_flat,
+                    "trellis_bits": 3,
+                    "trellis_codebook": MCG,
+                    "fc1_trellis_pair_kind": "P33_P43",
+                    "fc2_trellis_pair_kind": "P33_P43",
+                    "w13_arg": p33_p43_w13_full,
+                    "w2_arg": p33_p43_w2_trunc,
+                    "w13_scale_i32": p33_p43_fc1_desc,
+                    "w2_scale_i32": swap_desc,
+                    "fc1_compact_span": fc1_span,
+                    "fc2_compact_span": swap_span,
+                },
+                launcher=p33_p43_launcher,
+            )
+    finally:
+        w4a16_fused_launch._verify_p33_p43_compact_span = orig_verify
+
     # Mutate exposed descriptor via inference_mode view without bumping _version.
     with torch.inference_mode():
         exposed_fc2_desc.view(torch.int64)[1] = 12289

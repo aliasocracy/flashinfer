@@ -1143,6 +1143,7 @@ def _compact_span_tag(
     data_ptr: int,
     version: int,
     handle_id: int,
+    acquire_id: int,
     exec_data_ptr: int,
     exec_version: int,
     required_bytes: int,
@@ -1155,7 +1156,7 @@ def _compact_span_tag(
 ) -> bytes:
     payload = (
         f"{tensor_id}:{data_ptr}:{version}:"
-        f"{handle_id}:{exec_data_ptr}:{exec_version}:"
+        f"{handle_id}:{acquire_id}:{exec_data_ptr}:{exec_version}:"
         f"{required_bytes}:{num_experts}:{size_k}:{size_n}:"
         f"{pair_kind}:{int(projection_major)}:"
     ).encode("ascii") + nonce
@@ -1163,7 +1164,7 @@ def _compact_span_tag(
 
 
 class _OpaqueCompactDescriptor:
-    """Opaque handle owning a private validated P33_P43 descriptor tensor."""
+    """Immutable opaque handle owning a private validated P33_P43 descriptor tensor."""
 
     __slots__ = ("_acquire", "_device")
 
@@ -1174,7 +1175,7 @@ class _OpaqueCompactDescriptor:
         expected_ptr: int,
         expected_version: int,
     ) -> None:
-        self._device = exec_desc.device
+        object.__setattr__(self, "_device", exec_desc.device)
 
         def _acquire(stream_int: int) -> int:
             if (
@@ -1188,7 +1189,13 @@ class _OpaqueCompactDescriptor:
             _record_cuda_launch_stream(exec_desc, int(stream_int))
             return expected_ptr
 
-        self._acquire = _acquire
+        object.__setattr__(self, "_acquire", _acquire)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("_OpaqueCompactDescriptor is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("_OpaqueCompactDescriptor is immutable")
 
     @property
     def device(self) -> torch.device:
@@ -1424,6 +1431,7 @@ def _bind_p33_p43_descriptor_span(
         data_ptr=ptr,
         version=ver,
         handle_id=id(exec_handle),
+        acquire_id=id(exec_handle._acquire),
         exec_data_ptr=exec_ptr,
         exec_version=exec_ver,
         required_bytes=req_bytes,
@@ -1480,6 +1488,7 @@ def _verify_p33_p43_compact_span(
         data_ptr=binding.data_ptr,
         version=binding.version,
         handle_id=id(exec_handle),
+        acquire_id=id(exec_handle._acquire),
         exec_data_ptr=binding._exec_data_ptr,
         exec_version=binding._exec_version,
         required_bytes=binding.required_bytes,

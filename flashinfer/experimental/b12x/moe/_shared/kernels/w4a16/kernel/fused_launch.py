@@ -1285,6 +1285,10 @@ def _w4a16_fused_moe_launch_flat(
                         f"P33_P43 descriptor requirement ({req_bytes}B)"
                     )
                 exec_ptr = exec_handle.acquire_launch_ptr(int(stream_int))
+                if int(exec_ptr) != int(bound_span._exec_data_ptr):
+                    raise ValueError(
+                        f"trellis_t256 {tag} compact span execution pointer mismatch"
+                    )
                 _exec_descriptor_keepalive.append(exec_handle)
             else:
                 if _w4a16_stream_int_is_capturing(
