@@ -1502,7 +1502,8 @@ class TPMoEScratchPlan:
             expected_sum_output_dtype = (
                 _w4a16_element_dtype(output.dtype)
                 if output is not None
-                and output.dtype in (torch.bfloat16, torch.float16)
+                and output.dtype == a.dtype
+                and output.dtype == self._core_workspace_plan.dtype
                 else "fp32"
             )
             topk_sum_launch = next(

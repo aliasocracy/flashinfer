@@ -700,6 +700,7 @@ def test_full_rotation_direct_low_precision_output_matches_fp32_cast(
             assert torch.equal(out_unaligned, expected)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_b12x_moe_fp4_full_rotation_accepts_direct_low_precision_output(
     monkeypatch, out_dtype: torch.dtype
@@ -847,6 +848,7 @@ def test_b12x_moe_fp4_full_rotation_accepts_direct_low_precision_output(
         _impl.b12x_moe_fp4(binding=bad_binding)
 
 
+@pytest.mark.cpu_only
 def test_compile_w4a16_topk_sum_unifies_float32_output_and_fp32_output_dtype_cache_key(
     monkeypatch,
 ):
@@ -893,3 +895,108 @@ def test_compile_w4a16_topk_sum_unifies_float32_output_and_fp32_output_dtype_cac
     assert len(recorded) == 1
     assert res_flag.compiled is res_str.compiled is res_default.compiled
     assert res_flag.output_dtype == "fp32"
+
+
+@pytest.mark.cpu_only
+def test_tp_moe_scratch_plan_bind_rejects_opposite_16bit_output_with_value_error(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from b12x.moe.fused_moe import _impl
+
+    weight_plan = SimpleNamespace(
+        w4a16_full_rotation=True,
+        w4a16_weight_layout="trellis_t256",
+    )
+    rep_val = SimpleNamespace(
+        gate_suh=torch.ones((512,), dtype=torch.float32),
+        down_svh=torch.ones((512,), dtype=torch.float32),
+    )
+    experts = _impl.B12XFP4ExpertWeights.__new__(_impl.B12XFP4ExpertWeights)
+    for k, v in {
+        "plan": weight_plan,
+        "representation": SimpleNamespace(value=rep_val),
+    }.items():
+        object.__setattr__(experts, k, v)
+    monkeypatch.setattr(
+        _impl.B12XFP4ExpertWeights, "representation_for", lambda self, mode: rep_val
+    )
+
+    plan = _impl.TPMoEScratchPlan.__new__(_impl.TPMoEScratchPlan)
+    for k, v in {
+        "caps": SimpleNamespace(
+            weight_plan=weight_plan,
+            max_tokens=4,
+            k=512,
+            num_topk=4,
+            prequantized_input=False,
+            smallm_tokens=0,
+            quant_mode="w4a16",
+            w4a16_fast_math=False,
+            apply_router_weight_on_input=False,
+            decode_config=None,
+            swiglu_limit=None,
+            swiglu_clamp_after_silu=False,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+        ),
+        "layout": SimpleNamespace(
+            smallm_layout=None,
+            route_workspace_nbytes=0,
+            core_workspace_nbytes=0,
+            total_nbytes=0,
+        ),
+        "_scratch_specs": (),
+        "_core_workspace_plan": SimpleNamespace(
+            dtype=torch.bfloat16,
+            projection_mixed_trellis=False,
+            exl3_roofline=False,
+            full_rotation=True,
+            w4a16_full_rotation=True,
+            w4a16_weight_layout="trellis_t256",
+            hidden_size=512,
+            intermediate_size=256,
+            num_local_experts=4,
+            topk=4,
+        ),
+        "launch_plan": SimpleNamespace(route_mode="packed"),
+        "_prewarmed_route_pack_launches": (),
+        "_prewarmed_fused_launches": [(4, SimpleNamespace(broadcast_suh=True))],
+        "_prewarmed_topk_sum_launches": [
+            (
+                torch.int32,
+                False,
+                SimpleNamespace(broadcast_svh=True, output_dtype="fp32"),
+            ),
+            (
+                torch.int32,
+                False,
+                SimpleNamespace(broadcast_svh=True, output_dtype="bf16"),
+            ),
+        ],
+    }.items():
+        object.__setattr__(plan, k, v)
+
+    monkeypatch.setattr(_impl, "scratch_tensor", lambda scratch, *a, **kw: scratch)
+    monkeypatch.setattr(_impl, "_map_core_workspace_views", lambda *a, **kw: {})
+    monkeypatch.setattr(
+        _impl,
+        "_build_tp_moe_fp4_binding_from_views",
+        lambda **kw: (_ for _ in ()).throw(
+            ValueError(
+                f"full-rotation W4A16 MoE output must have dtype torch.float32 or {kw['a'].dtype}"
+            )
+        ),
+    )
+
+    a = torch.zeros((2, 512), dtype=torch.bfloat16)
+    output_fp16 = torch.zeros((2, 512), dtype=torch.float16)
+    with pytest.raises(ValueError, match="output must have dtype"):
+        plan.bind(
+            scratch=torch.empty((0,), dtype=torch.uint8),
+            a=a,
+            experts=experts,
+            topk_weights=torch.ones((2, 4), dtype=torch.float32),
+            topk_ids=torch.zeros((2, 4), dtype=torch.int32),
+            output=output_fp16,
+        )

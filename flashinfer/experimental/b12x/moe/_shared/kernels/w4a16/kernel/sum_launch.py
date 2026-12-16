@@ -24,6 +24,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.sum import (
     _normalize_w4a16_topk_sum_output_dtype,
     _select_w4a16_topk_sum_vec8_tiles_h,
 )
+from b12x.moe._shared.kernels.w4a16.kernel.types import W4A16TopKSumCompileResult
 
 
 def _w4a16_topk_sum_torch_output_dtype(dtype: torch.dtype) -> str:
@@ -42,7 +43,10 @@ def _cutlass_topk_sum_output_dtype(output_dtype: str):
     return _cutlass_element_dtype(output_dtype)
 
 
-from b12x.moe._shared.kernels.w4a16.kernel.types import W4A16TopKSumCompileResult
+def _w4a16_topk_sum_output_assumed_align(
+    *, full_rotation: bool, output_dtype: str
+) -> int:
+    return 2 if (full_rotation and output_dtype != "fp32") else 4
 
 
 _SUM_CACHE: dict[tuple, W4A16TopKSumCompileResult] = {}
@@ -123,8 +127,8 @@ def compile_w4a16_topk_sum(
 
     fc2_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     output_cutlass_dtype = _cutlass_topk_sum_output_dtype(resolved_output_dtype)
-    output_assumed_align = (
-        2 if (full_rotation and resolved_output_dtype != "fp32") else 4
+    output_assumed_align = _w4a16_topk_sum_output_assumed_align(
+        full_rotation=full_rotation, output_dtype=resolved_output_dtype
     )
     output_fake = make_ptr(
         output_cutlass_dtype,
@@ -298,21 +302,11 @@ def _w4a16_topk_sum_launch_flat(
             assumed_align=16,
         ),
         make_ptr(
-            _cutlass_topk_sum_output_dtype(
-                getattr(sum_kernel, "output_dtype", None) or actual_output_dtype
-            ),
+            _cutlass_topk_sum_output_dtype(actual_output_dtype),
             output.data_ptr(),
             cute.AddressSpace.gmem,
-            assumed_align=(
-                2
-                if (
-                    full_rotation
-                    and (
-                        getattr(sum_kernel, "output_dtype", None) or actual_output_dtype
-                    )
-                    != "fp32"
-                )
-                else 4
+            assumed_align=_w4a16_topk_sum_output_assumed_align(
+                full_rotation=full_rotation, output_dtype=actual_output_dtype
             ),
         ),
         make_ptr(

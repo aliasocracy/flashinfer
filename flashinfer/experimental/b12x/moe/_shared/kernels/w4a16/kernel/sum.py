@@ -22,7 +22,6 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
 from b12x._lib.intrinsics.memory import (
     create_l2_evict_first_policy,
     ld_global_v2_u32,
-    ld_global_v4_u32,
     st_global_u32,
     st_global_v2_u32,
     st_global_v4_u32,
@@ -210,14 +209,13 @@ class W4A16TopKSumKernel:
                 raise ValueError(
                     "intermediate-Hadamard top-k sum requires hidden_size % 512 == 0"
                 )
+        self.prefill_slab_warps = 4
         if self.full_rotation and not self.intermediate_hadamard:
             self.route_warps = min(self.topk, 8)
             self.cta_threads = self.route_warps * 32
-            self.prefill_slab_warps = 4
         else:
             self.route_warps = 8
             self.cta_threads = 256
-            self.prefill_slab_warps = 4
         self.vec8_fast_path = _w4a16_topk_sum_uses_vec8_fast_path(
             topk=self.topk,
             hidden_size=self.hidden_size,
