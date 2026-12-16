@@ -112,7 +112,7 @@ def test_trellis_t256_m64_pipeline_stages_restores_two_ctas_per_sm() -> None:
             scale_format="e4m3_k32",
             cta_m_blocks=4,
         )
-        == 3
+        == 4
     )
     assert (
         _w4a16_pipeline_stages(
@@ -183,6 +183,7 @@ def test_trellis_t256_m64_pipeline_stages_restores_two_ctas_per_sm() -> None:
         scale_format="e4m3_k32",
         weight_layout="trellis_t256",
         weight_bits=4,
+        pipeline_stages=3,
     )
     assert smem_128 <= _DEFAULT_MAX_SHARED_MEM - 512
 
@@ -1250,6 +1251,22 @@ def test_resolve_uniform_trellis_launch_overrides_rejects_stages4_occ2():
         trellis_projection_bits=None,
         trellis_tier_bits=None,
     )
+    caps_conflict = SimpleNamespace(
+        weight_plan=weight_plan,
+        quant_mode="w4a16",
+        w4a16_block_size_m=None,
+        w4a16_small_m_occupancy=2,
+        decode_config=MoeDecodeConfig(
+            backend="w4a16",
+            route_planner="internal",
+            max_active_clusters=None,
+            w4a16_pipeline_stages=3,
+            w4a16_small_m_occupancy=1,
+        ),
+    )
+    with pytest.raises(ValueError, match="w4a16_small_m_occupancy conflicts"):
+        _resolve_uniform_trellis_launch_overrides(caps_conflict)
+
     caps = SimpleNamespace(
         weight_plan=weight_plan,
         quant_mode="w4a16",
@@ -1260,7 +1277,7 @@ def test_resolve_uniform_trellis_launch_overrides_rejects_stages4_occ2():
             route_planner="internal",
             max_active_clusters=None,
             w4a16_pipeline_stages=4,
-            w4a16_small_m_occupancy=1,
+            w4a16_small_m_occupancy=2,
         ),
     )
     with pytest.raises(ValueError, match="w4a16_pipeline_stages <= 3"):

@@ -684,14 +684,13 @@ def _w4a16_pipeline_stages(
         and not dense_route_fast_path
         and int(cta_m_blocks) >= 4
         and tile_n == 128
-        and tile_k in (64, 128)
+        and tile_k == 64
         and int(max_shared_mem) <= _DEFAULT_MAX_SHARED_MEM
     ):
         # On 101 KiB opt-in SMEM GPUs (SM120/SM121), four stages at M>=64 push
-        # 64x128 over half of shared memory (1 CTA/SM instead of 2) and push
-        # 128x128 over the opt-in limit. Three stages restore 2 CTAs/SM for
-        # 64x128 and fit 128x128 within opt-in shared memory, while larger-SMEM
-        # GPUs (e.g. SM103 at 232 KiB) retain four stages.
+        # 64x128 over half of shared memory (1 CTA/SM instead of 2). Three stages
+        # restore 2 CTAs/SM for 64x128, while 128x128 (always 1 CTA/SM) and
+        # larger-SMEM GPUs (e.g. SM103 at 232 KiB) retain four stages by default.
         return 3
     if _w4a16_small_m_double_occupancy(
         weight_layout=weight_layout,

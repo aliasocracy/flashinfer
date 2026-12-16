@@ -12947,10 +12947,10 @@ def _resolve_uniform_trellis_launch_overrides(
     Returns ``(is_uniform_trellis, tile_config, explicit_block_size_m,
     pipeline_stages, small_m_occupancy)``. Rejects conflicting duplicate
     ``w4a16_block_size_m`` declarations between ``caps`` and ``decode_config``,
-    takes the higher of ``caps.w4a16_small_m_occupancy`` and
-    ``decode_config.w4a16_small_m_occupancy`` for uniform Trellis (so either
-    explicit opt-in to 2 CTAs/SM applies when the other stays at default 1),
-    and rejects incompatible ``(pipeline_stages > 3, small_m_occupancy == 2)``.
+    rejects conflicting ``caps.w4a16_small_m_occupancy == 2`` when
+    ``decode_config.w4a16_small_m_occupancy == 1`` for uniform Trellis (keeping
+    ``decode_config`` authoritative for frozen-pool validation), and rejects
+    incompatible ``(pipeline_stages > 3, small_m_occupancy == 2)``.
     """
     uniform_trellis = _is_uniform_trellis_weight_plan(
         caps.weight_plan,
@@ -12979,11 +12979,18 @@ def _resolve_uniform_trellis_launch_overrides(
     pipeline_stages = (
         caps.decode_config.w4a16_pipeline_stages if uniform_trellis else None
     )
-    small_m_occupancy = (
-        max(
-            int(caps.w4a16_small_m_occupancy),
-            int(caps.decode_config.w4a16_small_m_occupancy),
+    if (
+        uniform_trellis
+        and int(caps.w4a16_small_m_occupancy) == 2
+        and int(caps.decode_config.w4a16_small_m_occupancy) != 2
+    ):
+        raise ValueError(
+            "TPMoEScratchCaps.w4a16_small_m_occupancy conflicts with "
+            f"decode_config.w4a16_small_m_occupancy ({caps.w4a16_small_m_occupancy} vs "
+            f"{caps.decode_config.w4a16_small_m_occupancy})"
         )
+    small_m_occupancy = (
+        int(caps.decode_config.w4a16_small_m_occupancy)
         if uniform_trellis
         else int(caps.w4a16_small_m_occupancy)
     )
