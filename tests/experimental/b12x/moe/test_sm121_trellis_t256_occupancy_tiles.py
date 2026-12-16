@@ -1026,3 +1026,329 @@ def test_uniform_trellis_shared_arena_replays_clear_grid_barrier_workspace() -> 
     assert torch.isfinite(outs[0]).all()
     assert torch.isfinite(outs[1]).all()
     assert torch.allclose(outs[0], outs[1], atol=1e-2, rtol=1e-2)
+
+
+def test_dense_route_and_paired_trellis_ignore_small_m_occupancy_env(monkeypatch):
+    from b12x.moe._shared.kernels.w4a16.kernel.config import (
+        _determine_blocks_per_sm,
+        _select_tile_config,
+        _shared_memory_footprint,
+        _w4a16_pipeline_stages,
+        _w4a16_small_m_double_occupancy,
+    )
+    from b12x.moe._shared.kernels.w4a16.kernel.gemm import W4A16GemmKernel
+
+    monkeypatch.setenv("B12X_W4A16_SMALL_M_OCCUPANCY", "2")
+    assert not _w4a16_small_m_double_occupancy(
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        uses_m_block_8=True,
+        small_m_occupancy=None,
+        dense_route_fast_path=True,
+    )
+    assert (
+        _w4a16_pipeline_stages(
+            weight_layout="trellis_t256",
+            tile_n=128,
+            tile_k=128,
+            uses_m_block_8=True,
+            scale_format="e4m3_k32",
+            dense_route_fast_path=True,
+        )
+        == 4
+    )
+    assert (
+        _w4a16_pipeline_stages(
+            weight_layout="trellis_t256",
+            tile_n=128,
+            tile_k=64,
+            uses_m_block_8=False,
+            cta_m_blocks=4,
+            scale_format="e4m3_k32",
+            dense_route_fast_path=True,
+        )
+        == 4
+    )
+    assert (
+        _determine_blocks_per_sm(
+            problem_m=4,
+            problem_n=1024,
+            top_k=1,
+            cta_threads=256,
+            cta_m_blocks=1,
+            tile_n=128,
+            tile_k=128,
+            uses_m_block_8=True,
+            sms=48,
+            max_shared_mem=101_376,
+            scale_format="e4m3_k32",
+            weight_layout="trellis_t256",
+            weight_bits=3,
+            dense_route_fast_path=True,
+        )
+        == 1
+    )
+    assert _shared_memory_footprint(
+        cta_m_blocks=1,
+        tile_n=128,
+        tile_k=128,
+        scale_format="e4m3_k32",
+        weight_layout="trellis_t256",
+        weight_bits=3,
+        uses_m_block_8=True,
+        dense_route_fast_path=True,
+    ) == _shared_memory_footprint(
+        cta_m_blocks=1,
+        tile_n=128,
+        tile_k=128,
+        scale_format="e4m3_k32",
+        weight_layout="trellis_t256",
+        weight_bits=3,
+        uses_m_block_8=True,
+        pipeline_stages=4,
+        small_m_occupancy=1,
+        dense_route_fast_path=True,
+    )
+    _, _, _, dense_blocks = _select_tile_config(
+        problem_m=4,
+        problem_n=1024,
+        problem_k=1024,
+        top_k=1,
+        moe_block_size=8,
+        sms=48,
+        max_shared_mem=101_376,
+        scale_format="e4m3_k32",
+        weight_layout="trellis_t256",
+        weight_bits=3,
+        dense_route_fast_path=True,
+    )
+    assert dense_blocks == 1
+
+    dense_kernel = W4A16GemmKernel(
+        size_m=4,
+        size_n=1024,
+        size_k=1024,
+        num_experts=1,
+        top_k=1,
+        mul_topk_weights=False,
+        tile_n=128,
+        tile_k=128,
+        moe_block_size=8,
+        max_m_blocks=4,
+        element_dtype="fp16",
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="trellis_t256_proj",
+        trellis_bits=3,
+        dense_route_fast_path=True,
+        schedule_whole_tiles=True,
+    )
+    assert dense_kernel.stages == 4
+    assert dense_kernel.blocks_per_sm == 1
+
+    paired_kernel = W4A16GemmKernel(
+        size_m=4,
+        size_n=1024,
+        size_k=256,
+        num_experts=1,
+        top_k=1,
+        mul_topk_weights=False,
+        tile_n=256,
+        tile_k=64,
+        moe_block_size=8,
+        max_m_blocks=4,
+        element_dtype="fp16",
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="trellis_t256_proj",
+        trellis_bits=3,
+        trellis_pair_kind="P24",
+        trellis_rate_axis="k",
+        schedule_whole_tiles=True,
+    )
+    assert paired_kernel.stages == 4
+    assert paired_kernel.blocks_per_sm == 1
+    with pytest.raises(ValueError, match="paired trellis_t256"):
+        W4A16GemmKernel(
+            size_m=4,
+            size_n=1024,
+            size_k=256,
+            num_experts=1,
+            top_k=1,
+            mul_topk_weights=False,
+            tile_n=256,
+            tile_k=64,
+            moe_block_size=8,
+            max_m_blocks=4,
+            element_dtype="fp16",
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            w13_layout="trellis_t256_proj",
+            trellis_bits=3,
+            trellis_pair_kind="P24",
+            trellis_rate_axis="k",
+            small_m_occupancy=2,
+            schedule_whole_tiles=True,
+        )
+
+
+def test_sm103_large_smem_preserves_4_stage_trellis_m64():
+    from b12x.moe._shared.kernels.w4a16.kernel.config import _w4a16_pipeline_stages
+
+    assert (
+        _w4a16_pipeline_stages(
+            weight_layout="trellis_t256",
+            tile_n=128,
+            tile_k=64,
+            uses_m_block_8=False,
+            cta_m_blocks=4,
+            scale_format="e4m3_k32",
+            max_shared_mem=101_376,
+        )
+        == 3
+    )
+    assert (
+        _w4a16_pipeline_stages(
+            weight_layout="trellis_t256",
+            tile_n=128,
+            tile_k=64,
+            uses_m_block_8=False,
+            cta_m_blocks=4,
+            scale_format="e4m3_k32",
+            max_shared_mem=232_448,
+        )
+        == 4
+    )
+    assert (
+        _w4a16_pipeline_stages(
+            weight_layout="trellis_t256",
+            tile_n=128,
+            tile_k=128,
+            uses_m_block_8=False,
+            cta_m_blocks=4,
+            scale_format="e4m3_k32",
+            max_shared_mem=232_448,
+        )
+        == 4
+    )
+
+
+def test_resolve_uniform_trellis_launch_overrides_rejects_stages4_occ2():
+    from types import SimpleNamespace
+    from b12x.moe.fused_moe._impl import (
+        MoeDecodeConfig,
+        _resolve_uniform_trellis_launch_overrides,
+    )
+
+    weight_plan = SimpleNamespace(
+        source_format="exl3",
+        trellis_codebook="mul1",
+        trellis_rate_granularity="uniform",
+        trellis_pair_kinds=None,
+        intermediate_hadamard=False,
+        trellis_tile_config=None,
+        trellis_projection_bits=None,
+        trellis_tier_bits=None,
+    )
+    caps = SimpleNamespace(
+        weight_plan=weight_plan,
+        quant_mode="w4a16",
+        w4a16_block_size_m=None,
+        w4a16_small_m_occupancy=2,
+        decode_config=MoeDecodeConfig(
+            backend="w4a16",
+            route_planner="internal",
+            max_active_clusters=None,
+            w4a16_pipeline_stages=4,
+            w4a16_small_m_occupancy=1,
+        ),
+    )
+    with pytest.raises(ValueError, match="w4a16_pipeline_stages <= 3"):
+        _resolve_uniform_trellis_launch_overrides(caps)
+
+
+def test_validate_frozen_w4a16_launch_rejects_uniform_trellis_metadata_mismatch():
+    from types import SimpleNamespace
+    from b12x.moe.fused_moe._impl import (
+        MoeDecodeConfig,
+        _validate_frozen_w4a16_launch,
+    )
+
+    base_ws = SimpleNamespace(
+        planned_token_counts=frozenset({8}),
+        planned_apply_router_weight_on_input=False,
+        planned_swiglu_limit=None,
+        planned_swiglu_alpha=1.0,
+        planned_swiglu_beta=0.0,
+        planned_scale_format="e4m3_k32",
+        intermediate_hadamard=False,
+        trellis_pair_kinds=None,
+        route_block_size_m=8,
+        planned_pipeline_stages=3,
+        planned_small_m_occupancy=2,
+        planned_fused_moe_launches={
+            ("trellis_t256", "e4m3_k32", 8, False): SimpleNamespace(
+                tc_decode_fused_sum=True, prefill_fused_sum_fp32=False
+            )
+        },
+        planned_topk_sum_launches={},
+    )
+    common = dict(
+        apply_router_weight_on_input=False,
+        swiglu_limit=None,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+    )
+    matching_plan = SimpleNamespace(
+        max_tokens_per_launch=8,
+        decode_config=MoeDecodeConfig(
+            backend="w4a16",
+            route_planner="internal",
+            max_active_clusters=None,
+            w4a16_block_size_m=8,
+            w4a16_pipeline_stages=3,
+            w4a16_small_m_occupancy=2,
+        ),
+    )
+    _validate_frozen_w4a16_launch(base_ws, plan=matching_plan, **common)
+
+    for bad_cfg, pattern in (
+        (
+            MoeDecodeConfig(
+                backend="w4a16",
+                route_planner="internal",
+                max_active_clusters=None,
+                w4a16_block_size_m=16,
+                w4a16_pipeline_stages=3,
+                w4a16_small_m_occupancy=2,
+            ),
+            "route_block_size_m mismatch",
+        ),
+        (
+            MoeDecodeConfig(
+                backend="w4a16",
+                route_planner="internal",
+                max_active_clusters=None,
+                w4a16_block_size_m=8,
+                w4a16_pipeline_stages=4,
+                w4a16_small_m_occupancy=2,
+            ),
+            "pipeline_stages mismatch",
+        ),
+        (
+            MoeDecodeConfig(
+                backend="w4a16",
+                route_planner="internal",
+                max_active_clusters=None,
+                w4a16_block_size_m=8,
+                w4a16_pipeline_stages=3,
+                w4a16_small_m_occupancy=1,
+            ),
+            "small_m_occupancy mismatch",
+        ),
+    ):
+        bad_plan = SimpleNamespace(max_tokens_per_launch=8, decode_config=bad_cfg)
+        with pytest.raises(RuntimeError, match=pattern):
+            _validate_frozen_w4a16_launch(base_ws, plan=bad_plan, **common)
