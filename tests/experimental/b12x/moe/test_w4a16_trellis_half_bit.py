@@ -4164,3 +4164,48 @@ def test_half_bit_gpu_payload_boundaries_and_npk_k5_funnel_cuda() -> None:
             rotation_a_up=p33_p43_bufs.rotation_a_up,
             route_mode="packed",
         )
+
+
+def test_half_bit_two_word_ring_geom_matches_four_word_across_all_lanes() -> None:
+    """Two-word 1.5/2.5 bpw ring extraction matches the four-word path on all gspan bits across all 32 lanes."""
+    import random
+
+    rng = random.Random(20261215)
+    for half_bits in (3, 5):
+        ka = half_bits // 2
+        gspan = 18 + 3 * ka
+        mask = (1 << gspan) - 1
+        ring_u32 = 4 * half_bits
+        for _ in range(128):
+            words = [rng.getrandbits(32) for _ in range(ring_u32)]
+            for lane in range(32):
+                # Reference four-word geometry (wo=0 and wo=4)
+                e0 = (4 * lane + 2 + 128) * half_bits
+                i0_a = (e0 - gspan) >> 5
+                i0_b = (e0 - 1) >> 5
+                ia0 = i0_a - ring_u32 * int(i0_a >= ring_u32)
+                ib0 = i0_b - ring_u32 * int(i0_b >= ring_u32)
+                s0 = (i0_b + 1) * 32 - e0
+                ref_wb = (((words[ia0] << 32) | words[ib0]) >> s0) & 0xFFFFFFFF
+
+                e4 = (4 * lane + 4 + 128) * half_bits
+                i4_a = (e4 - gspan) >> 5
+                i4_b = (e4 - 1) >> 5
+                ia4 = i4_a - ring_u32 * int(i4_a >= ring_u32)
+                ib4 = i4_b - ring_u32 * int(i4_b >= ring_u32)
+                s4 = (i4_b + 1) * 32 - e4
+                ref_wa = (((words[ia4] << 32) | words[ib4]) >> s4) & 0xFFFFFFFF
+
+                # Two-word pair geometry
+                i_last = (e4 - 1) >> 5
+                last = i_last - ring_u32 * int(i_last >= ring_u32)
+                prev = last - 1 + ring_u32 * int(last == 0)
+                s_late = (i_last + 1) * 32 - e4
+                s_early = s_late + 2 * half_bits
+                assert s_early + gspan <= 64
+                merged = (words[prev] << 32) | words[last]
+                got_wa = (merged >> s_late) & 0xFFFFFFFF
+                got_wb = (merged >> s_early) & 0xFFFFFFFF
+
+                assert (got_wa & mask) == (ref_wa & mask)
+                assert (got_wb & mask) == (ref_wb & mask)
