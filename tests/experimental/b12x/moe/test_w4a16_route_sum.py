@@ -845,3 +845,51 @@ def test_b12x_moe_fp4_full_rotation_accepts_direct_low_precision_output(
     )
     with pytest.raises(ValueError, match="output must have dtype"):
         _impl.b12x_moe_fp4(binding=bad_binding)
+
+
+def test_compile_w4a16_topk_sum_unifies_float32_output_and_fp32_output_dtype_cache_key(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from b12x.moe._shared.kernels.w4a16.kernel import sum_launch
+
+    recorded = []
+    monkeypatch.setattr(sum_launch, "_SUM_CACHE", {})
+    monkeypatch.setattr(sum_launch, "attach_programs", lambda res, _compiled: res)
+    monkeypatch.setattr(sum_launch, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(sum_launch, "make_ptr", lambda *args, **kwargs: None)
+
+    def _fake_compile(kernel, *args, compile_spec, **kwargs):
+        recorded.append((kernel, compile_spec))
+        return SimpleNamespace(tag=len(recorded))
+
+    monkeypatch.setattr(sum_launch, "b12x_compile", _fake_compile)
+    res_flag = sum_launch.compile_w4a16_topk_sum(
+        m=4,
+        topk=8,
+        hidden_size=512,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=16,
+        float32_output=True,
+    )
+    res_str = sum_launch.compile_w4a16_topk_sum(
+        m=4,
+        topk=8,
+        hidden_size=512,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=16,
+        output_dtype="fp32",
+    )
+    res_default = sum_launch.compile_w4a16_topk_sum(
+        m=4,
+        topk=8,
+        hidden_size=512,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=16,
+    )
+    assert len(recorded) == 1
+    assert res_flag.compiled is res_str.compiled is res_default.compiled
+    assert res_flag.output_dtype == "fp32"

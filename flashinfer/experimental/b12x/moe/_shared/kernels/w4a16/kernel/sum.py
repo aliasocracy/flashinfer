@@ -186,9 +186,7 @@ class W4A16TopKSumKernel:
             float32_output=bool(float32_output),
             output_dtype=output_dtype,
         )
-        self.float32_output = bool(float32_output) or (
-            not self.full_rotation and self.output_dtype == "fp32"
-        )
+        self.float32_output = self.output_dtype == "fp32"
         if self.use_expert_map:
             if self.route_num_experts <= 0:
                 raise ValueError("expert-map top-k sum requires route_num_experts > 0")

@@ -1500,9 +1500,10 @@ class TPMoEScratchPlan:
                 None,
             )
             expected_sum_output_dtype = (
-                "fp32"
-                if output is None or output.dtype == torch.float32
-                else _w4a16_element_dtype(output.dtype)
+                _w4a16_element_dtype(output.dtype)
+                if output is not None
+                and output.dtype in (torch.bfloat16, torch.float16)
+                else "fp32"
             )
             topk_sum_launch = next(
                 (

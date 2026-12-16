@@ -84,9 +84,7 @@ def compile_w4a16_topk_sum(
         float32_output=bool(float32_output),
         output_dtype=output_dtype,
     )
-    resolved_float32_output = bool(float32_output) or (
-        not full_rotation and resolved_output_dtype == "fp32"
-    )
+    resolved_float32_output = resolved_output_dtype == "fp32"
     vec8_tiles_h = _select_w4a16_topk_sum_vec8_tiles_h(
         m=m,
         topk=topk,
