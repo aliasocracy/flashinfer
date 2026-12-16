@@ -660,9 +660,7 @@ def _w4a16_pipeline_stages(
     pipeline_stages: int | None = None,
     scale_format: str = "e4m3_k16",
     small_m_occupancy: int | None = None,
-    cta_m_blocks: int = 1,
     dense_route_fast_path: bool = False,
-    max_shared_mem: int = _DEFAULT_MAX_SHARED_MEM,
 ) -> int:
     if pipeline_stages is not None:
         if type(pipeline_stages) is not int or pipeline_stages not in (2, 3, 4, 5):
@@ -678,19 +676,6 @@ def _w4a16_pipeline_stages(
         and tile_n == 64
         and tile_k == 128
     ):
-        return 3
-    if (
-        weight_layout == "trellis_t256"
-        and not dense_route_fast_path
-        and int(cta_m_blocks) >= 4
-        and tile_n == 128
-        and tile_k == 64
-        and int(max_shared_mem) <= _DEFAULT_MAX_SHARED_MEM
-    ):
-        # On 101 KiB opt-in SMEM GPUs (SM120/SM121), four stages at M>=64 push
-        # 64x128 over half of shared memory (1 CTA/SM instead of 2). Three stages
-        # restore 2 CTAs/SM for 64x128, while 128x128 (always 1 CTA/SM) and
-        # larger-SMEM GPUs (e.g. SM103 at 232 KiB) retain four stages by default.
         return 3
     if _w4a16_small_m_double_occupancy(
         weight_layout=weight_layout,
@@ -733,7 +718,6 @@ def _shared_memory_footprint(
     small_m_occupancy: int | None = None,
     problem_k: int = 0,
     dense_route_fast_path: bool = False,
-    max_shared_mem: int = _DEFAULT_MAX_SHARED_MEM,
 ) -> int:
     cta_m = int(cta_m_blocks) * 16
     cta_n = int(tile_n)
@@ -746,9 +730,7 @@ def _shared_memory_footprint(
         pipeline_stages=pipeline_stages,
         scale_format=scale_format,
         small_m_occupancy=small_m_occupancy,
-        cta_m_blocks=cta_m_blocks,
         dense_route_fast_path=dense_route_fast_path,
-        max_shared_mem=max_shared_mem,
     )
     activation_rows = (
         8
@@ -834,7 +816,6 @@ def _determine_blocks_per_sm(
         small_m_occupancy=small_m_occupancy,
         problem_k=problem_k,
         dense_route_fast_path=dense_route_fast_path,
-        max_shared_mem=max_shared_mem,
     )
     blocks_per_sm_limit = min(
         _DEVICE_MAX_REG_BYTES // register_bytes,
@@ -999,7 +980,6 @@ def _candidate_tile_fits(
         small_m_occupancy=small_m_occupancy,
         problem_k=problem_k,
         dense_route_fast_path=dense_route_fast_path,
-        max_shared_mem=max_shared_mem,
     )
     return smem_bytes <= int(max_shared_mem)
 

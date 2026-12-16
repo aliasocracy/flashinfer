@@ -119,9 +119,10 @@ extents, autotuning exposes `w4a16_tile_config`, `w4a16_block_size_m`,
 untuned `m8` decode default promotes 256-thread tiles with
 `w4a16_block_size_m=8`, `w4a16_pipeline_stages=3`, and
 `w4a16_small_m_occupancy=2` when `intermediate_size % 256 != 0` and occupancy is
-unpinned. For non-dense `trellis_t256` `(64, 128)` tiles at `cta_m_blocks >= 4`
-on `<= 101,376 B` opt-in SMEM GPUs, `_w4a16_pipeline_stages` defaults to 3
-stages so two CTAs stay resident per SM. Across the remaining eligible CSF paths on SM121, untuned
+unpinned. On SM121, untuned `M >= 64` uniform `trellis_t256` prefill (`w4a16_block_size_m=64`)
+also promotes `(64, 128, 64, 128)` with `w4a16_pipeline_stages=3` when
+`intermediate_size % 256 != 0` or `hidden_size % 256 != 0` so two CTAs stay
+resident per SM while leaving SM120 and SM103 4-stage defaults unchanged. Across the remaining eligible CSF paths on SM121, untuned
 defaults select `csf_inline_scales=True` for: W4A16 A4 prefill (retaining
 `w4a16_small_m_occupancy=1`) through `128 * num_experts` routed rows from
 `num_tokens >= 16` on explicit A4-prefill plans (`a4_prefill=True`) or

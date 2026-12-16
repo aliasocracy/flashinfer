@@ -92,6 +92,7 @@ def _trellis_query(
 
 
 def test_trellis_t256_m64_pipeline_stages_restores_two_ctas_per_sm() -> None:
+    # Base kernel default remains 4 stages across all architectures (SM120/SM103 untouched).
     assert (
         _w4a16_pipeline_stages(
             weight_layout="trellis_t256",
@@ -99,66 +100,21 @@ def test_trellis_t256_m64_pipeline_stages_restores_two_ctas_per_sm() -> None:
             tile_k=64,
             uses_m_block_8=False,
             scale_format="e4m3_k32",
-            cta_m_blocks=4,
-        )
-        == 3
-    )
-    assert (
-        _w4a16_pipeline_stages(
-            weight_layout="trellis_t256",
-            tile_n=128,
-            tile_k=128,
-            uses_m_block_8=False,
-            scale_format="e4m3_k32",
-            cta_m_blocks=4,
         )
         == 4
     )
-    assert (
-        _w4a16_pipeline_stages(
-            weight_layout="trellis_t256",
-            tile_n=256,
-            tile_k=64,
-            uses_m_block_8=False,
-            scale_format="e4m3_k32",
-            cta_m_blocks=4,
-        )
-        == 4
-    )
-    assert (
-        _w4a16_pipeline_stages(
-            weight_layout="trellis_t256",
-            tile_n=128,
-            tile_k=64,
-            uses_m_block_8=False,
-            scale_format="e4m3_k32",
-            cta_m_blocks=3,
-        )
-        == 4
-    )
-    assert (
-        _w4a16_pipeline_stages(
-            weight_layout="trellis_t256",
-            tile_n=128,
-            tile_k=64,
-            uses_m_block_8=False,
-            pipeline_stages=4,
-            scale_format="e4m3_k32",
-            cta_m_blocks=4,
-        )
-        == 4
-    )
-
+    # Explicit 3-stage M=64 launch restores 2 CTAs/SM on 101 KiB SMEM GPUs.
     for weight_bits in (4, 5, 6):
-        smem_default = _shared_memory_footprint(
+        smem_s3 = _shared_memory_footprint(
             cta_m_blocks=4,
             tile_n=128,
             tile_k=64,
             scale_format="e4m3_k32",
             weight_layout="trellis_t256",
             weight_bits=weight_bits,
+            pipeline_stages=3,
         )
-        assert smem_default <= (_DEFAULT_MAX_SHARED_MEM // 2) - 1536
+        assert smem_s3 <= (_DEFAULT_MAX_SHARED_MEM // 2) - 1536
         bpsm = _determine_blocks_per_sm(
             problem_m=4096,
             problem_n=2304,
@@ -173,8 +129,27 @@ def test_trellis_t256_m64_pipeline_stages_restores_two_ctas_per_sm() -> None:
             scale_format="e4m3_k32",
             weight_layout="trellis_t256",
             weight_bits=weight_bits,
+            pipeline_stages=3,
         )
         assert bpsm == 2
+
+    # SM121 tuning default promotes (64, 128, 64, 128) bsm=64 stages=3 for M>=64 prefill;
+    # SM120 keeps the existing 4-stage default unchanged.
+    q_m4096 = _trellis_query(num_tokens=4096, hidden_size=5120, intermediate_size=1152)
+    cfg_sm121 = TUNING.default_config(q_m4096, SM121)
+    assert cfg_sm121.w4a16_tile_config == (64, 128, 64, 128)
+    assert cfg_sm121.w4a16_block_size_m == 64
+    assert cfg_sm121.w4a16_pipeline_stages == 3
+    assert cfg_sm121.w4a16_small_m_occupancy == 1
+    cfg_sm120 = TUNING.default_config(q_m4096, SM120)
+    assert cfg_sm120.w4a16_tile_config is None
+    assert cfg_sm120.w4a16_block_size_m is None
+    assert cfg_sm120.w4a16_pipeline_stages is None
+    # Shapes divisible by 256 on both axes keep (64, 256) 4-stage default even on SM121.
+    q_256 = _trellis_query(num_tokens=4096, hidden_size=5120, intermediate_size=1024)
+    cfg_256 = TUNING.default_config(q_256, SM121)
+    assert cfg_256.w4a16_tile_config is None
+    assert cfg_256.w4a16_pipeline_stages is None
 
     smem_128 = _shared_memory_footprint(
         cta_m_blocks=4,
@@ -309,6 +284,15 @@ def test_uniform_trellis_tuning_defaults_audit_and_representability() -> None:
                         assert cfg.w4a16_block_size_m == 8
                         assert cfg.w4a16_pipeline_stages == 3
                         assert cfg.w4a16_small_m_occupancy == 2
+                    elif (
+                        dev is SM121
+                        and (inter_size % 256 != 0 or hidden_size % 256 != 0)
+                        and m == 4096
+                    ):
+                        assert cfg.w4a16_tile_config == (64, 128, 64, 128)
+                        assert cfg.w4a16_block_size_m == 64
+                        assert cfg.w4a16_pipeline_stages == 3
+                        assert cfg.w4a16_small_m_occupancy == 1
                     else:
                         assert cfg.w4a16_tile_config is None
                         assert cfg.w4a16_small_m_occupancy == 1
@@ -710,7 +694,7 @@ def test_trellis_t256_cuda_parity_and_scratch_plan_wiring() -> None:
             prep, a_pre, ids_pre, w_pre, 64, (64, 128, 64, 128), 4, 1
         )
         l_pre_def, out_pre_def = run_cfg(
-            prep, a_pre, ids_pre, w_pre, 64, (64, 128, 64, 128), None, 1
+            prep, a_pre, ids_pre, w_pre, 64, (64, 128, 64, 128), 3, 1
         )
         assert l_pre4.blocks_per_sm == 1
         assert l_pre_def.blocks_per_sm == 2
@@ -1058,18 +1042,7 @@ def test_dense_route_and_paired_trellis_ignore_small_m_occupancy_env(monkeypatch
         )
         == 4
     )
-    assert (
-        _w4a16_pipeline_stages(
-            weight_layout="trellis_t256",
-            tile_n=128,
-            tile_k=64,
-            uses_m_block_8=False,
-            cta_m_blocks=4,
-            scale_format="e4m3_k32",
-            dense_route_fast_path=True,
-        )
-        == 4
-    )
+
     assert (
         _determine_blocks_per_sm(
             problem_m=4,
@@ -1193,7 +1166,7 @@ def test_dense_route_and_paired_trellis_ignore_small_m_occupancy_env(monkeypatch
         )
 
 
-def test_sm103_large_smem_preserves_4_stage_trellis_m64():
+def test_sm103_and_sm120_preserve_4_stage_trellis_m64():
     from b12x.moe._shared.kernels.w4a16.kernel.config import _w4a16_pipeline_stages
 
     assert (
@@ -1202,36 +1175,21 @@ def test_sm103_large_smem_preserves_4_stage_trellis_m64():
             tile_n=128,
             tile_k=64,
             uses_m_block_8=False,
-            cta_m_blocks=4,
             scale_format="e4m3_k32",
-            max_shared_mem=101_376,
-        )
-        == 3
-    )
-    assert (
-        _w4a16_pipeline_stages(
-            weight_layout="trellis_t256",
-            tile_n=128,
-            tile_k=64,
-            uses_m_block_8=False,
-            cta_m_blocks=4,
-            scale_format="e4m3_k32",
-            max_shared_mem=232_448,
         )
         == 4
     )
-    assert (
-        _w4a16_pipeline_stages(
-            weight_layout="trellis_t256",
-            tile_n=128,
-            tile_k=128,
-            uses_m_block_8=False,
-            cta_m_blocks=4,
-            scale_format="e4m3_k32",
-            max_shared_mem=232_448,
-        )
-        == 4
+    sm103 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA B300",
+        compute_capability=(10, 3),
+        sm_count=160,
     )
+    q = _trellis_query(num_tokens=4096, hidden_size=5120, intermediate_size=1152)
+    for dev in (SM120, sm103):
+        cfg = TUNING.default_config(q, dev)
+        assert cfg.w4a16_tile_config is None
+        assert cfg.w4a16_pipeline_stages is None
 
 
 def test_resolve_uniform_trellis_launch_overrides_rejects_stages4_occ2():

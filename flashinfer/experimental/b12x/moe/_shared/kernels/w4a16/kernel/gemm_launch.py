@@ -99,7 +99,7 @@ def compile_w4a16_gemm(
         trellis_rate_axis=trellis_rate_axis,
         dense_route_fast_path=bool(dense_route_fast_path),
         schedule_whole_tiles=weight_layout == "trellis_t256",
-        small_m_occupancy=1,
+        small_m_occupancy=1 if weight_layout == "trellis_t256" else None,
     )
     compile_key = ("w4a16_gemm", kernel.__cache_key__)
     cache_key = (device, compile_key)
@@ -285,7 +285,7 @@ def _compile_w4a16_gemm_launch(
             scale_format=scale_format,
             weight_layout=weight_layout,
             weight_bits=planner_weight_bits,
-            small_m_occupancy=1,
+            small_m_occupancy=1 if weight_layout == "trellis_t256" else None,
             dense_route_fast_path=bool(dense_route_fast_path),
         )
     else:
@@ -302,7 +302,7 @@ def _compile_w4a16_gemm_launch(
             scale_format=scale_format,
             weight_layout=weight_layout,
             weight_bits=planner_weight_bits,
-            small_m_occupancy=1,
+            small_m_occupancy=1 if weight_layout == "trellis_t256" else None,
             dense_route_fast_path=bool(dense_route_fast_path),
         ):
             raise ValueError(

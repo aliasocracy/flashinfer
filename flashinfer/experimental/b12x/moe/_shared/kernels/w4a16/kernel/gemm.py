@@ -693,9 +693,7 @@ class W4A16GemmKernel:
             pipeline_stages=pipeline_stages,
             scale_format=scale_format,
             small_m_occupancy=effective_small_m_occupancy,
-            cta_m_blocks=self.cta_m_blocks,
             dense_route_fast_path=self.dense_route_fast_path,
-            max_shared_mem=max_shared_mem,
         )
         self.preload_all_tiles = bool(preload_all_tiles and self.k_tiles <= self.stages)
         if self.preload_all_tiles:

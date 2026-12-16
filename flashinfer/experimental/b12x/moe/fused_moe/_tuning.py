@@ -854,6 +854,64 @@ def _sm121_trellis_t256_m8_tile(
     return None
 
 
+def _sm121_trellis_t256_m64_prefill_tile(
+    query: MoeDecodeQuery,
+    config: MoeDecodeConfig,
+) -> tuple[int, int, int, int] | None:
+    """SM121 M>=64 uniform trellis_t256 prefill tile where 3 stages restore 2 CTAs/SM."""
+    if not _uniform_trellis_w4a16_tunable(query):
+        return None
+    if config.backend != "w4a16" or config.w4a16_route_mode != "packed":
+        return None
+    if config.w4a16_tile_config is not None or config.w4a16_pipeline_stages is not None:
+        return None
+    from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
+
+    bsm = (
+        query.w4a16_block_size_m
+        if query.w4a16_block_size_m is not None
+        else select_route_block_size_m(
+            query.num_tokens,
+            query.top_k,
+            query.route_num_experts or query.num_experts,
+        )
+    )
+    if bsm != 64:
+        return None
+    if query.intermediate_size % 256 == 0 and query.hidden_size % 256 == 0:
+        return None
+    tile = (64, 128, 64, 128)
+    from b12x.moe._shared.kernels.w4a16.kernel.config import (
+        _candidate_tile_fits,
+        _DEFAULT_MAX_SHARED_MEM,
+    )
+
+    weight_bits = trellis_planner_weight_bits(query.trellis_bits or 3)
+    if all(
+        _candidate_tile_fits(
+            problem_n=n,
+            problem_k=k,
+            cta_m_blocks=4,
+            tile_n=tn,
+            tile_k=tk,
+            cta_threads=tn * tk // 64,
+            max_shared_mem=_DEFAULT_MAX_SHARED_MEM - 512,
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            weight_bits=weight_bits,
+            uses_m_block_8=False,
+            pipeline_stages=3,
+            small_m_occupancy=1,
+        )
+        for (n, k), (tk, tn) in (
+            ((query.intermediate_size, query.hidden_size), tile[:2]),
+            ((query.hidden_size, query.intermediate_size), tile[2:]),
+        )
+    ):
+        return tile
+    return None
+
+
 def _sm121_csf_small_m_band(query: MoeDecodeQuery, config: MoeDecodeConfig) -> bool:
     """Small-M packed NVFP4+CSF decode band where SM121 prefers occ=2 + inline CSF."""
     return bool(
@@ -2282,6 +2340,19 @@ def _default_config(
                 )
                 if sm121_csf_occ2 or sm121_narrow_occ2:
                     config = replace(config, w4a16_small_m_occupancy=2)
+        if (
+            device is not None
+            and device.compute_capability == (12, 1)
+            and (m64_tile := _sm121_trellis_t256_m64_prefill_tile(query, config))
+            is not None
+        ):
+            config = replace(
+                config,
+                w4a16_route_mode="packed",
+                w4a16_tile_config=m64_tile,
+                w4a16_block_size_m=64,
+                w4a16_pipeline_stages=3,
+            )
     config = replace(
         config,
         nvfp4_share_input=bool(
