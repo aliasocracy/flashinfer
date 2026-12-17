@@ -1113,6 +1113,7 @@ class DenseGemmKernel:
             self.exact_swizzle,
             self.swap_ab,
             self.raster_swizzle,
+            self.oob_tile_skip,
         )
 
         # Unused (never traced) when b_packed is off; pass the expanded layout
@@ -5788,6 +5789,7 @@ class DenseGemmKernel:
         exact_swizzle: bool = True,
         swap_ab: bool = False,
         raster_swizzle: int = 1,
+        oob_tile_skip: bool = True,
     ) -> tuple:
         c_shape = cute.slice_(tile_shape_mnk, (None, None, 0))
         gc = cute.zipped_divide(c, tiler=c_shape)
@@ -5813,7 +5815,10 @@ class DenseGemmKernel:
             and native_nvfp4
             and tile_shape_mnk in ((128, 128, 128), (128, 128, 256))
             and isinstance(c.shape[1], int)
-            and c.shape[1] % 1024 == 0
+            and (
+                c.shape[1] % 1024 == 0
+                or (oob_tile_skip and swizzle_cap == 8 and num_ctas_mnl[1] >= 8)
+            )
         ):
             swizzle_size = 8
         tile_sched_params = utils.PersistentTileSchedulerParams(
