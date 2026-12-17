@@ -1225,7 +1225,9 @@ class _PackedRecurrentQwenKernel:
                             if Int32(lane) % Int32(_KEY_LANES_PER_ROW) == Int32(0):
                                 if grouped_heads:
                                     if group_leader:
-                                        for value_head_offset in cutlass.range_constexpr(
+                                        for (
+                                            value_head_offset
+                                        ) in cutlass.range_constexpr(
                                             _GROUPED_VALUE_HEADS
                                         ):
                                             self._zero_request(

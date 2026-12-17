@@ -1520,7 +1520,9 @@ def test_gdn_decode_ratio_1_matches_reference(
     )
 
 
-def test_gdn_decode_ratio_1_null_state_sentinel_zeroes_output_without_mutation() -> None:
+def test_gdn_decode_ratio_1_null_state_sentinel_zeroes_output_without_mutation() -> (
+    None
+):
     device = require_sm120()
     query_lengths = (3, 2)
     columns = 4

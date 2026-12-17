@@ -100,7 +100,9 @@ class GdnQuery:
         kda = decay_mode == "kda"
         if self.dt_bias_dtype is None:
             object.__setattr__(
-                self, "dt_bias_dtype", "float32" if self.key_heads == self.value_heads else "bfloat16"
+                self,
+                "dt_bias_dtype",
+                "float32" if self.key_heads == self.value_heads else "bfloat16",
             )
         strides = self.kda_strides
         if kda:
@@ -306,9 +308,7 @@ def _validate_config(
 
 def _backend(query: GdnQuery) -> str:
     return (
-        "triton"
-        if query.is_kda and not query.recover_speculative_state
-        else "cutedsl"
+        "triton" if query.is_kda and not query.recover_speculative_state else "cutedsl"
     )
 
 
