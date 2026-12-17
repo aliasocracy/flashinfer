@@ -1918,8 +1918,16 @@ def test_launch_sparse_paged_gqa_explicit_selected_forward_fp8():
     torch.manual_seed(20261217)
     rows, q_heads, kv_heads, head_dim = 129, 12, 1, 256
     q = torch.randn((rows, q_heads, head_dim), dtype=torch.bfloat16, device=device)
-    k = (torch.randn((8, 64, kv_heads, head_dim), device=device) * 16).clamp(-448, 448).to(torch.float8_e4m3fn)
-    v = (torch.randn((8, 64, kv_heads, head_dim), device=device) * 16).clamp(-448, 448).to(torch.float8_e4m3fn)
+    k = (
+        (torch.randn((8, 64, kv_heads, head_dim), device=device) * 16)
+        .clamp(-448, 448)
+        .to(torch.float8_e4m3fn)
+    )
+    v = (
+        (torch.randn((8, 64, kv_heads, head_dim), device=device) * 16)
+        .clamp(-448, 448)
+        .to(torch.float8_e4m3fn)
+    )
     desc = torch.tensor([1.0 / 16.0], dtype=torch.float32, device=device)
     bt = torch.arange(8, dtype=torch.int32, device=device).unsqueeze(0)
     req = torch.zeros((rows,), dtype=torch.int32, device=device)
@@ -1943,7 +1951,7 @@ def test_launch_sparse_paged_gqa_explicit_selected_forward_fp8():
         query_positions=qpos,
         partial_output=None,
         partial_lse=None,
-        softmax_scale=head_dim ** -0.5,
+        softmax_scale=head_dim**-0.5,
         block_n=16,
         splits=1,
         direct_kv_warps=4,
@@ -1951,11 +1959,15 @@ def test_launch_sparse_paged_gqa_explicit_selected_forward_fp8():
 
     with paged_controls({"B12X_SELECTED_FORWARD_FP8": "1"}):
         launch_sparse_paged_gqa(**common, output=out_env_fp8)
-        launch_sparse_paged_gqa(**common, output=out_explicit_bf16, selected_forward_fp8=False)
+        launch_sparse_paged_gqa(
+            **common, output=out_explicit_bf16, selected_forward_fp8=False
+        )
 
     with paged_controls({"B12X_SELECTED_FORWARD_FP8": "0"}):
         launch_sparse_paged_gqa(**common, output=out_env_bf16)
-        launch_sparse_paged_gqa(**common, output=out_explicit_fp8, selected_forward_fp8=True)
+        launch_sparse_paged_gqa(
+            **common, output=out_explicit_fp8, selected_forward_fp8=True
+        )
 
     torch.cuda.synchronize(device)
     assert torch.equal(out_explicit_fp8, out_env_fp8)
@@ -1963,7 +1975,9 @@ def test_launch_sparse_paged_gqa_explicit_selected_forward_fp8():
     assert not torch.equal(out_explicit_fp8, out_explicit_bf16)
 
     with pytest.raises(ValueError, match="selected_forward_fp8"):
-        launch_sparse_paged_gqa(**common, output=out_explicit_fp8, selected_forward_fp8=1)
+        launch_sparse_paged_gqa(
+            **common, output=out_explicit_fp8, selected_forward_fp8=1
+        )
     with pytest.raises(ValueError, match="selected_forward_fp8"):
         launch_selected_paged_gqa_direct(
             query=q,
@@ -1977,7 +1991,7 @@ def test_launch_sparse_paged_gqa_explicit_selected_forward_fp8():
             query_positions=qpos,
             output=out_explicit_fp8,
             output_lse=None,
-            softmax_scale=head_dim ** -0.5,
+            softmax_scale=head_dim**-0.5,
             kv_warps=4,
             selected_forward_fp8="1",
         )

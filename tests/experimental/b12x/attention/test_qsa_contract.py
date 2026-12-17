@@ -4353,7 +4353,12 @@ def test_selected_forward_fp8_is_frozen_before_qsa_preparation(
         {"selected_forward_fp8": "1"},
         {"kv_dtype": torch.bfloat16, "selected_forward_fp8": True},
         {"kv_format": "nvfp4_4o6kv", "selected_forward_fp8": True},
-        {"kv_dtype": torch.float8_e4m3fn, "dcp_size": 2, "cp_kv_cache_interleave_size": 4, "selected_forward_fp8": True},
+        {
+            "kv_dtype": torch.float8_e4m3fn,
+            "dcp_size": 2,
+            "cp_kv_cache_interleave_size": 4,
+            "selected_forward_fp8": True,
+        },
         {
             "kv_dtype": torch.float8_e4m3fn,
             "q_heads": 32,
@@ -4453,7 +4458,24 @@ def test_select_groups_matches_run_groups_only_and_is_read_only(
         device=caps.device,
     )
     query_positions = torch.tensor(
-        [2500, 2501, 2502, 2503, 3100, 3101, 3102, 3103, -1, -1, -1, -1, -1, -1, -1, -1],
+        [
+            2500,
+            2501,
+            2502,
+            2503,
+            3100,
+            3101,
+            3102,
+            3103,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+        ],
         dtype=torch.int64,
         device=caps.device,
     )
@@ -4462,7 +4484,9 @@ def test_select_groups_matches_run_groups_only_and_is_read_only(
     query_start_loc = torch.tensor([0, 4, 8], dtype=torch.int32, device=caps.device)
     num_accepted = torch.tensor([1, 1], dtype=torch.int32, device=caps.device)
     is_prefilling = torch.tensor([True, True], dtype=torch.bool, device=caps.device)
-    query = torch.randn((16, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=caps.device)
+    query = torch.randn(
+        (16, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=caps.device
+    )
 
     # Snapshot every persistent cache & non-scratch output buffer before select_groups().
     snap_comp = binding.compressed_k_cache.clone()
@@ -4596,7 +4620,9 @@ def test_select_groups_large_rows_chunked_and_striped_chunk0(tmp_path):
     qsl = torch.tensor([0, rows], dtype=torch.int32, device=caps.device)
     acc = torch.tensor([1], dtype=torch.int32, device=caps.device)
     pref = torch.tensor([True], dtype=torch.bool, device=caps.device)
-    query = torch.zeros((rows, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=caps.device)
+    query = torch.zeros(
+        (rows, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=caps.device
+    )
 
     sel = qsa.select_groups(
         binding,
@@ -4631,7 +4657,14 @@ def test_select_groups_large_rows_chunked_and_striped_chunk0(tmp_path):
 
 
 def test_select_groups_validation(tmp_path):
-    caps = _caps(kv_dtype=torch.float8_e4m3fn, max_q_rows=8, index_heads=4, position_axes=3, mrope_sections=(11, 11, 10), mrope_interleaved=True)
+    caps = _caps(
+        kv_dtype=torch.float8_e4m3fn,
+        max_q_rows=8,
+        index_heads=4,
+        position_axes=3,
+        mrope_sections=(11, 11, 10),
+        mrope_interleaved=True,
+    )
     plan = qsa.plan(caps, invocation=_invocation(caps))
     binding = _allocate_binding(caps, plan=plan, cache_dir=tmp_path)
 
@@ -4642,7 +4675,16 @@ def test_select_groups_validation(tmp_path):
     seq_lens = torch.zeros((caps.max_batch,), dtype=torch.int32, device=caps.device)
 
     # Reject dcp_size > 1
-    dcp_caps = _caps(kv_dtype=torch.float8_e4m3fn, dcp_size=2, cp_kv_cache_interleave_size=4, max_q_rows=8, index_heads=4, position_axes=3, mrope_sections=(11, 11, 10), mrope_interleaved=True)
+    dcp_caps = _caps(
+        kv_dtype=torch.float8_e4m3fn,
+        dcp_size=2,
+        cp_kv_cache_interleave_size=4,
+        max_q_rows=8,
+        index_heads=4,
+        position_axes=3,
+        mrope_sections=(11, 11, 10),
+        mrope_interleaved=True,
+    )
     dcp_plan = qsa.plan(dcp_caps, invocation=_invocation(dcp_caps))
     dcp_binding = _allocate_binding(dcp_caps, plan=dcp_plan, cache_dir=tmp_path)
     with pytest.raises(ValueError, match="dcp_size=1"):
@@ -4670,10 +4712,13 @@ def test_select_groups_validation(tmp_path):
     ds_plan = qsa.draft_selection_plan(draft_plan)
     ds_state = ds_plan.bind(
         storage=torch.zeros(
-            ds_plan.storage_specs()[0].shape, dtype=torch.uint8, device=draft_caps.device
+            ds_plan.storage_specs()[0].shape,
+            dtype=torch.uint8,
+            device=draft_caps.device,
         )
     )
     from dataclasses import replace as _replace
+
     draft_binding = _replace(draft_binding, draft_selection=ds_state)
     with pytest.raises(ValueError, match="draft_selection"):
         qsa.select_groups(
@@ -4687,6 +4732,7 @@ def test_select_groups_validation(tmp_path):
 
     # Reject selection_stream
     from dataclasses import replace
+
     stream_binding = replace(
         binding, selection_stream=torch.cuda.Stream(device=caps.device)
     )

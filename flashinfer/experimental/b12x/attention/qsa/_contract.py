@@ -4691,6 +4691,7 @@ def select(
     rows = int(query.shape[0])
     return LocalSelection(group_ids=group_ids[:rows], scores=scores[:rows])
 
+
 @torch.library.custom_op("b12x::qsa_select_groups", mutates_args=("scratch",))
 def _qsa_select_groups_op(
     plan_handle: int,
@@ -4726,7 +4727,9 @@ def _qsa_select_groups_op(
         or not scratch.is_contiguous()
         or scratch.numel() < int(layout.total_nbytes)
     ):
-        raise ValueError("QSA select_groups scratch buffer does not cover the planned layout")
+        raise ValueError(
+            "QSA select_groups scratch buffer does not cover the planned layout"
+        )
     _require_selection_abi(
         state.abi,
         request_ids=request_ids,
@@ -4871,9 +4874,13 @@ def select_groups(
         raise TypeError("QSA select_groups requires a prepared binding")
     caps = binding.state.caps
     if int(caps.dcp_size) != 1:
-        raise ValueError("select_groups() requires dcp_size=1; use select() for DCP QSA")
+        raise ValueError(
+            "select_groups() requires dcp_size=1; use select() for DCP QSA"
+        )
     if binding.selection_stream is not None:
-        raise ValueError("select_groups() requires the calling stream (no selection_stream)")
+        raise ValueError(
+            "select_groups() requires the calling stream (no selection_stream)"
+        )
     if binding.draft_selection is not None:
         raise ValueError(
             "select_groups() cannot be combined with bound draft_selection anchor recording"
@@ -4986,7 +4993,6 @@ def select_groups(
         dtype=torch.float32,
     )
     return LocalSelection(group_ids=group_ids, scores=scores)
-
 
 
 def attend(
