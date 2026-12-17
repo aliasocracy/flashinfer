@@ -1911,10 +1911,10 @@ def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(
 
 
 def test_launch_sparse_paged_gqa_explicit_selected_forward_fp8():
+    device = require_sm120()
     from b12x.attention.paged import launch_selected_paged_gqa_direct
     from b12x.attention.paged._controls import paged_controls
 
-    device = torch.device("cuda")
     torch.manual_seed(20261217)
     rows, q_heads, kv_heads, head_dim = 129, 12, 1, 256
     q = torch.randn((rows, q_heads, head_dim), dtype=torch.bfloat16, device=device)
