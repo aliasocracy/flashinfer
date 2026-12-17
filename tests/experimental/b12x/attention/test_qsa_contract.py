@@ -2351,10 +2351,6 @@ def test_qsa_forced_chunked_topk_is_exact_and_deterministic_on_ties(
         max_seq_len=4096,
         num_main_cache_pages=256,
         num_compressed_cache_pages=256,
-        index_heads=4,
-        position_axes=3,
-        mrope_sections=(11, 11, 10),
-        mrope_interleaved=True,
     )
     planned = qsa.plan(caps)
     binding = _allocate_binding(caps, plan=planned)
@@ -2407,8 +2403,6 @@ def test_qsa_chunked_topk_orders_mixed_scores_by_score_then_lower_group_id(
         max_raw_state_slots=1,
         max_q_rows=1,
         max_seq_len=4096,
-        main_page_size=64,
-        compressed_page_size=16,
         num_main_cache_pages=128,
         num_compressed_cache_pages=128,
     )
@@ -4361,6 +4355,11 @@ def test_selected_forward_fp8_is_frozen_before_qsa_preparation(
         },
         {
             "kv_dtype": torch.float8_e4m3fn,
+            "head_dim": 192,
+            "selected_forward_fp8": True,
+        },
+        {
+            "kv_dtype": torch.float8_e4m3fn,
             "q_heads": 32,
             "kv_heads": 1,
             "selected_forward_fp8": True,
@@ -4370,6 +4369,17 @@ def test_selected_forward_fp8_is_frozen_before_qsa_preparation(
 def test_caps_selected_forward_fp8_validation(kwargs):
     with pytest.raises(ValueError, match="selected_forward_fp8"):
         _caps(**kwargs)
+
+
+def test_caps_selected_forward_fp8_accepts_gqa16_boundary():
+    caps = _caps(
+        kv_dtype=torch.float8_e4m3fn,
+        head_dim=256,
+        q_heads=16,
+        kv_heads=1,
+        selected_forward_fp8=True,
+    )
+    assert caps.selected_forward_fp8 is True
 
 
 def test_caps_selected_forward_fp8_overrides_env(tmp_path):
@@ -4402,7 +4412,7 @@ def test_caps_selected_forward_fp8_overrides_env(tmp_path):
         )
 
 
-@pytest.mark.parametrize("score_workspace_bytes", [None, 256 * 1024])
+@pytest.mark.parametrize("score_workspace_bytes", [None, 48 * 1024])
 def test_select_groups_matches_run_groups_only_and_is_read_only(
     score_workspace_bytes, tmp_path
 ):
@@ -4440,6 +4450,7 @@ def test_select_groups_matches_run_groups_only_and_is_read_only(
         ),
     )
     binding = _allocate_binding(caps, plan=plan, cache_dir=tmp_path)
+    assert (binding.state.num_score_chunks > 1) == (score_workspace_bytes is not None)
 
     # Populate compressed_k_cache with non-trivial representatives and block tables.
     binding.compressed_k_cache.normal_(std=0.25)
@@ -4717,9 +4728,7 @@ def test_select_groups_validation(tmp_path):
             device=draft_caps.device,
         )
     )
-    from dataclasses import replace as _replace
-
-    draft_binding = _replace(draft_binding, draft_selection=ds_state)
+    draft_binding = replace(draft_binding, draft_selection=ds_state)
     with pytest.raises(ValueError, match="draft_selection"):
         qsa.select_groups(
             draft_binding,
@@ -4731,8 +4740,6 @@ def test_select_groups_validation(tmp_path):
         )
 
     # Reject selection_stream
-    from dataclasses import replace
-
     stream_binding = replace(
         binding, selection_stream=torch.cuda.Stream(device=caps.device)
     )

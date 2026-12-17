@@ -6,7 +6,7 @@ from b12x._lib.program_cache import program_cache
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import field, dataclass, replace
 
 import torch
 
@@ -614,6 +614,16 @@ class _ScratchLayout:
     output_lse_nbytes: int
     draft_positions_offset_bytes: int
     total_nbytes: int
+    topk_indices_offset_key: str = field(init=False, repr=False, compare=False)
+    topk_values_offset_key: str = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "topk_indices_offset_key", str(int(self.topk_indices_offset_bytes))
+        )
+        object.__setattr__(
+            self, "topk_values_offset_key", str(int(self.topk_values_offset_bytes))
+        )
 
 
 @dataclass(frozen=True)
@@ -4869,6 +4879,16 @@ def select_groups(
     is intended for ``dcp_size == 1`` callers (such as TP-sharded QSA) that
     update replicated selector caches once via ``run(..., cache_only=True)``
     before scoring a row or group shard independently.
+
+    Preconditions: ``binding`` must have ``dcp_size == 1``,
+    ``binding.selection_stream is None`` (executes on the calling stream), and
+    ``binding.draft_selection is None``.
+
+    Scratch lifetime: the returned :class:`LocalSelection` tensors
+    (``group_ids`` and ``scores``) are live views into ``binding.scratch`` and
+    are overwritten by any subsequent :func:`select_groups`, :func:`run`,
+    :func:`select`, or :func:`attend` call on the same ``binding``. Callers must
+    consume or copy them before invoking another QSA call on ``binding``.
     """
     if not isinstance(binding, Binding) or not isinstance(binding.plan, Plan):
         raise TypeError("QSA select_groups requires a prepared binding")
@@ -4980,15 +5000,28 @@ def select_groups(
     )
     layout = binding.state._layout
     group_budget = int(caps.group_budget)
+    # Keep per-plan scratch offsets static under torch.compile; AOTAutograd
+    # divides symbolic storage offsets by itemsize twice on returned
+    # uint8->int32/float32 views across multi-plan recompiles.
+    indices_offset = (
+        int(layout.topk_indices_offset_key)
+        if torch.compiler.is_compiling()
+        else int(layout.topk_indices_offset_bytes)
+    )
+    values_offset = (
+        int(layout.topk_values_offset_key)
+        if torch.compiler.is_compiling()
+        else int(layout.topk_values_offset_bytes)
+    )
     group_ids = _scratch_view(
         binding.scratch,
-        offset_bytes=int(layout.topk_indices_offset_bytes),
+        offset_bytes=indices_offset,
         shape=(rows, group_budget),
         dtype=torch.int32,
     )
     scores = _scratch_view(
         binding.scratch,
-        offset_bytes=int(layout.topk_values_offset_bytes),
+        offset_bytes=values_offset,
         shape=(rows, group_budget),
         dtype=torch.float32,
     )
@@ -5523,6 +5556,7 @@ __all__ = [
     "bind",
     "run",
     "select",
+    "select_groups",
     "attend",
     "attend_reuse",
     "is_supported",
