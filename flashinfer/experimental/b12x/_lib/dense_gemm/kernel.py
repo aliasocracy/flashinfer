@@ -1108,7 +1108,8 @@ class DenseGemmKernel:
             self.preserve_raster,
             self.a_dtype == cutlass.Float4E2M1FN
             and self.sf_vec_size == 16
-            and not self.a16,
+            and not self.a16
+            and not self.nrv2_a4,
             self.swizzle_cap,
             self.exact_swizzle,
             self.swap_ab,

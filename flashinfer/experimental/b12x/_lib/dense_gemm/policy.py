@@ -30,9 +30,10 @@
 
 from typing import Optional
 from typing import Tuple
+from b12x._lib.dense_gemm import config as _dense_gemm_config
 from b12x._lib.dense_gemm.config import (
-    _DENSE_GEMM_OOB_TILE_SKIP,
     _DenseGemmPlan,
+    _DenseGemmPolicy,
     _FP6_DECODE_TILE,
     _FP6_PREFILL_TILE,
     _select_block_fp8_decode_slices,
@@ -710,7 +711,7 @@ def _select_dense_swizzle_cap(
     mma_tiler_mn: Tuple[int, int],
     tile_k: int,
     sm_count: int,
-    policy,
+    policy: _DenseGemmPolicy,
     is_mxfp8: bool,
     block_fp8: bool,
     plain_fp8: bool,
@@ -718,6 +719,7 @@ def _select_dense_swizzle_cap(
     swap_ab: bool,
 ) -> int:
     """Select the N-raster swizzle cap for dense GEMM lowering and launch."""
+    tiler_mn = tuple(mma_tiler_mn)
     plan_m = expected_m if expected_m is not None else m
     if (
         is_mxfp8
@@ -726,7 +728,7 @@ def _select_dense_swizzle_cap(
         and not is_mxfp6
         and tile_k == 64
         and not swap_ab
-        and mma_tiler_mn in ((128, 128), (128, 256))
+        and tiler_mn in ((128, 128), (128, 256))
         and 1024 <= plan_m < 4096
         and (policy.preserve_raster or not policy.large_m_unroll)
     ):
@@ -741,16 +743,12 @@ def _select_dense_swizzle_cap(
     if (
         ab_dtype == "float4_e2m1fn"
         and sf_vec_size == 16
-        and not is_mxfp8
-        and not block_fp8
-        and not plain_fp8
-        and not is_mxfp6
         and not swap_ab
         and policy.split_k_slices <= 1
-        and mma_tiler_mn == (128, 128)
+        and tiler_mn == (128, 128)
         and tile_k in (128, 256)
         and _use_low_sm_dense_tactics(sm_count)
-        and _DENSE_GEMM_OOB_TILE_SKIP
+        and _dense_gemm_config._DENSE_GEMM_OOB_TILE_SKIP
         and expected_m is not None
         and expected_m * k * 9 > _LOW_SM_NVFP4_L2_SPILL_BYTES * 16
         and n % 1024 != 0
