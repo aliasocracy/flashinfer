@@ -77,7 +77,10 @@ def _nvfp4_cap(
 def test_sm121_nvfp4_l2_spill_enables_swizzle_cap_8(
     expected_m: int, n: int, k: int, extra: dict
 ) -> None:
-    assert _nvfp4_cap(m=expected_m, n=n, k=k, expected_m=expected_m, sm_count=48, **extra) == 8
+    assert (
+        _nvfp4_cap(m=expected_m, n=n, k=k, expected_m=expected_m, sm_count=48, **extra)
+        == 8
+    )
 
 
 @pytest.mark.parametrize(
@@ -100,7 +103,13 @@ def test_sm121_nvfp4_l2_spill_enables_swizzle_cap_8(
         {"m": 8192, "n": 5376, "k": 21504, "expected_m": 8192, "split_k_slices": 2},
         {"m": 8192, "n": 5376, "k": 21504, "expected_m": 8192, "swap_ab": True},
         # Small tile_m (decode), unsupported tile_k, and MXFP4 (sf_vec_size=32)
-        {"m": 8192, "n": 5376, "k": 21504, "expected_m": 8192, "mma_tiler_mn": (64, 128)},
+        {
+            "m": 8192,
+            "n": 5376,
+            "k": 21504,
+            "expected_m": 8192,
+            "mma_tiler_mn": (64, 128),
+        },
         {"m": 8192, "n": 5376, "k": 21504, "expected_m": 8192, "tile_k": 512},
         {"m": 8192, "n": 5376, "k": 21504, "expected_m": 8192, "sf_vec_size": 32},
     ],
@@ -213,9 +222,9 @@ def _is_sm121() -> bool:
     ("m", "n", "k"),
     [
         (4096, 5376, 10240),  # 42 N-tiles (non-1024-aligned, A+SFA > 16 MiB)
-        (8192, 8256, 5120),   # 65 N-tiles (odd, non-128-aligned N)
+        (8192, 8256, 5120),  # 65 N-tiles (odd, non-128-aligned N)
         (4096, 2560, 17408),  # 20 N-tiles (Qwen-27B TP2 down_proj)
-        (8192, 1152, 5120),   # 9 N-tiles (7 phantom N-tiles in last swizzle group)
+        (8192, 1152, 5120),  # 9 N-tiles (7 phantom N-tiles in last swizzle group)
     ],
 )
 def test_sm121_nvfp4_swizzle8_bit_exact_and_cudagraph(
@@ -247,11 +256,17 @@ def test_sm121_nvfp4_swizzle8_bit_exact_and_cudagraph(
         seen.append(res[0].swizzle_size)
         return res
 
-    monkeypatch.setattr(b12x_compiler, "_cute_compile_disk_cache_enabled", lambda: False)
     monkeypatch.setattr(
-        b12x_compiler, "_cute_compile_disk_cache_enabled_for_payload", lambda *a, **kw: False
+        b12x_compiler, "_cute_compile_disk_cache_enabled", lambda: False
     )
-    monkeypatch.setattr(dg_kernel.DenseGemmKernel, "_compute_grid", staticmethod(spy_cg))
+    monkeypatch.setattr(
+        b12x_compiler,
+        "_cute_compile_disk_cache_enabled_for_payload",
+        lambda *a, **kw: False,
+    )
+    monkeypatch.setattr(
+        dg_kernel.DenseGemmKernel, "_compute_grid", staticmethod(spy_cg)
+    )
     b12x_compiler.clear_compile_cache()
     dg_compile._get_compiled_dense_gemm.cache_clear()
 
@@ -259,7 +274,12 @@ def test_sm121_nvfp4_swizzle8_bit_exact_and_cudagraph(
     out_sw8 = torch.empty((m, n), dtype=torch.bfloat16, device=device)
     plan_sw8 = blockscaled.plan(
         blockscaled.query_from_call(
-            x, w, out=out_sw8, expected_m=m, activation_global_scale=ags, activation_mode="quantized"
+            x,
+            w,
+            out=out_sw8,
+            expected_m=m,
+            activation_global_scale=ags,
+            activation_mode="quantized",
         )
     )
     blockscaled.mm(x, w, out_sw8, plan=plan_sw8, activation_global_scale=ags)
@@ -280,10 +300,17 @@ def test_sm121_nvfp4_swizzle8_bit_exact_and_cudagraph(
     out_sw1 = torch.empty_like(out_sw8)
     plan_sw1 = blockscaled.plan(
         blockscaled.query_from_call(
-            x, w, out=out_sw1, expected_m=None, activation_global_scale=ags, activation_mode="quantized"
+            x,
+            w,
+            out=out_sw1,
+            expected_m=None,
+            activation_global_scale=ags,
+            activation_mode="quantized",
         )
     )
     blockscaled.mm(x, w, out_sw1, plan=plan_sw1, activation_global_scale=ags)
     torch.cuda.synchronize()
     assert seen == [1], f"expected swizzle_size=1 for unhinted {(m, n, k)}, got {seen}"
-    assert torch.equal(out_sw8, out_sw1), f"swizzle_size=8 differed from swizzle_size=1 for {(m, n, k)}"
+    assert torch.equal(out_sw8, out_sw1), (
+        f"swizzle_size=8 differed from swizzle_size=1 for {(m, n, k)}"
+    )
