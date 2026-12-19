@@ -1087,45 +1087,31 @@ def test_sm121_midbatch_shortk_streamk_default_cudagraph_parity(
         pytest.skip("SM121 MXFP8 prefill default parity test requires SM121")
 
     gen = torch.Generator(device=device).manual_seed(2026 + m + n + k)
-    a = torch.empty_strided(
-        (m, k, 1), (k, 1, m * k), dtype=torch.float8_e4m3fn, device=device
+    a_vals = (torch.randn((m, k), generator=gen, device=device) * 0.25).to(
+        torch.float8_e4m3fn
     )
-    a.copy_(
-        (torch.randn((m, k, 1), generator=gen, device=device) * 0.25).to(
-            torch.float8_e4m3fn
-        )
+    b_vals = (torch.randn((n, k), generator=gen, device=device) * 0.25).to(
+        torch.float8_e4m3fn
     )
-    b = torch.empty_strided(
-        (n, k, 1), (k, 1, n * k), dtype=torch.float8_e4m3fn, device=device
+    a_scales = torch.randint(
+        125, 130, (m, k // 32), device=device, generator=gen, dtype=torch.uint8
     )
-    b.copy_(
-        (torch.randn((n, k, 1), generator=gen, device=device) * 0.25).to(
-            torch.float8_e4m3fn
-        )
+    b_scales = torch.randint(
+        125, 130, (n, k // 32), device=device, generator=gen, dtype=torch.uint8
     )
-    rb_a, rb_b, kb = (m + 127) // 128, (n + 127) // 128, (k // 32 + 3) // 4
-    sfa = torch.empty_strided(
-        (32, 4, rb_a, 4, kb, 1),
-        (16, 4, kb * 512, 1, 512, rb_a * kb * 512),
-        dtype=torch.uint8,
-        device=device,
-    )
-    sfb = torch.empty_strided(
-        (32, 4, rb_b, 4, kb, 1),
-        (16, 4, kb * 512, 1, 512, rb_b * kb * 512),
-        dtype=torch.uint8,
-        device=device,
-    )
-    sfa.fill_(127)
-    sfb.fill_(127)
-    lhs = (a, sfa.view(torch.float8_e8m0fnu))
-    rhs = (b, sfb.view(torch.float8_e8m0fnu))
-    out = torch.full((m, n, 1), float("nan"), dtype=torch.bfloat16, device=device)
+    a = pack_mxfp8_linear_weight(a_vals, a_scales).weight
+    b = pack_mxfp8_linear_weight(b_vals, b_scales).weight
+    lhs = (a.values.view(m, k, 1), a.scale_mma)
+    rhs = (b.values.view(n, k, 1), b.scale_mma)
     out = torch.empty_strided(
         (m, n, 1), (n, 1, m * n), dtype=torch.bfloat16, device=device
     )
     out.fill_(float("nan"))
     ws = torch.empty((8 * 1024 * 1024,), dtype=torch.float32, device=device)
+    if want_pv == "v15_241_sk":
+        from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+
+        assert ws.numel() * 4 >= streamk_required_bytes(m, n, 1, k, ident.sm_count)
 
     q = _query(
         m,
@@ -1151,21 +1137,74 @@ def test_sm121_midbatch_shortk_streamk_default_cudagraph_parity(
                     name=f"sm121_prefill_{m}_{n}_{k}",
                     prepare_call=lambda _st: PreparedCall(
                         run=lambda: gemm.mm(lhs, rhs, out=out, workspace=ws, plan=pl),
-                        owners=(a, b, out, ws),
+                        owners=(a.values, a.scale_mma, b.values, b.scale_mma, out, ws),
                     ),
                 ),
             )
         )
         session.freeze()
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            gemm.mm(lhs, rhs, out=out, workspace=ws, plan=pl)
-        out.fill_(float("nan"))
-        g.replay()
-        torch.cuda.synchronize()
+        try:
+            with torch.cuda.graph(g):
+                gemm.mm(lhs, rhs, out=out, workspace=ws, plan=pl)
+            out.fill_(float("nan"))
+            g.replay()
+            torch.cuda.synchronize()
+        finally:
+            g.reset()
         assert torch.isfinite(out).all()
-        ref = (a[:, :, 0].float() @ b[:, :, 0].float().T).to(torch.bfloat16)
+        ref = _mxfp8_fp32_ref(a_vals, a_scales, b_vals, b_scales).to(torch.bfloat16)
         cos = torch.nn.functional.cosine_similarity(
             out[:, :, 0].float().flatten(), ref.float().flatten(), dim=0
         ).item()
         assert cos > 0.9999, f"cosine {cos}"
+
+
+def test_sm121_high_sm_profile_respects_bk64_force_unroll_and_choices() -> None:
+    """Synthetic high-SM SM121 profiles (>64 SMs) stay inside ParameterSpace across all efforts."""
+    high_sm_121 = DeviceIdentity("nvidia", (12, 1), 188, "Synthetic SM121 188-SM")
+    for m, n, k in (
+        (256, 3072, 768),
+        (512, 9216, 3072),
+        (2048, 3072, 768),
+        (3072, 3072, 768),
+        (3072, 4096, 1024),
+    ):
+        for effort in ("off", "default", "audit"):
+            q = _query(
+                m,
+                n,
+                k,
+                expected_m=m,
+                entry_point="gemm.mm",
+                workspace_form="provided",
+                workspace_nbytes=32 * 1024 * 1024,
+                autotune_effort=effort,
+            )
+            cfg = DENSE_TUNING.default_config(q, high_sm_121)
+            DENSE_TUNING.validate_config(q, cfg, high_sm_121)
+            DENSE_TUNING.parameter_space(q, high_sm_121).validate(
+                DENSE_TUNING.config_payload(cfg)
+            )
+            assert cfg in {c for _, c in DENSE_TUNING.choices(q, high_sm_121)}
+
+
+def test_sm121_streamk_excludes_mismatched_max_rows_and_expected_m() -> None:
+    """Stream-K auto-default requires max_rows == expected_m to avoid rem/workspace mismatches."""
+    for max_rows, expected_m, n, k in (
+        (4096, 2048, 4096, 3072),
+        (2560, 1536, 1280, 3072),
+    ):
+        q = _query(
+            max_rows,
+            n,
+            k,
+            expected_m=expected_m,
+            entry_point="gemm.mm",
+            workspace_form="provided",
+            workspace_nbytes=32 * 1024 * 1024,
+            autotune_effort="off",
+        )
+        cfg = DENSE_TUNING.default_config(q, GB10)
+        assert cfg.prefill_variant != "v15_241_sk"
+        DENSE_TUNING.validate_config(q, cfg, GB10)

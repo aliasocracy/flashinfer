@@ -564,6 +564,13 @@ def _effective_sm_count(query, device):
     return getattr(device, "sm_count", None)
 
 
+def _positive_sm_count(query, device) -> int | None:
+    raw = _effective_sm_count(query, device)
+    if raw is None or int(raw) <= 0:
+        return None
+    return int(raw)
+
+
 def _is_sm121_device(device) -> bool:
     return getattr(device, "compute_capability", None) == (12, 1)
 
@@ -590,22 +597,17 @@ def _sm121_prefill_128x256_streamk_default(query: DenseGemmQuery, device) -> boo
         or query.strided_a
         or query.overrides
         or query.expected_m is None
+        or query.max_rows != query.expected_m
         or query.max_rows < 1536
-        or query.expected_m < 1536
         or query.out_features < 1280
         or query.out_features % 8 != 0
         or query.in_features < 3072
         or query.in_features % 128 != 0
     ):
         return False
-    raw_sm_count = (
-        query.sm_count
-        if query.sm_count is not None
-        else getattr(device, "sm_count", None)
-    )
-    if raw_sm_count is None or int(raw_sm_count) <= 0:
+    sm_count = _positive_sm_count(query, device)
+    if sm_count is None:
         return False
-    sm_count = int(raw_sm_count)
     m_tiles = (query.expected_m + 127) // 128
     tiles_256 = m_tiles * ((query.out_features + 255) // 256)
     full_waves, rem = divmod(tiles_256, sm_count)
@@ -656,12 +658,10 @@ def _sm121_midbatch_or_shortk_mxfp8_default(
         or query.in_features % 128 != 0
     ):
         return None
-    raw_sm_count = (
-        query.sm_count
-        if query.sm_count is not None
-        else getattr(device, "sm_count", None)
-    )
-    if raw_sm_count is None or int(raw_sm_count) <= 0:
+    sm_count = _positive_sm_count(query, device)
+    if sm_count is None or not _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
+        sm_count
+    ):
         return None
     exp_m = query.expected_m
     n = query.out_features
@@ -738,14 +738,9 @@ def _use_sm121_prefill_128x256_default(query: DenseGemmQuery, device) -> bool:
         or query.in_features % 128 != 0
     ):
         return False
-    raw_sm_count = (
-        query.sm_count
-        if query.sm_count is not None
-        else getattr(device, "sm_count", None)
-    )
-    if raw_sm_count is None or int(raw_sm_count) <= 0:
+    sm_count = _positive_sm_count(query, device)
+    if sm_count is None:
         return False
-    sm_count = int(raw_sm_count)
     n_tiles_128 = (query.out_features + 127) // 128
     m_tiles = (query.expected_m + 127) // 128
     tiles_256 = m_tiles * ((query.out_features + 255) // 256)
