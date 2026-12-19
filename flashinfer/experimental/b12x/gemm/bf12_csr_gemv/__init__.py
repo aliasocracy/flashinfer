@@ -45,7 +45,6 @@ META = OpMeta(
     ),
     archs=("sm120a", "sm121a"),
     dtypes=("bf16", "fp32"),
-    requires=("cutlass",),
     provenance=Provenance(
         repo="https://github.com/local-inference-lab/flashinfer",
         commit="5aaca4232",

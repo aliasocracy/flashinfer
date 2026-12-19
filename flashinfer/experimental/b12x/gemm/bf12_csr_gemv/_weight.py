@@ -13,6 +13,30 @@ BF12_CHUNK_BYTES = 3072
 BF12_MAX_K = 65535
 BF12_LUT_SIZE = 16
 BF12_OUTLIER_CODE = 15
+MAX_SINGLE_LAUNCH_M = 128
+VALID_SCHEDULES: tuple[tuple[int, int, int], ...] = (
+    (24, 1, 2),
+    (8, 1, 4),
+    (3, 4, 2),
+    (2, 4, 2),
+    (1, 6, 1),
+)
+
+
+def select_schedule(max_rows: int) -> tuple[int, int, int]:
+    """Return ``(warps_per_n, n_groups, smem_m_tiles)`` for ``max_rows``."""
+    rows = min(int(max_rows), MAX_SINGLE_LAUNCH_M)
+    if rows <= 16:
+        return VALID_SCHEDULES[0]
+    if rows <= 32:
+        return VALID_SCHEDULES[1]
+    if rows <= 64:
+        return VALID_SCHEDULES[2]
+    if rows <= 96:
+        return VALID_SCHEDULES[3]
+    return VALID_SCHEDULES[4]
+
+
 _MAX_INT32 = (1 << 31) - 1
 
 
@@ -263,7 +287,7 @@ def pack_bf12_csr_weight(weight: torch.Tensor) -> BF12CSRWeight:
     counts = torch.bincount(exps.flatten(), minlength=256)
     counts[0] = counts[0] - pos_zero.sum()
     _, top_idx = torch.sort(counts, descending=True, stable=True)
-    top15 = top_idx[:15].to(torch.uint8)
+    top15 = torch.sort(top_idx[:15]).values.to(torch.uint8)
 
     lut = torch.zeros(BF12_LUT_SIZE, dtype=torch.uint8, device=device)
     lut[:15] = top15

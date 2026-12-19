@@ -15,7 +15,6 @@ from b12x.preparation.types import plan_from_handle, require_prepared
 from ._kernel import (
     compile_bf12_csr_gemv,
     normalize_output_dtype,
-    validate_gemv_inputs,
 )
 from ._tuning import BF12CSRGemvConfig, BF12CSRGemvQuery, TUNING
 from ._weight import (
@@ -250,12 +249,10 @@ class _BF12CSRGemvExecutionState:
         out: torch.Tensor | None = None,
         cuda_stream: object | None = None,
     ) -> torch.Tensor:
-        expected_dtype = getattr(torch, self.query.output_dtype)
-        validate_gemv_inputs(x, weight, out=out, output_dtype=expected_dtype)
+        if not isinstance(weight, BF12CSRWeight):
+            raise TypeError("weight must be a BF12CSRWeight")
         if weight.shape != (self.query.out_features, self.query.in_features):
             raise ValueError("weight geometry differs from preparation")
-        if x.shape[0] > self.query.max_rows:
-            raise ValueError("x row count exceeds declared max_rows")
         lut0, lut1, lut2, lut3 = weight.lut_u32
         return self.run_raw(
             x,
@@ -339,14 +336,12 @@ def bf12_csr_gemv_op(
     lut2: int,
     lut3: int,
     plan_handle: int,
-    output_dtype: torch.dtype | None = None,
+    output_dtype: torch.dtype,
 ) -> torch.Tensor:
     state = require_prepared(
         plan_from_handle(plan_handle), "gemm.bf12_csr_gemv", x.device
     )
-    if output_dtype is not None and output_dtype != getattr(
-        torch, state.query.output_dtype
-    ):
+    if output_dtype != getattr(torch, state.query.output_dtype):
         raise ValueError("output_dtype differs from preparation")
     return state.run_raw(
         x, packed_dense, csr_row_ptr, csr_col_val, lut0, lut1, lut2, lut3
@@ -364,12 +359,11 @@ def _bf12_csr_gemv_op_fake(
     lut2: int,
     lut3: int,
     plan_handle: int,
-    output_dtype: torch.dtype | None = None,
+    output_dtype: torch.dtype,
 ) -> torch.Tensor:
     del csr_row_ptr, csr_col_val, lut0, lut1, lut2, lut3, plan_handle
     n = int(packed_dense.shape[0]) * BF12_TILE_N
-    dtype = x.dtype if output_dtype is None else output_dtype
-    return x.new_empty((x.shape[0], n), dtype=dtype)
+    return x.new_empty((x.shape[0], n), dtype=output_dtype)
 
 
 @torch.library.custom_op("b12x::bf12_csr_gemv_out", mutates_args=("out",))

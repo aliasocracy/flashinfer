@@ -9,6 +9,7 @@ from ...preparation import Plan
 from ...preparation.types import require_prepared
 from . import META
 from ._kernel import (
+    normalize_output_dtype,
     MAX_SINGLE_LAUNCH_M,
     compile_bf12_csr_gemv,
     select_schedule,
@@ -48,15 +49,18 @@ def mm(
     *,
     plan: Plan,
     out: torch.Tensor | None = None,
-    output_dtype: torch.dtype | None = None,
+    output_dtype: torch.dtype | str | None = None,
 ) -> torch.Tensor:
     """Execute a prepared BF12 + CSR GEMV through the ``torch.ops.b12x`` boundary."""
     if not isinstance(weight, BF12CSRWeight):
         raise TypeError("weight must be a BF12CSRWeight")
+    normalized_dtype = (
+        None if output_dtype is None else normalize_output_dtype(output_dtype)[1]
+    )
     resolved_dtype = (
         getattr(torch, plan.query.output_dtype)
-        if output_dtype is None
-        else output_dtype
+        if normalized_dtype is None
+        else normalized_dtype
     )
     lut0, lut1, lut2, lut3 = weight.lut_u32
     if out is None:
@@ -72,7 +76,7 @@ def mm(
             plan.handle,
             resolved_dtype,
         )
-    if output_dtype is not None and out.dtype != output_dtype:
+    if normalized_dtype is not None and out.dtype != normalized_dtype:
         raise ValueError("output_dtype disagrees with caller-owned out")
     torch.ops.b12x.bf12_csr_gemv_out(
         x,
@@ -94,7 +98,7 @@ def bf12_csr_gemv(
     weight: BF12CSRWeight,
     *,
     out: torch.Tensor | None = None,
-    output_dtype: torch.dtype | None = None,
+    output_dtype: torch.dtype | str | None = None,
     plan: Plan | None = None,
     schedule: tuple[int, int, int] | None = None,
     specialize_lut: bool = True,

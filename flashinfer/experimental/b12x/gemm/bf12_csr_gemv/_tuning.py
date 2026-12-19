@@ -23,17 +23,12 @@ from ._weight import (
     BF12_MAX_K,
     BF12_OUTLIER_CODE,
     BF12_TILE_N,
+    MAX_SINGLE_LAUNCH_M as _MAX_SINGLE_LAUNCH_M,
+    VALID_SCHEDULES as _VALID_SCHEDULES,
+    select_schedule as _default_schedule,
 )
 
-_MAX_SINGLE_LAUNCH_M = 128
 _VALID_OUTPUT_DTYPES = frozenset(("bfloat16", "float32"))
-_VALID_SCHEDULES = (
-    (24, 1, 2),
-    (8, 1, 4),
-    (3, 4, 2),
-    (2, 4, 2),
-    (1, 6, 1),
-)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -84,19 +79,6 @@ def _encode_query(query: BF12CSRGemvQuery) -> dict[str, object]:
     return {
         name: getattr(query, name) for name in BF12CSRGemvQuery.__dataclass_fields__
     }
-
-
-def _default_schedule(max_rows: int) -> tuple[int, int, int]:
-    capped = min(int(max_rows), _MAX_SINGLE_LAUNCH_M)
-    if capped <= 16:
-        return (24, 1, 2)
-    if capped <= 32:
-        return (8, 1, 4)
-    if capped <= 64:
-        return (3, 4, 2)
-    if capped <= 96:
-        return (2, 4, 2)
-    return (1, 6, 1)
 
 
 def _default_config(

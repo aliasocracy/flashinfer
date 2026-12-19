@@ -36,11 +36,12 @@ from ._weight import (
     BF12_CHUNK_K,
     BF12_TILE_N,
     BF12CSRWeight,
+    MAX_SINGLE_LAUNCH_M,
     pack_exp_lut_u32,
+    select_schedule,
     validate_weight_geometry,
 )
 
-MAX_SINGLE_LAUNCH_M = 128
 _MAX_WARPS_PER_CTA = 32
 _SUPPORTED_OUTPUT_DTYPES = {
     "bfloat16": (torch.bfloat16, BFloat16, 2),
@@ -172,20 +173,6 @@ def _decode_bf12x4_lut(
 @cute.jit
 def _flat(pointer: cute.Pointer):
     return cute.make_tensor(pointer, cute.make_layout((1,), stride=(1,)))
-
-
-def select_schedule(max_rows: int) -> tuple[int, int, int]:
-    """Return ``(warps_per_n, n_groups, smem_m_tiles)`` for ``max_rows``."""
-    rows = int(max_rows)
-    if rows <= 16:
-        return (24, 1, 2)
-    if rows <= 32:
-        return (8, 1, 4)
-    if rows <= 64:
-        return (3, 4, 2)
-    if rows <= 96:
-        return (2, 4, 2)
-    return (1, 6, 1)
 
 
 def normalize_output_dtype(dtype: torch.dtype | str | None) -> tuple[str, torch.dtype]:
@@ -348,6 +335,7 @@ class BF12CSRGemvKernel:
         csr_col_val: cute.Pointer,
         output: cute.Pointer,
         rows: Int32,
+        csr_nnz: Int32,
         x_stride: Int64,
         output_stride: Int64,
         lut0: Uint32,
@@ -364,6 +352,7 @@ class BF12CSRGemvKernel:
             _flat(csr_col_val),
             _flat(output),
             rows,
+            csr_nnz,
             x_stride,
             output_stride,
             lut0,
@@ -383,6 +372,7 @@ class BF12CSRGemvKernel:
         csr_col_val: cute.Tensor,
         output: cute.Tensor,
         rows: Int32,
+        csr_nnz: Int32,
         x_stride: Int64,
         output_stride: Int64,
         lut0: Uint32,
@@ -476,45 +466,76 @@ class BF12CSRGemvKernel:
         # Accumulate CSR outliers once in warp 0 before warp reduction.
         f_lo = first + group
         f_hi = first + group + Int32(8)
-        if warp == Int32(0) and valid_tile and quad * Int32(2) < rows:
-            s_lo = _ld_global_nc_i32(row_ptr_base + Int64(f_lo) * Int64(4))
-            e_lo = _ld_global_nc_i32(row_ptr_base + Int64(f_lo + Int32(1)) * Int64(4))
+        if (
+            warp == Int32(0)
+            and valid_tile
+            and csr_nnz > Int32(0)
+            and quad * Int32(2) < rows
+        ):
+            s_lo = cutlass.max(
+                Int32(0),
+                cutlass.min(
+                    _ld_global_nc_i32(row_ptr_base + Int64(f_lo) * Int64(4)),
+                    csr_nnz,
+                ),
+            )
+            e_lo = cutlass.max(
+                s_lo,
+                cutlass.min(
+                    _ld_global_nc_i32(row_ptr_base + Int64(f_lo + Int32(1)) * Int64(4)),
+                    csr_nnz,
+                ),
+            )
             idx = s_lo
             while idx < e_lo:
                 entry = ld_global_nc_u32(col_val_base + Int64(idx) * Int64(4))
                 col = Int64(entry & Uint32(0xFFFF))
-                val = _u32_high_bf16_to_f32(entry)
-                for mt in cutlass.range_constexpr(self.max_m_tiles):
-                    r0 = Int32(mt * 8) + quad * Int32(2)
-                    r1 = r0 + Int32(1)
-                    if r0 < rows:
-                        acc[mt, 0] = acc[mt, 0] + val * _ld_global_nc_bf16_as_f32(
-                            x_base + Int64(r0) * x_stride_bytes + col * Int64(2)
-                        )
-                    if r1 < rows:
-                        acc[mt, 1] = acc[mt, 1] + val * _ld_global_nc_bf16_as_f32(
-                            x_base + Int64(r1) * x_stride_bytes + col * Int64(2)
-                        )
+                if col < Int64(self.k):
+                    val = _u32_high_bf16_to_f32(entry)
+                    for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        r0 = Int32(mt * 8) + quad * Int32(2)
+                        r1 = r0 + Int32(1)
+                        if r0 < rows:
+                            acc[mt, 0] = acc[mt, 0] + val * _ld_global_nc_bf16_as_f32(
+                                x_base + Int64(r0) * x_stride_bytes + col * Int64(2)
+                            )
+                        if r1 < rows:
+                            acc[mt, 1] = acc[mt, 1] + val * _ld_global_nc_bf16_as_f32(
+                                x_base + Int64(r1) * x_stride_bytes + col * Int64(2)
+                            )
                 idx += Int32(1)
 
-            s_hi = _ld_global_nc_i32(row_ptr_base + Int64(f_hi) * Int64(4))
-            e_hi = _ld_global_nc_i32(row_ptr_base + Int64(f_hi + Int32(1)) * Int64(4))
+            s_hi = cutlass.max(
+                Int32(0),
+                cutlass.min(
+                    _ld_global_nc_i32(row_ptr_base + Int64(f_hi) * Int64(4)),
+                    csr_nnz,
+                ),
+            )
+            e_hi = cutlass.max(
+                s_hi,
+                cutlass.min(
+                    _ld_global_nc_i32(row_ptr_base + Int64(f_hi + Int32(1)) * Int64(4)),
+                    csr_nnz,
+                ),
+            )
             idx2 = s_hi
             while idx2 < e_hi:
                 entry = ld_global_nc_u32(col_val_base + Int64(idx2) * Int64(4))
                 col = Int64(entry & Uint32(0xFFFF))
-                val = _u32_high_bf16_to_f32(entry)
-                for mt in cutlass.range_constexpr(self.max_m_tiles):
-                    r0 = Int32(mt * 8) + quad * Int32(2)
-                    r1 = r0 + Int32(1)
-                    if r0 < rows:
-                        acc[mt, 2] = acc[mt, 2] + val * _ld_global_nc_bf16_as_f32(
-                            x_base + Int64(r0) * x_stride_bytes + col * Int64(2)
-                        )
-                    if r1 < rows:
-                        acc[mt, 3] = acc[mt, 3] + val * _ld_global_nc_bf16_as_f32(
-                            x_base + Int64(r1) * x_stride_bytes + col * Int64(2)
-                        )
+                if col < Int64(self.k):
+                    val = _u32_high_bf16_to_f32(entry)
+                    for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        r0 = Int32(mt * 8) + quad * Int32(2)
+                        r1 = r0 + Int32(1)
+                        if r0 < rows:
+                            acc[mt, 2] = acc[mt, 2] + val * _ld_global_nc_bf16_as_f32(
+                                x_base + Int64(r0) * x_stride_bytes + col * Int64(2)
+                            )
+                        if r1 < rows:
+                            acc[mt, 3] = acc[mt, 3] + val * _ld_global_nc_bf16_as_f32(
+                                x_base + Int64(r1) * x_stride_bytes + col * Int64(2)
+                            )
                 idx2 += Int32(1)
 
         if cutlass.const_expr(self.warps_per_n == 1):
@@ -643,6 +664,7 @@ def _compile_bf12_csr_gemv_cached(
             fake_col_val,
             fake_out,
             Int32(1),
+            Int32(0),
             Int64(k),
             Int64(n),
             Uint32(0),
@@ -652,7 +674,7 @@ def _compile_bf12_csr_gemv_cached(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.bf12_csr_gemv",
-                2,
+                3,
                 (
                     int(n),
                     int(k),
@@ -724,6 +746,7 @@ def _compile_bf12_csr_gemv_cached(
                             assumed_align=16,
                         ),
                         Int32(rows),
+                        Int32(int(csr_col_val.numel())),
                         i_x_stride,
                         i_out_stride,
                         u_lut0,
@@ -736,6 +759,7 @@ def _compile_bf12_csr_gemv_cached(
             else:
                 x_row_bytes = x_stride * 2
                 out_row_bytes = out_stride * out_elem_size
+                i_nnz = Int32(int(csr_col_val.numel()))
                 offset = 0
                 while offset < rows:
                     chunk_rows = min(chunk_cap, rows - offset)
@@ -758,6 +782,7 @@ def _compile_bf12_csr_gemv_cached(
                                 assumed_align=16,
                             ),
                             Int32(chunk_rows),
+                            i_nnz,
                             i_x_stride,
                             i_out_stride,
                             u_lut0,

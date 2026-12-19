@@ -622,3 +622,96 @@ def test_validation_errors():
     cfg = BF12CSRGemvConfig(warps_per_n=24, n_groups=1, smem_m_tiles=2)
     assert cfg.to_dict() == {"warps_per_n": 24, "n_groups": 1, "smem_m_tiles": 2}
     assert q.output_dtype == "bfloat16"
+
+
+def test_is_supported_cpu_mocked_and_gpu(monkeypatch):
+    from b12x._lib import gating
+    from b12x.gemm import bf12_csr_gemv as bf12_mod
+
+    monkeypatch.setattr(gating, "is_b12x", lambda _device=None: True)
+    monkeypatch.setattr(gating, "has_cutlass_dsl", lambda: True)
+    assert bf12_mod.is_supported(torch.device("cpu")) is True
+
+    monkeypatch.undo()
+    if torch.cuda.is_available():
+        device = require_b12x()
+        assert bf12_mod.is_supported(device) is True
+
+
+def test_canonical_exp_lut_ordering_and_shared_plan():
+    exps = list(range(109, 124))
+    vals_a = []
+    vals_b = []
+    for idx, e in enumerate(exps):
+        vals_a.extend([(e << 7) | 1] * (idx + 1))
+        vals_b.extend([(e << 7) | 1] * (len(exps) - idx))
+    n, k = 16, 128
+    u16_a = torch.tensor(
+        (vals_a * (n * k // len(vals_a) + 1))[: n * k], dtype=torch.uint16
+    ).view(n, k)
+    u16_b = torch.tensor(
+        (vals_b * (n * k // len(vals_b) + 1))[: n * k], dtype=torch.uint16
+    ).view(n, k)
+    p_a = pack_bf12_csr_weight(u16_a.view(torch.bfloat16))
+    p_b = pack_bf12_csr_weight(u16_b.view(torch.bfloat16))
+    assert p_a.exp_lut == p_b.exp_lut
+    assert p_a.exp_lut[:15] == tuple(exps)
+    assert p_a.exp_lut[15] == 0
+
+    if torch.cuda.is_available():
+        device = require_b12x()
+        p_a_gpu = p_a.to(device)
+        p_b_gpu = p_b.to(device)
+        x = torch.randn((4, k), device=device, dtype=torch.bfloat16)
+        with PreparationSession(device=device, autotune=False) as session:
+            decl = plan(query_from_call(x, p_a_gpu, output_dtype=torch.float32))
+            session.prepare(
+                (
+                    decl.request(
+                        name="canonical_lut",
+                        prepare_call=lambda st: st.prepare_call(x, p_a_gpu),
+                    ),
+                )
+            )
+            out_a = mm(x, p_a_gpu, plan=decl)
+            out_b = mm(x, p_b_gpu, plan=decl)
+        _assert_gemv_close(
+            out_a,
+            torch.mm(x.float(), u16_a.view(torch.bfloat16).to(device).float().T),
+            output_dtype=torch.float32,
+        )
+        _assert_gemv_close(
+            out_b,
+            torch.mm(x.float(), u16_b.view(torch.bfloat16).to(device).float().T),
+            output_dtype=torch.float32,
+        )
+
+
+def test_prepared_string_output_dtype():
+    device = require_b12x()
+    n, k, m = 32, 128, 4
+    w = _make_bf16_weight_with_outliers(n, k, device, seed=19)
+    packed = pack_bf12_csr_weight(w)
+    x = torch.randn((m, k), device=device, dtype=torch.bfloat16)
+    ref = torch.mm(x.float(), w.float().T)
+
+    with PreparationSession(device=device, autotune=False) as session:
+        decl = plan(query_from_call(x, packed, output_dtype="float32"))
+        session.prepare(
+            (
+                decl.request(
+                    name="str_dtype", prepare_call=lambda st: st.prepare_call(x, packed)
+                ),
+            )
+        )
+        out_alloc = bf12_csr_gemv(x, packed, plan=decl, output_dtype="float32")
+        out_buf = torch.empty((m, n), device=device, dtype=torch.float32)
+        out_ret = bf12_csr_gemv(
+            x, packed, out=out_buf, plan=decl, output_dtype="float32"
+        )
+        assert out_ret is out_buf
+        with pytest.raises(ValueError, match="output_dtype disagrees"):
+            mm(x, packed, plan=decl, out=out_buf, output_dtype="bfloat16")
+
+    _assert_gemv_close(out_alloc, ref, output_dtype=torch.float32)
+    _assert_gemv_close(out_buf, ref, output_dtype=torch.float32)
