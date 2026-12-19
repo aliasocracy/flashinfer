@@ -271,7 +271,7 @@ def _validate_launch(
     if not math.isfinite(float(softmax_scale)) or float(softmax_scale) <= 0:
         raise ValueError("softmax_scale must be finite and positive")
 
-    if not use_direct and (splits > 1 or direct is False):
+    if not use_direct:
         if partial_output is None or partial_lse is None:
             raise ValueError("split sparse GQA requires both partial tensors")
         if partial_output.device != device or partial_lse.device != device:
@@ -409,6 +409,8 @@ def launch_sparse_paged_gqa(
     )
     if use_direct and int(splits) != 1:
         raise ValueError("direct sparse GQA requires splits=1")
+    if not use_direct and (partial_output is None or partial_lse is None):
+        raise ValueError("split sparse GQA requires both partial tensors")
     if compile_only_launches_enabled():
         if _prepared is not None:
             # Discovery and worker compilation must use the plan's frozen kernel.

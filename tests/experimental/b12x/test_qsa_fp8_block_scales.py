@@ -2769,3 +2769,152 @@ def test_qsa_launch_sparse_paged_gqa_direct_override_below_split_limit(rows):
     )[..., :head_dim]
     with pytest.raises(ValueError, match="output must be contiguous"):
         launch_sparse_paged_gqa(**common, output=noncontig_out, _prepared=programs)
+
+    # Explicit direct=False with splits=1 must route through split+merge and require partials.
+    with pytest.raises(
+        ValueError, match="split sparse GQA requires both partial tensors"
+    ):
+        launch_sparse_paged_gqa(
+            **{**common, "direct": False}, output=out_prepared, _prepared=programs
+        )
+    partial_out = torch.empty(
+        (rows, 1, q_heads, head_dim), dtype=torch.float32, device=device
+    )
+    partial_lse = torch.empty((rows, 1, q_heads), dtype=torch.float32, device=device)
+    split_prepared = torch.empty_like(q)
+    split_unprepared = torch.empty_like(q)
+    split_common = {
+        **common,
+        "direct": False,
+        "partial_output": partial_out,
+        "partial_lse": partial_lse,
+    }
+    launch_sparse_paged_gqa(**split_common, output=split_prepared, _prepared=programs)
+    launch_sparse_paged_gqa(**split_common, output=split_unprepared)
+    torch.cuda.synchronize()
+    assert torch.equal(split_prepared, split_unprepared)
+    split_cos = F.cosine_similarity(
+        split_prepared[check].float().reshape(1, -1), ref_out.float().reshape(1, -1)
+    ).item()
+    assert split_cos > 0.999, (
+        f"direct=False prepared cosine too low at rows={rows}: {split_cos}"
+    )
+
+
+def test_cpu_qsa_launch_sparse_paged_gqa_direct_override_contract():
+    """CPU contract test for direct=True/False/None validation and compile-only routing."""
+    from b12x.attention.qsa import launch_sparse_paged_gqa
+
+    q_heads, kv_heads, head_dim = 16, 1, 256
+    num_pages, page_size, topk = 8, 64, 64
+
+    def make_meta_inputs(rows: int):
+        q = torch.empty((rows, q_heads, head_dim), dtype=torch.bfloat16, device="meta")
+        k_cache = torch.empty(
+            (num_pages, page_size, kv_heads, head_dim),
+            dtype=torch.float8_e4m3fn,
+            device="meta",
+        )
+        v_cache = torch.empty_like(k_cache)
+        k_scales = torch.empty(
+            (num_pages, page_size, kv_heads, head_dim // 128),
+            dtype=torch.float32,
+            device="meta",
+        )
+        v_scales = torch.empty_like(k_scales)
+        block_table = torch.empty((1, num_pages), dtype=torch.int32, device="meta")
+        req_ids = torch.empty((rows,), dtype=torch.int32, device="meta")
+        selected = torch.empty((rows, topk), dtype=torch.int32, device="meta")
+        qpos = torch.empty((rows,), dtype=torch.int32, device="meta")
+        out = torch.empty_like(q)
+        p_out = torch.empty(
+            (rows, 1, q_heads, head_dim), dtype=torch.float32, device="meta"
+        )
+        p_lse = torch.empty((rows, 1, q_heads), dtype=torch.float32, device="meta")
+        return dict(
+            query=q,
+            key_cache=k_cache,
+            value_cache=v_cache,
+            block_table=block_table,
+            request_ids=req_ids,
+            selected_positions=selected,
+            query_positions=qpos,
+            output=out,
+            partial_output=p_out,
+            partial_lse=p_lse,
+            softmax_scale=head_dim**-0.5,
+            block_n=16,
+            splits=1,
+            direct_kv_warps=2,
+            selected_forward_fp8=True,
+            key_scales=k_scales,
+            value_scales=v_scales,
+        )
+
+    from types import SimpleNamespace
+    from b12x._lib.compile_plan import ProgramKey
+
+    direct_key = ProgramKey("cute", "direct-hash", "direct")
+    split_key = ProgramKey("cute", "split-hash", "split")
+    merge_key = ProgramKey("cute", "merge-hash", "merge")
+    fake_prepared = {
+        "direct": SimpleNamespace(__b12x_programs__=(direct_key,)),
+        "split": SimpleNamespace(__b12x_programs__=(split_key,)),
+        "merge": SimpleNamespace(__b12x_programs__=(merge_key,)),
+    }
+
+    # Below split_row_limit(1)=128: direct=True records direct; direct=False and direct=None record split+merge.
+    below = make_meta_inputs(64)
+    with compile_only_launches() as rec_direct:
+        launch_sparse_paged_gqa(
+            **{**below, "partial_output": None, "partial_lse": None},
+            direct=True,
+            _prepared=fake_prepared,
+        )
+    assert set(rec_direct) == {direct_key}
+
+    with compile_only_launches() as rec_split_explicit:
+        launch_sparse_paged_gqa(**below, direct=False, _prepared=fake_prepared)
+    assert set(rec_split_explicit) == {split_key, merge_key}
+
+    with compile_only_launches() as rec_split_default:
+        launch_sparse_paged_gqa(**below, direct=None, _prepared=fake_prepared)
+    assert set(rec_split_default) == {split_key, merge_key}
+
+    # Above split_row_limit(1)=128: direct=None records direct; direct=False records split+merge.
+    above = make_meta_inputs(160)
+    with compile_only_launches() as rec_above_default:
+        launch_sparse_paged_gqa(
+            **{**above, "partial_output": None, "partial_lse": None},
+            direct=None,
+            _prepared=fake_prepared,
+        )
+    assert set(rec_above_default) == {direct_key}
+
+    with compile_only_launches() as rec_above_split:
+        launch_sparse_paged_gqa(**above, direct=False, _prepared=fake_prepared)
+    assert set(rec_above_split) == {split_key, merge_key}
+
+    # Validation checks on CPU without CUDA.
+    with pytest.raises(ValueError, match="direct must be a bool or None"):
+        launch_sparse_paged_gqa(**below, direct=1, _prepared=fake_prepared)
+    with pytest.raises(ValueError, match="direct sparse GQA requires splits=1"):
+        launch_sparse_paged_gqa(
+            **{**below, "splits": 4}, direct=True, _prepared=fake_prepared
+        )
+    with pytest.raises(
+        ValueError, match="split sparse GQA requires both partial tensors"
+    ):
+        launch_sparse_paged_gqa(
+            **{**below, "partial_output": None, "partial_lse": None},
+            direct=None,
+            _prepared=fake_prepared,
+        )
+    with pytest.raises(
+        ValueError, match="split sparse GQA requires both partial tensors"
+    ):
+        with compile_only_launches():
+            launch_sparse_paged_gqa(
+                **{**above, "partial_output": None, "partial_lse": None},
+                direct=False,
+            )
