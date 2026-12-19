@@ -1840,3 +1840,504 @@ def test_cpu_selected_forward_cache_key_reuses_block_scale_mode(
         )
         == expected_fp8
     )
+
+
+def test_cpu_selected_forward_fp8_block128_cache_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct fp8_block128 without LSE enables the FP8 Tensor Core kernel when requested."""
+    from b12x.attention.paged import _selected_forward as sf
+    from b12x.attention.paged._controls import FP8_DIRECT_KV_WARPS, paged_controls
+
+    q = torch.empty(128, 16, 256, dtype=torch.bfloat16, device="meta")
+    kc = torch.empty(2, 64, 1, 256, dtype=torch.float8_e4m3fn, device="meta")
+    vc = torch.empty_like(kc)
+    ks = torch.empty(2, 64, 1, 2, dtype=torch.float32, device="meta")
+    vs = torch.empty_like(ks)
+    vs_strided = torch.empty_strided(
+        (2, 64, 1, 2), (64 * 4, 4, 4, 1), dtype=torch.float32, device="meta"
+    )
+    kc_nv4 = torch.empty(2, 64, 1, 128, dtype=torch.uint8, device="meta")
+    ks_nv4 = torch.empty(2, 64, 1, 16, dtype=torch.uint8, device="meta")
+    req_ids = torch.empty(128, dtype=torch.int32, device="meta")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    k_fp8_w2 = sf._cache_key(
+        q,
+        kc,
+        vc,
+        req_ids,
+        direct_output=True,
+        return_lse=False,
+        kv_warps=2,
+        selected_forward_fp8=True,
+        key_scales=ks,
+        value_scales=vs,
+    )
+    k_fp8_w4 = sf._cache_key(
+        q,
+        kc,
+        vc,
+        req_ids,
+        direct_output=True,
+        return_lse=False,
+        kv_warps=4,
+        selected_forward_fp8=True,
+        key_scales=ks,
+        value_scales=vs,
+    )
+    k_bf16 = sf._cache_key(
+        q,
+        kc,
+        vc,
+        req_ids,
+        direct_output=True,
+        return_lse=False,
+        kv_warps=2,
+        selected_forward_fp8=False,
+        key_scales=ks,
+        value_scales=vs,
+    )
+    k_lse = sf._cache_key(
+        q,
+        kc,
+        vc,
+        req_ids,
+        direct_output=True,
+        return_lse=True,
+        kv_warps=2,
+        selected_forward_fp8=True,
+        key_scales=ks,
+        value_scales=vs,
+    )
+    k_split = sf._cache_key(
+        q,
+        kc,
+        vc,
+        req_ids,
+        direct_output=False,
+        return_lse=True,
+        kv_warps=2,
+        selected_forward_fp8=True,
+        key_scales=ks,
+        value_scales=vs,
+    )
+    k_diff_strides = sf._cache_key(
+        q,
+        kc,
+        vc,
+        req_ids,
+        direct_output=True,
+        return_lse=False,
+        kv_warps=2,
+        selected_forward_fp8=True,
+        key_scales=ks,
+        value_scales=vs_strided,
+    )
+    k_nv4 = sf._cache_key(
+        q,
+        kc_nv4,
+        kc_nv4,
+        req_ids,
+        direct_output=True,
+        return_lse=False,
+        kv_warps=2,
+        selected_forward_fp8=True,
+        key_scales=ks_nv4,
+        value_scales=ks_nv4,
+    )
+
+    assert k_fp8_w2[16] is True
+    assert k_fp8_w2[10] == FP8_DIRECT_KV_WARPS
+    assert k_fp8_w2 == k_fp8_w4
+    assert k_fp8_w2[17:] == (ks.stride()[:3], vs.stride()[:3])
+    assert k_bf16[16] is False
+    assert k_lse[16] is False
+    assert k_split[16] is False
+    assert k_diff_strides[16] is True
+    assert k_diff_strides != k_fp8_w2
+    assert k_nv4[16] is False
+
+    with paged_controls({"B12X_SELECTED_FORWARD_FP8": "1"}):
+        k_env = sf._cache_key(
+            q,
+            kc,
+            vc,
+            req_ids,
+            direct_output=True,
+            return_lse=False,
+            kv_warps=2,
+            selected_forward_fp8=None,
+            key_scales=ks,
+            value_scales=vs,
+        )
+    assert k_env == k_fp8_w2
+
+
+@requires_sm120
+@pytest.mark.parametrize(
+    "q_heads,kv_heads,seq_len,page_size,gated",
+    [
+        (4, 1, 137, 16, False),
+        (8, 1, 4096, 64, False),
+        (16, 1, 4096, 64, True),
+        (8, 1, 8192, 16, True),
+        (12, 2, 4096, 64, False),
+    ],
+)
+def test_selected_forward_fp8_block128_parity(
+    q_heads: int,
+    kv_heads: int,
+    seq_len: int,
+    page_size: int,
+    gated: bool,
+) -> None:
+    """FP8 Tensor Core fp8_block128 direct kernel matches FP32 reference across asymmetric halves."""
+    device = torch.device("cuda")
+    head_dim = 256
+    selection_width = 2048
+    rows = 16
+    softmax_scale = head_dim**-0.5
+
+    g = torch.Generator(device="cpu").manual_seed(1000 + q_heads * 17 + seq_len)
+    logical_pages = math.ceil(seq_len / page_size)
+    num_pages = logical_pages + 3
+    block_table = (
+        torch.randperm(num_pages, generator=g, dtype=torch.int32)[:logical_pages]
+        .unsqueeze(0)
+        .to(device)
+        .contiguous()
+    )
+
+    query = torch.randn(
+        (rows, q_heads, head_dim), generator=g, dtype=torch.bfloat16
+    ).to(device)
+    k_raw = torch.randn(
+        (seq_len, kv_heads, head_dim), generator=g, dtype=torch.bfloat16
+    )
+    v_raw = torch.randn(
+        (seq_len, kv_heads, head_dim), generator=g, dtype=torch.bfloat16
+    )
+    # Use a 100x scale ratio between the two 128-element halves in opposite directions.
+    k_raw[..., :128] *= 0.05
+    k_raw[..., 128:] *= 5.0
+    v_raw[..., :128] *= 10.0
+    v_raw[..., 128:] *= 0.1
+    k_raw[0, :, :128] = 0.0
+    v_raw[1, :, 128:] = 0.0
+    v_raw[2] = -v_raw[2].abs()
+    k_raw, v_raw = k_raw.to(device), v_raw.to(device)
+
+    k_cache = torch.zeros(
+        (num_pages, page_size, kv_heads, head_dim),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    v_cache = torch.zeros_like(k_cache)
+    k_scales = torch.zeros(
+        (num_pages, page_size, kv_heads, 2), dtype=torch.float32, device=device
+    )
+    v_scales = torch.zeros_like(k_scales)
+    positions = torch.arange(seq_len, device=device, dtype=torch.int64)
+    slots = block_table[
+        0, torch.div(positions, page_size, rounding_mode="floor")
+    ].long() * page_size + torch.remainder(positions, page_size)
+    write_fp8_block128_kv(k_raw, v_raw, k_cache, v_cache, k_scales, v_scales, slots)
+
+    request_ids, query_positions, selected = _build_selected_positions(
+        rows=rows,
+        seq_len=seq_len,
+        selection_width=selection_width,
+        device=device,
+        seed=2000 + seq_len + q_heads,
+        include_inactive=True,
+    )
+    output_gate = (
+        torch.randn((rows, q_heads), generator=g, dtype=torch.bfloat16).to(device)
+        if gated
+        else None
+    )
+
+    out_fp8 = torch.empty_like(query)
+    out_bf16 = torch.empty_like(query)
+    launch_selected_paged_gqa_direct(
+        query=query,
+        key_cache=k_cache,
+        value_cache=v_cache,
+        k_descale=None,
+        v_descale=None,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected,
+        query_positions=query_positions,
+        output=out_fp8,
+        output_lse=None,
+        output_gate=output_gate,
+        softmax_scale=softmax_scale,
+        kv_warps=2,
+        selected_forward_fp8=True,
+        key_scales=k_scales,
+        value_scales=v_scales,
+    )
+    launch_selected_paged_gqa_direct(
+        query=query,
+        key_cache=k_cache,
+        value_cache=v_cache,
+        k_descale=None,
+        v_descale=None,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected,
+        query_positions=query_positions,
+        output=out_bf16,
+        output_lse=None,
+        output_gate=output_gate,
+        softmax_scale=softmax_scale,
+        kv_warps=2,
+        selected_forward_fp8=False,
+        key_scales=k_scales,
+        value_scales=v_scales,
+    )
+    torch.cuda.synchronize()
+
+    k_deq = _dequantize_fp8_block128(k_cache, k_scales)
+    v_deq = _dequantize_fp8_block128(v_cache, v_scales)
+    ref_out, _ = _reference_sparse_mqa(
+        query=query,
+        k_deq=k_deq,
+        v_deq=v_deq,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected,
+        query_positions=query_positions,
+        softmax_scale=softmax_scale,
+        output_gate=output_gate,
+    )
+
+    assert torch.all(torch.isfinite(out_fp8))
+    assert torch.all(out_fp8[-1] == 0.0)
+    cos_ref = F.cosine_similarity(
+        out_fp8.float().reshape(1, -1), ref_out.float().reshape(1, -1)
+    ).item()
+    cos_bf16 = F.cosine_similarity(
+        out_fp8.float().reshape(1, -1), out_bf16.float().reshape(1, -1)
+    ).item()
+    assert cos_ref > 0.996, f"FP8 block128 vs FP32 ref cosine too low: {cos_ref}"
+    assert cos_bf16 > 0.996, f"FP8 block128 vs BF16-MMA cosine too low: {cos_bf16}"
+
+
+@requires_sm120
+def test_selected_forward_fp8_block128_layouts_uniform_and_cuda_graph() -> None:
+    """Verify uniform-scale parity, odd/4B-aligned scale layouts, and CUDA graph replay."""
+    device = torch.device("cuda")
+    rows, q_heads, kv_heads, head_dim = 16, 16, 1, 256
+    page_size, seq_len, selection_width = 64, 4096, 2048
+    num_pages = seq_len // page_size + 2
+    softmax_scale = head_dim**-0.5
+
+    g = torch.Generator(device="cpu").manual_seed(314159)
+    block_table = (
+        torch.randperm(num_pages, generator=g, dtype=torch.int32)[
+            : seq_len // page_size
+        ]
+        .unsqueeze(0)
+        .to(device)
+        .contiguous()
+    )
+    query = torch.randn(
+        (rows, q_heads, head_dim), generator=g, dtype=torch.bfloat16
+    ).to(device)
+    kc = (
+        (torch.randn((num_pages, page_size, kv_heads, head_dim), generator=g) * 1.5)
+        .to(torch.float8_e4m3fn)
+        .to(device)
+    )
+    vc = (
+        (torch.randn((num_pages, page_size, kv_heads, head_dim), generator=g) * 1.5)
+        .to(torch.float8_e4m3fn)
+        .to(device)
+    )
+    request_ids, query_positions, selected = _build_selected_positions(
+        rows=rows,
+        seq_len=seq_len,
+        selection_width=selection_width,
+        device=device,
+        seed=271828,
+        include_inactive=True,
+    )
+
+    # 1. Uniform block scales match per-tensor FP8 Tensor Core output.
+    k_desc = torch.tensor([0.37], dtype=torch.float32, device=device)
+    v_desc = torch.tensor([0.73], dtype=torch.float32, device=device)
+    ks_unif = torch.full(
+        (num_pages, page_size, kv_heads, 2), 0.37, dtype=torch.float32, device=device
+    )
+    vs_unif = torch.full(
+        (num_pages, page_size, kv_heads, 2), 0.73, dtype=torch.float32, device=device
+    )
+    out_pt = torch.empty_like(query)
+    out_b128 = torch.empty_like(query)
+    launch_selected_paged_gqa_direct(
+        query=query,
+        key_cache=kc,
+        value_cache=vc,
+        k_descale=k_desc,
+        v_descale=v_desc,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected,
+        query_positions=query_positions,
+        output=out_pt,
+        output_lse=None,
+        output_gate=None,
+        softmax_scale=softmax_scale,
+        kv_warps=2,
+        selected_forward_fp8=True,
+    )
+    launch_selected_paged_gqa_direct(
+        query=query,
+        key_cache=kc,
+        value_cache=vc,
+        k_descale=None,
+        v_descale=None,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected,
+        query_positions=query_positions,
+        output=out_b128,
+        output_lse=None,
+        output_gate=None,
+        softmax_scale=softmax_scale,
+        kv_warps=2,
+        selected_forward_fp8=True,
+        key_scales=ks_unif,
+        value_scales=vs_unif,
+    )
+    torch.cuda.synchronize()
+    cos_unif = F.cosine_similarity(
+        out_pt.float().reshape(1, -1), out_b128.float().reshape(1, -1)
+    ).item()
+    assert cos_unif > 0.99999, f"Uniform-scale parity mismatch: cos={cos_unif}"
+
+    # 2. Odd-stride scales (4B cp.async path) and 4B-aligned even-stride slice.
+    ks_odd_pool = torch.zeros(
+        (num_pages, page_size, kv_heads, 3), dtype=torch.float32, device=device
+    )
+    vs_strided_pool = torch.zeros(
+        (num_pages, 3, page_size, kv_heads, 2), dtype=torch.float32, device=device
+    )
+    ks_odd = ks_odd_pool[:, :, :, :2]
+    vs_strided = vs_strided_pool[:, 2]
+    ks_vals = (
+        torch.rand(ks_odd.shape, generator=g, dtype=torch.float32) * 0.015 + 0.005
+    ).to(device)
+    vs_vals = (
+        torch.rand(vs_strided.shape, generator=g, dtype=torch.float32) * 0.015 + 0.005
+    ).to(device)
+    ks_vals[..., 1] *= 3.5
+    vs_vals[..., 0] *= 4.5
+    ks_odd.copy_(ks_vals)
+    vs_strided.copy_(vs_vals)
+
+    out_odd_fp8 = torch.empty_like(query)
+    out_odd_bf16 = torch.empty_like(query)
+    launch_selected_paged_gqa_direct(
+        query=query,
+        key_cache=kc,
+        value_cache=vc,
+        k_descale=None,
+        v_descale=None,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected,
+        query_positions=query_positions,
+        output=out_odd_fp8,
+        output_lse=None,
+        output_gate=None,
+        softmax_scale=softmax_scale,
+        kv_warps=2,
+        selected_forward_fp8=True,
+        key_scales=ks_odd,
+        value_scales=vs_strided,
+    )
+    launch_selected_paged_gqa_direct(
+        query=query,
+        key_cache=kc,
+        value_cache=vc,
+        k_descale=None,
+        v_descale=None,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected,
+        query_positions=query_positions,
+        output=out_odd_bf16,
+        output_lse=None,
+        output_gate=None,
+        softmax_scale=softmax_scale,
+        kv_warps=2,
+        selected_forward_fp8=False,
+        key_scales=ks_odd,
+        value_scales=vs_strided,
+    )
+
+    n_sc = num_pages * page_size * kv_heads * 2
+    ks_flat = torch.empty(n_sc + 1, dtype=torch.float32, device=device)
+    vs_flat = torch.empty(n_sc + 1, dtype=torch.float32, device=device)
+    ks_4b = ks_flat[1:].view(num_pages, page_size, kv_heads, 2)
+    vs_4b = vs_flat[1:].view(num_pages, page_size, kv_heads, 2)
+    assert ks_4b.data_ptr() % 8 == 4 and vs_4b.data_ptr() % 8 == 4
+    ks_4b.copy_(ks_vals)
+    vs_4b.copy_(vs_vals)
+    out_4b_fp8 = torch.empty_like(query)
+    launch_selected_paged_gqa_direct(
+        query=query,
+        key_cache=kc,
+        value_cache=vc,
+        k_descale=None,
+        v_descale=None,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected,
+        query_positions=query_positions,
+        output=out_4b_fp8,
+        output_lse=None,
+        output_gate=None,
+        softmax_scale=softmax_scale,
+        kv_warps=2,
+        selected_forward_fp8=True,
+        key_scales=ks_4b,
+        value_scales=vs_4b,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_odd_fp8, out_4b_fp8)
+    cos_odd = F.cosine_similarity(
+        out_odd_fp8.float().reshape(1, -1), out_odd_bf16.float().reshape(1, -1)
+    ).item()
+    assert cos_odd > 0.997, f"Odd/4B-aligned scale parity mismatch: cos={cos_odd}"
+
+    # 3. CUDA graph capture with kv_warps=4 after warming with kv_warps=2.
+    out_graph = torch.zeros_like(query)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch_selected_paged_gqa_direct(
+            query=query,
+            key_cache=kc,
+            value_cache=vc,
+            k_descale=None,
+            v_descale=None,
+            block_table=block_table,
+            request_ids=request_ids,
+            selected_positions=selected,
+            query_positions=query_positions,
+            output=out_graph,
+            output_lse=None,
+            output_gate=None,
+            softmax_scale=softmax_scale,
+            kv_warps=4,
+            selected_forward_fp8=True,
+            key_scales=ks_unif,
+            value_scales=vs_unif,
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_graph, out_b128)
