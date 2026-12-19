@@ -1845,7 +1845,7 @@ def test_cpu_selected_forward_cache_key_reuses_block_scale_mode(
 def test_cpu_selected_forward_fp8_block128_cache_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Direct fp8_block128 without LSE enables the FP8 Tensor Core kernel when requested."""
+    """Direct fp8_block128 enables the FP8 Tensor Core kernel with and without LSE when requested."""
     from b12x.attention.paged import _selected_forward as sf
     from b12x.attention.paged._controls import FP8_DIRECT_KV_WARPS, paged_controls
 
@@ -2930,6 +2930,7 @@ def test_cpu_qsa_launch_sparse_paged_gqa_direct_override_contract():
         (8, 1, 137, 16, False, True),
         (8, 1, 4096, 64, False, False),
         (16, 1, 4096, 64, True, False),
+        (16, 2, 4096, 64, False, True),
     ],
 )
 def test_selected_forward_fp8_return_lse_parity_and_dcp_combine(
@@ -3097,14 +3098,19 @@ def test_selected_forward_fp8_return_lse_parity_and_dcp_combine(
 
     # Verify CUDA graph capture + replay with return_lse=True.
     if not gated and block_scaled and seq_len == 4096:
-        out_cg = torch.zeros_like(q)
-        lse_cg = torch.zeros((rows, q_heads), device=device, dtype=torch.float32)
+        out_cg = torch.full_like(q, float("nan"))
+        lse_cg = torch.full(
+            (rows, q_heads), float("nan"), device=device, dtype=torch.float32
+        )
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             sf.launch_selected_paged_gqa_direct(
                 **common, output=out_cg, output_lse=lse_cg, selected_forward_fp8=True
             )
+        out_cg.fill_(float("nan"))
+        lse_cg.fill_(float("nan"))
         g.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(out_cg, out_fp8, rtol=0, atol=0)
         torch.testing.assert_close(lse_cg, lse_fp8, rtol=0, atol=0)
+        g.reset()
