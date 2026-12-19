@@ -382,9 +382,25 @@ def _tc_gemv_default_config(query, device=None):
                 and n_blocks >= 384
                 and ((active_k // 64) // 4) % 8 == 0
             )
+            or (
+                active_k >= 3072
+                and query.num_tokens <= 16
+                and n_blocks >= 192
+                and ((active_k // 64) // 4) % 12 == 0
+            )
         )
     ):
         sk = 4
+    elif (
+        sm121
+        and n_per_cta == 16
+        and 1 in splits
+        and 17 <= query.num_tokens <= 32
+        and active_k >= 3072
+        and n_blocks >= 192
+        and (active_k // 64) % 12 == 0
+    ):
+        sk = 1
     elif (
         sm121
         and n_per_cta == 16
@@ -424,6 +440,33 @@ def _tc_gemv_default_config(query, device=None):
     # so warps avoid the unpaired v4 tail loop and odd-warp 128B straddling.
     warps8_div = 16 if (sm121 and n_per_cta == 16) else 8
     if (
+        sm121
+        and n_per_cta == 16
+        and n_blocks >= 192
+        and active_k >= 3072
+        and chunks_per_split >= 24
+        and chunks_per_split % 24 == 0
+        and (
+            (query.num_tokens <= 8 and sk in (2, 4))
+            or (query.num_tokens <= 16 and active_k >= 12288 and sk == 4)
+        )
+    ):
+        warps = 24
+    elif (
+        sm121
+        and n_per_cta == 16
+        and n_blocks >= 192
+        and active_k >= 3072
+        and chunks_per_split >= 12
+        and chunks_per_split % 12 == 0
+        and (
+            (query.num_tokens <= 8 and sk in (2, 4))
+            or (query.num_tokens <= 16 and active_k == 3072 and sk == 4)
+            or (17 <= query.num_tokens <= 32 and sk == 1)
+        )
+    ):
+        warps = 12
+    elif (
         chunks_per_split > 4
         and chunks_per_split % warps8_div == 0
         and (query.num_tokens <= 16 or (device is not None and device.sm_count <= 64))
@@ -954,7 +997,7 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
             or (
                 sm121_dsmem
                 and sk in (2, 4)
-                and n_blocks <= 1024
+                and n_blocks <= 1536
                 and n_blocks * sk >= 64
             )
         ):
@@ -1317,6 +1360,8 @@ def _validate_config(query, config, device):
         valid_kwarp_warps = (
             (2, 4, 8, 16)
             if (query.recipe in ("nvfp4", "mxfp4") and config.tile_n == 16)
+            else (2, 4, 8, 12, 24)
+            if (query.recipe == "mxfp8" and config.tile_n == 16)
             else (2, 4, 8)
         )
         if (
@@ -1347,6 +1392,24 @@ def _validate_config(query, config, device):
             raise ValueError(
                 f"invalid {query.recipe.upper()} TC-GEMV A16 configuration"
             )
+        if query.recipe == "mxfp8" and config.mma_warps in (12, 24):
+            from ._mxfp8_tc_gemv import (
+                effective_mxfp8_tc_gemv_warps,
+                mxfp8_tc_gemv_dynamic_smem_bytes,
+            )
+
+            eff_w = effective_mxfp8_tc_gemv_warps(
+                active_k, config.split_k, config.mma_warps
+            )
+            if (
+                mxfp8_tc_gemv_dynamic_smem_bytes(
+                    eff_w, query.num_tokens, config.tile_n // 16
+                )
+                > 98304
+            ):
+                raise ValueError(
+                    "invalid MXFP8 TC-GEMV A16 configuration: shared memory exceeds 96 KiB"
+                )
         if query.workspace_nbytes is not None:
             activation_bytes = _tc_gemv_activation_staging_bytes(query)
             needed = activation_bytes + ws_fn(
@@ -1787,6 +1850,21 @@ def _tuning_parameters(query, device):
                         allowed_warps.append(8)
                     if chunks_per_split % 4 == 0 and chunks_per_split % 8 != 0:
                         allowed_warps.append(2)
+                    from ._mxfp8_tc_gemv import mxfp8_tc_gemv_dynamic_smem_bytes
+
+                    if (
+                        chunks_per_split % 12 == 0
+                        and mxfp8_tc_gemv_dynamic_smem_bytes(12, query.num_tokens, 1)
+                        <= 98304
+                    ):
+                        allowed_warps.append(12)
+                    if (
+                        query.num_tokens <= 16
+                        and chunks_per_split % 24 == 0
+                        and mxfp8_tc_gemv_dynamic_smem_bytes(24, query.num_tokens, 1)
+                        <= 98304
+                    ):
+                        allowed_warps.append(24)
                     return parameters["mma_warps"] in allowed_warps
                 if chunks_per_split % 8 == 0 and (
                     query.num_tokens <= 16
@@ -2069,7 +2147,11 @@ def _tuning_parameters(query, device):
         else ("a16", "quantized")
         if query.activation_mode == "auto"
         else (query.activation_mode,),
-        "mma_warps": ((2, 4, 8) if mxfp8_tc_gemv else (2, 4))
+        "mma_warps": (
+            (2, 4, 8, 12, 24)
+            if (mxfp8_tc_gemv and _is_sm121_device(device))
+            else ((2, 4, 8) if mxfp8_tc_gemv else (2, 4))
+        )
         if query.recipe == "mxfp8"
         else (None, 2, 4, 8)
         if nvfp4_tc_gemv
@@ -2331,7 +2413,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=82,
+    candidate_contract_version=83,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
