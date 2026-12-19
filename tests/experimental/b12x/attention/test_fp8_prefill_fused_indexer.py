@@ -955,3 +955,222 @@ def test_public_plan_validates_prefill_fused_alignment_and_auto_opt_in(
             ).layout.route
             == "packed_contiguous"
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fp8_prefill_fused_large_cache_over_2gib_parity() -> None:
+    """Verify >2 GiB index_k_cache avoids Int32 memref shape overflow and addresses pages above 2^31 bytes."""
+    device = torch.device("cuda")
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if free_bytes < 3 * (1 << 30):
+        pytest.skip("requires at least 3 GiB free GPU memory")
+
+    page_size = 64
+    d = 128
+    row_bytes = page_size * (d + 4)  # 8,448 bytes per page
+    num_cache_pages = 260_000  # 2,196,480,000 bytes (> 2^31)
+    assert num_cache_pages * row_bytes > (1 << 31)
+
+    # Physical pages spanning below, across (page 254200), and strictly above 2^31 bytes.
+    phys_pages = [
+        0,
+        7,
+        128,
+        4096,
+        65535,
+        131071,
+        200000,
+        254199,
+        254200,
+        254201,
+        254205,
+        255000,
+        257777,
+        259000,
+        259998,
+        259999,
+    ]
+    assert phys_pages[7] * row_bytes + row_bytes <= (1 << 31)
+    assert phys_pages[8] * row_bytes < (1 << 31) < (phys_pages[8] + 1) * row_bytes
+    assert phys_pages[9] * row_bytes >= (1 << 31)
+
+    num_seq_pages = len(phys_pages)
+    ctx = num_seq_pages * page_size
+    m, h, topk = 64, 4, 256
+
+    torch.manual_seed(2026)
+    k_cache = torch.empty(
+        (num_cache_pages, row_bytes), device=device, dtype=torch.uint8
+    )
+    try:
+        q_fp8 = (torch.randn(m, h, d, device=device, dtype=torch.float32) * 0.5).to(
+            torch.float8_e4m3fn
+        )
+        weights = torch.rand(m, h, device=device, dtype=torch.float32) + 0.1
+        ref_k_cache = torch.empty(
+            (num_seq_pages, row_bytes), device=device, dtype=torch.uint8
+        )
+        k_fp8 = (
+            torch.randn(num_seq_pages, page_size, d, device=device, dtype=torch.float32)
+            * 0.5
+        ).to(torch.float8_e4m3fn)
+        k_scales = (
+            torch.rand(num_seq_pages, page_size, device=device, dtype=torch.float32)
+            + 0.2
+        )
+        ref_k_cache[:, : page_size * d].copy_(
+            k_fp8.view(torch.uint8).reshape(num_seq_pages, page_size * d)
+        )
+        ref_k_cache[:, page_size * d :].copy_(
+            k_scales.view(torch.uint8).reshape(num_seq_pages, page_size * 4)
+        )
+
+        # Populate active physical pages in the >2 GiB cache slab.
+        for log_p, phys_p in enumerate(phys_pages):
+            k_cache[phys_p].copy_(ref_k_cache[log_p])
+
+        phys_pt0 = torch.tensor(phys_pages, device=device, dtype=torch.int32)
+        page_table = phys_pt0.unsqueeze(0).expand(m, num_seq_pages)
+        ref_pt0 = torch.arange(
+            num_seq_pages, device=device, dtype=torch.int32
+        ).unsqueeze(0)
+        seqlens = torch.arange(ctx - m + 1, ctx + 1, device=device, dtype=torch.int32)
+
+        ref_logits = paged_decode_logits_reference(
+            q_fp8=q_fp8,
+            weights=weights,
+            index_k_cache=ref_k_cache,
+            real_page_table=ref_pt0,
+            query_row_to_batch=torch.zeros(m, device=device, dtype=torch.int32),
+            seqlens_per_query=seqlens,
+            page_size=page_size,
+        )
+        ref_vals, _ = torch.topk(ref_logits, k=topk, dim=1, largest=True, sorted=True)
+
+        phys_to_log = {
+            phys_p * page_size + off: log_p * page_size + off
+            for log_p, phys_p in enumerate(phys_pages)
+            for off in range(page_size)
+        }
+
+        carry_shape = fp8_prefill_fused_scratch_shapes(
+            max_q_rows=m, num_heads=h, topk=topk, device=device
+        )
+        carry = torch.full(carry_shape, -1, device=device, dtype=torch.int64)
+
+        def _assert_matches(
+            got_idx: torch.Tensor,
+            got_scores: torch.Tensor | None,
+            *,
+            physical: bool,
+        ) -> None:
+            for r in range(m):
+                row_i = got_idx[r]
+                assert (row_i >= 0).all()
+                assert row_i.unique().numel() == topk
+                if physical:
+                    got_log = torch.tensor(
+                        [phys_to_log[int(x.item())] for x in row_i],
+                        device=device,
+                        dtype=torch.long,
+                    )
+                else:
+                    got_log = row_i.long()
+                got_ref_scores = ref_logits[r, got_log]
+                assert (got_ref_scores > -1e30).all()
+                got_sorted, _ = torch.sort(got_ref_scores, descending=True)
+                assert (got_sorted - ref_vals[r]).abs().max().item() <= 1e-3
+                if got_scores is not None:
+                    assert (got_scores[r] - got_ref_scores).abs().max().item() <= 1e-3
+            if physical:
+                assert bool((got_idx < (phys_pages[7] + 1) * page_size).any())
+                assert bool((got_idx >= phys_pages[9] * page_size).any())
+            else:
+                assert bool((got_idx < 8 * page_size).any())
+                assert bool((got_idx >= 9 * page_size).any())
+
+        # 1. Direct launch: logical and physical output index spaces.
+        for physical in (False, True):
+            out_idx = torch.full((m, topk), -777, device=device, dtype=torch.int32)
+            out_scores = torch.full(
+                (m, topk), float("nan"), device=device, dtype=torch.float32
+            )
+            run_fp8_prefill_fused(
+                q_fp8=q_fp8,
+                weights=weights,
+                index_k_cache=k_cache,
+                real_page_table=page_table,
+                seqlens=seqlens,
+                carry_pairs=carry,
+                out_indices=out_idx,
+                out_scores=out_scores,
+                output_physical_slots=physical,
+            )
+            torch.cuda.synchronize()
+            _assert_matches(out_idx, out_scores, physical=physical)
+
+        # 2. Prepared replay via PreparationSession + dsa_indexer (exercises run_compiled).
+        caps = dsa_indexer.Caps(
+            device=device,
+            num_q_heads=h,
+            max_q_rows=m,
+            max_page_table_width=num_seq_pages,
+            topk=topk,
+            mode="prefill",
+            page_size=page_size,
+            cache_format="fp8",
+            route="prefill_fused",
+        )
+        out_prep_idx = torch.full((m, topk), -777, device=device, dtype=torch.int32)
+        out_prep_scores = torch.full(
+            (m, topk), float("nan"), device=device, dtype=torch.float32
+        )
+        inv = dsa_indexer.invocation_from_tensors(
+            caps,
+            q_fp8=q_fp8,
+            query_weights=weights,
+            index_k_cache=k_cache,
+            page_table=page_table,
+            cache_lengths=seqlens,
+            active_width=None,
+            output_indices=out_prep_idx,
+            output_scores=out_prep_scores,
+        )
+        plan = dsa_indexer.plan(caps, invocation=inv)
+        holder: dict[str, object] = {}
+
+        def _prep(state):
+            holder["state"] = state
+            return PreparedCall(run=lambda: None, owners=(state,))
+
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=1
+        ) as session:
+            session.prepare(
+                [plan.request(name="fp8_prefill_fused_over_2gib", prepare_call=_prep)]
+            )
+
+        state = holder["state"]
+        assert state.layout.layout.route == "prefill_fused"
+        assert "prefill_fused" in state.launchers
+        (spec,) = plan.scratch_specs()
+        scratch_buf = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        public_binding = dsa_indexer.bind(
+            plan,
+            scratch=scratch_buf,
+            q_fp8=q_fp8,
+            query_weights=weights,
+            index_k_cache=k_cache,
+            page_table=page_table,
+            cache_lengths=seqlens,
+            active_width=None,
+            output_indices=out_prep_idx,
+            output_scores=out_prep_scores,
+        )
+        with kernel_resolution_guard("frozen"):
+            dsa_indexer.run(public_binding)
+        torch.cuda.synchronize()
+        _assert_matches(out_prep_idx, out_prep_scores, physical=False)
+    finally:
+        del k_cache
+        torch.cuda.empty_cache()

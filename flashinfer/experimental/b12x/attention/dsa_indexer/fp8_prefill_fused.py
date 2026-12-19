@@ -1478,6 +1478,16 @@ def run_fp8_prefill_fused(
             "fp8 prefill fused indexer requires 16-byte-aligned index_k_cache storage, "
             f"got data_ptr={index_k_cache.data_ptr()}"
         )
+    if _has_real_storage(index_k_cache) and num_cache_pages > 0:
+        required_k_span = (num_cache_pages - 1) * k_cache_row_stride + expected_width
+        available_k_bytes = (
+            index_k_cache.untyped_storage().nbytes() - index_k_cache.storage_offset()
+        )
+        if required_k_span > available_k_bytes:
+            raise ValueError(
+                "index_k_cache storage is smaller than required page span: "
+                f"required={required_k_span} bytes, available={available_k_bytes} bytes"
+            )
     if real_page_table.ndim != 2:
         raise ValueError(
             f"real_page_table must be rank-2, got {tuple(real_page_table.shape)}"
@@ -1557,12 +1567,12 @@ def run_fp8_prefill_fused(
 
     q_flat = q_fp8.view(torch.uint8).reshape(-1)
     w_flat = weights_2d.reshape(-1)
-    k_span = (
-        0
-        if num_cache_pages == 0
-        else (num_cache_pages - 1) * k_cache_row_stride + expected_width
-    )
-    k_flat = index_k_cache.as_strided((k_span,), (1,))
+    # The kernel addresses index_k_cache via its 64-bit base pointer plus
+    # Int64(pid) * k_cache_row_stride (bounded by num_cache_pages). Size the
+    # 1D memref descriptor to one page so >2 GiB cache arenas do not overflow
+    # CuTeDSL's 32-bit memref shape.
+    k_flat_len = expected_width if num_cache_pages > 0 else 0
+    k_flat = index_k_cache.as_strided((k_flat_len,), (1,))
     pt_flat = page_table_row0.reshape(-1)
     seq_flat = seqlens.reshape(-1)
     aw_flat = active_t.reshape(-1)
