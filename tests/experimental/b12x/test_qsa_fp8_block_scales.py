@@ -2341,3 +2341,289 @@ def test_selected_forward_fp8_block128_layouts_uniform_and_cuda_graph() -> None:
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out_graph, out_b128)
+
+
+@requires_sm120
+def test_selected_forward_fp8_block128_intra_tile_v_scale_spike() -> None:
+    """1000x intra-tile V-scale spikes stay finite and accurate for spiked, non-spiked, and mixed rows."""
+    device = torch.device("cuda")
+    rows, q_heads, kv_heads, head_dim = 16, 16, 1, 256
+    page_size, seq_len, selection_width = 64, 1024, 256
+    num_pages = seq_len // page_size + 2
+    softmax_scale = head_dim**-0.5
+
+    g = torch.Generator(device="cpu").manual_seed(20261219)
+    block_table = (
+        torch.randperm(num_pages, generator=g, dtype=torch.int32)[
+            : seq_len // page_size
+        ]
+        .unsqueeze(0)
+        .to(device)
+        .contiguous()
+    )
+
+    k_raw = torch.randn(
+        (seq_len, kv_heads, head_dim), generator=g, dtype=torch.bfloat16
+    )
+    v_raw = (
+        torch.randn((seq_len, kv_heads, head_dim), generator=g, dtype=torch.bfloat16)
+        * 0.01
+    )
+    # Spike 3 tokens per 32-token tile by 1000x across half 0, half 1, and both halves,
+    # and zero one token per tile so s_v_max spans both extremes within each tile.
+    for tile_start in range(0, seq_len, 32):
+        v_raw[tile_start + 0, :, :128] *= 1000.0
+        v_raw[tile_start + 13, :, 128:] *= 1000.0
+        v_raw[tile_start + 29, :, :] *= 1000.0
+        v_raw[tile_start + 7, :, :] = 0.0
+    k_raw, v_raw = k_raw.to(device), v_raw.to(device)
+
+    k_cache = torch.zeros(
+        (num_pages, page_size, kv_heads, head_dim),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    v_cache = torch.zeros_like(k_cache)
+    k_scales = torch.zeros(
+        (num_pages, page_size, kv_heads, 2), dtype=torch.float32, device=device
+    )
+    v_scales = torch.zeros_like(k_scales)
+    positions = torch.arange(seq_len, device=device, dtype=torch.int64)
+    slots = block_table[
+        0, torch.div(positions, page_size, rounding_mode="floor")
+    ].long() * page_size + torch.remainder(positions, page_size)
+    write_fp8_block128_kv(k_raw, v_raw, k_cache, v_cache, k_scales, v_scales, slots)
+
+    # Verify each 32-token tile exhibits ~1000x intra-tile V-scale disparity in both halves.
+    k_deq = _dequantize_fp8_block128(k_cache, k_scales)
+    v_deq = _dequantize_fp8_block128(v_cache, v_scales)
+    v_scales_flat = v_scales.reshape(-1, kv_heads, 2)[slots]
+    for tile_start in range(0, selection_width, 32):
+        tile_vs = v_scales_flat[tile_start : tile_start + 32, 0]
+        for half in (0, 1):
+            med = tile_vs[:, half].median().item()
+            mx = tile_vs[:, half].max().item()
+            assert mx / max(med, 1e-12) > 500.0
+
+    # Deterministic selection covering the first 8 full 32-token tiles plus padding on early rows.
+    selected = (
+        torch.arange(selection_width, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    query_positions = torch.full((rows,), seq_len - 1, dtype=torch.int64, device=device)
+    request_ids = torch.zeros((rows,), dtype=torch.int32, device=device)
+    request_ids[-1] = -1
+
+    # Construct 3 query regimes across active rows 0..14:
+    # - Rows 0..4: aligned with spiked keys (spiked tokens dominate softmax and test 448 saturation).
+    # - Rows 5..9: aligned with non-spiked keys and anti-aligned with spiked keys in the same tile
+    #   (non-spiked tokens dominate output despite 1000x tile s_v_max).
+    # - Rows 10..14: balanced mix where non-spiked (e ~ 1, v_scale ~ 0.01) and spiked
+    #   (e ~ 1e-3, v_scale ~ 10.0) both contribute materially to the output.
+    k_seq = k_deq.reshape(-1, kv_heads, head_dim)[slots, 0].float()
+    k_unit = F.normalize(k_seq, dim=-1)
+    query_f = torch.zeros((rows, q_heads, head_dim), dtype=torch.float32, device=device)
+    for r in range(5):
+        tile_base = r * 32
+        target_k = k_unit[tile_base + 29] + 0.5 * k_unit[tile_base + 0]
+        query_f[r] = (target_k * 0.6).unsqueeze(0).expand(q_heads, -1)
+    for r in range(5, 10):
+        tile_base = (r - 5) * 32
+        normal_k = k_unit[tile_base + 3] + k_unit[tile_base + 11]
+        spike_k = (
+            k_unit[tile_base + 0] + k_unit[tile_base + 13] + k_unit[tile_base + 29]
+        )
+        # Keep non-spiked tokens dominant while suppressing spiked tokens in the same tile.
+        q_vec = normal_k * 1.2 - spike_k * 1.2
+        query_f[r] = q_vec.unsqueeze(0).expand(q_heads, -1)
+    for r in range(10, 15):
+        tile_base = (r - 10) * 32
+        normal_k = k_unit[tile_base + 5]
+        spike_k = k_unit[tile_base + 29]
+        # Score gap ~6.5 gives exp(-6.5) ~ 1.5e-3 so spiked * 1000x and normal * 1x are comparable.
+        q_vec = normal_k * 0.9 + spike_k * 0.45
+        query_f[r] = q_vec.unsqueeze(0).expand(q_heads, -1)
+    query = query_f.to(torch.bfloat16)
+
+    out_fp8 = torch.empty_like(query)
+    launch_selected_paged_gqa_direct(
+        query=query,
+        key_cache=k_cache,
+        value_cache=v_cache,
+        k_descale=None,
+        v_descale=None,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected,
+        query_positions=query_positions,
+        output=out_fp8,
+        output_lse=None,
+        output_gate=None,
+        softmax_scale=softmax_scale,
+        kv_warps=2,
+        selected_forward_fp8=True,
+        key_scales=k_scales,
+        value_scales=v_scales,
+    )
+    torch.cuda.synchronize()
+
+    ref_out, _ = _reference_sparse_mqa(
+        query=query,
+        k_deq=k_deq,
+        v_deq=v_deq,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected,
+        query_positions=query_positions,
+        softmax_scale=softmax_scale,
+    )
+
+    assert torch.all(torch.isfinite(out_fp8))
+    assert torch.all(out_fp8[-1] == 0.0)
+    for label, row_slice in (
+        ("spiked-dominant", slice(0, 5)),
+        ("non-spiked-dominant", slice(5, 10)),
+        ("mixed-spiked-and-normal", slice(10, 15)),
+    ):
+        a = out_fp8[row_slice].float()
+        b = ref_out[row_slice].float()
+        cos = F.cosine_similarity(a.reshape(1, -1), b.reshape(1, -1)).item()
+        rel_l2 = (a - b).norm().item() / max(b.norm().item(), 1e-12)
+        assert cos > 0.995, f"{label} cosine too low under 1000x V-scale spike: {cos}"
+        assert rel_l2 < 0.10, (
+            f"{label} rel_l2 too high under 1000x V-scale spike: {rel_l2}"
+        )
+
+
+@requires_sm120
+def test_selected_forward_fp8_block128_prepared_sparse_gqa() -> None:
+    """compile_sparse_paged_gqa and launch_sparse_paged_gqa(_prepared=...) support selected_forward_fp8=True."""
+    from b12x._lib.compile_plan import program_keys
+
+    device = torch.device("cuda")
+    q_heads, kv_heads, head_dim, page_size, selection_width = 16, 1, 256, 64, 2048
+    seq_len = 2560
+    k_cache, v_cache, k_scales, v_scales, k_deq, v_deq, block_table = (
+        _populate_kv_caches(
+            seq_len=seq_len,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            kv_mode="fp8_block128",
+            device=device,
+            seed=777,
+        )
+    )
+    assert k_scales is not None and v_scales is not None
+
+    for rows, splits in ((4, 32), (140, 1)):
+        q = (
+            torch.randn(rows, q_heads, head_dim, dtype=torch.bfloat16, device=device)
+            * 0.2
+        )
+        req_ids, qpos, selected = _build_selected_positions(
+            rows=rows,
+            seq_len=seq_len,
+            selection_width=selection_width,
+            device=device,
+            seed=778 + rows,
+        )
+        meta = lambda t: torch.empty_strided(
+            t.shape, t.stride(), dtype=t.dtype, device="meta"
+        )
+        with compile_only_launches():
+            programs = compile_sparse_paged_gqa(
+                query=meta(q),
+                key_cache=meta(k_cache),
+                value_cache=meta(v_cache),
+                request_ids=meta(req_ids),
+                selected_positions=meta(selected),
+                direct_kv_warps=2,
+                selected_forward_fp8=True,
+                key_scales=meta(k_scales),
+                value_scales=meta(v_scales),
+            )
+        direct_keys = [k.name for k in program_keys(programs["direct"])]
+        assert any("selected_forward_fp8" in name for name in direct_keys), (
+            f"Expected FP8 Tensor Core direct program, got {direct_keys}"
+        )
+        load_programs(programs)
+
+        out_prepared = torch.empty_like(q)
+        partial = (
+            torch.empty(
+                rows, splits, q_heads, head_dim, dtype=torch.float32, device=device
+            )
+            if splits > 1
+            else None
+        )
+        plse = (
+            torch.empty(rows, splits, q_heads, dtype=torch.float32, device=device)
+            if splits > 1
+            else None
+        )
+        launch_sparse_paged_gqa(
+            query=q,
+            key_cache=k_cache,
+            value_cache=v_cache,
+            block_table=block_table,
+            request_ids=req_ids,
+            selected_positions=selected,
+            query_positions=qpos,
+            output=out_prepared,
+            partial_output=partial,
+            partial_lse=plse,
+            softmax_scale=head_dim**-0.5,
+            block_n=16,
+            splits=splits,
+            direct_kv_warps=2,
+            selected_forward_fp8=True,
+            key_scales=k_scales,
+            value_scales=v_scales,
+            _prepared=programs,
+        )
+        if splits == 1:
+            out_unprepared = torch.empty_like(q)
+            launch_sparse_paged_gqa(
+                query=q,
+                key_cache=k_cache,
+                value_cache=v_cache,
+                block_table=block_table,
+                request_ids=req_ids,
+                selected_positions=selected,
+                query_positions=qpos,
+                output=out_unprepared,
+                partial_output=None,
+                partial_lse=None,
+                softmax_scale=head_dim**-0.5,
+                block_n=16,
+                splits=1,
+                direct_kv_warps=2,
+                selected_forward_fp8=True,
+                key_scales=k_scales,
+                value_scales=v_scales,
+            )
+        torch.cuda.synchronize()
+
+        if splits == 1:
+            assert torch.equal(out_prepared, out_unprepared)
+
+        check = torch.tensor([0, rows // 2, rows - 1], dtype=torch.long, device=device)
+        ref_out, _ = _reference_sparse_mqa(
+            query=q[check],
+            k_deq=k_deq,
+            v_deq=v_deq,
+            block_table=block_table,
+            request_ids=req_ids[check],
+            selected_positions=selected[check],
+            query_positions=qpos[check],
+            softmax_scale=head_dim**-0.5,
+        )
+        cos = F.cosine_similarity(
+            out_prepared[check].float().reshape(1, -1), ref_out.float().reshape(1, -1)
+        ).item()
+        assert cos > 0.996, (
+            f"Prepared sparse GQA (splits={splits}) cosine too low: {cos}"
+        )

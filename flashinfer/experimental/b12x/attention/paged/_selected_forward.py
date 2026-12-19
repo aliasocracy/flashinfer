@@ -64,6 +64,7 @@ from b12x._lib.intrinsics.memory import (
     shared_ptr_to_u32,
     st_shared_v4_u32,
 )
+from b12x._lib.intrinsics.math import rcp_approx_ftz
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.program_cache import register_program_cache
@@ -226,6 +227,7 @@ def _cp_async_load_4b_zfill(
     loc=None,
     ip=None,
 ) -> None:
+    """4-byte cp.async using PTX src-size (0 or 4) instead of the predicate form in _lib/intrinsics/memory.py."""
     llvm.inline_asm(
         None,
         [
@@ -252,6 +254,7 @@ def _cp_async_load_8b_zfill(
     loc=None,
     ip=None,
 ) -> None:
+    """8-byte cp.async using PTX src-size (0 or 8) for paired block-128 scale loads with zero-fill."""
     llvm.inline_asm(
         None,
         [
@@ -266,23 +269,6 @@ def _cp_async_load_8b_zfill(
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
-    )
-
-
-@dsl_user_op
-def _rcp_approx(value: Float32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(value).ir_value(loc=loc, ip=ip)],
-            "rcp.approx.ftz.f32 $0, $1;",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
     )
 
 
@@ -405,8 +391,8 @@ class _FP8SelectedPositionPagedForwardKernel:
         query: cute.Pointer,
         key_cache: cute.Pointer,
         value_cache: cute.Pointer,
-        k_descale: cute.Pointer,
-        v_descale: cute.Pointer,
+        k_scales_or_descale: cute.Pointer,
+        v_scales_or_descale: cute.Pointer,
         block_table: cute.Pointer,
         request_ids: cute.Pointer,
         selected_positions: cute.Pointer,
@@ -428,8 +414,8 @@ class _FP8SelectedPositionPagedForwardKernel:
             query,
             key_cache,
             value_cache,
-            k_descale,
-            v_descale,
+            k_scales_or_descale,
+            v_scales_or_descale,
             block_table,
             request_ids,
             selected_positions,
@@ -531,6 +517,50 @@ class _FP8SelectedPositionPagedForwardKernel:
                 value_scale_bases[stage * Int32(32) + thread] = vsb
 
     @cute.jit
+    def _resolve_key_scale_base(
+        self,
+        stage: Int32,
+        tok: Int32,
+        key_bases: cute.Tensor,
+        key_scale_bases: cute.Tensor,
+    ):
+        if const_expr(self.key_scale_from_key_base):
+            kb = Int64(key_bases[stage * Int32(32) + tok])
+            s_ok = kb >= Int64(0)
+            ksb = kb >> Int64(7)
+        else:
+            ksb = Int64(key_scale_bases[stage * Int32(32) + tok])
+            s_ok = ksb >= Int64(0)
+        return s_ok, ksb
+
+    @cute.jit
+    def _resolve_value_scale_base(
+        self,
+        stage: Int32,
+        tok: Int32,
+        key_bases: cute.Tensor,
+        value_bases: cute.Tensor,
+        key_scale_bases: cute.Tensor,
+        value_scale_bases: cute.Tensor,
+    ):
+        if const_expr(self.shared_scale_strides):
+            s_ok, vsb = self._resolve_key_scale_base(
+                stage, tok, key_bases, key_scale_bases
+            )
+        elif const_expr(self.value_scale_from_value_base):
+            vb = (
+                Int64(key_bases[stage * Int32(32) + tok])
+                if const_expr(self.shared_cache_strides)
+                else Int64(value_bases[stage * Int32(32) + tok])
+            )
+            s_ok = vb >= Int64(0)
+            vsb = vb >> Int64(7)
+        else:
+            vsb = Int64(value_scale_bases[stage * Int32(32) + tok])
+            s_ok = vsb >= Int64(0)
+        return s_ok, vsb
+
+    @cute.jit
     def _issue_k(
         self,
         stage: Int32,
@@ -567,13 +597,9 @@ class _FP8SelectedPositionPagedForwardKernel:
                 # Warp 0 stages 32 x 8B key scale pairs; warp 1 stages 32 x 8B value scale pairs.
                 # Fall back to two 4B copies if a sliced view is only 4B-aligned.
                 if thread < Int32(32):
-                    if const_expr(self.key_scale_from_key_base):
-                        kb = Int64(key_bases[stage * Int32(32) + thread])
-                        s_ok = kb >= Int64(0)
-                        ksb = kb >> Int64(7)
-                    else:
-                        ksb = Int64(key_scale_bases[stage * Int32(32) + thread])
-                        s_ok = ksb >= Int64(0)
+                    s_ok, ksb = self._resolve_key_scale_base(
+                        stage, thread, key_bases, key_scale_bases
+                    )
                     safe_ksb = Int64(cutlass.select_(s_ok, ksb, Int64(0)))
                     g_k = _pointer_as_int64(key_scales, safe_ksb)
                     s_k = shared_ptr_to_u32(s_k_scales.iterator) + thread * Int32(8)
@@ -587,25 +613,14 @@ class _FP8SelectedPositionPagedForwardKernel:
                         _cp_async_load_4b_zfill(s_k + Int32(4), g_k + Int64(4), n4)
                 elif thread < Int32(64):
                     s_tok = thread - Int32(32)
-                    if const_expr(self.shared_scale_strides):
-                        if const_expr(self.key_scale_from_key_base):
-                            kb = Int64(key_bases[stage * Int32(32) + s_tok])
-                            s_ok = kb >= Int64(0)
-                            vsb = kb >> Int64(7)
-                        else:
-                            vsb = Int64(key_scale_bases[stage * Int32(32) + s_tok])
-                            s_ok = vsb >= Int64(0)
-                    elif const_expr(self.value_scale_from_value_base):
-                        vb = (
-                            Int64(key_bases[stage * Int32(32) + s_tok])
-                            if const_expr(self.shared_cache_strides)
-                            else Int64(value_bases[stage * Int32(32) + s_tok])
-                        )
-                        s_ok = vb >= Int64(0)
-                        vsb = vb >> Int64(7)
-                    else:
-                        vsb = Int64(value_scale_bases[stage * Int32(32) + s_tok])
-                        s_ok = vsb >= Int64(0)
+                    s_ok, vsb = self._resolve_value_scale_base(
+                        stage,
+                        s_tok,
+                        key_bases,
+                        value_bases,
+                        key_scale_bases,
+                        value_scale_bases,
+                    )
                     safe_vsb = Int64(cutlass.select_(s_ok, vsb, Int64(0)))
                     g_v = _pointer_as_int64(value_scales, safe_vsb)
                     s_v = shared_ptr_to_u32(s_v_scales.iterator) + s_tok * Int32(8)
@@ -623,13 +638,9 @@ class _FP8SelectedPositionPagedForwardKernel:
                 if thread < Int32(64):
                     s_tok = thread >> Int32(1)
                     s_blk = thread & Int32(1)
-                    if const_expr(self.key_scale_from_key_base):
-                        kb = Int64(key_bases[stage * Int32(32) + s_tok])
-                        s_ok = kb >= Int64(0)
-                        ksb = kb >> Int64(7)
-                    else:
-                        ksb = Int64(key_scale_bases[stage * Int32(32) + s_tok])
-                        s_ok = ksb >= Int64(0)
+                    s_ok, ksb = self._resolve_key_scale_base(
+                        stage, s_tok, key_bases, key_scale_bases
+                    )
                     safe_ksb = Int64(cutlass.select_(s_ok, ksb, Int64(0)))
                     _cp_async_load_4b_zfill(
                         shared_ptr_to_u32(s_k_scales.iterator) + thread * Int32(4),
@@ -640,25 +651,14 @@ class _FP8SelectedPositionPagedForwardKernel:
                     v_lin = thread - Int32(64)
                     s_tok = v_lin >> Int32(1)
                     s_blk = v_lin & Int32(1)
-                    if const_expr(self.shared_scale_strides):
-                        if const_expr(self.key_scale_from_key_base):
-                            kb = Int64(key_bases[stage * Int32(32) + s_tok])
-                            s_ok = kb >= Int64(0)
-                            vsb = kb >> Int64(7)
-                        else:
-                            vsb = Int64(key_scale_bases[stage * Int32(32) + s_tok])
-                            s_ok = vsb >= Int64(0)
-                    elif const_expr(self.value_scale_from_value_base):
-                        vb = (
-                            Int64(key_bases[stage * Int32(32) + s_tok])
-                            if const_expr(self.shared_cache_strides)
-                            else Int64(value_bases[stage * Int32(32) + s_tok])
-                        )
-                        s_ok = vb >= Int64(0)
-                        vsb = vb >> Int64(7)
-                    else:
-                        vsb = Int64(value_scale_bases[stage * Int32(32) + s_tok])
-                        s_ok = vsb >= Int64(0)
+                    s_ok, vsb = self._resolve_value_scale_base(
+                        stage,
+                        s_tok,
+                        key_bases,
+                        value_bases,
+                        key_scale_bases,
+                        value_scale_bases,
+                    )
                     safe_vsb = Int64(cutlass.select_(s_ok, vsb, Int64(0)))
                     _cp_async_load_4b_zfill(
                         shared_ptr_to_u32(s_v_scales.iterator) + v_lin * Int32(4),
@@ -699,8 +699,8 @@ class _FP8SelectedPositionPagedForwardKernel:
         query: cute.Pointer,
         key_cache: cute.Pointer,
         value_cache: cute.Pointer,
-        k_descale: cute.Pointer,
-        v_descale: cute.Pointer,
+        k_scales_or_descale: cute.Pointer,
+        v_scales_or_descale: cute.Pointer,
         block_table: cute.Pointer,
         request_ids: cute.Pointer,
         selected_positions: cute.Pointer,
@@ -883,8 +883,8 @@ class _FP8SelectedPositionPagedForwardKernel:
         if const_expr(self.kv_is_fp8_block128):
             scale_log2 = softmax_scale * Float32(_LOG2_E)
         else:
-            k_scale_val = Float32(k_descale[0])
-            v_scale_val = Float32(v_descale[0])
+            k_scale_val = Float32(k_scales_or_descale[0])
+            v_scale_val = Float32(v_scales_or_descale[0])
             scale_log2 = softmax_scale * k_scale_val * Float32(_LOG2_E)
         neg_inf = Float32(-float("inf"))
 
@@ -942,8 +942,8 @@ class _FP8SelectedPositionPagedForwardKernel:
             self._issue_k(
                 Int32(0),
                 key_cache,
-                k_descale,
-                v_descale,
+                k_scales_or_descale,
+                v_scales_or_descale,
                 key_bases,
                 value_bases,
                 key_scale_bases,
@@ -1100,10 +1100,13 @@ class _FP8SelectedPositionPagedForwardKernel:
                         vm = cutlass.max(vm, cute.arch.shuffle_sync_bfly(vm, offset=2))
                         vm = cutlass.max(vm, cute.arch.shuffle_sync_bfly(vm, offset=1))
                         vm_ok = vm > Float32(1e-35)
+                        # Approximate reciprocal may overshoot 448.0 by ~1 ULP on the max-scale
+                        # token and relies on cvt.rn.satfinite.e4m3x2.f32 to clamp; sharing one
+                        # s_v_max across 32 tokens quantizes |v_scale| << vm toward E4M3 subnormals.
                         iv = cutlass.select_(
                             vm_ok,
                             Float32(448.0)
-                            * _rcp_approx(cutlass.select_(vm_ok, vm, Float32(1.0))),
+                            * rcp_approx_ftz(cutlass.select_(vm_ok, vm, Float32(1.0))),
                             Float32(0.0),
                         )
                         s_v_scales[lane * Int32(2) + warp] = vs_val * iv
@@ -1195,6 +1198,8 @@ class _FP8SelectedPositionPagedForwardKernel:
                         p_smem_base + gid * Int32(32) + pcol1_perm,
                         Uint8(cvt_f32_to_e4m3(e1 * ns1)),
                     )
+                    # Rows 8..15 of p_fp8 stay unused when heads_per_kv <= 8; PV MMA rows are
+                    # independent and h1_ok guards all row 8..15 output stores.
                     if const_expr(self.heads_per_kv > 8):
                         st_shared_u8(
                             p_smem_base + (gid + Int32(8)) * Int32(32) + pcol0_perm,
@@ -1282,8 +1287,8 @@ class _FP8SelectedPositionPagedForwardKernel:
                         self._issue_k(
                             nxt_stage,
                             key_cache,
-                            k_descale,
-                            v_descale,
+                            k_scales_or_descale,
+                            v_scales_or_descale,
                             key_bases,
                             value_bases,
                             key_scale_bases,
@@ -1368,8 +1373,8 @@ class _FP8SelectedPositionPagedForwardKernel:
                         self._issue_k(
                             nxt_stage,
                             key_cache,
-                            k_descale,
-                            v_descale,
+                            k_scales_or_descale,
+                            v_scales_or_descale,
                             key_bases,
                             value_bases,
                             key_scale_bases,
