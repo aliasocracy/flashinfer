@@ -2627,3 +2627,145 @@ def test_selected_forward_fp8_block128_prepared_sparse_gqa() -> None:
         assert cos > 0.996, (
             f"Prepared sparse GQA (splits={splits}) cosine too low: {cos}"
         )
+
+
+@requires_sm120
+@pytest.mark.parametrize("rows", [64, 96, 128])
+def test_qsa_launch_sparse_paged_gqa_direct_override_below_split_limit(rows):
+    """Explicit direct=True runs the direct FP8-TC kernel at rows <= split_row_limit."""
+    from b12x._lib.compile_plan import program_keys
+
+    device = torch.device("cuda")
+    q_heads, kv_heads, head_dim = 16, 1, 256
+    page_size, seq_len, selection_width = 64, 4096, 2048
+    assert rows <= split_row_limit(kv_heads)
+
+    k_cache, v_cache, k_scales, v_scales, k_deq, v_deq, block_table = (
+        _populate_kv_caches(
+            seq_len=seq_len,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            kv_mode="fp8_block128",
+            device=device,
+            seed=901 + rows,
+        )
+    )
+    assert k_scales is not None and v_scales is not None
+    torch.manual_seed(902 + rows)
+    q = torch.randn(rows, q_heads, head_dim, dtype=torch.bfloat16, device=device) * 0.2
+    req_ids, qpos, selected = _build_selected_positions(
+        rows=rows,
+        seq_len=seq_len,
+        selection_width=selection_width,
+        device=device,
+        seed=903 + rows,
+    )
+    meta = lambda t: torch.empty_strided(
+        t.shape, t.stride(), dtype=t.dtype, device="meta"
+    )
+    with compile_only_launches():
+        programs = compile_sparse_paged_gqa(
+            query=meta(q),
+            key_cache=meta(k_cache),
+            value_cache=meta(v_cache),
+            request_ids=meta(req_ids),
+            selected_positions=meta(selected),
+            direct_kv_warps=2,
+            selected_forward_fp8=True,
+            key_scales=meta(k_scales),
+            value_scales=meta(v_scales),
+        )
+    load_programs(programs)
+
+    # Compile-only discovery with direct=True must record only the direct FP8 program.
+    out_meta = meta(q)
+    with compile_only_launches() as recorded:
+        launch_sparse_paged_gqa(
+            query=meta(q),
+            key_cache=meta(k_cache),
+            value_cache=meta(v_cache),
+            block_table=meta(block_table),
+            request_ids=meta(req_ids),
+            selected_positions=meta(selected),
+            query_positions=meta(qpos),
+            output=out_meta,
+            partial_output=None,
+            partial_lse=None,
+            softmax_scale=head_dim**-0.5,
+            block_n=16,
+            splits=1,
+            direct_kv_warps=2,
+            selected_forward_fp8=True,
+            direct=True,
+            key_scales=meta(k_scales),
+            value_scales=meta(v_scales),
+            _prepared=programs,
+        )
+    expected_direct_keys = set(program_keys(programs["direct"]))
+    assert set(recorded) == expected_direct_keys
+
+    out_prepared = torch.empty_like(q)
+    out_unprepared = torch.empty_like(q)
+    common = dict(
+        query=q,
+        key_cache=k_cache,
+        value_cache=v_cache,
+        block_table=block_table,
+        request_ids=req_ids,
+        selected_positions=selected,
+        query_positions=qpos,
+        partial_output=None,
+        partial_lse=None,
+        softmax_scale=head_dim**-0.5,
+        block_n=16,
+        splits=1,
+        direct_kv_warps=2,
+        selected_forward_fp8=True,
+        direct=True,
+        key_scales=k_scales,
+        value_scales=v_scales,
+    )
+    launch_sparse_paged_gqa(**common, output=out_prepared, _prepared=programs)
+    launch_sparse_paged_gqa(**common, output=out_unprepared)
+    torch.cuda.synchronize()
+    assert torch.equal(out_prepared, out_unprepared)
+
+    # Verify zero-allocation CUDA graph capture and replay.
+    out_graph = torch.empty_like(q)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch_sparse_paged_gqa(**common, output=out_graph, _prepared=programs)
+    out_graph.zero_()
+    alloc_before = torch.cuda.memory_allocated(device)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated(device) == alloc_before
+    assert torch.equal(out_graph, out_prepared)
+
+    check = torch.tensor([0, rows // 2, rows - 1], dtype=torch.long, device=device)
+    ref_out, _ = _reference_sparse_mqa(
+        query=q[check],
+        k_deq=k_deq,
+        v_deq=v_deq,
+        block_table=block_table,
+        request_ids=req_ids[check],
+        selected_positions=selected[check],
+        query_positions=qpos[check],
+        softmax_scale=head_dim**-0.5,
+    )
+    cos = F.cosine_similarity(
+        out_prepared[check].float().reshape(1, -1), ref_out.float().reshape(1, -1)
+    ).item()
+    assert cos > 0.996, f"direct=True prepared cosine too low at rows={rows}: {cos}"
+
+    # Invalid direct/splits combinations and non-contiguous outputs must be rejected.
+    with pytest.raises(ValueError, match="direct must be a bool or None"):
+        launch_sparse_paged_gqa(**{**common, "direct": 1}, output=out_prepared)
+    with pytest.raises(ValueError, match="direct sparse GQA requires splits=1"):
+        launch_sparse_paged_gqa(**{**common, "splits": 4}, output=out_prepared)
+    noncontig_out = torch.empty(
+        (rows, q_heads, head_dim + 16), dtype=torch.bfloat16, device=device
+    )[..., :head_dim]
+    with pytest.raises(ValueError, match="output must be contiguous"):
+        launch_sparse_paged_gqa(**common, output=noncontig_out, _prepared=programs)
