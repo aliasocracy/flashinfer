@@ -148,40 +148,28 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
             raise ValueError(
                 "FP8 indexer does not support MXFP4 hierarchical block export or newest gating"
             )
-        has_request_ids = query.operands.get("request_ids") is not None
-        if query.route == "paged_grouped" and not has_request_ids:
-            raise ValueError("grouped paged DSA requires request_ids")
-        if has_request_ids and query.route not in ("auto", "paged_grouped"):
-            raise ValueError(
-                "request_ids on FP8 DSA requires route=auto or route=paged_grouped"
-            )
-        if has_request_ids or query.route == "paged_grouped":
-            if query.shared_page_table or query.mode == "prefill":
-                raise ValueError("grouped paged DSA is decode-only")
-            from .fp8_grouped_decode import supports_fp8_grouped_decode
+        from .fp8_grouped_decode import validate_fp8_grouped_decode_eligibility
 
-            k_desc = query.operands.get("index_k_cache")
-            q_desc = query.operands.get("q_fp8")
-            k_stride = (
+        k_desc = query.operands.get("index_k_cache")
+        q_desc = query.operands.get("q_fp8")
+        validate_fp8_grouped_decode_eligibility(
+            route=query.route,
+            mode=query.mode,
+            shared_page_table=bool(query.shared_page_table),
+            has_request_ids=query.operands.get("request_ids") is not None,
+            num_heads=int(query.num_q_heads),
+            page_size=int(query.page_size),
+            topk=int(query.top_k),
+            score_mode=str(query.score_mode),
+            output_physical_slots=bool(query.output_physical_slots),
+            k_cache_row_stride=(
                 None
                 if k_desc is None or not k_desc.get("strides")
                 else int(k_desc["strides"][0])
-            )
-            k_align = None if k_desc is None else int(k_desc["alignment"])
-            q_align = None if q_desc is None else int(q_desc["alignment"])
-            if not supports_fp8_grouped_decode(
-                num_heads=int(query.num_q_heads),
-                head_dim=128,
-                page_size=int(query.page_size),
-                topk=int(query.top_k),
-                has_request_ids=has_request_ids,
-                score_mode=str(query.score_mode),
-                output_physical_slots=bool(query.output_physical_slots),
-                k_cache_row_stride=k_stride,
-                k_cache_alignment=k_align,
-                q_fp8_alignment=q_align,
-            ):
-                raise ValueError("grouped paged DSA is unavailable for this query")
+            ),
+            k_cache_alignment=None if k_desc is None else int(k_desc["alignment"]),
+            q_fp8_alignment=None if q_desc is None else int(q_desc["alignment"]),
+        )
     if query.cache_format == "mxfp4":
         if query.route not in ("auto", "paged_fused"):
             raise ValueError("MXFP4 route must be auto or paged_fused")

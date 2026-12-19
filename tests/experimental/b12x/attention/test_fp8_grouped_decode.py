@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from ..conftest import require_b12x
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.attention import dsa_indexer
 from b12x.attention.dsa_indexer.fp8_grouped_decode import (
@@ -314,7 +315,7 @@ def test_grouped_route_validation_rejects_ineligible_plans() -> None:
         topk=64,
         output_index_space="physical",
     )
-    with pytest.raises(ValueError, match="unavailable"):
+    with pytest.raises(ValueError, match="logical"):
         dsa_indexer.plan(
             caps_phys,
             invocation=dsa_indexer.invocation_from_tensors(
@@ -524,7 +525,6 @@ def _assert_grouped_matches_reference(
             )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     ("num_requests", "queries_per_req", "num_heads", "width_pages", "topk"),
     [
@@ -549,7 +549,7 @@ def test_fp8_grouped_decode_gpu_parity_matrix(
     width_pages: int,
     topk: int,
 ) -> None:
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device(require_b12x().type, torch.cuda.current_device())
     request_ids = [req for req in range(num_requests) for _ in range(queries_per_req)]
     max_tokens = width_pages * _PAGE_SIZE
     seqlens = [
@@ -593,9 +593,8 @@ def test_fp8_grouped_decode_gpu_parity_matrix(
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_fp8_grouped_decode_edge_cases_interleaved_zero_len_padding_and_ties() -> None:
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device(require_b12x().type, torch.cuda.current_device())
 
     # 1. Interleaved out-of-order request_ids + -1 padding + out-of-range id + kv_len == 0.
     request_ids = [2, 0, 2, -1, 0, 99, 1, 2, -1, 1]
@@ -695,7 +694,7 @@ def test_fp8_grouped_decode_edge_cases_interleaved_zero_len_padding_and_ties() -
     assert torch.all(pad_i == -1)
     assert torch.all(pad_s == float("-inf"))
 
-    # 4. All-zero score tie fallback (exceeds _MERGE_SMEM_CAP=4096 across splits > 1).
+    # 4. All-zero score tie fallback (exceeds _MERGE_SMEM_CAP=3072 across splits > 1).
     tie_prob = _make_fp8_problem(
         request_ids=[0, 0, 0, 0],
         seqlens=[16384, 16384, 16384, 16384],
@@ -728,9 +727,8 @@ def test_fp8_grouped_decode_edge_cases_interleaved_zero_len_padding_and_ties() -
         assert torch.all(tie_s[r].cpu() == 0.0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_fp8_grouped_decode_matches_stock_index_topk_fp8() -> None:
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device(require_b12x().type, torch.cuda.current_device())
     num_requests, queries_per_req, num_heads, width_pages, topk = 4, 4, 4, 128, 2048
     request_ids = [req for req in range(num_requests) for _ in range(queries_per_req)]
     q_rows = len(request_ids)
@@ -824,10 +822,9 @@ def test_fp8_grouped_decode_matches_stock_index_topk_fp8() -> None:
         assert int(torch.unique(grouped_i[r]).numel()) == topk
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("route", ["auto", "paged_grouped"])
 def test_preparation_session_and_cuda_graph_dynamic_replay(route: str) -> None:
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device(require_b12x().type, torch.cuda.current_device())
     max_requests = 4
     queries_per_req = 8
     max_q_rows = max_requests * queries_per_req
@@ -1063,6 +1060,161 @@ def test_preparation_session_and_cuda_graph_dynamic_replay(route: str) -> None:
             torch.cuda.synchronize(device)
             assert torch.all(out_indices == -1)
             assert torch.all(out_scores == float("-inf"))
+        finally:
+            graph.reset()
+
+
+def test_fp8_grouped_decode_max_heads_h14_topk2048_cuda_graph_parity() -> None:
+    """Verify upper SMEM bound (H=14, topk=2048, carry_slots=16) under CUDA-graph replay."""
+    device = torch.device(require_b12x().type, torch.cuda.current_device())
+    num_heads = 14
+    topk = 2048
+    max_requests = 2
+    queries_per_req = 8
+    max_q_rows = max_requests * queries_per_req
+    width_pages = 128
+
+    prob_full = _make_fp8_problem(
+        request_ids=[r for r in range(max_requests) for _ in range(queries_per_req)],
+        seqlens=[width_pages * _PAGE_SIZE - 19 * i for i in range(max_q_rows)],
+        num_requests=max_requests,
+        num_heads=num_heads,
+        width_pages=width_pages,
+        device=device,
+        seed=1414,
+    )
+    active_width = torch.tensor(
+        [width_pages * _PAGE_SIZE], dtype=torch.int32, device=device
+    )
+    out_indices = torch.full((max_q_rows, topk), -999, dtype=torch.int32, device=device)
+    out_scores = torch.full(
+        (max_q_rows, topk), float("nan"), dtype=torch.float32, device=device
+    )
+
+    caps = dsa_indexer.Caps(
+        device=device,
+        num_q_heads=num_heads,
+        max_q_rows=max_q_rows,
+        max_page_table_width=width_pages,
+        topk=topk,
+        mode="decode",
+        route="paged_grouped",
+    )
+    invocation = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_fp8=prob_full["q_fp8"],
+        query_weights=prob_full["weights"],
+        index_k_cache=prob_full["index_k_cache"],
+        page_table=prob_full["page_table"],
+        cache_lengths=prob_full["seqlens"],
+        active_width=active_width,
+        output_indices=out_indices,
+        output_scores=out_scores,
+        request_ids=prob_full["request_ids"],
+    )
+    plan = dsa_indexer.plan(caps, invocation=invocation)
+
+    def _make_call(state):
+        prep_scratch = torch.empty(
+            state.layout.scratch_specs()[0].shape, dtype=torch.uint8, device=device
+        )
+        prep_runtime = state.bind(
+            scratch=prep_scratch,
+            real_page_table=prob_full["page_table"],
+            cache_seqlens_int32=prob_full["seqlens"],
+            active_width=active_width,
+            expected_num_q_heads=num_heads,
+            shared_page_table=False,
+            output_physical_slots=False,
+            request_ids=prob_full["request_ids"],
+        )
+        return PreparedCall(
+            run=lambda: state.run(
+                prep_runtime,
+                q_fp8=prob_full["q_fp8"],
+                query_weights=prob_full["weights"],
+                index_k_cache=prob_full["index_k_cache"],
+                output_indices=out_indices,
+                output_scores=out_scores,
+            ),
+        )
+
+    with PreparationSession(device=device, autotune=False) as session:
+        session.prepare(
+            (plan.request(name="fp8_grouped_h14", prepare_call=_make_call),)
+        )
+        specs = dsa_indexer.scratch_specs(plan, device=device)
+        scratch = torch.empty(specs[0].shape, dtype=torch.uint8, device=device)
+        binding = dsa_indexer.bind(
+            plan,
+            scratch=scratch,
+            q_fp8=prob_full["q_fp8"],
+            query_weights=prob_full["weights"],
+            index_k_cache=prob_full["index_k_cache"],
+            page_table=prob_full["page_table"],
+            cache_lengths=prob_full["seqlens"],
+            active_width=active_width,
+            output_indices=out_indices,
+            output_scores=out_scores,
+            request_ids=prob_full["request_ids"],
+        )
+
+        # Warmup and capture CUDA graph at B=2 (16 live rows).
+        with kernel_resolution_guard("frozen"):
+            dsa_indexer.run(binding)
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph), kernel_resolution_guard("frozen"):
+                dsa_indexer.run(binding)
+
+            # Replay 1: B=2 full batch with sentinel prefill.
+            out_indices.fill_(-999)
+            out_scores.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert not torch.any(out_indices == -999)
+            assert not torch.any(torch.isnan(out_scores))
+            _assert_grouped_matches_reference(
+                q_fp8=prob_full["q_fp8"],
+                weights=prob_full["weights"],
+                index_k_cache=prob_full["index_k_cache"],
+                page_table=prob_full["page_table"],
+                request_ids=prob_full["request_ids"],
+                seqlens=prob_full["seqlens"],
+                out_indices=out_indices,
+                out_scores=out_scores,
+                topk=topk,
+            )
+
+            # Replay 2: shrink live batch to B=1 (8 live rows + 8 padded rows).
+            rids_b1 = [0] * queries_per_req + [-1] * queries_per_req
+            sl_b1 = [4096 - 17 * i for i in range(queries_per_req)] + [
+                0
+            ] * queries_per_req
+            prob_full["request_ids"].copy_(
+                torch.tensor(rids_b1, dtype=torch.int32, device=device)
+            )
+            prob_full["seqlens"].copy_(
+                torch.tensor(sl_b1, dtype=torch.int32, device=device)
+            )
+            out_indices.fill_(-999)
+            out_scores.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert not torch.any(out_indices == -999)
+            assert not torch.any(torch.isnan(out_scores))
+            _assert_grouped_matches_reference(
+                q_fp8=prob_full["q_fp8"],
+                weights=prob_full["weights"],
+                index_k_cache=prob_full["index_k_cache"],
+                page_table=prob_full["page_table"],
+                request_ids=prob_full["request_ids"],
+                seqlens=prob_full["seqlens"],
+                out_indices=out_indices,
+                out_scores=out_scores,
+                topk=topk,
+            )
         finally:
             graph.reset()
 

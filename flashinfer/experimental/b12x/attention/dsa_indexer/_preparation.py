@@ -495,43 +495,27 @@ def _query(caps, invocation):
                     f"FP8 DSA request_ids rows {req_shape[0]} must match q_fp8 ({q_rows}) "
                     f"and cache_lengths ({len_rows})"
                 )
-        if route == "paged_grouped" and not has_request_ids:
-            raise ValueError(
-                "paged_grouped FP8 DSA route requires request_ids in invocation metadata"
-            )
-        if has_request_ids and route not in ("auto", "paged_grouped"):
-            raise ValueError(
-                f"request_ids on FP8 DSA plans is unsupported on route {route!r}; "
-                "use auto or paged_grouped"
-            )
-        if has_request_ids or route == "paged_grouped":
-            if caps.mode != "decode":
-                raise ValueError(
-                    "grouped planar-FP8 decode with request_ids is decode-only"
-                )
-            from .fp8_grouped_decode import supports_fp8_grouped_decode
+        from .fp8_grouped_decode import validate_fp8_grouped_decode_eligibility
 
-            k_desc = operands["index_k_cache"]
-            q_desc = operands["q_fp8"]
-            k_stride = int(k_desc["strides"][0]) if k_desc.get("strides") else None
-            if not supports_fp8_grouped_decode(
-                num_heads=caps.num_q_heads,
-                head_dim=128,
-                page_size=int(invocation.get("page_size", caps.page_size)),
-                topk=caps.topk,
-                has_request_ids=has_request_ids,
-                score_mode=str(
-                    invocation.get("score_mode", getattr(caps, "score_mode", "dsa"))
-                ),
-                output_physical_slots=caps.output_index_space == "physical",
-                k_cache_row_stride=k_stride,
-                k_cache_alignment=int(k_desc["alignment"]),
-                q_fp8_alignment=int(q_desc["alignment"]),
-            ):
-                raise ValueError(
-                    "grouped planar-FP8 decode route is unavailable for the declared "
-                    "caps and tensor ABI"
-                )
+        k_desc = operands["index_k_cache"]
+        q_desc = operands["q_fp8"]
+        validate_fp8_grouped_decode_eligibility(
+            route=route,
+            mode=caps.mode,
+            has_request_ids=has_request_ids,
+            num_heads=caps.num_q_heads,
+            page_size=int(invocation.get("page_size", caps.page_size)),
+            topk=caps.topk,
+            score_mode=str(
+                invocation.get("score_mode", getattr(caps, "score_mode", "dsa"))
+            ),
+            output_physical_slots=caps.output_index_space == "physical",
+            k_cache_row_stride=(
+                int(k_desc["strides"][0]) if k_desc.get("strides") else None
+            ),
+            k_cache_alignment=int(k_desc["alignment"]),
+            q_fp8_alignment=int(q_desc["alignment"]),
+        )
     active_sm_count = 0
     if caps.device.type == "cuda":
         active_sms = int(get_active_sm_count(caps.device))

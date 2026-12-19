@@ -104,7 +104,7 @@ def _tensor_address(tensor: torch.Tensor) -> int:
 
 
 def fp8_grouped_decode_carry_cap(topk: int) -> int:
-    """Bounded per-query carry capacity (multiple of 512, strictly > topk + 256)."""
+    """Bounded per-query carry capacity (multiple of 512, at least topk + 1536)."""
     topk = int(topk)
     if topk <= 0 or topk > _TOPK_MAX:
         raise ValueError(
@@ -201,6 +201,66 @@ def supports_fp8_grouped_decode(
         and 0 < int(num_heads) <= _MAX_HEADS
         and 0 < int(topk) <= _TOPK_MAX
     )
+
+
+def validate_fp8_grouped_decode_eligibility(
+    *,
+    route: str,
+    mode: str,
+    shared_page_table: bool = False,
+    has_request_ids: bool,
+    num_heads: int,
+    head_dim: int = _INDEX_HEAD_DIM,
+    page_size: int,
+    topk: int,
+    score_mode: str = "dsa",
+    output_physical_slots: bool = False,
+    k_cache_row_stride: int | None = None,
+    k_cache_alignment: int | None = None,
+    q_fp8_alignment: int | None = None,
+) -> bool:
+    """Validate grouped planar-FP8 decode eligibility and report whether it applies.
+
+    Returns ``False`` when neither ``route == "paged_grouped"`` nor
+    ``has_request_ids`` requests the grouped planar-FP8 decode route.
+    Raises ``ValueError`` when grouped decode is requested or implied by
+    ``request_ids`` on an incompatible route, mode, or tensor/capacity ABI.
+    """
+    route_s = str(route)
+    if route_s == "paged_grouped" and not has_request_ids:
+        raise ValueError("grouped paged indexer route requires request_ids")
+    if has_request_ids and route_s not in ("auto", "paged_grouped"):
+        raise ValueError(
+            f"request_ids on planar-FP8 plans is unsupported on route {route_s!r}; "
+            "use auto or paged_grouped"
+        )
+    if not has_request_ids and route_s != "paged_grouped":
+        return False
+    if shared_page_table or str(mode) != "decode":
+        raise ValueError("grouped paged indexer route is decode-only")
+    if output_physical_slots:
+        raise ValueError(
+            "grouped paged indexer route requires logical output_index_space"
+        )
+    if not supports_fp8_grouped_decode(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        topk=topk,
+        has_request_ids=True,
+        score_mode=score_mode,
+        output_physical_slots=False,
+        k_cache_row_stride=k_cache_row_stride,
+        k_cache_alignment=k_cache_alignment,
+        q_fp8_alignment=q_fp8_alignment,
+    ):
+        raise ValueError(
+            "grouped paged indexer route is unavailable for the declared caps/ABI: "
+            f"num_q_heads={int(num_heads)}, head_dim={int(head_dim)}, "
+            f"page_size={int(page_size)}, topk={int(topk)}, "
+            f"score_mode={score_mode!r}"
+        )
+    return True
 
 
 @cute.jit
@@ -2594,4 +2654,5 @@ __all__ = [
     "fp8_grouped_decode_scratch_shapes",
     "run_fp8_grouped_decode",
     "supports_fp8_grouped_decode",
+    "validate_fp8_grouped_decode_eligibility",
 ]

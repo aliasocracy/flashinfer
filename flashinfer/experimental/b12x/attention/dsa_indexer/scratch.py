@@ -928,27 +928,6 @@ def resolve_paged_prefill_k_rows(
     return tokens
 
 
-def _supports_grouped_decode_caps(caps: B12XIndexerPagedScratchCaps) -> bool:
-    if bool(caps.shared_page_table) or str(caps.mode) == "prefill":
-        return False
-    from b12x.attention.dsa_indexer.fp8_grouped_decode import (
-        supports_fp8_grouped_decode,
-    )
-
-    return supports_fp8_grouped_decode(
-        num_heads=int(caps.num_q_heads),
-        head_dim=_PAGED_INDEX_HEAD_DIM,
-        page_size=int(caps.page_size),
-        topk=int(caps.topk),
-        has_request_ids=bool(caps.has_request_ids),
-        score_mode=str(caps.score_mode),
-        output_physical_slots=bool(caps.output_physical_slots),
-        k_cache_row_stride=caps.k_cache_row_stride,
-        k_cache_alignment=caps.k_cache_alignment,
-        q_fp8_alignment=caps.q_fp8_alignment,
-    )
-
-
 def _resolve_indexer_paged_route(
     caps: B12XIndexerPagedScratchCaps,
     *,
@@ -961,22 +940,29 @@ def _resolve_indexer_paged_route(
     if device.type == "cuda":
         props = torch.cuda.get_device_properties(device)
         compute_capability = (int(props.major), int(props.minor))
+    from b12x.attention.dsa_indexer.fp8_grouped_decode import (
+        validate_fp8_grouped_decode_eligibility,
+    )
+
+    if validate_fp8_grouped_decode_eligibility(
+        route=route,
+        mode=str(caps.mode),
+        shared_page_table=bool(caps.shared_page_table),
+        has_request_ids=bool(caps.has_request_ids),
+        num_heads=int(caps.num_q_heads),
+        head_dim=_PAGED_INDEX_HEAD_DIM,
+        page_size=int(caps.page_size),
+        topk=int(caps.topk),
+        score_mode=str(caps.score_mode),
+        output_physical_slots=bool(caps.output_physical_slots),
+        k_cache_row_stride=caps.k_cache_row_stride,
+        k_cache_alignment=caps.k_cache_alignment,
+        q_fp8_alignment=caps.q_fp8_alignment,
+    ):
+        return INDEXER_PAGED_ROUTE_GROUPED, None
     if route == INDEXER_PAGED_ROUTE_AUTO:
         if bool(caps.shared_page_table) or str(caps.mode) == "prefill":
-            if bool(caps.has_request_ids):
-                raise ValueError(
-                    "grouped planar-FP8 decode with request_ids is decode-only"
-                )
             route = INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS
-        elif bool(caps.has_request_ids):
-            if not _supports_grouped_decode_caps(caps):
-                raise ValueError(
-                    "grouped planar-FP8 decode route is unavailable for the planned caps: "
-                    f"num_q_heads={int(caps.num_q_heads)}, topk={int(caps.topk)}, "
-                    f"page_size={int(caps.page_size)}, score_mode={caps.score_mode!r}, "
-                    f"output_physical_slots={bool(caps.output_physical_slots)}"
-                )
-            route = INDEXER_PAGED_ROUTE_GROUPED
         else:
             route = INDEXER_PAGED_ROUTE_TILED
             if os.getenv("B12X_FUSED_INDEXER", "1") != "0":
@@ -996,24 +982,7 @@ def _resolve_indexer_paged_route(
                     compute_capability=compute_capability,
                 ) and _num_q_head_tiles(int(caps.num_q_heads)) in (1, 2, 4):
                     route = INDEXER_PAGED_ROUTE_FUSED
-    if route == INDEXER_PAGED_ROUTE_GROUPED:
-        if bool(caps.shared_page_table) or str(caps.mode) == "prefill":
-            raise ValueError("grouped paged indexer route is decode-only")
-        if not bool(caps.has_request_ids):
-            raise ValueError("grouped paged indexer route requires request_ids")
-        if not _supports_grouped_decode_caps(caps):
-            raise ValueError(
-                "grouped paged indexer route is not available for the planned caps: "
-                f"num_q_heads={int(caps.num_q_heads)}, topk={int(caps.topk)}, "
-                f"page_size={int(caps.page_size)}, score_mode={caps.score_mode!r}, "
-                f"output_physical_slots={bool(caps.output_physical_slots)}"
-            )
-    elif bool(caps.has_request_ids):
-        raise ValueError(
-            f"request_ids on planar-FP8 plans is unsupported on route {route!r}; "
-            "use auto or paged_grouped"
-        )
-    elif route == INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS:
+    if route == INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS:
         from b12x.attention.dsa_indexer.contiguous_kernel import (
             resolve_contiguous_prefill_block_k,
         )

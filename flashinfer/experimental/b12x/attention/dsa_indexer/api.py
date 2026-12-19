@@ -143,27 +143,19 @@ class Caps:
             if self.persistent_merge_state:
                 raise ValueError("FP8 indexer does not support persistent_merge_state")
             if self.route == "paged_grouped":
-                if self.mode != "decode":
-                    raise ValueError("grouped paged indexer route is decode-only")
-                if self.output_index_space != "logical":
-                    raise ValueError(
-                        "grouped paged indexer route requires logical output_index_space"
-                    )
-                from .fp8_grouped_decode import supports_fp8_grouped_decode
+                from .fp8_grouped_decode import validate_fp8_grouped_decode_eligibility
 
-                if not supports_fp8_grouped_decode(
+                validate_fp8_grouped_decode_eligibility(
+                    route=self.route,
+                    mode=self.mode,
+                    has_request_ids=True,
                     num_heads=self.num_q_heads,
                     head_dim=INDEX_HEAD_DIM,
                     page_size=self.page_size,
                     topk=self.topk,
-                    has_request_ids=True,
                     score_mode=self.score_mode,
-                    output_physical_slots=False,
-                ):
-                    raise ValueError(
-                        "grouped paged indexer route requires score_mode=dsa, "
-                        "num_q_heads in 1..14, and topk in 1..2048"
-                    )
+                    output_physical_slots=self.output_index_space == "physical",
+                )
             return
         if self.route not in ("auto", "paged_fused"):
             raise ValueError("MXFP4 route must be auto or paged_fused")
