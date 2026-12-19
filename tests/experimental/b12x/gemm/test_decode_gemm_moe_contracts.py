@@ -1286,7 +1286,8 @@ def test_sm121_mxfp8_and_nvfp4_tc_gemv_defaults_and_splits():
     q_tight = replace(q_qkvz_m6, workspace_nbytes=0)
     assert mxfp8_a16_tc_gemv_splits(q_tight, 16, device=GB10) == (1,)
 
-    # Wide-N NVFP4 vocab projections prefer N32/8-warp on SM121 when K % 2048 == 0.
+    # Wide-N NVFP4 vocab projections select N16/16-warp strided-K256 on SM121
+    # through M=16 for K<=3072 and through M=12 for K>=4096.
     q_vocab_m6 = BlockscaledQuery(
         recipe="nvfp4",
         num_tokens=6,
@@ -1303,7 +1304,7 @@ def test_sm121_mxfp8_and_nvfp4_tc_gemv_defaults_and_splits():
         nv_gb10_m6.tile_n,
         nv_gb10_m6.split_k,
         nv_gb10_m6.mma_warps,
-    ) == ("tc_gemv", 32, 1, 8)
+    ) == ("tc_gemv", 16, 1, 16)
     _assert_valid_choice(q_vocab_m6, nv_gb10_m6, GB10)
     nv_rtx_m6 = BLOCKSCALED_TUNING.default_config(q_vocab_m6, RTX)
     assert (
@@ -1313,18 +1314,21 @@ def test_sm121_mxfp8_and_nvfp4_tc_gemv_defaults_and_splits():
         nv_rtx_m6.mma_warps,
     ) == ("tc_gemv", 64, 1, 4)
 
-    # Wide-N NVFP4 with K % 2048 != 0 (e.g. K=5120) stays at mma_warps=4 to preserve chunk_k=256/evict_first.
+    # Wide-N NVFP4 K=5120 uses N16/16-warp through M=12 and falls back to N32/4-warp at M=16.
     q_vocab_k5120 = replace(
         q_vocab_m6, in_features=5120, padded_in_features=5120, out_features=32320
     )
     nv_gb10_k5120 = BLOCKSCALED_TUNING.default_config(q_vocab_k5120, GB10)
-    assert (nv_gb10_k5120.tile_n, nv_gb10_k5120.mma_warps) == (32, 4)
+    assert (nv_gb10_k5120.tile_n, nv_gb10_k5120.mma_warps) == (16, 16)
     _assert_valid_choice(q_vocab_k5120, nv_gb10_k5120, GB10)
+    q_vocab_k5120_m16 = replace(q_vocab_k5120, num_tokens=16)
+    nv_gb10_k5120_m16 = BLOCKSCALED_TUNING.default_config(q_vocab_k5120_m16, GB10)
+    assert (nv_gb10_k5120_m16.tile_n, nv_gb10_k5120_m16.mma_warps) == (32, 4)
 
-    # At K=2048, M=16 stays at N32/4-warp on SM121; K=4096 keeps N32/8-warp through M=16.
+    # At K=2048, M=16 keeps N16/16-warp on SM121; K=4096 falls back to N32/8-warp at M=16.
     q_vocab_m16 = replace(q_vocab_m6, num_tokens=16)
     nv_gb10_m16 = BLOCKSCALED_TUNING.default_config(q_vocab_m16, GB10)
-    assert (nv_gb10_m16.tile_n, nv_gb10_m16.mma_warps) == (32, 4)
+    assert (nv_gb10_m16.tile_n, nv_gb10_m16.mma_warps) == (16, 16)
     q_vocab_k4096_m16 = replace(
         q_vocab_m16, in_features=4096, padded_in_features=4096, out_features=151936
     )
