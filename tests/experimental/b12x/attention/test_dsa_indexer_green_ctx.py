@@ -1166,7 +1166,7 @@ def test_fp8_paged_fused_succeeds_when_effective_sms_below_max_q_rows(
     max_pages = 16
     small_sms = 4 if is_sm121 else 8
 
-    # Both explicit active_sm_count=8 and reserve_sms=total_sms-8 yield num_sms=8 < rows=16.
+    # Both explicit active_sm_count=small_sms and reserve_sms=total_sms-small_sms yield num_sms < rows.
     for caps_kwargs in (
         {"active_sm_count": small_sms, "reserve_sms": 0},
         {"active_sm_count": 0, "reserve_sms": total_sms - small_sms},
@@ -1246,7 +1246,7 @@ def test_fp8_paged_fused_succeeds_when_effective_sms_below_max_q_rows(
         expected_num_q_heads=heads,
     )
 
-    # Also verify compile_indexer succeeds with effective SMs = 8 < max_q_rows = 16.
+    # Also verify compile_indexer succeeds with effective SMs = small_sms < max_q_rows.
     caps_api = api.Caps(
         device=device,
         num_q_heads=heads,
@@ -1276,7 +1276,7 @@ def test_fp8_paged_fused_succeeds_when_effective_sms_below_max_q_rows(
     )
     assert "fused" in compiled_programs
 
-    # Live eager execution through index_topk_fp8 with workspace scratch sized for 8 SMs.
+    # Live eager execution through index_topk_fp8 with workspace scratch sized for small_sms SMs.
     idx_small = dsa_paged.index_topk_fp8(
         q_fp8=q_fp8,
         weights=weights,

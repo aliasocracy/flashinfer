@@ -82,7 +82,7 @@ META = OpMeta(
         "SM121 (48 SMs) FP8 host dispatch caps top-k-512 fused decode at 6 rows "
         "and top-k-2048 fused decode at 12 rows, uses wave-aligned per-row CTA "
         "counts in the streamed paged_tiled scorer, and enables prefill block_k=512 "
-        "from 384 query rows for 32-head and 64-head packed-contiguous prefill.",
+        "from 384 query rows for 32-head and 64-head packed-contiguous prefill."
     ),
 )
 

@@ -3085,10 +3085,11 @@ def _resolve_stream_scorer_ctas_for_sms(
     q_rows: int,
     compute_capability: tuple[int, int] | None = None,
 ) -> int:
-    """Resolve per-row CTA count for the 1024-thread streamed paged scorer.
+    """Resolve per-row CTA count for the 512-thread streamed paged scorer.
 
     Non-SM121 devices keep ``ceil(num_sms / q_rows)`` (minimum 1). On SM121
-    (at most 48 SMs, 1 resident 1024-thread CTA per SM), ``ceil`` pushes
+    (at most 48 SMs, 1 resident 512-thread CTA per SM due to ~70-76 KiB SMEM
+    against the 99 KiB opt-in limit), ``ceil`` pushes
     non-divisor row counts into a partial second wave, and power-of-two row
     counts such as 32 and 64 leave one-third of SMs idle in the tail wave.
     Starting from the single-wave floor ``max(1, num_sms // q_rows)`` avoids
@@ -3123,7 +3124,7 @@ def _resolve_stream_scorer_ctas_for_sms(
 
 
 def _resolve_stream_scorer_ctas(*, device_index: int, q_rows: int) -> int:
-    """One wave of 1024-thread CTAs (1 CTA/SM) split across rows."""
+    """One wave of 512-thread CTAs (1 CTA/SM) split across rows."""
     num_sms = int(effective_cooperative_sms(device_index))
     compute_capability: tuple[int, int] | None = None
     if torch.cuda.is_available():

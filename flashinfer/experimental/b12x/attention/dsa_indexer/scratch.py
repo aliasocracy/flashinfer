@@ -846,14 +846,15 @@ def _resolve_indexer_paged_route(
     caps: B12XIndexerPagedScratchCaps,
     *,
     supertile_tokens: int,
+    compute_capability: tuple[int, int] | None = None,
 ) -> tuple[str, int | None]:
     route = str(caps.route)
     prefill_block_k: int | None = None
-    device = torch.device(caps.device)
-    compute_capability: tuple[int, int] | None = None
-    if device.type == "cuda":
-        props = torch.cuda.get_device_properties(device)
-        compute_capability = (int(props.major), int(props.minor))
+    if compute_capability is None:
+        device = torch.device(caps.device)
+        if device.type == "cuda":
+            props = torch.cuda.get_device_properties(device)
+            compute_capability = (int(props.major), int(props.minor))
     if route == INDEXER_PAGED_ROUTE_AUTO:
         if bool(caps.shared_page_table) or str(caps.mode) == "prefill":
             route = INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS
@@ -948,9 +949,15 @@ def _indexer_paged_scratch_layout(
             "paged indexer supertile width must be divisible by page_size, "
             f"got supertile_tokens={supertile_tokens}, page_size={page_size}"
         )
+    device = torch.device(caps.device)
+    compute_capability: tuple[int, int] | None = None
+    if device.type == "cuda":
+        props = torch.cuda.get_device_properties(device)
+        compute_capability = (int(props.major), int(props.minor))
     route, prefill_block_k = _resolve_indexer_paged_route(
         caps,
         supertile_tokens=supertile_tokens,
+        compute_capability=compute_capability,
     )
     supertile_pages = max(1, supertile_tokens // page_size)
     max_chunks = max(
@@ -968,11 +975,7 @@ def _indexer_paged_scratch_layout(
         * _PAGED_INDEX_TILE_BLOCK_Q
         * _PAGED_INDEX_TILE_BLOCK_K,
     )
-    device = torch.device(caps.device)
-    compute_capability: tuple[int, int] | None = None
     if device.type == "cuda":
-        props = torch.cuda.get_device_properties(device)
-        compute_capability = (int(props.major), int(props.minor))
         num_sms = effective_cooperative_sms(
             device,
             caps.reserve_sms,

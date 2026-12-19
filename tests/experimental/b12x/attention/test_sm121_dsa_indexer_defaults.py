@@ -5,19 +5,14 @@ from __future__ import annotations
 import pytest
 import torch
 
-from b12x.attention._shared.fused_indexer_scratch import fused_indexer_scratch_max_rows
-from b12x.attention.dsa_indexer import (
-    contiguous_kernel,
-    fused_indexer,
-    kernel,
-    paged,
-    scratch,
-)
+from b12x.attention import dsa_indexer
+from b12x.attention.dsa_indexer import paged, scratch
 from b12x.attention.dsa_indexer.contiguous_kernel import (
     resolve_contiguous_prefill_block_k,
 )
-from b12x.attention.dsa_indexer.fused_indexer import resolve_fused_indexer_path
 from b12x.attention.dsa_indexer.kernel import _resolve_stream_scorer_ctas_for_sms
+
+from tests.experimental.b12x.conftest import require_b12x
 
 
 def _mock_cuda_props(monkeypatch, *, minor: int, sm_count: int) -> None:
@@ -268,25 +263,34 @@ def _make_fp8_pool(
     return cache
 
 
-def _run_graph_replay(fn) -> None:
+def _run_graph_replay(fn, *, poison=None) -> None:
     fn()
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        fn()
-    torch.cuda.synchronize()
-    graph.replay()
-    torch.cuda.synchronize()
+    try:
+        with torch.cuda.graph(graph):
+            fn()
+        torch.cuda.synchronize()
+        if poison is not None:
+            poison()
+        graph.replay()
+        torch.cuda.synchronize()
+    finally:
+        graph.reset()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dsa_indexer_meta_notes_is_string() -> None:
+    assert isinstance(dsa_indexer.META.notes, str)
+    assert "SM121" in dsa_indexer.META.notes
+
+
 @pytest.mark.parametrize(
     "num_heads,topk,rows", [(4, 2048, 32), (4, 2048, 64), (32, 2048, 32)]
 )
 def test_sm121_wave_aligned_stream_scorer_cuda_graph_parity(
     num_heads: int, topk: int, rows: int
 ) -> None:
-    device = torch.device("cuda:0")
+    device = require_b12x()
     cap = torch.cuda.get_device_capability(device)
     page_size = 64
     cap_pages = 256
@@ -346,7 +350,8 @@ def test_sm121_wave_aligned_stream_scorer_cuda_graph_parity(
             out_indices=out_auto,
             out_scores=scores_auto,
             allow_transient_fold_buffers=False,
-        )
+        ),
+        poison=lambda: (out_auto.fill_(-1), scores_auto.fill_(float("nan"))),
     )
 
     from dataclasses import replace
@@ -380,11 +385,10 @@ def test_sm121_wave_aligned_stream_scorer_cuda_graph_parity(
     assert torch.equal(scores_auto.sort(dim=-1).values, scores_ref.sort(dim=-1).values)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("num_heads", [32, 64])
 @pytest.mark.parametrize("rows", [6, 8, 12, 16])
 def test_sm121_topk512_route_auto_cuda_graph_parity(num_heads: int, rows: int) -> None:
-    device = torch.device("cuda:0")
+    device = require_b12x()
     cap = torch.cuda.get_device_capability(device)
     page_size = 64
     cap_pages = 256
@@ -444,7 +448,8 @@ def test_sm121_topk512_route_auto_cuda_graph_parity(num_heads: int, rows: int) -
             out_indices=out_auto,
             out_scores=scores_auto,
             allow_transient_fold_buffers=False,
-        )
+        ),
+        poison=lambda: (out_auto.fill_(-1), scores_auto.fill_(float("nan"))),
     )
 
     plan_ref = scratch.plan_indexer_paged_scratch(
@@ -490,7 +495,6 @@ def test_sm121_topk512_route_auto_cuda_graph_parity(num_heads: int, rows: int) -
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     "num_heads,topk,rows", [(32, 2048, 384), (32, 2048, 512), (64, 512, 512)]
 )
@@ -498,7 +502,7 @@ def test_sm121_prefill512_cuda_graph_parity(
     monkeypatch, num_heads: int, topk: int, rows: int
 ) -> None:
     monkeypatch.delenv("B12X_DSA_CONTIGUOUS_PREFILL_BLOCK_K", raising=False)
-    device = torch.device("cuda:0")
+    device = require_b12x()
     cap = torch.cuda.get_device_capability(device)
     page_size = 64
     cap_pages = 256
@@ -563,7 +567,8 @@ def test_sm121_prefill512_cuda_graph_parity(
             out_indices=out_auto,
             out_scores=scores_auto,
             allow_transient_fold_buffers=False,
-        )
+        ),
+        poison=lambda: (out_auto.fill_(-1), scores_auto.fill_(float("nan"))),
     )
 
     monkeypatch.setenv("B12X_DSA_CONTIGUOUS_PREFILL_BLOCK_K", "256")
