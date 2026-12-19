@@ -1194,6 +1194,78 @@ def test_sm121_mxfp8_tc_gemv_k_mult_3072_defaults_and_smem_bounds() -> None:
     assert TUNING.default_config(_q(4, 16896, 3072), sm120).mma_warps in (4, 8)
 
 
+def test_sm121_mxfp8_tc_gemv_k_mult_3072_boundary_and_parameter_space_rejections() -> (
+    None
+):
+    """Verify n_blocks<=1536 boundary, tile_n=32 rejection, K%3072!=0 invariance, and non-tc_gemv parameter_space filtering."""
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        BlockscaledQuery,
+        TUNING,
+        _tc_gemv_default_config,
+        _validate_config,
+        mxfp8_a16_tc_gemv_splits,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+
+    def _q(m: int, n: int, k: int) -> BlockscaledQuery:
+        return BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=m,
+            in_features=k,
+            padded_in_features=k,
+            out_features=n,
+            source_contiguous=True,
+            autotune_effort="default",
+            activation_mode="a16",
+            workspace_nbytes=16 * 1024 * 1024,
+        )
+
+    q_1536 = _q(4, 1536 * 16, 3072)
+    q_1537 = _q(4, 1537 * 16, 3072)
+    assert 4 in mxfp8_a16_tc_gemv_splits(q_1536, 16, sm121)
+    assert mxfp8_a16_tc_gemv_splits(q_1537, 16, sm121) == (1,)
+
+    for bad_w in (12, 24):
+        bad_cfg = BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=32,
+            tile_k=64,
+            split_k=1,
+            mma_warps=bad_w,
+            a16_backend="tc_gemv",
+        )
+        with pytest.raises(ValueError):
+            _validate_config(q_1536, bad_cfg, sm121)
+
+    cfg_4608 = _tc_gemv_default_config(_q(24, 4096, 4608), sm121)
+    assert cfg_4608.split_k == 2 and cfg_4608.mma_warps == 4, cfg_4608
+    cfg_m24_3072 = _tc_gemv_default_config(_q(24, 4096, 3072), sm121)
+    assert cfg_m24_3072.split_k == 2 and cfg_m24_3072.mma_warps == 4, cfg_m24_3072
+
+    space = TUNING.parameter_space(_q(32, 8448, 3072), sm121)
+    for bad_w in (12, 24):
+        with pytest.raises(ValueError):
+            space.validate(
+                {
+                    "mode": "a16",
+                    "a16_backend": "auto",
+                    "tile_m": 16,
+                    "tile_n": 32,
+                    "tile_k": 64,
+                    "split_k": 1,
+                    "mma_warps": bad_w,
+                    "tc_gemv_dsmem": None,
+                    "dense_config": None,
+                    "fuse_swiglu": False,
+                    "prefill_variant": None,
+                }
+            )
+
+
 @pytest.mark.parametrize(
     "m,n,k,exp_sk,exp_warps",
     [
@@ -1216,7 +1288,7 @@ def test_sm121_mxfp8_tc_gemv_k_mult_3072_gpu_parity(
     torch.manual_seed(9100 + m * 31 + n + k)
     weight, decoded, _ = make_weight("mxfp8", n, k)
     source = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 0.25
-    out = torch.empty((m, n), device=device, dtype=torch.bfloat16)
+    out = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
     workspace = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device=device)
     values, scales, gain, _ = _weight_parts(weight)
     with PreparationSession(device=device, autotune=False) as session:
@@ -1240,8 +1312,10 @@ def test_sm121_mxfp8_tc_gemv_k_mult_3072_gpu_parity(
         )
         cfg = decl.selection.config
         assert cfg.split_k == exp_sk and cfg.mma_warps == exp_warps, cfg
+        out.fill_(float("nan"))
         mm(source, weight, plan=decl, out=out, workspace=workspace)
     ref = torch.mm(source.float(), decoded.float().T)
+    torch.testing.assert_close(out.float(), ref, rtol=3e-2, atol=3e-2)
     cos = torch.nn.functional.cosine_similarity(
         out.float().flatten(), ref.flatten(), dim=0
     ).item()
