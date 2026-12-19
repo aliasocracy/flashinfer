@@ -267,23 +267,20 @@ def _sm121_medium_m_wide_tc_split2(query, sm121: bool) -> bool:
 
 def _sm121_wide_lm_tc_split2(query, sm121: bool) -> bool:
     """On SM121 (48 SMs, 24 MiB L2), 2-CTA DSMEM split-K TC-GEMV uses zero
-    scratch workspace and beats cuBLAS across M=9..16 wide projections
-    (N >= 12288, 1024 <= K <= 5120, or N >= 32768 with K <= 7168) as well as
-    Bf16PrefillKernel across bias-free M=17..64 vocab-scale heads
-    (N >= 32768, 1024 <= K <= 5120, K % 128 == 0)."""
+    caller scratch when auto-DSMEM is active on full-device SM121 (falling back
+    to split-K workspace when B12X_TC_GEMV_DSMEM_SPLIT=0 or under a partitioned
+    green context) and beats cuBLAS (M=9..16) and Bf16PrefillKernel (bias-free
+    M=17..64) across measured vocab-scale heads (131072 <= N <= 1048560,
+    2048 <= K <= 4096, K % 128 == 0)."""
     if not (sm121 and _tc_eligible(query) and query.in_features % 128 == 0):
         return False
-    if query.out_features > 1048576:
+    if (query.out_features + 15) // 16 > _CUDA_MAX_GRID_Y:
         return False
-    if 9 <= query.max_rows <= 16 and query.out_features >= 12288:
-        max_k = 7168 if query.out_features >= 32768 else 5120
-        return 1024 <= query.in_features <= max_k
-    return (
-        query.bias_dtype is None
-        and 17 <= query.max_rows <= 64
-        and query.out_features >= 32768
-        and 1024 <= query.in_features <= 5120
-    )
+    if not (query.out_features >= 131072 and 2048 <= query.in_features <= 4096):
+        return False
+    if 9 <= query.max_rows <= 16:
+        return True
+    return query.bias_dtype is None and 17 <= query.max_rows <= 64
 
 
 def _sm121_dense_prefill_default(

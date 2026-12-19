@@ -332,19 +332,7 @@ def test_sm121_m9_to_m16_wide_n_defaults_to_tc(
         (9, 2048, 512, GemvConfig(backend="tc", split_k=1)),  # K < 1024 keeps sk=1
         (16, 4096, 7168, GemvConfig(backend="torch")),  # K > 5120 keeps torch
         (16, 2048, 1088, GemvConfig(backend="tc", split_k=1)),  # K % 128 != 0
-        (16, 10240, 4096, GemvConfig(backend="torch")),  # 8192 < N < 12288 keeps torch
-        (
-            16,
-            12288,
-            6144,
-            GemvConfig(backend="torch"),
-        ),  # K > 5120 with N < 32768 keeps torch
-        (
-            16,
-            12288,
-            4096,
-            GemvConfig(backend="tc", split_k=2),
-        ),  # N >= 12288 uses tc split_k=2
+        (16, 12288, 4096, GemvConfig(backend="torch")),  # N > 8192 keeps torch
     ],
 )
 def test_sm121_m9_to_m16_wide_n_boundaries(

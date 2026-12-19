@@ -245,6 +245,11 @@ def test_sm121_nvfp4_tc_gemv_chunk_k_and_warp_defaults() -> None:
         (1, 3072, 2560, 1),
         (8, 4096, 2560, 1),
         (8, 8256, 2560, 1),
+        (1, 16384, 2560, 1),
+        (1, 24576, 2560, 1),
+        (16, 24576, 2560, 1),
+        (16, 32768, 2560, 1),
+        (16, 65536, 2560, 1),
         (1, 4096, 512, 1),
         (8, 4096, 768, 1),
         (4, 4096, 1280, 1),
@@ -297,8 +302,8 @@ def test_sm121_nvfp4_tc_gemv_chunk_k_and_warp_defaults() -> None:
     _assert_contract(_q(8, 24576, 1024), sm121, _tc(32, 1, 4))
     _assert_contract(_q(1, 4096, 4096), sm121, _tc(16, 1, 4))
     _assert_contract(_q(8, 5120, 5120), sm121, _tc(16, 1, 4))
-    _assert_contract(_q(16, 24576, 4096), sm121, _tc(32, 1, 8))
-    _assert_contract(_q(16, 151936, 4096), sm121, _tc(32, 1, 8))
+    _assert_contract(_q(8, 24576, 4096), sm121, _tc(32, 1, 8))
+    _assert_contract(_q(1, 151936, 2560), sm121, _tc(32, 1, 4))
     _assert_contract(_q(17, 640, 2560), sm121, _tc(16, 2, 4))
     _assert_contract(_q(32, 640, 2560), sm121, _tc(16, 2, 4))
     _assert_contract(_q(8, 4096, 1408), sm121, _tc(16, 1, 4))
@@ -417,7 +422,7 @@ def test_sm121_mxfp8_tc_gemv_small_n_split_k1_defaults() -> None:
     [
         ("nvfp4", 4, 2048, 2560, False, 64, 2, 4),
         ("nvfp4", 8, 4096, 2560, False, 64, 1, 4),
-        ("nvfp4", 16, 24576, 2560, False, 16, 1, 16),
+        ("nvfp4", 16, 24576, 2560, False, 64, 1, 4),
         ("nvfp4", 4, 4096, 1024, False, 64, 1, 4),
         ("nvfp4", 4, 1536, 2560, True, 64, 1, 4),
         ("nvfp4", 8, 640, 2560, False, 16, 2, 8),
@@ -1484,7 +1489,7 @@ def test_sm121_mxfp8_tuned_crossover_and_vocab_cudagraph_parity(
 
 
 def test_sm121_nvfp4_vocab_warps16_and_tma_m81_160_defaults() -> None:
-    """SM121 wide NVFP4/MXFP4 selects tile_n=16 warps=16 (M<=12/16) and TMA M32 (M=81..160)."""
+    """SM121 vocab NVFP4 selects tile_n=16 warps=16 (M<=12/16) and TMA M32 (M=81..160), leaving MXFP4 and N<131072 unchanged."""
     from dataclasses import replace
 
     from b12x.gemm.blockscaled._tuning import (
@@ -1532,37 +1537,36 @@ def test_sm121_nvfp4_vocab_warps16_and_tma_m81_160_defaults() -> None:
         mma_warps=16,
         a16_backend="tc_gemv",
     )
-    # Vocab-scale and wide NVFP4/MXFP4 projections (N >= 16384, K >= 1536, K % 256 == 0).
-    for recipe in ("nvfp4", "mxfp4"):
-        for m, n, k in (
-            (1, 262144, 3072),
-            (4, 262144, 3072),
-            (8, 262144, 3072),
-            (12, 262144, 3072),
-            (16, 262144, 3072),
-            (1, 131072, 3072),
-            (12, 131072, 3072),
-            (16, 131072, 3072),
-            (1, 248320, 4096),
-            (12, 248320, 4096),
-            (1, 151936, 5120),
-            (12, 151936, 5120),
-            (16, 151936, 2048),
-            (16, 32768, 1536),
-            (16, 32768, 2560),
-            (16, 16384, 3072),
-            (12, 16384, 4096),
-        ):
-            _check(_q(m, n, k, recipe=recipe, ws=0), sm121, want_w16)
+    # Measured vocab-scale NVFP4 projections (N >= 131072, K >= 3072, K % 256 == 0).
+    for m, n, k in (
+        (1, 262144, 3072),
+        (4, 262144, 3072),
+        (8, 262144, 3072),
+        (12, 262144, 3072),
+        (16, 262144, 3072),
+        (1, 131072, 3072),
+        (12, 131072, 3072),
+        (16, 131072, 3072),
+        (1, 248320, 4096),
+        (12, 248320, 4096),
+        (1, 151936, 5120),
+        (12, 151936, 5120),
+    ):
+        _check(_q(m, n, k, recipe="nvfp4", ws=0), sm121, want_w16)
 
-    # Boundaries: K >= 4096 at M=13..16 keeps tile_n=32; N < 16384 stays off warps=16;
-    # K=1024 stays on tile_n=32/64; M=17..32 keeps tile_n=64.
+    # MXFP4 remains invariant (does not expose or default to warps=16 on SM121).
+    q_mxfp4 = _q(8, 262144, 3072, recipe="mxfp4", ws=0)
+    assert TUNING.default_config(q_mxfp4, sm121).mma_warps != 16
+    assert all(c.mma_warps != 16 for _, c in TUNING.choices(q_mxfp4, sm121))
+
+    # Boundaries: K >= 4096 at M=13..16 keeps tile_n=32; N < 131072 and K < 3072 stay on pre-existing defaults.
     for m, n, k, exp_tn, exp_w in (
         (13, 151936, 4096, 32, 8),
         (16, 248320, 4096, 32, 8),
         (16, 151936, 5120, 32, 4),
-        (8, 24576, 1024, 32, 4),
-        (1, 12288, 4096, 16, 4),
+        (8, 24576, 4096, 32, 8),
+        (16, 24576, 2560, 64, 4),
+        (1, 151936, 2560, 32, 4),
         (24, 262144, 3072, 64, 4),
         (32, 262144, 3072, 64, 4),
     ):
@@ -1580,17 +1584,16 @@ def test_sm121_nvfp4_vocab_warps16_and_tma_m81_160_defaults() -> None:
             ),
         )
 
-    # NVFP4 wide A16 TMA M=81..160 uses tile_m=32, tile_n=64 (M<=96) / 128 (97..160), tile_k=64.
+    # NVFP4 vocab A16 TMA M=81..160 (N >= 131072) uses tile_m=32, tile_n=64 (M<=96) / 128 (97..160), tile_k=64.
     for m, n, k, exp_tn in (
         (81, 262144, 3072, 64),
         (96, 262144, 3072, 64),
         (96, 131072, 3072, 64),
-        (96, 8192, 4096, 64),
+        (96, 248320, 4096, 64),
         (97, 131072, 3072, 128),
         (128, 262144, 3072, 128),
         (128, 131072, 3072, 128),
         (160, 131072, 3072, 128),
-        (160, 8192, 4096, 128),
     ):
         _check(
             _q(m, n, k, ws=0),
@@ -1600,17 +1603,13 @@ def test_sm121_nvfp4_vocab_warps16_and_tma_m81_160_defaults() -> None:
             ),
         )
 
-    # M > 160 keeps tile_m=128, tile_n=128; N < 8192 stays on existing default.
-    _check(
-        _q(192, 131072, 3072, ws=0),
-        sm121,
-        BlockscaledConfig(mode="a16", tile_m=128, tile_n=128, tile_k=64, split_k=1),
-    )
-    _check(
-        _q(96, 4096, 4096, ws=0),
-        sm121,
-        BlockscaledConfig(mode="a16", tile_m=128, tile_n=128, tile_k=64, split_k=1),
-    )
+    # M > 160 and N < 131072 stay on existing TMA default.
+    for m, n, k in ((192, 131072, 3072), (96, 65536, 3072)):
+        _check(
+            _q(m, n, k, ws=0),
+            sm121,
+            BlockscaledConfig(mode="a16", tile_m=128, tile_n=128, tile_k=64, split_k=1),
+        )
 
     # SM120, SM103, and deviceless defaults and candidate spaces remain invariant.
     q_dh = _q(8, 262144, 3072)
@@ -1645,11 +1644,12 @@ def test_sm121_nvfp4_vocab_warps16_and_tma_m81_160_defaults() -> None:
 @pytest.mark.parametrize(
     "m,n,k,expected_backend,expected_tm,expected_tn,expected_warps",
     [
-        (4, 16384, 3072, "tc_gemv", 16, 16, 16),
-        (16, 16384, 3072, "tc_gemv", 16, 16, 16),
-        (12, 16384, 4096, "tc_gemv", 16, 16, 16),
-        (96, 8192, 3072, "auto", 32, 64, None),
-        (128, 8192, 3072, "auto", 32, 128, None),
+        (4, 131072, 3072, "tc_gemv", 16, 16, 16),
+        (16, 131072, 3072, "tc_gemv", 16, 16, 16),
+        (12, 131072, 4096, "tc_gemv", 16, 16, 16),
+        (81, 131072, 3072, "auto", 32, 64, None),
+        (96, 131072, 3072, "auto", 32, 64, None),
+        (128, 131072, 3072, "auto", 32, 128, None),
     ],
 )
 def test_sm121_nvfp4_vocab_default_cuda_graph_parity(
@@ -1675,7 +1675,6 @@ def test_sm121_nvfp4_vocab_default_cuda_graph_parity(
 
     torch.manual_seed(12100 + m * 17 + k)
     x = (torch.randn((m, k), dtype=torch.bfloat16, device=device) * 0.25).contiguous()
-    # Pack deterministic NVFP4 weights (nibbles in [-6, 6] E2M1 codes, unit scales).
     values = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device=device)
     scales = torch.full((n, k // 16), 0.5, dtype=torch.float8_e4m3fn, device=device)
     gain = torch.tensor([0.05], dtype=torch.float32, device=device)
