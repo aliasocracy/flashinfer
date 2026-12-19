@@ -123,7 +123,13 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
         raise ValueError("unsupported DSA source layout")
     if query.mode not in ("decode", "prefill"):
         raise ValueError("unsupported DSA mode")
-    if query.route not in ("auto", "paged_fused", "paged_tiled", "packed_contiguous"):
+    if query.route not in (
+        "auto",
+        "paged_fused",
+        "paged_tiled",
+        "packed_contiguous",
+        "prefill_fused",
+    ):
         raise ValueError("unsupported DSA route")
     if query.page_size <= 0 or query.max_q_rows <= 0 or query.top_k <= 0:
         raise ValueError("DSA capacities must be positive")
@@ -139,6 +145,25 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
         raise ValueError(
             "FP8 indexer does not support MXFP4 hierarchical block export or newest gating"
         )
+    if query.route == "prefill_fused" and query.cache_format == "fp8":
+        from .fp8_prefill_fused import supports_fp8_prefill_fused
+
+        if query.source_layout != "paged":
+            raise ValueError("prefill_fused route requires paged source layout")
+        if str(query.score_mode) != "dsa":
+            raise ValueError("prefill_fused route requires score_mode=dsa")
+        if not (bool(query.shared_page_table) or query.mode == "prefill"):
+            raise ValueError(
+                "prefill_fused route requires shared page table or prefill mode"
+            )
+        if not supports_fp8_prefill_fused(
+            num_heads=int(query.num_q_heads),
+            head_dim=128,
+            page_size=int(query.page_size),
+            topk=int(query.top_k),
+            shared_page_table=True,
+        ):
+            raise ValueError("prefill_fused route is unavailable for this query")
     if query.cache_format == "mxfp4":
         if query.route not in ("auto", "paged_fused"):
             raise ValueError("MXFP4 route must be auto or paged_fused")
@@ -357,6 +382,7 @@ def _tuning_ctas(query: DsaIndexerQuery, device: DeviceIdentity | None) -> int:
     if query.source_layout != "paged" or query.route in (
         "paged_tiled",
         "packed_contiguous",
+        "prefill_fused",
     ):
         return 0
     if query.shared_page_table or query.mode == "prefill":

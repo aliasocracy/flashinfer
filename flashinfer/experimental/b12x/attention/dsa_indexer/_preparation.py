@@ -6,6 +6,8 @@ created only after a session chose and admitted the immutable configuration.
 
 from __future__ import annotations
 
+import os
+
 from collections.abc import Mapping
 from dataclasses import replace
 from types import MappingProxyType
@@ -248,6 +250,9 @@ def _compile_indexer_context_key(query_payload, config_payload, ordinal):
         from ._mxfp4_preparation import _fused_mxfp4_env_key
 
         return _fused_mxfp4_env_key(query_payload, config_payload, ordinal)
+    fused_prefill_env = os.getenv("B12X_FUSED_FP8_PREFILL")
+    if fused_prefill_env:
+        return (("B12X_FUSED_FP8_PREFILL", fused_prefill_env),)
     return ()
 
 
@@ -303,7 +308,7 @@ def compile_indexer(query_payload, config_payload, ordinal):
             allow_transient_fold_buffers=False,
             launcher_sink=gathered,
         )
-        if binding.route != "paged_fused":
+        if binding.route not in ("paged_fused", "prefill_fused"):
             # A single live supertile combines the first and final top-k arms.
             short_width = min(
                 query.max_page_table_width,
@@ -370,6 +375,12 @@ def compile_indexer(query_payload, config_payload, ordinal):
         if len(resolved) != 1:
             raise RuntimeError("prepared fused DSA route did not resolve one launcher")
         return {"fused": resolved[0]}
+    if route == "prefill_fused":
+        if len(resolved) != 1:
+            raise RuntimeError(
+                "prepared fused prefill DSA route did not resolve one launcher"
+            )
+        return {"prefill_fused": resolved[0]}
     if route == "packed_contiguous":
         if "gather" not in gathered or not resolved:
             raise RuntimeError(
