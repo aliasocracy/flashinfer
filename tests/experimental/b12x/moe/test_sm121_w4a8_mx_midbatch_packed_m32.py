@@ -713,23 +713,9 @@ def test_sm121_midbatch_packed_m32_gpu_cudagraph_parity(
                 x_buf, enc.values, enc.scale_rows, enc.scale_mma, min_amax=0.0
             )
         )
-        with PreparationSession(device=device, autotune=False, compile_workers=0) as qs:
-            qs.prepare(
-                (
-                    q_plan.request(
-                        name="quant",
-                        prepare_call=lambda st: PreparedCall(
-                            run=lambda: st.run(
-                                x_buf, enc.values, enc.scale_rows, enc.scale_mma
-                            )
-                        ),
-                    ),
-                )
-            )
-        mxfp8.quantize_dense_rows(x_buf, a_vals, a_scales, smma, plan=q_plan)
         bind_in = {"a": a_vals, "a_scales": a_scales}
     else:
-        q_plan = a_vals = a_scales = smma = None
+        q_plan = enc = a_vals = a_scales = smma = None
         bind_in = {"a": x_buf}
 
     ids_buf, w_buf = _make_routes(num_tokens, num_experts, top_k, "uniform", device, 17)
@@ -783,62 +769,87 @@ def test_sm121_midbatch_packed_m32_gpu_cudagraph_parity(
 
         return _prep
 
+    from b12x._lib.runtime_control import kernel_resolution_guard
+
+    requests = [
+        ep_def.request(name="def", prepare_call=_make_prep("def", out_def)),
+        ep_base.request(name="base", prepare_call=_make_prep("base", out_base)),
+    ]
+    if prequant:
+        requests.insert(
+            0,
+            q_plan.request(
+                name="quant",
+                prepare_call=lambda st: PreparedCall(
+                    run=lambda: st.run(x_buf, enc.values, enc.scale_rows, enc.scale_mma)
+                ),
+            ),
+        )
+
     with PreparationSession(device=device, autotune=False, compile_workers=4) as sess:
-        sess.prepare(
-            (
-                ep_def.request(name="def", prepare_call=_make_prep("def", out_def)),
-                ep_base.request(name="base", prepare_call=_make_prep("base", out_base)),
-            )
-        )
+        sess.prepare(tuple(requests))
+        st_def, bd_def, _ = box["def"]
+        st_base, bd_base, _ = box["base"]
+        assert st_def.config.backend == "dynamic"
+        assert st_def.config.dynamic_tile_m == 32
+        assert st_def.config.packed_m32 is True
+        assert st_def.config.split_phase_pdl is False
+        assert st_base.config.packed_m32 is False
+        sess.freeze()
 
-    st_def, bd_def, _ = box["def"]
-    st_base, bd_base, _ = box["base"]
-    assert st_def.config.backend == "dynamic"
-    assert st_def.config.dynamic_tile_m == 32
-    assert st_def.config.packed_m32 is True
-    assert st_def.config.split_phase_pdl is False
-    assert st_base.config.packed_m32 is False
+        g_def = torch.cuda.CUDAGraph()
+        g_base = torch.cuda.CUDAGraph()
+        try:
+            with kernel_resolution_guard("SM121 W4A8-MX midbatch packed_m32 parity"):
+                if prequant:
+                    mxfp8.quantize_dense_rows(
+                        x_buf, a_vals, a_scales, smma, plan=q_plan
+                    )
+                # Warmup and capture CUDA graphs inside the frozen session.
+                st_def.run(bd_def)
+                st_base.run(bd_base)
+                torch.cuda.synchronize()
+                with torch.cuda.graph(g_def):
+                    st_def.run(bd_def)
+                with torch.cuda.graph(g_base):
+                    st_base.run(bd_base)
+                torch.cuda.synchronize()
 
-    # Warmup and capture CUDA graphs for both default and baseline.
-    st_def.run(bd_def)
-    st_base.run(bd_base)
-    torch.cuda.synchronize()
-    g_def = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g_def):
-        st_def.run(bd_def)
-    g_base = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g_base):
-        st_base.run(bd_base)
-    torch.cuda.synchronize()
-
-    # Live input + routing mutation across uniform and skewed Zipf distributions.
-    for step, dist in enumerate(("uniform", "zipf")):
-        new_x = (torch.randn((num_tokens, hidden_size), generator=gen) * 0.25).to(
-            device=device, dtype=torch.bfloat16
-        )
-        x_buf.copy_(new_x)
-        if prequant:
-            mxfp8.quantize_dense_rows(x_buf, a_vals, a_scales, smma, plan=q_plan)
-        new_ids, new_w = _make_routes(
-            num_tokens, num_experts, top_k, dist, device, 100 + step
-        )
-        ids_buf.copy_(new_ids)
-        w_buf.copy_(new_w)
-        out_def.fill_(float("nan"))
-        out_base.fill_(float("nan"))
-        g_def.replay()
-        g_base.replay()
-        torch.cuda.synchronize()
-        assert torch.isfinite(out_def).all()
-        assert torch.isfinite(out_base).all()
-        cos = torch.nn.functional.cosine_similarity(
-            out_def.float().reshape(-1), out_base.float().reshape(-1), dim=0
-        ).item()
-        max_abs = (out_def.float() - out_base.float()).abs().max().item()
-        scale = out_base.float().abs().max().item()
-        assert cos > 0.9999, (
-            f"cosine mismatch ({dist}): cos={cos:.6f} max_abs={max_abs:.6f}"
-        )
-        assert max_abs <= max(2e-2, 5e-2 * scale), (
-            f"abs mismatch ({dist}): max_abs={max_abs:.6f} scale={scale:.6f}"
-        )
+                # Live input + routing mutation across uniform and skewed Zipf distributions.
+                for step, dist in enumerate(("uniform", "zipf")):
+                    new_x = (
+                        torch.randn((num_tokens, hidden_size), generator=gen) * 0.25
+                    ).to(device=device, dtype=torch.bfloat16)
+                    x_buf.copy_(new_x)
+                    if prequant:
+                        mxfp8.quantize_dense_rows(
+                            x_buf, a_vals, a_scales, smma, plan=q_plan
+                        )
+                    new_ids, new_w = _make_routes(
+                        num_tokens, num_experts, top_k, dist, device, 100 + step
+                    )
+                    ids_buf.copy_(new_ids)
+                    w_buf.copy_(new_w)
+                    out_def.fill_(float("nan"))
+                    out_base.fill_(float("nan"))
+                    g_def.replay()
+                    g_base.replay()
+                    torch.cuda.synchronize()
+                    assert torch.isfinite(out_def).all()
+                    assert torch.isfinite(out_base).all()
+                    cos = torch.nn.functional.cosine_similarity(
+                        out_def.float().reshape(-1),
+                        out_base.float().reshape(-1),
+                        dim=0,
+                    ).item()
+                    max_abs = (out_def.float() - out_base.float()).abs().max().item()
+                    scale = out_base.float().abs().max().item()
+                    assert cos > 0.9999, (
+                        f"cosine mismatch ({dist}): cos={cos:.6f} max_abs={max_abs:.6f}"
+                    )
+                    assert max_abs <= max(2e-2, 5e-2 * scale), (
+                        f"abs mismatch ({dist}): max_abs={max_abs:.6f} scale={scale:.6f}"
+                    )
+        finally:
+            g_def.reset()
+            g_base.reset()
