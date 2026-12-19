@@ -6,8 +6,6 @@ created only after a session chose and admitted the immutable configuration.
 
 from __future__ import annotations
 
-import os
-
 from collections.abc import Mapping
 from dataclasses import replace
 from types import MappingProxyType
@@ -219,6 +217,15 @@ def _fake(descriptor, device):
 
 
 def _scratch_caps(query, *, device, config):
+    k_desc = query.operands.get("index_k_cache")
+    q_desc = query.operands.get("q_fp8")
+    k_stride = (
+        int(k_desc["strides"][0])
+        if k_desc is not None and len(k_desc["strides"]) >= 1
+        else None
+    )
+    k_align = None if k_desc is None else int(k_desc["alignment"])
+    q_align = None if q_desc is None else int(q_desc["alignment"])
     return B12XIndexerScratchCaps(
         device=device,
         source_layout=query.source_layout,
@@ -242,6 +249,9 @@ def _scratch_caps(query, *, device, config):
         num_idx_heads=query.num_idx_heads,
         reserve_sms=query.reserve_sms,
         active_sm_count=query.active_sm_count,
+        index_k_cache_row_stride=k_stride,
+        index_k_cache_alignment=k_align,
+        q_fp8_alignment=q_align,
     )
 
 
@@ -250,9 +260,10 @@ def _compile_indexer_context_key(query_payload, config_payload, ordinal):
         from ._mxfp4_preparation import _fused_mxfp4_env_key
 
         return _fused_mxfp4_env_key(query_payload, config_payload, ordinal)
-    fused_prefill_env = os.getenv("B12X_FUSED_FP8_PREFILL")
-    if fused_prefill_env:
-        return (("B12X_FUSED_FP8_PREFILL", fused_prefill_env),)
+    from .fp8_prefill_fused import fp8_prefill_fused_auto_env_enabled
+
+    if fp8_prefill_fused_auto_env_enabled():
+        return (("B12X_FUSED_FP8_PREFILL", "1"),)
     return ()
 
 
@@ -380,7 +391,11 @@ def compile_indexer(query_payload, config_payload, ordinal):
             raise RuntimeError(
                 "prepared fused prefill DSA route did not resolve one launcher"
             )
-        return {"prefill_fused": resolved[0]}
+        write_scores = descriptors["output_scores"] is not None
+        weights_bf16 = descriptors["query_weights"]["dtype"] == "bfloat16"
+        return {
+            "prefill_fused": (resolved[0], write_scores, weights_bf16),
+        }
     if route == "packed_contiguous":
         if "gather" not in gathered or not resolved:
             raise RuntimeError(

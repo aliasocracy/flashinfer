@@ -150,18 +150,25 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
 
         if query.source_layout != "paged":
             raise ValueError("prefill_fused route requires paged source layout")
-        if str(query.score_mode) != "dsa":
-            raise ValueError("prefill_fused route requires score_mode=dsa")
-        if not (bool(query.shared_page_table) or query.mode == "prefill"):
-            raise ValueError(
-                "prefill_fused route requires shared page table or prefill mode"
-            )
+        k_desc = query.operands.get("index_k_cache")
+        q_desc = query.operands.get("q_fp8")
+        k_stride = (
+            int(k_desc["strides"][0])
+            if k_desc is not None and len(k_desc["strides"]) >= 1
+            else None
+        )
+        k_align = None if k_desc is None else int(k_desc["alignment"])
+        q_align = None if q_desc is None else int(q_desc["alignment"])
         if not supports_fp8_prefill_fused(
             num_heads=int(query.num_q_heads),
             head_dim=128,
             page_size=int(query.page_size),
             topk=int(query.top_k),
-            shared_page_table=True,
+            shared_page_table=bool(query.shared_page_table),
+            score_mode=str(query.score_mode),
+            k_cache_row_stride=k_stride,
+            k_cache_alignment=k_align,
+            q_fp8_alignment=q_align,
         ):
             raise ValueError("prefill_fused route is unavailable for this query")
     if query.cache_format == "mxfp4":

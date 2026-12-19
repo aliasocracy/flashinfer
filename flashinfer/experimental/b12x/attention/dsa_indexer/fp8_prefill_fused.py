@@ -12,6 +12,7 @@ block-wide 10+10+6+6 radix selection. Eliminates materializing dense
 
 from __future__ import annotations
 
+from functools import lru_cache
 import os
 
 import cuda.bindings.driver as cuda
@@ -53,6 +54,7 @@ from b12x.attention.dsa_indexer.tiled_topk import (
 )
 
 _PAGE_SIZE = 64
+_FP8_PREFILL_FUSED_Q_TILE = 16
 _FP8_PREFILL_FUSED_THREADS = 512
 _FP8_PREFILL_FUSED_WARPS = _FP8_PREFILL_FUSED_THREADS // 32
 _FP8_PREFILL_FUSED_PAGES_PER_STEP = 4
@@ -83,13 +85,13 @@ def fp8_prefill_fused_carry_cap(topk: int) -> int:
 
 
 def fp8_prefill_fused_q_tile(num_heads: int) -> int:
-    """Default queries-per-CTA tile sized for L2-resident carry and 99 KB SMEM."""
+    """Queries-per-CTA tile sized for L2-resident carry and 99 KB SMEM."""
     num_heads = int(num_heads)
     if num_heads <= 0 or num_heads > _FP8_PREFILL_FUSED_MAX_HEADS:
         raise ValueError(
             f"fp8 prefill fused indexer requires 0 < num_heads <= {_FP8_PREFILL_FUSED_MAX_HEADS}, got {num_heads}"
         )
-    return 16
+    return _FP8_PREFILL_FUSED_Q_TILE
 
 
 def fp8_prefill_fused_num_ctas(
@@ -140,6 +142,12 @@ def fp8_prefill_fused_scratch_shapes(
     return num_ctas, qt, ccap
 
 
+def fp8_prefill_fused_auto_env_enabled() -> bool:
+    """Return whether ``B12X_FUSED_FP8_PREFILL`` enables SM121 auto-selection."""
+    raw = os.getenv("B12X_FUSED_FP8_PREFILL", "0").strip().lower()
+    return raw in {"1", "true", "on", "yes"}
+
+
 def supports_fp8_prefill_fused(
     *,
     num_heads: int,
@@ -147,12 +155,23 @@ def supports_fp8_prefill_fused(
     page_size: int,
     topk: int,
     shared_page_table: bool,
+    score_mode: str = "dsa",
     force_newest_tokens: int = 0,
     dcp_world_size: int = 1,
+    k_cache_row_stride: int | None = None,
+    k_cache_alignment: int | None = None,
+    q_fp8_alignment: int | None = None,
 ) -> bool:
     """Return whether a planar-FP8 indexer call can run on the fused prefill kernel."""
+    if k_cache_row_stride is not None and int(k_cache_row_stride) % 16 != 0:
+        return False
+    if k_cache_alignment is not None and int(k_cache_alignment) < 16:
+        return False
+    if q_fp8_alignment is not None and int(q_fp8_alignment) < 16:
+        return False
     return (
         bool(shared_page_table)
+        and str(score_mode) == "dsa"
         and int(head_dim) == _INDEX_HEAD_DIM
         and int(page_size) == _PAGE_SIZE
         and 0 < int(num_heads) <= _FP8_PREFILL_FUSED_MAX_HEADS
@@ -179,20 +198,23 @@ def resolve_fp8_prefill_fused_auto(
     score_mode: str = "dsa",
     force_newest_tokens: int = 0,
     dcp_world_size: int = 1,
+    k_cache_row_stride: int | None = None,
+    k_cache_alignment: int | None = None,
+    q_fp8_alignment: int | None = None,
 ) -> bool:
     """Return whether ``route="auto"`` selects the fused FP8 prefill kernel.
 
-    Auto-selection is gated to SM121 long-context, multi-query planar-FP8
-    prefill shapes (``num_heads == 4``, ``max_q_rows >= 512``,
-    ``max_width_tokens >= 32768``) where the fused kernel beats
-    ``packed_contiguous`` on both latency and scratch memory. SM120, SM103, and
-    device-agnostic plans retain their existing ``packed_contiguous`` default.
+    Default ``route="auto"`` retains ``packed_contiguous`` so fixed-capacity
+    serving plans do not regress on short live contexts or small query batches.
+    Setting ``B12X_FUSED_FP8_PREFILL=1`` opts ``route="auto"`` into
+    ``prefill_fused`` on SM121 long-context 4-head planar-FP8 prefill plans
+    (``max_q_rows >= 512``, ``max_width_tokens >= 32768``, 16-byte-aligned
+    cache stride and operand pointers when declared). Callers can also select
+    ``route="prefill_fused"`` explicitly without the environment variable.
     """
-    if os.getenv("B12X_FUSED_FP8_PREFILL", "1") == "0":
+    if not fp8_prefill_fused_auto_env_enabled():
         return False
     if compute_capability != (12, 1):
-        return False
-    if str(score_mode) != "dsa":
         return False
     if int(num_heads) != 4:
         return False
@@ -206,8 +228,12 @@ def resolve_fp8_prefill_fused_auto(
         page_size=page_size,
         topk=topk,
         shared_page_table=shared_page_table,
+        score_mode=score_mode,
         force_newest_tokens=force_newest_tokens,
         dcp_world_size=dcp_world_size,
+        k_cache_row_stride=k_cache_row_stride,
+        k_cache_alignment=k_cache_alignment,
+        q_fp8_alignment=q_fp8_alignment,
     )
 
 
@@ -628,10 +654,9 @@ def _issue_4page_step(
 class MultiQueryFusedFP8Kernel:
     """Persistent multi-query fused planar-FP8 prefill indexer kernel.
 
-    Processes ``q_tile`` queries (16 default, 32 optional for ``H <= 4``) per CTA
-    tile using 512 threads (16 warps, 1 CTA/SM) and 4-page (256-token) K
-    super-tiles double-buffered in shared memory aliased with the SMEM-cached
-    10+10+6+6 radix selection workspace.
+    Processes 16 queries per CTA tile using 512 threads (16 warps, 1 CTA/SM)
+    and 4-page (256-token) K super-tiles double-buffered in shared memory
+    aliased with the SMEM-cached 10+10+6+6 radix selection workspace.
     """
 
     def __init__(
@@ -653,8 +678,10 @@ class MultiQueryFusedFP8Kernel:
         self.write_scores = bool(write_scores)
         self.weights_bf16 = bool(weights_bf16)
         self.threads = _FP8_PREFILL_FUSED_THREADS
-        if self.q_tile not in (16, 32):
-            raise ValueError(f"q_tile must be 16 or 32, got {self.q_tile}")
+        if self.q_tile != _FP8_PREFILL_FUSED_Q_TILE:
+            raise ValueError(
+                f"q_tile must be {_FP8_PREFILL_FUSED_Q_TILE}, got {self.q_tile}"
+            )
         if self.carry_cap <= self.topk + _FP8_PREFILL_FUSED_STEP_TOKENS:
             raise ValueError(
                 f"carry_cap ({self.carry_cap}) must exceed topk + {_FP8_PREFILL_FUSED_STEP_TOKENS}"
@@ -857,19 +884,11 @@ class MultiQueryFusedFP8Kernel:
         ks_cp_dst_off = cp_page_slot * Int32(_PAGE_SIZE * 4) + tx_in_page * Int32(16)
         ks_cp_src_off = Int64(_PAGE_SIZE * _INDEX_HEAD_DIM + tx_in_page * Int32(16))
 
-        if cutlass.const_expr(q_tile == 32):
-            warp_q = warp >> Int32(3)
-            warp_k = warp & Int32(7)
-            my_page_slot = warp_k >> Int32(1)
-            k_tok_base_in_page = (warp_k & Int32(1)) * Int32(32)
-        else:
-            warp_q = Int32(0)
-            warp_k = warp
-            my_page_slot = warp_k >> Int32(2)
-            k_tok_base_in_page = (warp_k & Int32(3)) * Int32(16)
+        my_page_slot = warp >> Int32(2)
+        k_tok_base_in_page = (warp & Int32(3)) * Int32(16)
 
-        q_lo_local = warp_q * Int32(16) + group_id
-        q_hi_local = q_lo_local + Int32(8)
+        q_lo_local = group_id
+        q_hi_local = group_id + Int32(8)
 
         q_row_ldm = lane & Int32(15)
         q_half_ldm = lane >> Int32(4)
@@ -882,7 +901,6 @@ class MultiQueryFusedFP8Kernel:
         cta_carry_base = Int64(block_id * Int32(q_tile * carry_cap))
         num_q_tiles = (q_rows + Int32(q_tile - 1)) // Int32(q_tile)
         total_q_vecs = q_tile * num_heads * 8
-        k_sub_iters = 2 if q_tile == 32 else 1
 
         tile_idx = block_id
         while tile_idx < num_q_tiles:
@@ -920,13 +938,11 @@ class MultiQueryFusedFP8Kernel:
                 row_vh = v >> Int32(3)
                 ql = row_vh // Int32(num_heads)
                 h = row_vh - ql * Int32(num_heads)
-                q_sub = ql >> Int32(4)
-                q_in16 = ql & Int32(15)
                 qg = q_base + ql
                 dst_addr = (
                     s_q_base
-                    + (q_sub * Int32(num_heads) + h) * Int32(16 * _INDEX_HEAD_DIM)
-                    + _permuted_offset_128b(q_in16, col, Int32(8)) * Int32(16)
+                    + h * Int32(16 * _INDEX_HEAD_DIM)
+                    + _permuted_offset_128b(ql, col, Int32(8)) * Int32(16)
                 )
                 src_off = Int64(
                     (qg * Int32(num_heads) + h) * Int32(_INDEX_HEAD_DIM)
@@ -944,7 +960,7 @@ class MultiQueryFusedFP8Kernel:
 
             if warp == Int32(0):
                 ml = Int32(s_seqlen[lane]) if lane < Int32(q_tile) else Int32(0)
-                for delta in cutlass.range_constexpr(5):
+                for delta in cutlass.range_constexpr(4):
                     oml = cute.arch.shuffle_sync_bfly(ml, offset=1 << delta)
                     if oml > ml:
                         ml = oml
@@ -1054,126 +1070,121 @@ class MultiQueryFusedFP8Kernel:
                             + Int32(2) * tid
                         )
 
-                        for sub in cutlass.range_constexpr(k_sub_iters):
-                            k_sub_off = Int32(sub * 16)
-                            sum_lo0 = Float32(0.0)
-                            sum_lo1 = Float32(0.0)
-                            sum_lo2 = Float32(0.0)
-                            sum_lo3 = Float32(0.0)
-                            sum_hi0 = Float32(0.0)
-                            sum_hi1 = Float32(0.0)
-                            sum_hi2 = Float32(0.0)
-                            sum_hi3 = Float32(0.0)
+                        sum_lo0 = Float32(0.0)
+                        sum_lo1 = Float32(0.0)
+                        sum_lo2 = Float32(0.0)
+                        sum_lo3 = Float32(0.0)
+                        sum_hi0 = Float32(0.0)
+                        sum_hi1 = Float32(0.0)
+                        sum_hi2 = Float32(0.0)
+                        sum_hi3 = Float32(0.0)
 
-                            for h in cutlass.range_constexpr(num_heads):
-                                a00 = Float32(0.0)
-                                a01 = Float32(0.0)
-                                a02 = Float32(0.0)
-                                a03 = Float32(0.0)
-                                a10 = Float32(0.0)
-                                a11 = Float32(0.0)
-                                a12 = Float32(0.0)
-                                a13 = Float32(0.0)
+                        for h in cutlass.range_constexpr(num_heads):
+                            a00 = Float32(0.0)
+                            a01 = Float32(0.0)
+                            a02 = Float32(0.0)
+                            a03 = Float32(0.0)
+                            a10 = Float32(0.0)
+                            a11 = Float32(0.0)
+                            a12 = Float32(0.0)
+                            a13 = Float32(0.0)
 
-                                q_head_base = s_q_base + (
-                                    warp_q * Int32(num_heads) + Int32(h)
-                                ) * Int32(16 * _INDEX_HEAD_DIM)
-                                for k_step in cutlass.range_constexpr(4):
-                                    qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
-                                        _smem_addr_from_b128_offset(
-                                            q_head_base,
-                                            _permuted_offset_128b(
-                                                q_row_ldm,
-                                                Int32(2 * k_step) + q_half_ldm,
-                                                Int32(8),
-                                            ),
-                                        )
+                            q_head_base = s_q_base + Int32(h * 16 * _INDEX_HEAD_DIM)
+                            for k_step in cutlass.range_constexpr(4):
+                                qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
+                                    _smem_addr_from_b128_offset(
+                                        q_head_base,
+                                        _permuted_offset_128b(
+                                            q_row_ldm,
+                                            Int32(2 * k_step) + q_half_ldm,
+                                            Int32(8),
+                                        ),
                                     )
-                                    b00, b01, b10, b11 = ldmatrix_m8n8x4_b16(
-                                        _smem_addr_from_b128_offset(
-                                            cur_k_base,
-                                            _permuted_offset_128b(
-                                                k_row_ldm_base + k_sub_off,
-                                                Int32(2 * k_step) + k_half_ldm,
-                                                Int32(8),
-                                            ),
-                                        )
+                                )
+                                b00, b01, b10, b11 = ldmatrix_m8n8x4_b16(
+                                    _smem_addr_from_b128_offset(
+                                        cur_k_base,
+                                        _permuted_offset_128b(
+                                            k_row_ldm_base,
+                                            Int32(2 * k_step) + k_half_ldm,
+                                            Int32(8),
+                                        ),
                                     )
-                                    a00, a01, a02, a03 = mma_m16n8k32_f32_e4m3(
-                                        a00, a01, a02, a03, qa0, qa1, qa2, qa3, b00, b01
-                                    )
-                                    a10, a11, a12, a13 = mma_m16n8k32_f32_e4m3(
-                                        a10, a11, a12, a13, qa0, qa1, qa2, qa3, b10, b11
-                                    )
+                                )
+                                a00, a01, a02, a03 = mma_m16n8k32_f32_e4m3(
+                                    a00, a01, a02, a03, qa0, qa1, qa2, qa3, b00, b01
+                                )
+                                a10, a11, a12, a13 = mma_m16n8k32_f32_e4m3(
+                                    a10, a11, a12, a13, qa0, qa1, qa2, qa3, b10, b11
+                                )
 
-                                if cutlass.const_expr(num_heads <= 4):
-                                    wl = w_lo_reg[h]
-                                    wh = w_hi_reg[h]
-                                else:
-                                    wl = Float32(
-                                        s_w[q_lo_local * Int32(num_heads) + Int32(h)]
-                                    )
-                                    wh = Float32(
-                                        s_w[q_hi_local * Int32(num_heads) + Int32(h)]
-                                    )
-                                sum_lo0 = sum_lo0 + fmax_f32(a00, Float32(0.0)) * wl
-                                sum_lo1 = sum_lo1 + fmax_f32(a01, Float32(0.0)) * wl
-                                sum_hi0 = sum_hi0 + fmax_f32(a02, Float32(0.0)) * wh
-                                sum_hi1 = sum_hi1 + fmax_f32(a03, Float32(0.0)) * wh
-                                sum_lo2 = sum_lo2 + fmax_f32(a10, Float32(0.0)) * wl
-                                sum_lo3 = sum_lo3 + fmax_f32(a11, Float32(0.0)) * wl
-                                sum_hi2 = sum_hi2 + fmax_f32(a12, Float32(0.0)) * wh
-                                sum_hi3 = sum_hi3 + fmax_f32(a13, Float32(0.0)) * wh
+                            if cutlass.const_expr(num_heads <= 4):
+                                wl = w_lo_reg[h]
+                                wh = w_hi_reg[h]
+                            else:
+                                wl = Float32(
+                                    s_w[q_lo_local * Int32(num_heads) + Int32(h)]
+                                )
+                                wh = Float32(
+                                    s_w[q_hi_local * Int32(num_heads) + Int32(h)]
+                                )
+                            sum_lo0 = sum_lo0 + fmax_f32(a00, Float32(0.0)) * wl
+                            sum_lo1 = sum_lo1 + fmax_f32(a01, Float32(0.0)) * wl
+                            sum_hi0 = sum_hi0 + fmax_f32(a02, Float32(0.0)) * wh
+                            sum_hi1 = sum_hi1 + fmax_f32(a03, Float32(0.0)) * wh
+                            sum_lo2 = sum_lo2 + fmax_f32(a10, Float32(0.0)) * wl
+                            sum_lo3 = sum_lo3 + fmax_f32(a11, Float32(0.0)) * wl
+                            sum_hi2 = sum_hi2 + fmax_f32(a12, Float32(0.0)) * wh
+                            sum_hi3 = sum_hi3 + fmax_f32(a13, Float32(0.0)) * wh
 
-                            ks_idx = ks_stage_base + k_sub_off
-                            ks0 = Float32(s_ks[ks_idx])
-                            ks1 = Float32(s_ks[ks_idx + Int32(1)])
-                            ks2 = Float32(s_ks[ks_idx + Int32(8)])
-                            ks3 = Float32(s_ks[ks_idx + Int32(9)])
-                            kg = k_global_base + k_sub_off
+                        ks0 = Float32(s_ks[ks_stage_base])
+                        ks1 = Float32(s_ks[ks_stage_base + Int32(1)])
+                        ks2 = Float32(s_ks[ks_stage_base + Int32(8)])
+                        ks3 = Float32(s_ks[ks_stage_base + Int32(9)])
+                        kg = k_global_base
 
-                            _admit_quad_4(
-                                q_lo_local,
-                                sum_lo0 * ks0,
-                                sum_lo1 * ks1,
-                                sum_lo2 * ks2,
-                                sum_lo3 * ks3,
-                                kg,
-                                kg + Int32(1),
-                                kg + Int32(8),
-                                kg + Int32(9),
-                                q_sl_lo,
-                                q_cut_lo,
-                                group_id,
-                                tid,
-                                s_count_addr,
-                                need_trim_addr,
-                                Int32(trim_trigger),
-                                carry_pairs,
-                                cta_carry_base,
-                                carry_cap,
-                            )
-                            _admit_quad_4(
-                                q_hi_local,
-                                sum_hi0 * ks0,
-                                sum_hi1 * ks1,
-                                sum_hi2 * ks2,
-                                sum_hi3 * ks3,
-                                kg,
-                                kg + Int32(1),
-                                kg + Int32(8),
-                                kg + Int32(9),
-                                q_sl_hi,
-                                q_cut_hi,
-                                group_id,
-                                tid,
-                                s_count_addr,
-                                need_trim_addr,
-                                Int32(trim_trigger),
-                                carry_pairs,
-                                cta_carry_base,
-                                carry_cap,
-                            )
+                        _admit_quad_4(
+                            q_lo_local,
+                            sum_lo0 * ks0,
+                            sum_lo1 * ks1,
+                            sum_lo2 * ks2,
+                            sum_lo3 * ks3,
+                            kg,
+                            kg + Int32(1),
+                            kg + Int32(8),
+                            kg + Int32(9),
+                            q_sl_lo,
+                            q_cut_lo,
+                            group_id,
+                            tid,
+                            s_count_addr,
+                            need_trim_addr,
+                            Int32(trim_trigger),
+                            carry_pairs,
+                            cta_carry_base,
+                            carry_cap,
+                        )
+                        _admit_quad_4(
+                            q_hi_local,
+                            sum_hi0 * ks0,
+                            sum_hi1 * ks1,
+                            sum_hi2 * ks2,
+                            sum_hi3 * ks3,
+                            kg,
+                            kg + Int32(1),
+                            kg + Int32(8),
+                            kg + Int32(9),
+                            q_sl_hi,
+                            q_cut_hi,
+                            group_id,
+                            tid,
+                            s_count_addr,
+                            need_trim_addr,
+                            Int32(trim_trigger),
+                            carry_pairs,
+                            cta_carry_base,
+                            carry_cap,
+                        )
 
                     cute.arch.sync_threads()
 
@@ -1351,6 +1362,7 @@ class MultiQueryFusedFP8Kernel:
             tile_idx += grid_dim
 
 
+@lru_cache(maxsize=64)
 def _build_fp8_prefill_fused_kernel(
     *,
     num_heads: int,
@@ -1369,6 +1381,12 @@ def _build_fp8_prefill_fused_kernel(
         output_physical_slots=output_physical_slots,
         write_scores=write_scores,
         weights_bf16=weights_bf16,
+    )
+
+
+def _has_real_storage(tensor: torch.Tensor) -> bool:
+    return (
+        tensor.numel() > 0 and not tensor.is_meta and not hasattr(tensor, "fake_mode")
     )
 
 
@@ -1400,6 +1418,11 @@ def run_fp8_prefill_fused(
         raise ValueError(f"q_fp8 must be float8_e4m3fn, got {q_fp8.dtype}")
     if not q_fp8.is_contiguous():
         raise ValueError("q_fp8 must be contiguous")
+    if _has_real_storage(q_fp8) and q_fp8.data_ptr() % 16 != 0:
+        raise ValueError(
+            "fp8 prefill fused indexer requires 16-byte-aligned q_fp8 storage, "
+            f"got data_ptr={q_fp8.data_ptr()}"
+        )
 
     if weights.ndim == 3 and weights.shape[2] == 1:
         weights_2d = weights.squeeze(-1)
@@ -1418,6 +1441,10 @@ def run_fp8_prefill_fused(
             f"weights dtype must be float32 or bfloat16, got {weights_2d.dtype}"
         )
     if not weights_2d.is_contiguous():
+        if launcher is not None:
+            raise ValueError(
+                "prepared fp8 prefill fused indexer requires contiguous weights"
+            )
         weights_2d = weights_2d.contiguous()
     weights_bf16 = weights_2d.dtype == torch.bfloat16
 
@@ -1434,6 +1461,28 @@ def run_fp8_prefill_fused(
         raise ValueError(
             f"index_k_cache width must be {expected_width}, got {index_k_cache.shape[1]}"
         )
+    num_cache_pages = int(index_k_cache.shape[0])
+    k_cache_row_stride = int(index_k_cache.stride(0))
+    if num_cache_pages > 1 and k_cache_row_stride < expected_width:
+        raise ValueError(
+            "index_k_cache outer stride must be at least one page wide "
+            f"({expected_width} bytes), got {k_cache_row_stride}"
+        )
+    if num_cache_pages > 0 and k_cache_row_stride % 16 != 0:
+        raise ValueError(
+            "fp8 prefill fused indexer requires 16-byte-aligned index_k_cache row stride, "
+            f"got {k_cache_row_stride}"
+        )
+    if _has_real_storage(index_k_cache) and index_k_cache.data_ptr() % 16 != 0:
+        raise ValueError(
+            "fp8 prefill fused indexer requires 16-byte-aligned index_k_cache storage, "
+            f"got data_ptr={index_k_cache.data_ptr()}"
+        )
+    if real_page_table.ndim != 2:
+        raise ValueError(
+            f"real_page_table must be rank-2, got {tuple(real_page_table.shape)}"
+        )
+
     if topk is None:
         if out_indices is not None:
             topk_val = int(out_indices.shape[1])
@@ -1449,11 +1498,40 @@ def run_fp8_prefill_fused(
         out_indices = torch.empty(
             (q_rows, topk_val), dtype=torch.int32, device=q_fp8.device
         )
+    elif not out_indices.is_contiguous():
+        raise ValueError("out_indices must be contiguous")
+    if out_scores is not None and not out_scores.is_contiguous():
+        raise ValueError("out_scores must be contiguous")
+
     qt = fp8_prefill_fused_q_tile(num_heads) if q_tile is None else int(q_tile)
     ccap = (
         fp8_prefill_fused_carry_cap(topk_val) if carry_cap is None else int(carry_cap)
     )
     write_scores = out_scores is not None
+
+    compiled_launcher = None
+    if launcher is not None:
+        if isinstance(launcher, tuple):
+            if len(launcher) != 3:
+                raise ValueError(
+                    "prepared prefill_fused launcher must be (launcher, write_scores, weights_bf16)"
+                )
+            compiled_launcher, compiled_write_scores, compiled_weights_bf16 = launcher
+            if write_scores != bool(compiled_write_scores):
+                raise ValueError(
+                    "prepared prefill_fused output_scores presence must match the prepared declaration: "
+                    f"prepared write_scores={bool(compiled_write_scores)}, runtime write_scores={write_scores}"
+                )
+            if weights_bf16 != bool(compiled_weights_bf16):
+                raise ValueError(
+                    "prepared prefill_fused query_weights dtype must match the prepared declaration: "
+                    f"prepared weights_bf16={bool(compiled_weights_bf16)}, runtime weights_bf16={weights_bf16}"
+                )
+        else:
+            compiled_launcher = launcher
+
+    if q_rows == 0:
+        return out_indices, out_scores
 
     carry_u64 = carry_pairs.view(torch.int64).reshape(-1)
     if num_ctas is None:
@@ -1463,18 +1541,60 @@ def run_fp8_prefill_fused(
     if int(carry_u64.numel()) < num_ctas * qt * ccap:
         raise ValueError("carry_pairs scratch is too small for planned CTA count")
 
-    page_table_row0 = (
-        real_page_table[0].contiguous()
-        if real_page_table.stride(1) != 1
-        else real_page_table[0]
-    )
+    if real_page_table.stride(1) != 1:
+        if compiled_launcher is not None:
+            raise ValueError(
+                "prepared fp8 prefill fused indexer requires unit inner stride on real_page_table"
+            )
+        page_table_row0 = real_page_table[0].contiguous()
+    else:
+        page_table_row0 = real_page_table[0]
     page_table_width = int(page_table_row0.shape[0])
-    num_cache_pages = int(index_k_cache.shape[0])
-    k_cache_row_stride = int(index_k_cache.stride(0))
 
     has_active_width = 1 if active_width is not None else 0
     active_t = active_width if active_width is not None else seqlens
     scores_t = out_scores if out_scores is not None else out_indices.view(torch.float32)
+
+    q_flat = q_fp8.view(torch.uint8).reshape(-1)
+    w_flat = weights_2d.reshape(-1)
+    k_span = (
+        0
+        if num_cache_pages == 0
+        else (num_cache_pages - 1) * k_cache_row_stride + expected_width
+    )
+    k_flat = index_k_cache.as_strided((k_span,), (1,))
+    pt_flat = page_table_row0.reshape(-1)
+    seq_flat = seqlens.reshape(-1)
+    aw_flat = active_t.reshape(-1)
+    oi_flat = out_indices.reshape(-1)
+    os_flat = scores_t.reshape(-1)
+
+    w_cutlass_dtype = cutlass.BFloat16 if weights_bf16 else cutlass.Float32
+    w_align = 2 if weights_bf16 else 4
+    cute_args = (
+        _to_kernel_tensor(q_flat, cutlass.Uint8, assumed_align=16),
+        _to_kernel_tensor(w_flat, w_cutlass_dtype, assumed_align=w_align),
+        _to_kernel_tensor(k_flat, cutlass.Uint8, assumed_align=16),
+        _to_kernel_tensor(pt_flat, cutlass.Int32, assumed_align=4),
+        _to_kernel_tensor(seq_flat, cutlass.Int32, assumed_align=4),
+        _to_kernel_tensor(aw_flat, cutlass.Int32, assumed_align=4),
+        _to_kernel_tensor(carry_u64, cutlass.Uint64, assumed_align=8),
+        _to_kernel_tensor(oi_flat, cutlass.Int32, assumed_align=4),
+        _to_kernel_tensor(os_flat, cutlass.Float32, assumed_align=4),
+        Int32(q_rows),
+        Int32(page_table_width),
+        Int32(num_cache_pages),
+        Int64(k_cache_row_stride),
+        Int32(has_active_width),
+        Int32(num_ctas),
+        current_cuda_stream(),
+    )
+
+    if compiled_launcher is not None:
+        from b12x._lib.compiler import run_compiled
+
+        run_compiled(compiled_launcher, cute_args)
+        return out_indices, out_scores
 
     kernel = _build_fp8_prefill_fused_kernel(
         num_heads=num_heads,
@@ -1485,41 +1605,6 @@ def run_fp8_prefill_fused(
         write_scores=write_scores,
         weights_bf16=weights_bf16,
     )
-
-    q_flat = q_fp8.view(torch.uint8).reshape(-1)
-    w_flat = weights_2d.reshape(-1)
-    k_flat = index_k_cache.as_strided((num_cache_pages * k_cache_row_stride,), (1,))
-    pt_flat = page_table_row0.reshape(-1)
-    seq_flat = seqlens.reshape(-1)
-    aw_flat = active_t.reshape(-1)
-    oi_flat = out_indices.reshape(-1)
-    os_flat = scores_t.reshape(-1)
-
-    w_cutlass_dtype = cutlass.BFloat16 if weights_bf16 else cutlass.Float32
-    cute_args = (
-        _to_kernel_tensor(q_flat, cutlass.Uint8, assumed_align=16),
-        _to_kernel_tensor(w_flat, w_cutlass_dtype, assumed_align=4),
-        _to_kernel_tensor(k_flat, cutlass.Uint8, assumed_align=16),
-        _to_kernel_tensor(pt_flat, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(seq_flat, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(aw_flat, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(carry_u64, cutlass.Uint64, assumed_align=16),
-        _to_kernel_tensor(oi_flat, cutlass.Int32, assumed_align=16),
-        _to_kernel_tensor(os_flat, cutlass.Float32, assumed_align=16),
-        Int32(q_rows),
-        Int32(page_table_width),
-        Int32(num_cache_pages),
-        Int64(k_cache_row_stride),
-        Int32(has_active_width),
-        Int32(num_ctas),
-        current_cuda_stream(),
-    )
-
-    if launcher is not None:
-        from b12x._lib.compiler import run_compiled
-
-        run_compiled(launcher, cute_args)
-        return out_indices, out_scores
 
     key_tensors = (
         ("q_flat", q_flat),

@@ -10,6 +10,7 @@ from b12x import PreparationSession
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.attention import dsa_indexer
 from b12x.attention.dsa_indexer.fp8_prefill_fused import (
+    MultiQueryFusedFP8Kernel,
     fp8_prefill_fused_scratch_shapes,
     resolve_fp8_prefill_fused_auto,
     run_fp8_prefill_fused,
@@ -31,6 +32,9 @@ def _make_fp8_case(
     page_size: int = 64,
     w_dtype: torch.dtype = torch.float32,
     extra_row_stride: int = 0,
+    positive_offset: int = 0,
+    exact_empty_strided: bool = False,
+    signed_weights: bool = False,
     invalid_last_page: bool = False,
     all_equal: bool = False,
     causal_offset: int | None = None,
@@ -45,14 +49,38 @@ def _make_fp8_case(
     if all_equal:
         q_f32.fill_(0.5)
     q_fp8 = q_f32.to(torch.float8_e4m3fn)
-    weights = (torch.rand(m, h, device=device, dtype=torch.float32) + 0.1).to(w_dtype)
+    if signed_weights:
+        weights = torch.randn(m, h, device=device, dtype=torch.float32).to(w_dtype)
+    else:
+        weights = (torch.rand(m, h, device=device, dtype=torch.float32) + 0.1).to(
+            w_dtype
+        )
     if all_equal:
         weights.fill_(1.0)
     row_bytes = page_size * (d + 4)
-    slab = torch.zeros(
-        num_cache_pages, row_bytes + extra_row_stride, device=device, dtype=torch.uint8
-    )
-    k_cache = slab[:, :row_bytes]
+    if exact_empty_strided:
+        k_cache = torch.empty_strided(
+            (num_cache_pages, row_bytes),
+            (row_bytes + extra_row_stride, 1),
+            device=device,
+            dtype=torch.uint8,
+        )
+    elif positive_offset > 0:
+        slab = torch.zeros(
+            num_cache_pages,
+            positive_offset + row_bytes,
+            device=device,
+            dtype=torch.uint8,
+        )
+        k_cache = slab[:, positive_offset:]
+    else:
+        slab = torch.zeros(
+            num_cache_pages,
+            row_bytes + extra_row_stride,
+            device=device,
+            dtype=torch.uint8,
+        )
+        k_cache = slab[:, :row_bytes]
     k_f32 = (
         torch.randn(num_cache_pages, page_size, d, device=device, dtype=torch.float32)
         * 0.5
@@ -60,9 +88,15 @@ def _make_fp8_case(
     if all_equal:
         k_f32.fill_(0.5)
     k_fp8 = k_f32.to(torch.float8_e4m3fn)
-    k_scales = (
-        torch.rand(num_cache_pages, page_size, device=device, dtype=torch.float32) + 0.2
-    )
+    if signed_weights:
+        k_scales = torch.randn(
+            num_cache_pages, page_size, device=device, dtype=torch.float32
+        )
+    else:
+        k_scales = (
+            torch.rand(num_cache_pages, page_size, device=device, dtype=torch.float32)
+            + 0.2
+        )
     if all_equal:
         k_scales.fill_(1.0)
     k_cache[:, : page_size * d].copy_(
@@ -100,6 +134,13 @@ def test_auto_selection_gates_strictly_to_measured_sm121_shapes(monkeypatch) -> 
         shared_page_table=True,
         compute_capability=(12, 1),
     )
+    # Default route="auto" retains packed_contiguous unless opted in.
+    assert resolve_fp8_prefill_fused_auto(**base) is False
+    monkeypatch.setenv("B12X_FUSED_FP8_PREFILL", "0")
+    assert resolve_fp8_prefill_fused_auto(**base) is False
+
+    # Opt-in via B12X_FUSED_FP8_PREFILL=1 enables qualifying SM121 shapes only.
+    monkeypatch.setenv("B12X_FUSED_FP8_PREFILL", "1")
     assert resolve_fp8_prefill_fused_auto(**base) is True
     assert (
         resolve_fp8_prefill_fused_auto(
@@ -128,14 +169,18 @@ def test_auto_selection_gates_strictly_to_measured_sm121_shapes(monkeypatch) -> 
     assert resolve_fp8_prefill_fused_auto(**{**base, "max_width_tokens": 8192}) is False
     assert resolve_fp8_prefill_fused_auto(**{**base, "max_q_rows": 256}) is False
 
-    # Unmeasured head counts, score modes, and env override stay off.
+    # Unmeasured head counts, score modes, non-shared page tables, and unaligned
+    # operands fall back to packed_contiguous.
     assert resolve_fp8_prefill_fused_auto(**{**base, "num_heads": 8}) is False
     assert resolve_fp8_prefill_fused_auto(**{**base, "score_mode": "msa"}) is False
     assert (
         resolve_fp8_prefill_fused_auto(**{**base, "shared_page_table": False}) is False
     )
-    monkeypatch.setenv("B12X_FUSED_FP8_PREFILL", "0")
-    assert resolve_fp8_prefill_fused_auto(**base) is False
+    assert (
+        resolve_fp8_prefill_fused_auto(**{**base, "k_cache_row_stride": 8452}) is False
+    )
+    assert resolve_fp8_prefill_fused_auto(**{**base, "k_cache_alignment": 4}) is False
+    assert resolve_fp8_prefill_fused_auto(**{**base, "q_fp8_alignment": 8}) is False
 
 
 def test_scratch_plan_explicit_prefill_fused_reduces_workspace_and_validates() -> None:
@@ -186,20 +231,37 @@ def test_scratch_plan_explicit_prefill_fused_reduces_workspace_and_validates() -
     )
     assert cpu_auto.layout.route == "packed_contiguous"
 
-    # Reject decode / non-shared page tables and unsupported capacities.
-    with pytest.raises(ValueError, match="prefill_fused"):
-        plan_indexer_paged_scratch(
-            B12XIndexerPagedScratchCaps(
-                device="cpu",
-                max_q_rows=4,
-                max_page_table_width=64,
-                topk=2048,
-                mode="decode",
-                page_size=64,
-                num_q_heads=4,
-                shared_page_table=False,
-                route="prefill_fused",
+    # Reject decode, prefill with shared_page_table=False, and unaligned strides/pointers.
+    for bad_caps in (
+        dict(mode="decode", shared_page_table=False),
+        dict(mode="prefill", shared_page_table=False),
+        dict(mode="prefill", shared_page_table=True, score_mode="msa"),
+        dict(mode="prefill", shared_page_table=True, index_k_cache_row_stride=8452),
+        dict(mode="prefill", shared_page_table=True, index_k_cache_alignment=4),
+        dict(mode="prefill", shared_page_table=True, q_fp8_alignment=8),
+    ):
+        with pytest.raises(ValueError, match="prefill_fused"):
+            plan_indexer_paged_scratch(
+                B12XIndexerPagedScratchCaps(
+                    device="cpu",
+                    max_q_rows=64,
+                    max_page_table_width=64,
+                    topk=512,
+                    page_size=64,
+                    num_q_heads=4,
+                    route="prefill_fused",
+                    **bad_caps,
+                )
             )
+    with pytest.raises(ValueError, match="q_tile must be 16"):
+        MultiQueryFusedFP8Kernel(
+            num_heads=4,
+            topk=512,
+            q_tile=32,
+            carry_cap=1536,
+            output_physical_slots=False,
+            write_scores=False,
+            weights_bf16=False,
         )
     with pytest.raises(ValueError, match="MXFP4 route must be auto or paged_fused"):
         dsa_indexer.Caps(
@@ -228,6 +290,31 @@ def test_scratch_plan_explicit_prefill_fused_reduces_workspace_and_validates() -
         ),
         dict(name="strided_cache", m=32, h=4, ctx=3000, topk=512, extra_row_stride=512),
         dict(
+            name="positive_offset_strided_cache",
+            m=32,
+            h=4,
+            ctx=3000,
+            topk=512,
+            positive_offset=512,
+        ),
+        dict(
+            name="exact_empty_strided_cache",
+            m=32,
+            h=4,
+            ctx=3000,
+            topk=512,
+            extra_row_stride=512,
+            exact_empty_strided=True,
+        ),
+        dict(
+            name="signed_weights_and_scales",
+            m=32,
+            h=4,
+            ctx=3000,
+            topk=512,
+            signed_weights=True,
+        ),
+        dict(
             name="invalid_page", m=32, h=4, ctx=3000, topk=512, invalid_last_page=True
         ),
         dict(name="all_equal_ties", m=32, h=4, ctx=3000, topk=512, all_equal=True),
@@ -246,6 +333,9 @@ def test_fp8_prefill_fused_exact_reference_parity(case) -> None:
     topk = case["topk"]
     w_dtype = case.get("w_dtype", torch.float32)
     extra_row_stride = case.get("extra_row_stride", 0)
+    positive_offset = case.get("positive_offset", 0)
+    exact_empty_strided = case.get("exact_empty_strided", False)
+    signed_weights = case.get("signed_weights", False)
     invalid_last_page = case.get("invalid_last_page", False)
     all_equal = case.get("all_equal", False)
     physical = case.get("physical", False)
@@ -259,6 +349,9 @@ def test_fp8_prefill_fused_exact_reference_parity(case) -> None:
         ctx=ctx,
         w_dtype=w_dtype,
         extra_row_stride=extra_row_stride,
+        positive_offset=positive_offset,
+        exact_empty_strided=exact_empty_strided,
+        signed_weights=signed_weights,
         invalid_last_page=invalid_last_page,
         all_equal=all_equal,
         causal_offset=causal_offset,
@@ -434,7 +527,12 @@ def test_fp8_prefill_fused_preparation_session_and_cudagraph_replay() -> None:
     m, h, d, topk, page_size = 512, 4, 128, 2048, 64
     max_pages = 512
     q_fp8, weights, k_cache, page_table, seqlens = _make_fp8_case(
-        m=m, h=h, ctx=max_pages * page_size, page_size=page_size, seed=77
+        m=m,
+        h=h,
+        ctx=max_pages * page_size,
+        page_size=page_size,
+        positive_offset=512,
+        seed=77,
     )
     perm_storage = page_table[0].clone()
     page_table = perm_storage.unsqueeze(0).expand(m, max_pages)
@@ -479,38 +577,28 @@ def test_fp8_prefill_fused_preparation_session_and_cudagraph_replay() -> None:
     state = holder["state"]
     assert state.layout.layout.route == "prefill_fused"
     assert "prefill_fused" in state.launchers
-    scratch_buf = torch.empty(
-        state.layout.layout.nbytes, dtype=torch.uint8, device=device
-    )
-    binding = state.bind(
+    (spec,) = plan.scratch_specs()
+    scratch_buf = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+    public_binding = dsa_indexer.bind(
+        plan,
         scratch=scratch_buf,
-        real_page_table=page_table,
-        cache_seqlens_int32=seqlens,
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=k_cache,
+        page_table=page_table,
+        cache_lengths=seqlens,
         active_width=active_width,
-        expected_num_q_heads=h,
-        shared_page_table=True,
-        _initialize=False,
+        output_indices=out_idx,
+        output_scores=None,
     )
 
     with kernel_resolution_guard("frozen"):
-        state.run(
-            binding,
-            q_fp8=q_fp8,
-            query_weights=weights,
-            index_k_cache=k_cache,
-            output_indices=out_idx,
-        )
+        dsa_indexer.run(public_binding)
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
     with kernel_resolution_guard("frozen"), torch.cuda.graph(graph):
-        state.run(
-            binding,
-            q_fp8=q_fp8,
-            query_weights=weights,
-            index_k_cache=k_cache,
-            output_indices=out_idx,
-        )
+        dsa_indexer.run(public_binding)
     torch.cuda.synchronize()
 
     def _verify_sample(sample_rows: list[int]) -> None:
@@ -554,3 +642,316 @@ def test_fp8_prefill_fused_preparation_session_and_cudagraph_replay() -> None:
         graph.replay()
     torch.cuda.synchronize()
     _verify_sample([0, 31, 300, 511])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fp8_prefill_fused_empty_batch_and_alignment_guards() -> None:
+    device = torch.device("cuda")
+    row_bytes = 64 * (128 + 4)
+    q_empty = torch.empty((0, 4, 128), device=device, dtype=torch.float8_e4m3fn)
+    w_empty = torch.empty((0, 4), device=device, dtype=torch.float32)
+    k_cache = torch.zeros((4, row_bytes), device=device, dtype=torch.uint8)
+    pt_empty = torch.empty((0, 4), device=device, dtype=torch.int32)
+    sl_empty = torch.empty((0,), device=device, dtype=torch.int32)
+    carry = torch.zeros((1, 16, 1536), device=device, dtype=torch.int64)
+    out_empty = torch.empty((0, 512), device=device, dtype=torch.int32)
+    got_idx, got_scores = run_fp8_prefill_fused(
+        q_fp8=q_empty,
+        weights=w_empty,
+        index_k_cache=k_cache,
+        real_page_table=pt_empty,
+        seqlens=sl_empty,
+        carry_pairs=carry,
+        out_indices=out_empty,
+    )
+    assert got_idx is out_empty
+    assert got_scores is None
+
+    # Validate 16-byte stride and pointer alignment checks.
+    q = torch.zeros((16, 4, 128), device=device, dtype=torch.float8_e4m3fn)
+    w = torch.ones((16, 4), device=device, dtype=torch.float32)
+    pt = torch.zeros((16, 4), device=device, dtype=torch.int32)
+    sl = torch.full((16,), 64, device=device, dtype=torch.int32)
+    out = torch.empty((16, 512), device=device, dtype=torch.int32)
+
+    bad_stride_k = torch.empty_strided(
+        (4, row_bytes), (row_bytes + 4, 1), device=device, dtype=torch.uint8
+    )
+    with pytest.raises(ValueError, match="16-byte-aligned index_k_cache row stride"):
+        run_fp8_prefill_fused(
+            q_fp8=q,
+            weights=w,
+            index_k_cache=bad_stride_k,
+            real_page_table=pt,
+            seqlens=sl,
+            carry_pairs=carry,
+            out_indices=out,
+        )
+
+    unaligned_k_buf = torch.zeros(4 * row_bytes + 16, device=device, dtype=torch.uint8)
+    unaligned_k = unaligned_k_buf[4 : 4 + 4 * row_bytes].view(4, row_bytes)
+    with pytest.raises(ValueError, match="16-byte-aligned index_k_cache storage"):
+        run_fp8_prefill_fused(
+            q_fp8=q,
+            weights=w,
+            index_k_cache=unaligned_k,
+            real_page_table=pt,
+            seqlens=sl,
+            carry_pairs=carry,
+            out_indices=out,
+        )
+
+    unaligned_q_buf = torch.zeros(16 * 4 * 128 + 16, device=device, dtype=torch.uint8)
+    unaligned_q = (
+        unaligned_q_buf[4 : 4 + 16 * 4 * 128].view(torch.float8_e4m3fn).view(16, 4, 128)
+    )
+    with pytest.raises(ValueError, match="16-byte-aligned q_fp8 storage"):
+        run_fp8_prefill_fused(
+            q_fp8=unaligned_q,
+            weights=w,
+            index_k_cache=k_cache,
+            real_page_table=pt,
+            seqlens=sl,
+            carry_pairs=carry,
+            out_indices=out,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    ("prepared_scores", "prepared_w_dtype"),
+    [
+        (True, torch.float32),
+        (False, torch.bfloat16),
+    ],
+)
+def test_fp8_prefill_fused_prepared_abi_mismatch_and_contiguity_guards(
+    prepared_scores: bool,
+    prepared_w_dtype: torch.dtype,
+) -> None:
+    device = torch.device("cuda")
+    m, h, page_size, topk = 32, 4, 64, 512
+    max_pages = 32
+    q_fp8, weights, k_cache, page_table, seqlens = _make_fp8_case(
+        m=m,
+        h=h,
+        ctx=max_pages * page_size,
+        w_dtype=prepared_w_dtype,
+        extra_row_stride=256,
+        exact_empty_strided=True,
+        seed=7,
+    )
+    out_idx = torch.full((m, topk), -777, device=device, dtype=torch.int32)
+    out_scores = torch.empty((m, topk), device=device, dtype=torch.float32)
+
+    caps = dsa_indexer.Caps(
+        device=device,
+        num_q_heads=h,
+        max_q_rows=m,
+        max_page_table_width=max_pages,
+        topk=topk,
+        mode="prefill",
+        page_size=page_size,
+        cache_format="fp8",
+        route="prefill_fused",
+    )
+    inv = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=k_cache,
+        page_table=page_table,
+        cache_lengths=seqlens,
+        active_width=None,
+        output_indices=out_idx,
+        output_scores=out_scores if prepared_scores else None,
+    )
+    plan = dsa_indexer.plan(caps, invocation=inv)
+    holder: dict[str, object] = {}
+
+    def _prep(state):
+        holder["state"] = state
+        return PreparedCall(run=lambda: None, owners=(state,))
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1
+    ) as session:
+        session.prepare([plan.request(name="fp8_abi_guard", prepare_call=_prep)])
+
+    (spec,) = plan.scratch_specs()
+    scratch_buf = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+    wrong_scores = None if prepared_scores else out_scores
+    wrong_w_dtype = (
+        torch.bfloat16 if prepared_w_dtype == torch.float32 else torch.float32
+    )
+    wrong_weights = weights.to(wrong_w_dtype)
+
+    # Public dsa_indexer.bind rejects output_scores presence and weight dtype mismatches.
+    with pytest.raises(ValueError, match="output_scores presence"):
+        dsa_indexer.bind(
+            plan,
+            scratch=scratch_buf,
+            q_fp8=q_fp8,
+            query_weights=weights,
+            index_k_cache=k_cache,
+            page_table=page_table,
+            cache_lengths=seqlens,
+            output_indices=out_idx,
+            output_scores=wrong_scores,
+        )
+    with pytest.raises(ValueError, match="query_weights dtype"):
+        dsa_indexer.bind(
+            plan,
+            scratch=scratch_buf,
+            q_fp8=q_fp8,
+            query_weights=wrong_weights,
+            index_k_cache=k_cache,
+            page_table=page_table,
+            cache_lengths=seqlens,
+            output_indices=out_idx,
+            output_scores=out_scores if prepared_scores else None,
+        )
+
+    # Direct state.run also rejects ABI mismatches before touching out_indices.
+    state = holder["state"]
+    raw_binding = state.bind(
+        scratch=scratch_buf,
+        real_page_table=page_table,
+        cache_seqlens_int32=seqlens,
+        expected_num_q_heads=h,
+        shared_page_table=True,
+        _initialize=False,
+    )
+    out_idx.fill_(-777)
+    with pytest.raises(ValueError, match="output_scores presence"):
+        state.run(
+            raw_binding,
+            q_fp8=q_fp8,
+            query_weights=weights,
+            index_k_cache=k_cache,
+            output_indices=out_idx,
+            output_scores=wrong_scores,
+        )
+    assert bool((out_idx == -777).all())
+
+    with pytest.raises(ValueError, match="query_weights dtype"):
+        state.run(
+            raw_binding,
+            q_fp8=q_fp8,
+            query_weights=wrong_weights,
+            index_k_cache=k_cache,
+            output_indices=out_idx,
+            output_scores=out_scores if prepared_scores else None,
+        )
+    assert bool((out_idx == -777).all())
+
+    # Prepared replay rejects non-contiguous weights and non-unit inner stride page tables.
+    non_contig_w = torch.empty((m, h * 2), device=device, dtype=prepared_w_dtype)[
+        :, ::2
+    ]
+    with pytest.raises(ValueError, match="contiguous weights"):
+        state.run(
+            raw_binding,
+            q_fp8=q_fp8,
+            query_weights=non_contig_w,
+            index_k_cache=k_cache,
+            output_indices=out_idx,
+            output_scores=out_scores if prepared_scores else None,
+        )
+    strided_pt = torch.zeros((m, max_pages * 2), device=device, dtype=torch.int32)[
+        :, ::2
+    ]
+    carry_pairs = raw_binding.scratch.get_prefill_fused_carry_scratch()
+    with pytest.raises(ValueError, match="unit inner stride on real_page_table"):
+        run_fp8_prefill_fused(
+            q_fp8=q_fp8,
+            weights=weights,
+            index_k_cache=k_cache,
+            real_page_table=strided_pt,
+            seqlens=seqlens,
+            carry_pairs=carry_pairs,
+            out_indices=out_idx,
+            out_scores=out_scores if prepared_scores else None,
+            topk=topk,
+            launcher=state.launchers["prefill_fused"],
+        )
+
+
+def test_public_plan_validates_prefill_fused_alignment_and_auto_opt_in(
+    monkeypatch,
+) -> None:
+    row_bytes = 64 * (128 + 4)
+    caps_explicit = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=4,
+        max_q_rows=64,
+        max_page_table_width=64,
+        topk=512,
+        mode="prefill",
+        page_size=64,
+        cache_format="fp8",
+        route="prefill_fused",
+    )
+    base_inputs = dict(
+        q_fp8=torch.empty((64, 4, 128), dtype=torch.float8_e4m3fn),
+        query_weights=torch.empty((64, 4), dtype=torch.float32),
+        index_k_cache=torch.empty((8, row_bytes), dtype=torch.uint8),
+        page_table=torch.zeros((64, 64), dtype=torch.int32),
+        cache_lengths=torch.full((64,), 64, dtype=torch.int32),
+        active_width=None,
+        output_indices=torch.empty((64, 512), dtype=torch.int32),
+        output_scores=None,
+    )
+    from b12x.attention.dsa_indexer._tuning import TUNING
+
+    # 4-byte-strided index_k_cache fails explicit prefill_fused validation.
+    bad_stride_inputs = {
+        **base_inputs,
+        "index_k_cache": torch.empty_strided(
+            (8, row_bytes), (row_bytes + 4, 1), dtype=torch.uint8
+        ),
+    }
+    bad_plan = dsa_indexer.plan(
+        caps_explicit,
+        invocation=dsa_indexer.invocation_from_tensors(
+            caps_explicit, **bad_stride_inputs
+        ),
+    )
+    with pytest.raises(ValueError, match="prefill_fused"):
+        TUNING.validate_query(bad_plan.query, None)
+
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1):
+        device = torch.device("cuda")
+        auto_caps = dict(
+            device=device,
+            max_q_rows=512,
+            max_page_table_width=512,
+            topk=2048,
+            mode="prefill",
+            page_size=64,
+            num_q_heads=4,
+            shared_page_table=True,
+            route="auto",
+        )
+        monkeypatch.delenv("B12X_FUSED_FP8_PREFILL", raising=False)
+        assert (
+            plan_indexer_paged_scratch(
+                B12XIndexerPagedScratchCaps(**auto_caps)
+            ).layout.route
+            == "packed_contiguous"
+        )
+        monkeypatch.setenv("B12X_FUSED_FP8_PREFILL", "1")
+        assert (
+            plan_indexer_paged_scratch(
+                B12XIndexerPagedScratchCaps(**auto_caps)
+            ).layout.route
+            == "prefill_fused"
+        )
+        assert (
+            plan_indexer_paged_scratch(
+                B12XIndexerPagedScratchCaps(
+                    **auto_caps, index_k_cache_row_stride=row_bytes + 4
+                )
+            ).layout.route
+            == "packed_contiguous"
+        )

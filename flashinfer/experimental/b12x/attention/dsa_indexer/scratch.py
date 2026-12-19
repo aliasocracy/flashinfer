@@ -114,6 +114,9 @@ class B12XIndexerScratchCaps:
     candidate_topk_blocks: int = 0
     reserve_sms: int = 0
     active_sm_count: int = 0
+    index_k_cache_row_stride: int | None = None
+    index_k_cache_alignment: int | None = None
+    q_fp8_alignment: int | None = None
 
     def __post_init__(self) -> None:
         device = torch.device(self.device)
@@ -238,6 +241,9 @@ class B12XIndexerPagedScratchCaps:
     fused_merge: str = FUSED_MERGE_AUTO
     reserve_sms: int = 0
     active_sm_count: int = 0
+    index_k_cache_row_stride: int | None = None
+    index_k_cache_alignment: int | None = None
+    q_fp8_alignment: int | None = None
 
     def __post_init__(self) -> None:
         if self.fused_merge not in FUSED_MERGE_CHOICES:
@@ -886,9 +892,12 @@ def _resolve_indexer_paged_route(
                 topk=int(caps.topk),
                 max_q_rows=int(caps.max_q_rows),
                 max_width_tokens=int(width),
-                shared_page_table=True,
+                shared_page_table=bool(caps.shared_page_table),
                 compute_capability=compute_capability,
                 score_mode=str(caps.score_mode),
+                k_cache_row_stride=caps.index_k_cache_row_stride,
+                k_cache_alignment=caps.index_k_cache_alignment,
+                q_fp8_alignment=caps.q_fp8_alignment,
             ):
                 route = INDEXER_PAGED_ROUTE_PREFILL_FUSED
             else:
@@ -958,14 +967,6 @@ def _resolve_indexer_paged_route(
                 f"width={width}, num_q_heads={int(caps.num_q_heads)}"
             )
     elif route == INDEXER_PAGED_ROUTE_PREFILL_FUSED:
-        if not (bool(caps.shared_page_table) or str(caps.mode) == "prefill"):
-            raise ValueError(
-                "prefill_fused paged indexer route requires shared_page_table or prefill mode"
-            )
-        if str(caps.score_mode) != "dsa":
-            raise ValueError(
-                "prefill_fused paged indexer route requires score_mode=dsa"
-            )
         from b12x.attention.dsa_indexer.fp8_prefill_fused import (
             supports_fp8_prefill_fused,
         )
@@ -975,12 +976,18 @@ def _resolve_indexer_paged_route(
             head_dim=_PAGED_INDEX_HEAD_DIM,
             page_size=int(caps.page_size),
             topk=int(caps.topk),
-            shared_page_table=True,
+            shared_page_table=bool(caps.shared_page_table),
+            score_mode=str(caps.score_mode),
+            k_cache_row_stride=caps.index_k_cache_row_stride,
+            k_cache_alignment=caps.index_k_cache_alignment,
+            q_fp8_alignment=caps.q_fp8_alignment,
         ):
             raise ValueError(
                 "prefill_fused paged indexer route is not available for the planned caps: "
                 f"max_q_rows={int(caps.max_q_rows)}, topk={int(caps.topk)}, "
-                f"page_size={int(caps.page_size)}, num_q_heads={int(caps.num_q_heads)}"
+                f"page_size={int(caps.page_size)}, num_q_heads={int(caps.num_q_heads)}, "
+                f"shared_page_table={bool(caps.shared_page_table)}, "
+                f"score_mode={caps.score_mode!r}"
             )
     elif route != INDEXER_PAGED_ROUTE_TILED:
         raise ValueError(f"unsupported indexer paged route {route!r}")
@@ -2612,6 +2619,9 @@ def plan_indexer_scratch(
                 fused_merge=fused_merge,
                 reserve_sms=caps.reserve_sms,
                 active_sm_count=caps.active_sm_count,
+                index_k_cache_row_stride=caps.index_k_cache_row_stride,
+                index_k_cache_alignment=caps.index_k_cache_alignment,
+                q_fp8_alignment=caps.q_fp8_alignment,
             )
         )
     elif caps.source_layout == INDEXER_SOURCE_LAYOUT_CONTIGUOUS:
