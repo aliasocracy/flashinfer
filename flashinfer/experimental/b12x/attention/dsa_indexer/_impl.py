@@ -1584,6 +1584,10 @@ def contiguous_tiled_topk(
             output_values=output_values,
             output_indices=output_indices,
         )
+    compute_capability: tuple[int, int] | None = None
+    if q_fp8.device.type == "cuda":
+        props = torch.cuda.get_device_properties(q_fp8.device)
+        compute_capability = (int(props.major), int(props.minor))
     prefill_block_k = (
         int(binding.prefill_block_k)
         if binding is not None and binding.prefill_block_k is not None
@@ -1591,6 +1595,7 @@ def contiguous_tiled_topk(
             valid_q_rows=int(k_start.shape[0]),
             k_rows=int(k_quant.shape[0]),
             num_heads=int(q_fp8.shape[1]),
+            compute_capability=compute_capability,
         )
     )
     if prefill_block_k is None:

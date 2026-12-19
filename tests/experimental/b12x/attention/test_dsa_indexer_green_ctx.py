@@ -1158,12 +1158,13 @@ def test_fp8_paged_fused_succeeds_when_effective_sms_below_max_q_rows(
     )
     from b12x.preparation.device import detect_device
 
-    rows = 16
+    is_sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+    rows = 6 if is_sm121 else 16
     heads = 64
     topk = 512
     page_size = 64
     max_pages = 16
-    small_sms = 8
+    small_sms = 4 if is_sm121 else 8
 
     # Both explicit active_sm_count=8 and reserve_sms=total_sms-8 yield num_sms=8 < rows=16.
     for caps_kwargs in (
