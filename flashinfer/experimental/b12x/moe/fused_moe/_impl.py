@@ -4853,17 +4853,27 @@ def _heuristic_moe_decode_config(
             and query.intermediate_size % 128 == 64
             and is_gated_moe_activation(query.activation)
         )
-        # On SM121 (GB10, 48 SMs, 273 GB/s LPDDR5X), gated W4A8-MX prefill runs
-        # the split-materialized phase kernels where source_tile_m=128 uses
-        # 3-stage M128xN64 / M128xK64 pipelines with dynamic valid-row narrowing
-        # (16..128), halving expert-weight DRAM traffic relative to the 2-stage
-        # M64 kernels and avoiding M16 weight re-streaming on compact-N64.
+        # On SM121 (GB10, 48 SMs, 273 GB/s LPDDR5X), gated and clamped_relu2
+        # W4A8-MX prefill runs the split-materialized phase kernels where
+        # source_tile_m=128 uses 3-stage M128xN64 / M128xK64 pipelines with
+        # dynamic valid-row narrowing (16..128), halving expert-weight DRAM
+        # traffic relative to the 2-stage M64 kernels and avoiding M16 weight
+        # re-streaming on compact-N64.
         sm121_w4a8_mx_m128_eligible = bool(
             device is not None
             and device.compute_capability == (12, 1)
             and query.quant_mode == "w4a8_mx"
             and query.source_format == "fp4_e8m0_k32"
-            and query.activation in {"silu", SITU}
+            and (
+                query.activation in {"silu", SITU}
+                or (
+                    query.activation == CLAMPED_RELU2
+                    and not query.csf_inline_scales
+                    and query.hidden_size >= 768
+                    and query.intermediate_size >= 128
+                    and query.num_tokens >= 128
+                )
+            )
             and query.io_dtype == "bfloat16"
             and query.output_layout == "token"
             and not query.apply_router_weight_on_input
