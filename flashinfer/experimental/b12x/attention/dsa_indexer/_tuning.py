@@ -126,6 +126,7 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
     if query.route not in (
         "auto",
         "paged_fused",
+        "paged_grouped",
         "paged_tiled",
         "packed_contiguous",
         "prefill_fused",
@@ -139,11 +140,36 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
         raise TypeError("DSA declarations require immutable operand metadata")
     if query.cache_format not in ("fp8", "mxfp4"):
         raise ValueError("unsupported DSA cache format")
-    if query.cache_format != "mxfp4" and (
-        query.emit_block_outputs or not query.force_newest or query.dynamic_force_newest
-    ):
-        raise ValueError(
-            "FP8 indexer does not support MXFP4 hierarchical block export or newest gating"
+    if query.cache_format != "mxfp4":
+        if (
+            query.emit_block_outputs
+            or not query.force_newest
+            or query.dynamic_force_newest
+        ):
+            raise ValueError(
+                "FP8 indexer does not support MXFP4 hierarchical block export or newest gating"
+            )
+        from .fp8_grouped_decode import validate_fp8_grouped_decode_eligibility
+
+        k_desc = query.operands.get("index_k_cache")
+        q_desc = query.operands.get("q_fp8")
+        validate_fp8_grouped_decode_eligibility(
+            route=query.route,
+            mode=query.mode,
+            shared_page_table=bool(query.shared_page_table),
+            has_request_ids=query.operands.get("request_ids") is not None,
+            num_heads=int(query.num_q_heads),
+            page_size=int(query.page_size),
+            topk=int(query.top_k),
+            score_mode=str(query.score_mode),
+            output_physical_slots=bool(query.output_physical_slots),
+            k_cache_row_stride=(
+                None
+                if k_desc is None or not k_desc.get("strides")
+                else int(k_desc["strides"][0])
+            ),
+            k_cache_alignment=None if k_desc is None else int(k_desc["alignment"]),
+            q_fp8_alignment=None if q_desc is None else int(q_desc["alignment"]),
         )
     if query.route == "prefill_fused" and query.cache_format == "fp8":
         from .fp8_prefill_fused import supports_fp8_prefill_fused
@@ -386,10 +412,14 @@ def _tuning_ctas(query: DsaIndexerQuery, device: DeviceIdentity | None) -> int:
     from .fused_indexer import resolve_fused_indexer_path
     from .kernel import _num_q_head_tiles
 
-    if query.source_layout != "paged" or query.route in (
-        "paged_tiled",
-        "packed_contiguous",
-        "prefill_fused",
+    if (
+        query.source_layout != "paged"
+        or query.route
+        in ("paged_grouped", "paged_tiled", "packed_contiguous", "prefill_fused")
+        or (
+            query.cache_format != "mxfp4"
+            and query.operands.get("request_ids") is not None
+        )
     ):
         return 0
     if query.shared_page_table or query.mode == "prefill":
