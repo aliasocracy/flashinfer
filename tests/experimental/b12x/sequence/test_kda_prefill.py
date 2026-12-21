@@ -1710,7 +1710,7 @@ def test_kda_prefill_default_matches_reference_under_frozen_graph_replay(
     if (props.major, props.minor) == (12, 1):
         stages = 2 if max_seqs == 1 and heads >= props.multi_processor_count else 3
         expected = (64, stages, sm121_window)
-    elif props.multi_processor_count in (170, 188):
+    elif (props.major, props.minor) == (12, 0) and props.multi_processor_count >= 128:
         expected = sm120_geometry
     else:
         expected = (64, 3, sm120_geometry[2])
