@@ -2591,6 +2591,25 @@ def _default_config(
             and not sm121_unmaterialized
         ),
     )
+    if (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and device.sm_count > 0
+        and config.backend == "dynamic"
+        and config.dynamic_tile_m in {16, 32}
+        and not config.packed_m32
+        and config.max_active_clusters is None
+        and _repacked_w4a8_decode_query(query)
+        and query.controls.get("dynamic_w4a8_repacked") is not False
+        and query.num_experts == 256
+        and query.hidden_size == 6144
+        and query.intermediate_size == 1024
+        and 24 <= query.routed_rows <= 48
+    ):
+        # Repacked M16/M32 decode on SM121 saturates memory bandwidth at half
+        # the active SM count (24 resident CTAs on 48-SM GB10). Express this as
+        # the no-tune default so autotune and explicit configs govern the grid.
+        config = replace(config, max_active_clusters=(device.sm_count + 1) // 2)
     return config
 
 
@@ -2771,7 +2790,13 @@ def _launch_parameter_space(query, device):
         limit = 2 * device.sm_count
         ladder = sorted(
             {1 << exponent for exponent in range(limit.bit_length())}
-            | {device.sm_count, max(1, 3 * limit // 4), max(1, 7 * limit // 8), limit}
+            | {
+                max(1, (device.sm_count + 1) // 2),
+                device.sm_count,
+                max(1, 3 * limit // 4),
+                max(1, 7 * limit // 8),
+                limit,
+            }
         )
         return ParameterSpace.create(
             tuple(
@@ -2968,51 +2993,7 @@ def _tuning_parameters(query, device):
     extra_values = dict(w4a16_values)
     from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
 
-    if (
-        device is not None
-        and device.compute_capability == (12, 0)
-        and query.quant_mode == "w4a8_mx"
-        and query.csf_inline_scales
-        and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
-    ):
-        default_cfg = _default_config(query, device)
-        if not default_cfg.csf_inline_scales:
-            extra_values["csf_inline_scales"] = (False,)
-        # Gate each SM120 wide-M prefill lockout on exact eligibility and
-        # consistency with default_cfg so effort="off" never excludes
-        # default_cfg and the candidate space is never emptied.
-        phase2_probe = replace(
-            default_cfg, csf_inline_scales=False, csf_inline_phase2=False
-        )
-        phase2_eligible = _csf_inline_phase2_eligible(query, phase2_probe)
-        if not phase2_eligible:
-            extra_values["csf_inline_phase2"] = (False,)
-        elif query.num_tokens >= 4096 and default_cfg.csf_inline_phase2:
-            extra_values["csf_inline_phase2"] = (True,)
-        else:
-            extra_values["csf_inline_phase2"] = (False, True)
-        if (
-            default_cfg.backend == "dynamic"
-            and default_cfg.dynamic_tile_m == 128
-            and query.controls.get("dynamic_tile_mn") is None
-        ):
-            extra_values["dynamic_tile_m"] = (128,)
-        prequant_triton_ok = (
-            query.prequantized_input
-            and default_cfg.backend == "dynamic"
-            and default_cfg.dynamic_route_mode == "grouped"
-            and default_cfg.route_planner == "triton"
-            and not query.deterministic_output
-            and query.activation in {"silu", "situ", CLAMPED_RELU2}
-            and 0 < query.routed_rows <= 131072
-            and query.controls.get("dynamic_work_source", "materialized_queue")
-            in {"materialized_queue", "persistent_grid"}
-        )
-        if prequant_triton_ok:
-            extra_values["route_planner"] = ("triton",)
-            if default_cfg.max_active_clusters is None:
-                extra_values["max_active_clusters"] = (None,)
-    elif not query.csf_inline_scales:
+    if not query.csf_inline_scales:
         extra_values["csf_inline_phase2"] = (False,)
     if _compact_n64_external_route_plan_requires_m16(launch_query):
         extra_values["dynamic_tile_m"] = (16,)
@@ -3205,6 +3186,72 @@ def _tuning_parameters(query, device):
         compact_micro_fc1_min_blocks,
     )
 
+    sm120_wide_prefill_lock = bool(
+        is_sm120
+        and device.sm_count >= 128
+        and query.quant_mode == "w4a8_mx"
+        and query.csf_inline_scales
+        and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+        and default_cfg_for_w4a8 is not None
+    )
+    if sm120_wide_prefill_lock:
+        sm120_wide_lock_inline_false = not default_cfg_for_w4a8.csf_inline_scales
+        phase2_probe = replace(
+            default_cfg_for_w4a8, csf_inline_scales=False, csf_inline_phase2=False
+        )
+        phase2_eligible = _csf_inline_phase2_eligible(query, phase2_probe)
+        if not phase2_eligible:
+            sm120_wide_phase2_allowed = (False,)
+        elif query.num_tokens >= 4096 and default_cfg_for_w4a8.csf_inline_phase2:
+            sm120_wide_phase2_allowed = (True,)
+        else:
+            sm120_wide_phase2_allowed = (False, True)
+        sm120_wide_lock_tile_m128 = bool(
+            default_cfg_for_w4a8.backend == "dynamic"
+            and default_cfg_for_w4a8.dynamic_tile_m == 128
+            and query.controls.get("dynamic_tile_mn") is None
+        )
+        sm120_wide_lock_prequant_triton = bool(
+            query.prequantized_input
+            and default_cfg_for_w4a8.backend == "dynamic"
+            and default_cfg_for_w4a8.dynamic_route_mode == "grouped"
+            and default_cfg_for_w4a8.route_planner == "triton"
+            and not query.deterministic_output
+            and query.activation in {"silu", "situ", CLAMPED_RELU2}
+            and 0 < query.routed_rows <= 131072
+            and query.controls.get("dynamic_work_source", "materialized_queue")
+            in {"materialized_queue", "persistent_grid"}
+        )
+        sm120_wide_lock_mac_none = bool(
+            sm120_wide_lock_prequant_triton
+            and default_cfg_for_w4a8.max_active_clusters is None
+        )
+    else:
+        sm120_wide_lock_inline_false = False
+        sm120_wide_phase2_allowed = (False, True)
+        sm120_wide_lock_tile_m128 = False
+        sm120_wide_lock_prequant_triton = False
+        sm120_wide_lock_mac_none = False
+
+    def sm120_wide_prefill_w4a8_search(p):
+        if not sm120_wide_prefill_lock:
+            return True
+        if sm120_wide_lock_inline_false and p["csf_inline_scales"]:
+            return False
+        if p["csf_inline_phase2"] not in sm120_wide_phase2_allowed:
+            return False
+        if (
+            sm120_wide_lock_tile_m128
+            and p["backend"] == "dynamic"
+            and p["dynamic_tile_m"] != 128
+        ):
+            return False
+        if sm120_wide_lock_prequant_triton and p["route_planner"] != "triton":
+            return False
+        if sm120_wide_lock_mac_none and p["max_active_clusters"] is not None:
+            return False
+        return True
+
     def compact_small_sm_grid_exact(p):
         if (
             p["backend"] != "micro"
@@ -3229,7 +3276,15 @@ def _tuning_parameters(query, device):
             fc1_split_k=True,
             sm_count=device.sm_count,
         )
-        return (mac * min_blocks) % device.sm_count == 0
+        sms = device.sm_count
+        if (mac * min_blocks) % sms == 0:
+            return True
+        # Preserve wave-aligned SM-relative rungs when sm_count is not divisible
+        # by min_blocks (e.g., 34-SM GPUs or odd Green Context partitions) so
+        # default search never collapses to a single capped grid.
+        return mac in {
+            max(1, (wave * sms) // min_blocks) for wave in range(1, min_blocks + 1)
+        }
 
     def large_prefill_w4a8_guard(p):
         if launch_query.quant_mode != "w4a8_mx" or launch_query.num_tokens < 512:
@@ -3270,6 +3325,7 @@ def _tuning_parameters(query, device):
         efficiency_predicates=(
             compact_packed_search,
             compact_w4a8_search,
+            sm120_wide_prefill_w4a8_search,
             uniform_trellis_search,
             compact_small_sm_grid_exact,
             large_prefill_w4a8_guard,
@@ -3621,7 +3677,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=92,
+    candidate_contract_version=93,
     knobs=(
         Knob(
             name="backend",
