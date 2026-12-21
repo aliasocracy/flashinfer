@@ -2562,7 +2562,7 @@ def test_paged_nvfp4_sm121_d256_split_relbias_default_matches_4stage_and_referen
 
 
 def test_paged_nvfp4_tunable_stages_and_split_kv_parity_and_cuda_graph(tmp_path):
-    """All materialized (num_stages, split_kv) pairs match FP32 reference under frozen replay and autotune."""
+    """Materialized (num_stages in (3, 4), split_kv in (False, True)) pairs match FP32 reference under frozen replay and autotune."""
     from b12x.attention.paged_nvfp4._tuning import TUNING
     from b12x.preparation import FrozenMapping, autotune_effort
 

@@ -325,15 +325,10 @@ def _materialize(query: PagedNVFP4Query, device, choice):
     split_kv = choice.get("split_kv", base.split_kv)
     if not isinstance(split_kv, bool):
         raise TypeError("split_kv must be bool")
-    if split_kv:
-        eligible, work_slots, partial_rows_capacity = resolve_split_kv_config(
-            query, _device_sm_count(device)
-        )
-        if not eligible:
-            raise ValueError("split_kv is not eligible for this query and device")
-    else:
-        work_slots = 0
-        partial_rows_capacity = 0
+    if split_kv and not base.split_kv:
+        raise ValueError("split_kv is not eligible for this query and device")
+    work_slots = base.work_slots if split_kv else 0
+    partial_rows_capacity = base.partial_rows_capacity if split_kv else 0
     return PagedNVFP4Config(
         stage_rows=base.stage_rows,
         num_stages=choice.get("num_stages", base.num_stages),
