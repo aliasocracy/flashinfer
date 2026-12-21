@@ -20,7 +20,12 @@ from b12x._lib.scratch import (
     scratch_buffer_spec,
     scratch_tensor,
 )
-from b12x._lib.utils.device import cuda_stream_to_int, get_active_sm_count
+from b12x._lib.utils import device as _device_utils
+from b12x._lib.utils.device import (
+    clamp_sm_count,
+    cuda_stream_to_int,
+    get_active_sm_count,
+)
 from b12x.gemm.wo_projection._tuning import WoProjectionConfig
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import register_program_cache
@@ -81,6 +86,31 @@ _WO_GROUP_MAJOR_CACHE: dict[tuple[object, ...], object] = {}
 _WO_QUANTIZER_CACHE_LOCK = RLock()
 register_program_cache(_WO_QUANTIZER_CACHE, lock=_WO_QUANTIZER_CACHE_LOCK)
 register_program_cache(_WO_GROUP_MAJOR_CACHE, lock=_WO_QUANTIZER_CACHE_LOCK)
+
+
+_DEFAULT_GET_ACTIVE_SM_COUNT = get_active_sm_count
+_TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
+
+
+def _active_sm_count(device: torch.device | int | str | None) -> int:
+    if get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(get_active_sm_count(device))
+    if _device_utils.get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(_device_utils.get_active_sm_count(device))
+    if torch.cuda.get_device_properties is not _TORCH_GET_DEVICE_PROPERTIES:
+        target = (
+            torch.cuda.current_device()
+            if device is None and torch.cuda.is_available()
+            else device
+        )
+        return int(
+            clamp_sm_count(
+                target,
+                int(torch.cuda.get_device_properties(target).multi_processor_count),
+                query_green_ctx=False,
+            )
+        )
+    return int(get_active_sm_count(device))
 
 
 def _should_use_exact_b16_wo(*, tokens: int, sm_count: int) -> bool:
@@ -3636,7 +3666,7 @@ def _wo_projection_inv_rope_mxfp8_fused_op(
             rope_dim=rope_dim,
             _initialize_scales=False,
         )
-    sm_count = torch.cuda.get_device_properties(o.device).multi_processor_count
+    sm_count = _active_sm_count(o.device)
     # Keep upstream's Spark-only B16 policy. The B9-15 extension is likewise
     # retained only for the measured DSV4 TP2 inverse-RoPE contract.
     use_quantized_intermediate = _should_use_exact_b16_wo(

@@ -26,8 +26,38 @@ from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_u32
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils import device as _device_utils
+from b12x._lib.utils.device import (
+    clamp_sm_count,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x._lib.utils.pointers import make_ptr
+
+_DEFAULT_GET_ACTIVE_SM_COUNT = get_active_sm_count
+_TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
+
+
+def _active_sm_count(device: torch.device | int | str | None) -> int:
+    if get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(get_active_sm_count(device))
+    if _device_utils.get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(_device_utils.get_active_sm_count(device))
+    if torch.cuda.get_device_properties is not _TORCH_GET_DEVICE_PROPERTIES:
+        target = (
+            torch.cuda.current_device()
+            if device is None and torch.cuda.is_available()
+            else device
+        )
+        return int(
+            clamp_sm_count(
+                target,
+                int(torch.cuda.get_device_properties(target).multi_processor_count),
+                query_green_ctx=False,
+            )
+        )
+    return int(get_active_sm_count(device))
+
 
 _THREADS = 256
 _GRID_CTAS_PER_SM = 4
@@ -420,7 +450,7 @@ def _get_compiled_wo_quant(
         total_tasks = m * (total_k // 32 // groups_per_warp_tile)
         warps_per_cta = _THREADS // 32
         natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
-        sm_count = torch.cuda.get_device_properties(source.device).multi_processor_count
+        sm_count = _active_sm_count(source.device)
         grid_x = min(natural_grid, sm_count * _GRID_CTAS_PER_SM)
         raw(
             make_ptr(

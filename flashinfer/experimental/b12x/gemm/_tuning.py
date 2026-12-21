@@ -851,16 +851,9 @@ def validate_config(query, config, device):
         or query.sfb_k_replicated
         or config.programmatic_serialization
         or config.evict_first
-        or (
-            effective_sm_count is not None
-            and not _is_sm121_device(device)
-            and _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
-                effective_sm_count
-            )
-        )
     ):
         raise ValueError(
-            "MXFP8 128x256x64 tile requires high-SM or SM121 prefill (max_rows>=512), "
+            "MXFP8 128x256x64 tile requires prefill (max_rows>=512) with K % 128 == 0, "
             "unswapped BK64 TMA without split-K, PDL, or evict-first"
         )
     if config.prefill_variant is not None:
@@ -1269,13 +1262,6 @@ def _parameters(query, device):
             and not query.sfb_k_replicated
             and not p["programmatic_serialization"]
             and not p["evict_first"]
-            and (
-                effective_sm_count is None
-                or _is_sm121_device(device)
-                or not _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
-                    effective_sm_count
-                )
-            )
         )
 
     from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
@@ -1493,7 +1479,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=53,
+    candidate_contract_version=54,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

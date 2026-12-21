@@ -14,7 +14,12 @@ from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.device_constants import allocate_constant
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils import device as _device_utils
+from b12x._lib.utils.device import (
+    clamp_sm_count,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
 from .._shared._relative_prep import (
@@ -27,6 +32,31 @@ from .._shared._relative_prep import (
     validate_operand,
 )
 from ._tuning import TUNING, RelativeDecodeConfig, RelativeDecodeQuery
+
+_DEFAULT_GET_ACTIVE_SM_COUNT = get_active_sm_count
+_TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
+
+
+def _active_sm_count(device: torch.device | int | str | None) -> int:
+    if get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(get_active_sm_count(device))
+    if _device_utils.get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(_device_utils.get_active_sm_count(device))
+    if torch.cuda.get_device_properties is not _TORCH_GET_DEVICE_PROPERTIES:
+        target = (
+            torch.cuda.current_device()
+            if device is None and torch.cuda.is_available()
+            else device
+        )
+        return int(
+            clamp_sm_count(
+                target,
+                int(torch.cuda.get_device_properties(target).multi_processor_count),
+                query_green_ctx=False,
+            )
+        )
+    return int(get_active_sm_count(device))
+
 
 _FORWARD_ID = "attention.relative_decode.forward"
 _MERGE_ID = "attention.relative_decode.merge"
@@ -418,7 +448,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     device = torch.device(caps.device)
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    sm_count = _active_sm_count(device)
     max_total_q = (
         int(caps.max_total_q)
         if caps.max_total_q is not None

@@ -63,7 +63,7 @@ def _query(
 
 
 def test_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 19
+    assert TUNING.candidate_contract_version == 20
 
 
 @pytest.mark.parametrize(
@@ -305,7 +305,7 @@ def test_sm121_prefill_128x256_boundaries_stay_on_128x128(kwargs):
 
 
 def test_sm121_prefill_128x256_default_vs_audit_effort_gating():
-    for m_low in (512, 1024):
+    for m_low in (512, 768):
         q = _query(
             groups=4,
             group_width=4096,
@@ -335,19 +335,20 @@ def test_sm121_prefill_128x256_default_vs_audit_effort_gating():
         audit_space = TUNING.parameter_space(replace(q, autotune_effort="audit"), GB10)
         audit_space.validate(TUNING.config_payload(cand_256))
 
-    q_2048 = _query(
-        groups=4,
-        group_width=4096,
-        rank=1024,
-        hidden=5120,
-        max_tokens=2048,
-        operation="prequantized",
-    )
-    def_2048 = {c for _, c in TUNING.choices(q_2048, GB10)}
-    assert any(
-        c.wo_a_mma_tiler_mn == (128, 256) and c.wo_b_mma_tiler_mn == (128, 256)
-        for c in def_2048
-    )
+    for m_admit in (1024, 1536, 2048):
+        q_admit = _query(
+            groups=4,
+            group_width=4096,
+            rank=1024,
+            hidden=5120,
+            max_tokens=m_admit,
+            operation="prequantized",
+        )
+        def_admit = {c for _, c in TUNING.choices(q_admit, GB10)}
+        assert any(
+            c.wo_a_mma_tiler_mn == (128, 256) and c.wo_b_mma_tiler_mn == (128, 256)
+            for c in def_admit
+        )
 
 
 def test_sm121_defensive_missing_or_zero_sm_count():
@@ -437,10 +438,12 @@ def test_non_sm121_device_defaults_and_sm120_prefill_gating():
         SM120_127,
         SM120_5080,
         SM120_LOW_SM,
-        SM103,
-        SM89,
-        None,
     ):
+        assert TUNING.default_config(q_plain, dev) == WoProjectionConfig()
+        dev_choices = [c for _, c in TUNING.choices(q_plain, dev)]
+        assert any(c.backend == "mxfp8" for c in dev_choices)
+        assert any(c.backend == "a16_tc_gemv" for c in dev_choices)
+    for dev in (SM103, SM89, None):
         assert TUNING.default_config(q_plain, dev) == WoProjectionConfig()
         assert all(c.backend == "mxfp8" for _, c in TUNING.choices(q_plain, dev))
 
@@ -485,14 +488,15 @@ def test_non_sm121_device_defaults_and_sm120_prefill_gating():
             for c in def_set
         )
 
-    # Low-SM SM120 (green-context 48 SMs) must NOT unblock (128, 256).
+    # Low-SM SM120 (green-context 48 SMs) retains its non-(128, 256) default
+    # while allowing autotune to race legal (128, 256) candidates.
     cfg_low120 = TUNING.default_config(q_pf, SM120_LOW_SM)
     assert cfg_low120.wo_a_mma_tiler_mn != (128, 256)
     assert cfg_low120.wo_b_mma_tiler_mn != (128, 256)
     assert cfg_low120.wo_a_prefill_variant is None
     assert cfg_low120.wo_b_prefill_variant is None
-    assert not any(
-        c.wo_a_mma_tiler_mn == (128, 256) or c.wo_b_mma_tiler_mn == (128, 256)
+    assert any(
+        c.wo_a_mma_tiler_mn == (128, 256) and c.wo_b_mma_tiler_mn == (128, 256)
         for _, c in TUNING.choices(q_pf, SM120_LOW_SM)
     )
     for dev in (SM103, SM89, None):
