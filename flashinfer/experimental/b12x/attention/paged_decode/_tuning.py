@@ -397,21 +397,55 @@ def _validate_query(query, device):
     validate_query(query)
 
 
+def _stage_choices(query: PagedDecodeQuery, base: PagedDecodeConfig) -> tuple[int, ...]:
+    ncw = _consumer_warps(query)
+    base_s = base.num_stages
+    step = ncw if base_s >= 2 * ncw else max(2, ncw // 2)
+    candidates = (max(2, base_s - step), base_s, base_s + step)
+    return tuple(
+        sorted(
+            {
+                stages
+                for stages in candidates
+                if stages >= 2
+                and _stage_bytes(query, base.stage_rows, stages) + 2048 <= SMEM_LIMIT
+            }
+        )
+    )
+
+
 def _parameters(query, device):
     base = default_config(query, device)
-    # Short synthetic contexts favor head slices and unsplit plans that regress
-    # at long context; keep default effort at the calibrated default while
-    # audit exposes all legal head_splits and split_kv choices.
+    legal_hs = tuple(hs for hs in _head_split_choices(query) if _rows_fit(query, hs))
+    default_hs = frozenset((base.head_splits, *legal_hs[:2]))
+    # Default effort races a bounded neighborhood around the heuristic base:
+    # up to {base, smallest, next} legal head slices across split_kv=(False, True)
+    # (skipping dominated single-split merge plans unless they are the base),
+    # plus 1D num_stages perturbations on the base (<= 6 candidates when
+    # base.head_splits is in legal_hs[:2], <= 8 otherwise). Audit lifts these
+    # efficiency predicates to expose the full legal space.
     return ParameterSpace.create(
         TUNING.knobs,
         values={
             "head_splits": _head_split_choices(query),
             "split_kv": (False, True),
+            "num_stages": _stage_choices(query, base),
         },
-        predicates=(lambda p: _rows_fit(query, p["head_splits"]),),
+        predicates=(
+            lambda p: _rows_fit(query, p["head_splits"]),
+            lambda p: p["num_stages"] >= 2
+            and _stage_bytes(query, base.stage_rows, p["num_stages"]) + 2048
+            <= SMEM_LIMIT,
+        ),
         efficiency_predicates=(
-            lambda p: p["head_splits"] == base.head_splits,
-            lambda p: p["split_kv"] == base.split_kv,
+            lambda p: p["head_splits"] in default_hs,
+            lambda p: not p["split_kv"]
+            or _split_budget(query, p["head_splits"]) > 1
+            or (p["head_splits"] == base.head_splits and base.split_kv),
+            lambda p: p["num_stages"] == base.num_stages
+            or (
+                p["head_splits"] == base.head_splits and p["split_kv"] == base.split_kv
+            ),
         ),
         autotune_effort=query.autotune_effort,
     )
@@ -441,8 +475,9 @@ TUNING = TuningContract(
     knobs=(
         Knob(name="head_splits", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="split_kv", values=(False, True), binding=ParameterBinding.COMPILE),
+        Knob(name="num_stages", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=10,
+    candidate_contract_version=11,
     parameters=_parameters,
     materialize=_materialize,
 )

@@ -50,15 +50,21 @@ def test_nested_search_and_natural_default_membership(heads, max_q, window, caus
         active = replace(q, autotune_effort=effort)
         space = _tuning.TUNING.parameter_space(active, DEVICE)
         assignment = FrozenMapping(
-            {"head_splits": default.head_splits, "split_kv": default.split_kv}
+            {
+                "head_splits": default.head_splits,
+                "split_kv": default.split_kv,
+                "num_stages": default.num_stages,
+            }
         )
         space.validate(assignment)
         assert assignment in tuple(space.configurations())
         selected = {cfg for _, cfg in _tuning.TUNING.choices(active, DEVICE)}
         assert default in selected
         assert previous <= selected
-        if effort in ("off", "default"):
+        if effort == "off":
             assert selected == {default}
+        elif effort == "default":
+            assert len(selected) <= 8
         else:
             assert {cfg.head_splits for cfg in selected} == {
                 hs for hs in _tuning._head_split_choices(q) if _tuning._rows_fit(q, hs)
@@ -72,8 +78,17 @@ def test_audit_restores_legal_slices_but_keeps_row_capacity():
     q = query(max_q_per_req=8, autotune_effort="audit")
     space = _tuning.TUNING.parameter_space(q, DEVICE)
     assert {choice["head_splits"] for choice in space.configurations()} == {4, 8, 16}
+    default = _tuning.default_config(q, DEVICE)
     with pytest.raises(ValueError, match="correctness"):
-        space.validate(FrozenMapping({"head_splits": 1, "split_kv": True}))
+        space.validate(
+            FrozenMapping(
+                {
+                    "head_splits": 1,
+                    "split_kv": True,
+                    "num_stages": default.num_stages,
+                }
+            )
+        )
 
 
 def test_effort_is_captured_in_query_and_excluded_from_compile_key():
@@ -118,7 +133,13 @@ def test_sm121_defaults_avoid_redundant_kv_head_splits():
             1,
         )
         _tuning.validate_config(q_swa, cfg_gb10, gb10)
-        assert {c for _, c in _tuning.TUNING.choices(q_swa, gb10)} == {cfg_gb10}
+        assert {
+            c
+            for _, c in _tuning.TUNING.choices(
+                replace(q_swa, autotune_effort="off"), gb10
+            )
+        } == {cfg_gb10}
+        assert cfg_gb10 in {c for _, c in _tuning.TUNING.choices(q_swa, gb10)}
 
         for other in (DEVICE, rtx_5080, None):
             cfg_other = _tuning.TUNING.default_config(q_swa, other)
@@ -167,7 +188,13 @@ def test_sm121_defaults_avoid_redundant_kv_head_splits():
         cfg_gb10 = _tuning.TUNING.default_config(q_nc, gb10)
         assert (cfg_gb10.split_kv, cfg_gb10.head_splits) == (exp_split, 1)
         _tuning.validate_config(q_nc, cfg_gb10, gb10)
-        assert {c for _, c in _tuning.TUNING.choices(q_nc, gb10)} == {cfg_gb10}
+        assert {
+            c
+            for _, c in _tuning.TUNING.choices(
+                replace(q_nc, autotune_effort="off"), gb10
+            )
+        } == {cfg_gb10}
+        assert cfg_gb10 in {c for _, c in _tuning.TUNING.choices(q_nc, gb10)}
         assert _tuning.TUNING.default_config(q_nc, DEVICE).head_splits == sm120_hs
 
     # DetectedDevice(.identity) wrapper is accepted identically to DeviceIdentity.
@@ -242,8 +269,9 @@ def test_sm121_defaults_avoid_redundant_kv_head_splits():
                             )
                         }
                         assert off_set == {default}
-                        assert def_set == {default}
-                        assert default in audit_set
+                        assert default in def_set
+                        assert len(def_set) <= 6
+                        assert def_set <= audit_set
 
 
 def test_sm120_fp8_single_split_budget_defaults_unsplit():
@@ -297,7 +325,16 @@ def test_sm120_fp8_single_split_budget_defaults_unsplit():
             assert (cfg.split_kv, cfg.max_splits, cfg.head_splits) == (False, 1, 1)
             _tuning.validate_config(q_unsplit, cfg, dev)
             assert _preparation.scratch_specs(q_unsplit, cfg, dev) == ()
-            assert {c for _, c in _tuning.TUNING.choices(q_unsplit, dev)} == {cfg}
+            assert {
+                c
+                for _, c in _tuning.TUNING.choices(
+                    replace(q_unsplit, autotune_effort="off"), dev
+                )
+            } == {cfg}
+            default_choices = {c for _, c in _tuning.TUNING.choices(q_unsplit, dev)}
+            assert cfg in default_choices
+            assert all(not c.split_kv for c in default_choices)
+            assert len(default_choices) <= 6
             audit = {
                 c
                 for _, c in _tuning.TUNING.choices(
