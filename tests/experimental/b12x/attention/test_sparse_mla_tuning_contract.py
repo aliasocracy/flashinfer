@@ -476,34 +476,26 @@ def test_dsv4_h16_legality_boundaries() -> None:
 
 
 @pytest.mark.parametrize(
-    (
-        "max_chunks_per_row",
-        "budget_max_splits",
-        "budget_max_partial_rows",
-        "expected_cap",
-    ),
+    ("max_width", "max_chunks_per_row", "expected_cap"),
     [
-        (64, 6, None, 6),
-        (64, None, 12, 3),  # rows=4 -> 12 // 4 = 3
-        (64, None, 0, 1),  # 0 partial rows -> direct output only (1)
-        (8, 16, None, 8),
-        (64, 10, 20, 5),  # min(32, 64, 10, 20 // 4) = 5
+        (2048, 6, 6),
+        (2048, 8, 8),
+        (2048, 64, 32),  # capped by num_chunks = ceil(2048 / 64) = 32
+        (64, 64, 1),  # single chunk -> direct output only
+        (512, 0, 8),  # max_chunks_per_row=0 defers to num_chunks
     ],
 )
-def test_budget_and_scratch_capacity_caps_default_and_choices(
+def test_scratch_and_chunk_capacity_caps_default_and_choices(
+    max_width: int,
     max_chunks_per_row: int,
-    budget_max_splits: int | None,
-    budget_max_partial_rows: int | None,
     expected_cap: int,
 ) -> None:
     query = _decode_query(
         model_type=int(ModelType.GLM_NEXT),
         num_q_heads=16,
         max_q_rows=4,
-        max_width=2048,
+        max_width=max_width,
         max_chunks_per_row=max_chunks_per_row,
-        budget_max_splits=budget_max_splits,
-        budget_max_partial_rows=budget_max_partial_rows,
     )
     default = TUNING.configure(query, device=SM120_188).default
     assert 1 <= default.num_splits <= expected_cap
@@ -567,17 +559,19 @@ def test_invalid_configs_and_queries_are_rejected() -> None:
         TUNING.validate_config(glm_q, {"num_splits": 1}, SM121_48)  # type: ignore[arg-type]
 
     for bad_q in (
-        _decode_query(budget_max_splits=0),
-        _decode_query(budget_max_splits=-1),
-        _decode_query(budget_max_splits=True),
-        _decode_query(budget_max_partial_rows=-1),
+        _decode_query(max_chunks_per_row=-1),
+        _decode_query(max_chunks_per_row=True),
+        replace(_decode_query(), forced_num_splits_env=0),
+        replace(_decode_query(), forced_num_splits_env=-2),
+        replace(_decode_query(), forced_num_splits_env=True),
+        replace(_decode_query(), dsv4_h16_native_env=1),  # type: ignore[arg-type]
         _decode_query(max_width=0),
     ):
         with pytest.raises(ValueError):
             TUNING.validate_query(bad_q, SM121_48)
 
 
-def test_from_config_roundtrip_and_legacy_backend_compat() -> None:
+def test_from_config_roundtrip_and_rejects_legacy_backend() -> None:
     for cfg in (
         SparseMlaConfig(num_splits=4, dsv4_heads_per_block=16),
         SparseMlaConfig(num_splits=1, dsv4_heads_per_block=None),
@@ -586,13 +580,10 @@ def test_from_config_roundtrip_and_legacy_backend_compat() -> None:
         encoded = FrozenMapping(TUNING.encode_config(cfg))
         assert SparseMlaConfig.from_config(encoded) == cfg
 
-    # Legacy fixed-contract BackendConfig payloads decode cleanly.
-    assert SparseMlaConfig.from_config(
-        FrozenMapping({"backend": "native"})
-    ) == SparseMlaConfig(num_splits=None, dsv4_heads_per_block=None)
-
-    with pytest.raises(ValueError, match="unsupported legacy"):
-        SparseMlaConfig.from_config(FrozenMapping({"backend": "triton"}))
+    # Legacy fixed-contract BackendConfig payloads are rejected cleanly.
+    for legacy_backend in ("native", "triton"):
+        with pytest.raises(ValueError, match="exact num_splits"):
+            SparseMlaConfig.from_config(FrozenMapping({"backend": legacy_backend}))
     with pytest.raises(ValueError):
         SparseMlaConfig.from_config(FrozenMapping({"num_splits": 4}))
     with pytest.raises(ValueError):
@@ -636,6 +627,118 @@ def test_autotune_effort_capture_and_selection_key(monkeypatch) -> None:
     monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "invalid")
     with pytest.raises(ValueError, match="B12X_AUTOTUNE_EFFORT"):
         sparse_mla.plan(caps)
+
+
+def test_env_num_splits_and_dsv4_h16_overrides_take_effect_on_prepared_decode(
+    monkeypatch,
+) -> None:
+    from b12x.attention._shared.mla.kernel import prepare_unified_decode_launch
+
+    dsv4_caps = sparse_mla.Caps(
+        device="cpu",
+        num_q_heads=32,
+        max_q_rows=4,
+        max_width=2048,
+        softmax_scale=512**-0.5,
+        kv_dtype=torch.uint8,
+        head_dim=512,
+        v_head_dim=512,
+        model_type=ModelType.DSV4,
+        mode="decode",
+    )
+
+    monkeypatch.delenv("B12X_MLA_SM120_NUM_SPLITS", raising=False)
+    monkeypatch.delenv("B12X_MLA_SM120_DSV4_H16_NATIVE", raising=False)
+    monkeypatch.delenv("B12X_AUTOTUNE_EFFORT", raising=False)
+
+    base_decl = sparse_mla.plan(dsv4_caps)
+    base_key = TUNING.encode_query(base_decl.query)
+    base_default = TUNING.configure(base_decl.query, device=SM121_48).default
+    assert base_default == SparseMlaConfig(num_splits=6, dsv4_heads_per_block=16)
+
+    # Pin num_splits=1 via B12X_MLA_SM120_NUM_SPLITS=1 under autotune_effort="off" and "default".
+    monkeypatch.setenv("B12X_MLA_SM120_NUM_SPLITS", "1")
+    with autotune_effort("off"):
+        off_decl = sparse_mla.plan(dsv4_caps)
+    assert off_decl.query.forced_num_splits_env == 1
+    assert TUNING.encode_query(off_decl.query) != base_key
+    off_cfg = TUNING.configure(off_decl.query, device=SM121_48).default
+    assert off_cfg.num_splits == 1
+    assert [c for _, c in TUNING.choices(off_decl.query, SM121_48)] == [off_cfg]
+
+    with autotune_effort("default"):
+        splits_decl = sparse_mla.plan(dsv4_caps)
+    splits_choices = [c for _, c in TUNING.choices(splits_decl.query, SM121_48)]
+    assert {c.num_splits for c in splits_choices} == {1}
+    assert {c.dsv4_heads_per_block for c in splits_choices} == {8, 16}
+
+    # Pin DSV4 H8 via B12X_MLA_SM120_DSV4_H16_NATIVE=0 (with num_splits unset).
+    monkeypatch.delenv("B12X_MLA_SM120_NUM_SPLITS", raising=False)
+    monkeypatch.setenv("B12X_MLA_SM120_DSV4_H16_NATIVE", "0")
+    h8_decl = sparse_mla.plan(dsv4_caps)
+    assert h8_decl.query.dsv4_h16_native_env is False
+    assert TUNING.encode_query(h8_decl.query) != base_key
+    h8_default = TUNING.configure(h8_decl.query, device=SM121_48).default
+    assert h8_default.dsv4_heads_per_block == 8
+    h8_choices = [c for _, c in TUNING.choices(h8_decl.query, SM121_48)]
+    assert {c.dsv4_heads_per_block for c in h8_choices} == {8}
+    assert 2 <= len(h8_choices) <= 5
+    assert h8_default in h8_choices
+
+    # Matches prepare_unified_decode_launch under the same env vars.
+    q = torch.empty((4, 32, 512), dtype=torch.bfloat16)
+    kv = torch.empty((1, 64, 584), dtype=torch.uint8)
+    idx = torch.empty((4, 2048), dtype=torch.int32)
+    ws = SimpleNamespace(max_chunks_per_row=64)
+    unforced = prepare_unified_decode_launch(
+        q_all=q,
+        swa_k_cache=kv,
+        swa_indices=idx,
+        workspace=ws,
+        swa_page_size=64,
+        sm_count=48,
+        scale_format_override=int(ScaleFormat.UE8M0_BYTE),
+        model_type_override=int(ModelType.DSV4),
+        fp8_rope_override=False,
+        latent_scale_per_token=False,
+        controls=FrozenMapping(),
+    )
+    assert h8_default.num_splits == unforced.num_splits
+    assert unforced.native_dsv4_h8 is True
+    assert unforced.native_dsv4_h16 is False
+
+    # Pin BOTH env vars -> singleton across off/default/audit, distinct selection key.
+    monkeypatch.setenv("B12X_MLA_SM120_NUM_SPLITS", "1")
+    monkeypatch.setenv("B12X_MLA_SM120_DSV4_H16_NATIVE", "1")
+    both_decl = sparse_mla.plan(dsv4_caps)
+    assert TUNING.encode_query(both_decl.query) != TUNING.encode_query(h8_decl.query)
+    expected_both = SparseMlaConfig(num_splits=1, dsv4_heads_per_block=16)
+    for effort in ("off", "default", "audit"):
+        q_eff = replace(both_decl.query, autotune_effort=effort)
+        assert TUNING.configure(q_eff, device=SM121_48).default == expected_both
+        assert [c for _, c in TUNING.choices(q_eff, SM121_48)] == [expected_both]
+
+    # Explicit override= still takes precedence over env vars.
+    explicit = SparseMlaConfig(num_splits=4, dsv4_heads_per_block=8)
+    assert (
+        TUNING.configure(both_decl.query, device=SM121_48, override=explicit).pinned
+        == explicit
+    )
+
+    # Env override exceeding capacity is clamped to capacity cleanly.
+    monkeypatch.setenv("B12X_MLA_SM120_NUM_SPLITS", "999")
+    clamped_decl = sparse_mla.plan(dsv4_caps)
+    assert (
+        TUNING.configure(clamped_decl.query, device=SM121_48).default.num_splits == 32
+    )
+
+    # Non-decode extend ignores decode env vars cleanly.
+    extend_decl = sparse_mla.plan(replace(dsv4_caps, mode="extend"))
+    assert extend_decl.query.forced_num_splits_env is None
+    assert extend_decl.query.dsv4_h16_native_env is None
+    assert TUNING.configure(extend_decl.query, device=SM121_48).default == (
+        SparseMlaConfig(num_splits=None, dsv4_heads_per_block=None)
+    )
 
 
 def test_compile_jobs_pdl_key_and_offline_pickle_safety(monkeypatch) -> None:

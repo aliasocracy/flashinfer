@@ -19,19 +19,14 @@ from b12x.preparation._efficiency import (
     powers_of_two,
 )
 
-# Pure-Python copies of the decode launch-planning constants from
-# ``b12x.attention._shared.mla.kernel`` so host/offline planning never imports
-# CuTe-DSL or initializes CUDA.
-_CAND_WINDOW = 64
-_DSV4_H8_MAX_CHUNKS = 130
-_CEIL_WAVES_MAX = 3
-_DSV4_H16_MIN_BW_CHUNKS = 24
-_DSV4_H16_MIN_BW_ROWS = 2
-_DSV4_H16_H8_CTA_LIMIT = 256
-
-_MODEL_TYPE_DSV4 = 0
-_MODEL_TYPE_GLM_NSA = 1
-_MODEL_TYPE_DSV41 = 3
+from .._shared.mla.decode_policy import (
+    DSV4_H8_MAX_CHUNKS,
+    MLA_CAND_WINDOW,
+    dsv4_h16_auto,
+    dsv4_spark_short_gather_num_splits,
+    wave_balanced_num_splits,
+)
+from .._shared.mla.traits import ModelType
 
 _DEFAULT_SPLIT_LADDER_LIMIT = 5
 _DEFAULT_DSV4_SPLIT_LADDER_LIMIT = 4
@@ -74,6 +69,8 @@ class SparseMlaQuery:
     budget_max_partial_rows: int | None = None
     pool_size: int = 0
     pool_topk: int = 0
+    forced_num_splits_env: int | None = None
+    dsv4_h16_native_env: bool | None = None
     autotune_effort: AutotuneEffort = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self) -> None:
@@ -107,7 +104,15 @@ def _encode_query(query: SparseMlaQuery) -> dict[str, object]:
 
 @dataclass(frozen=True, kw_only=True)
 class SparseMlaConfig:
-    """Prepared decode split-count and DSV4 head-tile configuration."""
+    """Prepared decode split-count and DSV4 head-tile configuration.
+
+    Explicit decode pins (``override=SparseMlaConfig(...)``) on DSV4 shapes
+    where H16 is structurally legal (``ModelType.DSV4``, ``num_q_heads % 16 == 0``,
+    and ``num_chunks <= 130``) must specify both ``num_splits`` and
+    ``dsv4_heads_per_block`` (``8`` or ``16``). Other decode shapes require
+    ``dsv4_heads_per_block=None``; non-decode operations require both fields to
+    be ``None``.
+    """
 
     num_splits: int | None = None
     dsv4_heads_per_block: int | None = None
@@ -120,13 +125,7 @@ class SparseMlaConfig:
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "SparseMlaConfig":
-        keys = set(payload)
-        if keys == {"backend"}:
-            backend = payload["backend"]
-            if backend != "native":
-                raise ValueError(f"unsupported legacy sparse MLA backend {backend!r}")
-            return cls(num_splits=None, dsv4_heads_per_block=None)
-        if keys != {"num_splits", "dsv4_heads_per_block"}:
+        if set(payload) != {"num_splits", "dsv4_heads_per_block"}:
             raise ValueError(
                 "sparse MLA configs require exact num_splits and "
                 "dsv4_heads_per_block fields"
@@ -147,23 +146,13 @@ def _is_decode_attention(query: SparseMlaQuery) -> bool:
 
 
 def _num_chunks(query: SparseMlaQuery) -> int:
-    return max(1, (int(query.max_width) + _CAND_WINDOW - 1) // _CAND_WINDOW)
+    return max(1, (int(query.max_width) + MLA_CAND_WINDOW - 1) // MLA_CAND_WINDOW)
 
 
 def _split_capacity(query: SparseMlaQuery) -> int:
     capacity = _num_chunks(query)
     if int(query.max_chunks_per_row) > 0:
         capacity = min(capacity, int(query.max_chunks_per_row))
-    if query.budget_max_splits is not None:
-        capacity = min(capacity, int(query.budget_max_splits))
-    if query.budget_max_partial_rows is not None:
-        capacity = min(
-            capacity,
-            max(
-                1,
-                int(query.budget_max_partial_rows) // max(1, int(query.max_q_rows)),
-            ),
-        )
     return max(1, capacity)
 
 
@@ -171,91 +160,20 @@ def _resolved_model_type(query: SparseMlaQuery) -> int:
     if query.model_type is not None:
         return int(query.model_type)
     if int(query.qk_head_dim) == 512:
-        return _MODEL_TYPE_DSV4
+        return int(ModelType.DSV4)
     if int(query.qk_head_dim) == 576:
-        return _MODEL_TYPE_GLM_NSA
+        return int(ModelType.GLM_NSA)
     return -1
 
 
 def _dsv4_h16_eligible(query: SparseMlaQuery) -> bool:
     return (
         _is_decode_attention(query)
-        and _resolved_model_type(query) == _MODEL_TYPE_DSV4
+        and _resolved_model_type(query) == int(ModelType.DSV4)
         and int(query.num_q_heads) > 0
         and int(query.num_q_heads) % 16 == 0
-        and _num_chunks(query) <= _DSV4_H8_MAX_CHUNKS
+        and _num_chunks(query) <= DSV4_H8_MAX_CHUNKS
     )
-
-
-def _wave_balanced_num_splits(
-    *, num_chunks: int, per_token_head: int, sm_count: int
-) -> int:
-    num_chunks = max(int(num_chunks), 1)
-    per_token_head = max(int(per_token_head), 1)
-    sm_count = max(int(sm_count), 1)
-    if (per_token_head + sm_count - 1) // sm_count > _CEIL_WAVES_MAX:
-        return 1
-    chunks_per_block = 1
-    best_gap = 2.0
-    for cpb in range(1, num_chunks + 1):
-        eff = (num_chunks + cpb - 1) // cpb
-        active = per_token_head * eff
-        ceil_w = (active + sm_count - 1) // sm_count
-        if ceil_w > _CEIL_WAVES_MAX:
-            continue
-        waves = active / sm_count
-        gap = ceil_w - waves
-        if gap < best_gap - 1e-6 or (gap < best_gap + 1e-6 and cpb > chunks_per_block):
-            best_gap = gap
-            chunks_per_block = cpb
-    return (num_chunks + chunks_per_block - 1) // chunks_per_block
-
-
-def _dsv4_h16_auto(
-    *,
-    rows: int,
-    heads: int,
-    num_chunks: int,
-    h8_num_splits: int,
-    sm_count: int | None,
-) -> bool:
-    h8_ctas = rows * (heads // 8) * max(1, int(h8_num_splits))
-    if sm_count is not None and sm_count <= 64:
-        if num_chunks >= 128:
-            return True
-        if rows >= 8 and num_chunks > 2:
-            return True
-        if heads == 32 and sm_count == 48:
-            if num_chunks == 2 and 13 <= rows <= 15:
-                return True
-            if num_chunks == 10 and h8_ctas > 2 * sm_count:
-                return True
-    if num_chunks >= _DSV4_H16_MIN_BW_CHUNKS and rows >= _DSV4_H16_MIN_BW_ROWS:
-        return True
-    if (
-        sm_count is not None
-        and num_chunks >= 2
-        and h8_ctas > _CEIL_WAVES_MAX * sm_count
-    ):
-        return True
-    return h8_ctas > _DSV4_H16_H8_CTA_LIMIT
-
-
-def _dsv4_spark_short_gather_num_splits(
-    *,
-    rows: int,
-    heads: int,
-    num_chunks: int,
-    sm_count: int | None,
-    native_dsv4_h16: bool,
-) -> int | None:
-    if not native_dsv4_h16 or heads != 32 or sm_count is None or sm_count != 48:
-        return None
-    if num_chunks == 2 and 13 <= rows <= 15:
-        return 1
-    if num_chunks == 10:
-        return {7: 2, 13: 4, 14: 3}.get(rows)
-    return None
 
 
 def _heuristic_num_splits(
@@ -264,14 +182,17 @@ def _heuristic_num_splits(
     *,
     dsv4_heads_per_block: int | None,
 ) -> int:
+    capacity = _split_capacity(query)
+    if query.forced_num_splits_env is not None:
+        return min(max(1, int(query.forced_num_splits_env)), capacity)
+
     rows = max(1, int(query.max_q_rows))
     heads = max(1, int(query.num_q_heads))
     num_chunks = _num_chunks(query)
-    capacity = _split_capacity(query)
     sm_count = None if device is None else int(device.sm_count)
     model_type = _resolved_model_type(query)
 
-    if model_type == _MODEL_TYPE_DSV4:
+    if model_type == int(ModelType.DSV4):
         if dsv4_heads_per_block == 16:
             hpb = 16
             native_dsv4_h16 = True
@@ -279,17 +200,17 @@ def _heuristic_num_splits(
             hpb = 8
             native_dsv4_h16 = False
         else:
-            native_dsv4_h8 = heads % 8 == 0 and num_chunks <= _DSV4_H8_MAX_CHUNKS
+            native_dsv4_h8 = heads % 8 == 0 and num_chunks <= DSV4_H8_MAX_CHUNKS
             hpb = 8 if native_dsv4_h8 else 16
             native_dsv4_h16 = False
-        preferred = _dsv4_spark_short_gather_num_splits(
+        preferred = dsv4_spark_short_gather_num_splits(
             rows=rows,
             heads=heads,
             num_chunks=num_chunks,
             sm_count=sm_count,
             native_dsv4_h16=native_dsv4_h16,
         )
-    elif model_type == _MODEL_TYPE_DSV41:
+    elif model_type == int(ModelType.DSV41):
         hpb = 16 if heads % 16 == 0 else 8
         preferred = None
     else:
@@ -300,7 +221,7 @@ def _heuristic_num_splits(
     if preferred is not None:
         splits = max(1, int(preferred))
     elif sm_count is not None and sm_count > 0:
-        splits = _wave_balanced_num_splits(
+        splits = wave_balanced_num_splits(
             num_chunks=num_chunks,
             per_token_head=rows * h_blocks,
             sm_count=sm_count,
@@ -317,14 +238,17 @@ def _default_config(
         return SparseMlaConfig(num_splits=None, dsv4_heads_per_block=None)
     sm_count = None if device is None else int(device.sm_count)
     if _dsv4_h16_eligible(query):
-        h8_splits = _heuristic_num_splits(query, device, dsv4_heads_per_block=8)
-        use_h16 = _dsv4_h16_auto(
-            rows=max(1, int(query.max_q_rows)),
-            heads=max(1, int(query.num_q_heads)),
-            num_chunks=_num_chunks(query),
-            h8_num_splits=h8_splits,
-            sm_count=sm_count,
-        )
+        if query.dsv4_h16_native_env is not None:
+            use_h16 = bool(query.dsv4_h16_native_env)
+        else:
+            h8_splits = _heuristic_num_splits(query, device, dsv4_heads_per_block=8)
+            use_h16 = dsv4_h16_auto(
+                rows=max(1, int(query.max_q_rows)),
+                heads=max(1, int(query.num_q_heads)),
+                num_chunks=_num_chunks(query),
+                h8_num_splits=h8_splits,
+                sm_count=sm_count,
+            )
         dsv4_hpb: int | None = 16 if use_h16 else 8
     else:
         dsv4_hpb = None
@@ -335,15 +259,18 @@ def _default_config(
 def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> None:
     if not isinstance(query, SparseMlaQuery):
         raise TypeError("query must be SparseMlaQuery")
-    if query.budget_max_splits is not None:
-        if type(query.budget_max_splits) is not int or query.budget_max_splits <= 0:
-            raise ValueError("sparse MLA budget_max_splits must be positive")
-    if query.budget_max_partial_rows is not None:
-        if (
-            type(query.budget_max_partial_rows) is not int
-            or query.budget_max_partial_rows < 0
-        ):
-            raise ValueError("sparse MLA budget_max_partial_rows must be non-negative")
+    if type(query.max_chunks_per_row) is not int or query.max_chunks_per_row < 0:
+        raise ValueError("sparse MLA max_chunks_per_row must be a non-negative integer")
+    if query.forced_num_splits_env is not None and (
+        type(query.forced_num_splits_env) is not int or query.forced_num_splits_env <= 0
+    ):
+        raise ValueError(
+            "sparse MLA forced_num_splits_env must be a positive integer or None"
+        )
+    if query.dsv4_h16_native_env is not None and (
+        type(query.dsv4_h16_native_env) is not bool
+    ):
+        raise ValueError("sparse MLA dsv4_h16_native_env must be a bool or None")
     if _is_decode_attention(query):
         if (
             int(query.num_q_heads) <= 0
@@ -427,7 +354,33 @@ def _tuning_parameters(
             autotune_effort=query.autotune_effort,
         )
     capacity = _split_capacity(query)
-    if _dsv4_h16_eligible(query):
+    pinned_splits = (
+        min(max(1, int(query.forced_num_splits_env)), capacity)
+        if query.forced_num_splits_env is not None
+        else None
+    )
+    h16_eligible = _dsv4_h16_eligible(query)
+    if h16_eligible:
+        if query.dsv4_h16_native_env is not None:
+            hpb_values: tuple[int | None, ...] = (
+                16 if query.dsv4_h16_native_env else 8,
+            )
+        else:
+            hpb_values = (8, 16)
+    else:
+        hpb_values = (None,)
+
+    if pinned_splits is not None:
+        return ParameterSpace.create(
+            TUNING.knobs,
+            values={
+                "num_splits": (pinned_splits,),
+                "dsv4_heads_per_block": hpb_values,
+            },
+            autotune_effort=query.autotune_effort,
+        )
+
+    if len(hpb_values) == 2:
         default_cfg = _default_config(query, device)
         anchor_h8 = (
             default_cfg.num_splits
@@ -453,7 +406,7 @@ def _tuning_parameters(
             TUNING.knobs,
             values={
                 "num_splits": range(1, capacity + 1),
-                "dsv4_heads_per_block": (8, 16),
+                "dsv4_heads_per_block": hpb_values,
             },
             autotune_effort=query.autotune_effort,
             efficiency_predicates=(
@@ -461,6 +414,7 @@ def _tuning_parameters(
                 in by_hpb[p["dsv4_heads_per_block"]],
             ),
         )
+
     anchor = _default_config(query, device).num_splits
     assert anchor is not None
     allowed_splits = _split_ladder(
@@ -470,7 +424,7 @@ def _tuning_parameters(
         TUNING.knobs,
         values={
             "num_splits": range(1, capacity + 1),
-            "dsv4_heads_per_block": (None,),
+            "dsv4_heads_per_block": hpb_values,
         },
         autotune_effort=query.autotune_effort,
         efficiency_predicates=(

@@ -28,6 +28,10 @@ from ._scratch import (
     B12XSparseMLAScratchCaps as Caps,
     plan_sparse_mla_scratch,
 )
+from .._shared.mla.decode_policy import (
+    env_dsv4_h16_native_mode,
+    env_num_splits_override,
+)
 from ._tuning import SparseMlaConfig, SparseMlaQuery, TUNING
 
 
@@ -215,6 +219,13 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
     if type(raw_prefill_mg_enabled) is not bool:
         raise TypeError("prefill_mg_enabled must be bool")
     prefill_mg_enabled = raw_prefill_mg_enabled
+    operation = str(invocation.get("operation", "attention"))
+    forced_num_splits_env: int | None = None
+    dsv4_h16_native_env: bool | None = None
+    if caps.mode == "decode" and operation == "attention":
+        raw_splits_env = env_num_splits_override()
+        forced_num_splits_env = raw_splits_env if raw_splits_env > 0 else None
+        dsv4_h16_native_env = env_dsv4_h16_native_mode()
     return SparseMlaQuery(
         mode=caps.mode,
         dtype=_dtype_name(caps.dtype),
@@ -233,7 +244,7 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
         latent_scale_per_token=bool(caps.latent_scale_per_token),
         has_attention_sink=bool(caps.has_attention_sink),
         cache_layout=str(invocation.get("cache_layout", "paged")),
-        operation=str(invocation.get("operation", "attention")),
+        operation=operation,
         slot_dtype=invocation.get("slot_dtype"),
         prefill_mg_enabled=prefill_mg_enabled,
         max_batch=caps.max_batch,
@@ -243,6 +254,8 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
         max_q_chunks=0 if caps.max_q_chunks is None else caps.max_q_chunks,
         physical_block_size=caps.page_size,
         physical_record_width=caps.cache_record_bytes,
+        forced_num_splits_env=forced_num_splits_env,
+        dsv4_h16_native_env=dsv4_h16_native_env,
     )
 
 
