@@ -10,7 +10,7 @@ import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x._lib.utils import device as _device_utils
-from b12x._lib.utils.device import limit_active_sm_count
+from b12x._lib.utils.device import get_active_sm_count, limit_active_sm_count
 from b12x.attention import paged_decode
 from b12x.attention.paged.reference import paged_attention_reference
 from b12x.attention.paged_decode import _preparation, _tuning
@@ -320,6 +320,90 @@ def test_paged_decode_compile_key_and_jobs_differentiate_knobs_exclude_effort(
     assert p_def._compile_jobs(cfg, detected) == p_aud._compile_jobs(cfg, detected)
 
 
+def test_paged_decode_audit_exposes_full_smem_legal_stage_domain() -> None:
+    # FP8 D=128: SMEM fits up to 24 stages; audit reaches full range [2, 24]
+    # including 12 and 20, while default keeps {8, 16, 24} and off keeps {16}.
+    q_fp8 = _query(
+        kv_dtype="float8_e4m3fn",
+        num_q_heads=32,
+        num_kv_heads=4,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        max_batch=1,
+        max_q_per_req=1,
+        sm_count=48,
+    )
+    fp8_off = {
+        cfg
+        for _, cfg in _tuning.TUNING.choices(
+            replace(q_fp8, autotune_effort="off"), SM121_48
+        )
+    }
+    fp8_def = {
+        cfg
+        for _, cfg in _tuning.TUNING.choices(
+            replace(q_fp8, autotune_effort="default"), SM121_48
+        )
+    }
+    fp8_audit = {
+        cfg
+        for _, cfg in _tuning.TUNING.choices(
+            replace(q_fp8, autotune_effort="audit"), SM121_48
+        )
+    }
+    assert {cfg.num_stages for cfg in fp8_off} == {16}
+    assert {cfg.num_stages for cfg in fp8_def} == {8, 16, 24}
+    assert len(fp8_def) <= 6
+    fp8_audit_stages = {cfg.num_stages for cfg in fp8_audit}
+    assert fp8_audit_stages == set(range(2, 25))
+    assert {12, 20} <= fp8_audit_stages
+    with pytest.raises(ValueError, match="shared memory"):
+        _tuning.validate_config(
+            q_fp8, replace(_tuning.default_config(q_fp8, SM121_48), num_stages=25)
+        )
+
+    # BF16 D=128: SMEM fits up to 12 stages; audit reaches full range [2, 12]
+    # including 8, 10, 11, 12, while default keeps {5, 9} and off keeps {9}.
+    q_bf16 = _query(
+        kv_dtype="bfloat16",
+        num_q_heads=32,
+        num_kv_heads=4,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        max_batch=1,
+        max_q_per_req=1,
+        sm_count=48,
+    )
+    bf16_off = {
+        cfg
+        for _, cfg in _tuning.TUNING.choices(
+            replace(q_bf16, autotune_effort="off"), SM121_48
+        )
+    }
+    bf16_def = {
+        cfg
+        for _, cfg in _tuning.TUNING.choices(
+            replace(q_bf16, autotune_effort="default"), SM121_48
+        )
+    }
+    bf16_audit = {
+        cfg
+        for _, cfg in _tuning.TUNING.choices(
+            replace(q_bf16, autotune_effort="audit"), SM121_48
+        )
+    }
+    assert {cfg.num_stages for cfg in bf16_off} == {9}
+    assert {cfg.num_stages for cfg in bf16_def} == {5, 9}
+    assert len(bf16_def) <= 6
+    bf16_audit_stages = {cfg.num_stages for cfg in bf16_audit}
+    assert bf16_audit_stages == set(range(2, 13))
+    assert {8, 10, 11, 12} <= bf16_audit_stages
+    with pytest.raises(ValueError, match="shared memory"):
+        _tuning.validate_config(
+            q_bf16, replace(_tuning.default_config(q_bf16, SM121_48), num_stages=13)
+        )
+
+
 def test_paged_decode_make_plan_respects_active_sm_count_and_limit_cpu(
     monkeypatch,
 ) -> None:
@@ -335,12 +419,11 @@ def test_paged_decode_make_plan_respects_active_sm_count_and_limit_cpu(
         kv_dtype=torch.float8_e4m3fn,
     )
 
-    # 1. Monkeypatched torch.cuda.get_device_properties + limit_active_sm_count(40)
+    # 1. Active SM query via b12x._lib.utils.device primitives + limit_active_sm_count(40)
     monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _dev: SimpleNamespace(multi_processor_count=48),
+        _device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
     )
+    monkeypatch.setattr(_device_utils, "get_num_sm", lambda _dev: 48)
     plan_48 = paged_decode.plan(caps)
     assert plan_48.query.sm_count == 48
     cfg_48 = _tuning.default_config(plan_48.query, SM121_48)
@@ -352,12 +435,17 @@ def test_paged_decode_make_plan_respects_active_sm_count_and_limit_cpu(
     cfg_40 = _tuning.default_config(plan_40.query, SM121_40)
     assert (cfg_40.split_kv, cfg_40.max_splits) == (False, 1)
 
-    # 2. Monkeypatched b12x._lib.utils.device.get_active_sm_count
-    monkeypatch.setattr(_device_utils, "get_active_sm_count", lambda _dev: 36)
+    # 2. Simulated CUDA Green Context partition (36 active SMs) and further SM cap (32)
+    monkeypatch.setattr(
+        _device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: 36
+    )
     plan_36 = paged_decode.plan(caps)
     assert plan_36.query.sm_count == 36
+    with limit_active_sm_count(32):
+        plan_32 = paged_decode.plan(caps)
+    assert plan_32.query.sm_count == 32
 
-    # 3. Monkeypatched module-local _preparation.get_active_sm_count
+    # 3. Direct module-local _preparation.get_active_sm_count override
     monkeypatch.setattr(_preparation, "get_active_sm_count", lambda _dev: 44)
     plan_44 = paged_decode.plan(caps)
     assert plan_44.query.sm_count == 44
@@ -838,9 +926,9 @@ def test_paged_decode_live_preparation_autotune_race_gpu(
 @torch.no_grad()
 def test_paged_decode_live_active_sm_limit_gpu() -> None:
     device = require_b12x()
-    phys_sms = torch.cuda.get_device_properties(device).multi_processor_count
-    if phys_sms <= 40:
-        pytest.skip(f"requires GPU with >40 physical SMs, got {phys_sms}")
+    active_sms = get_active_sm_count(device)
+    if active_sms <= 40:
+        pytest.skip(f"requires GPU with >40 active SMs, got {active_sms}")
 
     caps = paged_decode.Caps(
         device=device,
@@ -857,7 +945,7 @@ def test_paged_decode_live_active_sm_limit_gpu() -> None:
         has_sinks=False,
     )
     uncapped_plan = paged_decode.plan(caps)
-    assert uncapped_plan.query.sm_count == phys_sms
+    assert uncapped_plan.query.sm_count == active_sms
 
     with limit_active_sm_count(40):
         capped_plan = paged_decode.plan(caps)

@@ -397,18 +397,32 @@ def _validate_query(query, device):
     validate_query(query)
 
 
-def _stage_choices(query: PagedDecodeQuery, base: PagedDecodeConfig) -> tuple[int, ...]:
+def _legal_stage_choices(
+    query: PagedDecodeQuery, base: PagedDecodeConfig
+) -> tuple[int, ...]:
+    max_stages = base.num_stages
+    while _stage_bytes(query, base.stage_rows, max_stages + 1) + 2048 <= SMEM_LIMIT:
+        max_stages += 1
+    return tuple(range(2, max_stages + 1))
+
+
+def _stage_choices(
+    query: PagedDecodeQuery,
+    base: PagedDecodeConfig,
+    legal_stages: tuple[int, ...] | None = None,
+) -> tuple[int, ...]:
     ncw = _consumer_warps(query)
     base_s = base.num_stages
     step = ncw if base_s >= 2 * ncw else max(2, ncw // 2)
-    candidates = (max(2, base_s - step), base_s, base_s + step)
+    legal = frozenset(
+        _legal_stage_choices(query, base) if legal_stages is None else legal_stages
+    )
     return tuple(
         sorted(
             {
                 stages
-                for stages in candidates
-                if stages >= 2
-                and _stage_bytes(query, base.stage_rows, stages) + 2048 <= SMEM_LIMIT
+                for stages in (max(2, base_s - step), base_s, base_s + step)
+                if stages in legal
             }
         )
     )
@@ -418,6 +432,8 @@ def _parameters(query, device):
     base = default_config(query, device)
     legal_hs = tuple(hs for hs in _head_split_choices(query) if _rows_fit(query, hs))
     default_hs = frozenset((base.head_splits, *legal_hs[:2]))
+    legal_stages = _legal_stage_choices(query, base)
+    default_stages = frozenset(_stage_choices(query, base, legal_stages))
     # Default effort races a bounded neighborhood around the heuristic base:
     # up to {base, smallest, next} legal head slices across split_kv=(False, True)
     # (skipping dominated single-split merge plans unless they are the base),
@@ -429,14 +445,9 @@ def _parameters(query, device):
         values={
             "head_splits": _head_split_choices(query),
             "split_kv": (False, True),
-            "num_stages": _stage_choices(query, base),
+            "num_stages": legal_stages,
         },
-        predicates=(
-            lambda p: _rows_fit(query, p["head_splits"]),
-            lambda p: p["num_stages"] >= 2
-            and _stage_bytes(query, base.stage_rows, p["num_stages"]) + 2048
-            <= SMEM_LIMIT,
-        ),
+        predicates=(lambda p: _rows_fit(query, p["head_splits"]),),
         efficiency_predicates=(
             lambda p: p["head_splits"] in default_hs,
             lambda p: not p["split_kv"]
@@ -444,7 +455,9 @@ def _parameters(query, device):
             or (p["head_splits"] == base.head_splits and base.split_kv),
             lambda p: p["num_stages"] == base.num_stages
             or (
-                p["head_splits"] == base.head_splits and p["split_kv"] == base.split_kv
+                p["head_splits"] == base.head_splits
+                and p["split_kv"] == base.split_kv
+                and p["num_stages"] in default_stages
             ),
         ),
         autotune_effort=query.autotune_effort,
