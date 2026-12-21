@@ -1734,11 +1734,20 @@ def paged_attention_forward(
     if plan.mode == "extend":
         forward_cache_key.extend(
             (
+                bool(getattr(forward_kernel, "use_qwen_fp8_qk_quarter_repack", False)),
+                bool(getattr(forward_kernel, "use_qwen_fp8_pv_repack", False)),
                 _tensor_meta_key(relative_bias_factors),
                 _tensor_meta_key(relative_bias_projection),
             )
         )
-        cache_key_labels.extend(("relative_bias_factors", "relative_bias_projection"))
+        cache_key_labels.extend(
+            (
+                "use_qwen_fp8_qk_quarter_repack",
+                "use_qwen_fp8_pv_repack",
+                "relative_bias_factors",
+                "relative_bias_projection",
+            )
+        )
         k_tma_desc_arg = _to_kernel_tensor(
             k_tma_desc_ptrs, cutlass.Int64, assumed_align=8
         )
@@ -1780,7 +1789,7 @@ def paged_attention_forward(
         forward_args.extend((relative_bias_factors_arg, relative_bias_projection_arg))
     forward_spec = KernelCompileSpec.from_key(
         "attention.paged.forward",
-        33,
+        34,
         tuple(forward_cache_key),
         labels=tuple(cache_key_labels),
     )

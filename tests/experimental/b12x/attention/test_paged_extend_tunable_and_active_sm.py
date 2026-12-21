@@ -161,6 +161,7 @@ def _fp8_extend_plan(*, num_qo_tiles: int, num_kv_heads: int = 4) -> SimpleNames
 def test_tuning_contract_exposes_compile_bound_extend_knobs_and_bumped_versions() -> (
     None
 ):
+    assert _tuning.TUNING.query_schema_version == 24
     assert _tuning.TUNING.config_schema_version == 23
     assert _tuning.TUNING.candidate_contract_version == 10
     knobs_by_name = {knob.name: knob for knob in _tuning.TUNING.knobs}
@@ -669,15 +670,24 @@ def test_compile_keys_and_lowering_wire_extend_overrides(
         cfg_n32
     )
 
-    seen_calls: list[tuple[int, bool]] = []
+    from b12x._lib.compile_plan import compile_only_launches
 
-    def _capture_extend_build(selected_traits, *args, **_kwargs):
-        seen_calls.append((selected_traits.cta_tile_kv, bool(args[8])))
+    captured_specs: list[tuple[object, object]] = []
+
+    def _capture_compile(kernel, *args, compile_spec=None, **_kwargs):
+        captured_specs.append((kernel, compile_spec))
         raise _StopAfterRouting()
 
-    monkeypatch.setattr(_forward, "_build_extend_forward_kernel", _capture_extend_build)
+    monkeypatch.setattr(_forward, "b12x_compile", _capture_compile)
+    monkeypatch.setattr(_forward, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     for binding in (b_n16, b_n32):
-        with binding.q.fake_mode, pytest.raises(_StopAfterRouting):
+        with (
+            paged_controls({}),
+            binding.q.fake_mode,
+            compile_only_launches(),
+            pytest.raises(_StopAfterRouting),
+        ):
             _forward.paged_attention_forward(binding=binding, _compile_only=True)
 
     fp8_caps = replace(bf16_caps, kv_dtype=torch.float8_e4m3fn)
@@ -688,6 +698,7 @@ def test_compile_keys_and_lowering_wire_extend_overrides(
     fp8_base = _tuning.TUNING.default_config(fp8_query, SM121_48)
     cfg_repack_off = replace(fp8_base, extend_fp8_pv_repack=False)
     cfg_repack_on = replace(fp8_base, extend_fp8_pv_repack=True)
+    cfg_repack_auto = replace(fp8_base, extend_fp8_pv_repack=None)
     b_fp8_off = next(
         iter(
             make_compile_bindings(fp8_caps, cfg_repack_off, fp8_inv, SM121_48).values()
@@ -696,15 +707,211 @@ def test_compile_keys_and_lowering_wire_extend_overrides(
     b_fp8_on = next(
         iter(make_compile_bindings(fp8_caps, cfg_repack_on, fp8_inv, SM121_48).values())
     )
+    b_fp8_auto = next(
+        iter(
+            make_compile_bindings(fp8_caps, cfg_repack_auto, fp8_inv, SM121_48).values()
+        )
+    )
     assert variant_key(b_fp8_off) != variant_key(b_fp8_on)
     assert _tuning.TUNING.config_payload(
         cfg_repack_off
     ) != _tuning.TUNING.config_payload(cfg_repack_on)
-    for binding in (b_fp8_off, b_fp8_on):
-        with binding.q.fake_mode, pytest.raises(_StopAfterRouting):
+    for binding, controls in (
+        (b_fp8_off, {}),
+        (b_fp8_on, {}),
+        (b_fp8_auto, {"B12X_PAGED_EXTEND_QWEN_FP8_PV_REPACK": "0"}),
+        (b_fp8_auto, {"B12X_PAGED_EXTEND_QWEN_FP8_PV_REPACK": "1"}),
+        (b_fp8_on, {"B12X_PAGED_EXTEND_QWEN_FP8_QK_QUARTER_REPACK": "0"}),
+    ):
+        with (
+            paged_controls(controls),
+            binding.q.fake_mode,
+            compile_only_launches(),
+            pytest.raises(_StopAfterRouting),
+        ):
             _forward.paged_attention_forward(binding=binding, _compile_only=True)
 
-    assert seen_calls == [(16, False), (32, False), (32, False), (32, True)]
+    assert len(captured_specs) == 7
+    (
+        (k_n16, spec_n16),
+        (k_n32, spec_n32),
+        (k_fp8_off, spec_fp8_off),
+        (k_fp8_on, spec_fp8_on),
+        (k_env_off, spec_env_off),
+        (k_env_on, spec_env_on),
+        (k_qk_off, spec_qk_off),
+    ) = captured_specs
+    for _, spec in captured_specs:
+        assert spec.kernel_id == "attention.paged.forward"
+        assert spec.version == 34
+
+    assert (k_n16.traits.cta_tile_kv, k_n32.traits.cta_tile_kv) == (16, 32)
+    assert spec_n16.hash_key != spec_n32.hash_key
+
+    assert k_fp8_off.use_qwen_fp8_pv_repack is False
+    assert k_fp8_on.use_qwen_fp8_pv_repack is True
+    assert spec_fp8_off.hash_key != spec_fp8_on.hash_key
+    assert spec_fp8_off.json_key != spec_fp8_on.json_key
+
+    assert k_env_off.use_qwen_fp8_pv_repack is False
+    assert k_env_on.use_qwen_fp8_pv_repack is True
+    assert spec_env_off.hash_key == spec_fp8_off.hash_key
+    assert spec_env_on.hash_key == spec_fp8_on.hash_key
+    assert spec_env_off.hash_key != spec_env_on.hash_key
+
+    assert k_qk_off.use_qwen_fp8_qk_quarter_repack is False
+    assert k_qk_off.use_qwen_fp8_pv_repack is False
+    assert spec_qk_off.hash_key != spec_fp8_off.hash_key
+    assert spec_qk_off.hash_key != spec_fp8_on.hash_key
+
+
+@pytest.mark.cpu_only
+def test_extend_eligibility_matches_planner_cta_tile_q_and_cuda_graph_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_cuda_device(monkeypatch, SM121_48)
+
+    # packed_qo_len <= 32 -> cta_tile_q == 16 -> neither extend knob is eligible.
+    for kv_dtype in ("bfloat16", "float8_e4m3fn"):
+        for q_len in (3, 4, 5):
+            q_short = _extend_query(kv_dtype=kv_dtype, batch_size=1, query_len=q_len)
+            cfg = _tuning.TUNING.default_config(q_short, SM121_48)
+            assert cfg.extend_bf16_wide_tile is None
+            assert cfg.extend_fp8_pv_repack is None
+            assert {
+                (c.extend_bf16_wide_tile, c.extend_fp8_pv_repack)
+                for _, c in _tuning.TUNING.choices(q_short, SM121_48)
+            } == {(None, None)}
+        # query_len=6 -> packed_qo_len=36 > 32 -> cta_tile_q == 64 -> eligible.
+        q_ok = _extend_query(kv_dtype=kv_dtype, batch_size=1, query_len=6)
+        configs_ok = [c for _, c in _tuning.TUNING.choices(q_ok, SM121_48)]
+        if kv_dtype == "bfloat16":
+            assert {c.extend_bf16_wide_tile for c in configs_ok} == {False, True}
+        else:
+            assert {c.extend_fp8_pv_repack for c in configs_ok} == {False, True}
+
+    # Batched graph extend: batch=8, total_q=12, g=6 -> max_qo_len=(12-8+1)*6=30 <= 32 -> cta_tile_q=16.
+    for kv_dtype in ("bfloat16", "float8_e4m3fn"):
+        q_batched_short = _extend_query(
+            kv_dtype=kv_dtype, batch_size=8, query_len=12, use_cuda_graph=True
+        )
+        assert {
+            (c.extend_bf16_wide_tile, c.extend_fp8_pv_repack)
+            for _, c in _tuning.TUNING.choices(q_batched_short, SM121_48)
+        } == {(None, None)}
+        q_batched_ok = _extend_query(
+            kv_dtype=kv_dtype, batch_size=8, query_len=13, use_cuda_graph=True
+        )
+        configs_ok = [c for _, c in _tuning.TUNING.choices(q_batched_ok, SM121_48)]
+        if kv_dtype == "bfloat16":
+            assert {c.extend_bf16_wide_tile for c in configs_ok} == {False, True}
+        else:
+            assert {c.extend_fp8_pv_repack for c in configs_ok} == {False, True}
+
+    # Eager extend (use_cuda_graph=False): BF16 wide tile is ineligible, while FP8
+    # uses avg_packed_qo_len = (total_q * g) // batch > 32.
+    q_bf16_eager = _extend_query(
+        kv_dtype="bfloat16", batch_size=1, query_len=2048, use_cuda_graph=False
+    )
+    cfg_bf16_eager = _tuning.TUNING.default_config(q_bf16_eager, SM121_48)
+    assert cfg_bf16_eager.extend_bf16_wide_tile is None
+    assert {
+        c.extend_bf16_wide_tile
+        for _, c in _tuning.TUNING.choices(q_bf16_eager, SM121_48)
+    } == {None}
+    with pytest.raises(ValueError, match="extend_bf16_wide_tile"):
+        _tuning.TUNING.validate_config(
+            q_bf16_eager,
+            replace(cfg_bf16_eager, extend_bf16_wide_tile=True),
+            SM121_48,
+        )
+
+    q_fp8_eager_short = _extend_query(
+        kv_dtype="float8_e4m3fn", batch_size=8, query_len=40, use_cuda_graph=False
+    )
+    assert {
+        c.extend_fp8_pv_repack
+        for _, c in _tuning.TUNING.choices(q_fp8_eager_short, SM121_48)
+    } == {None}
+    q_fp8_eager_ok = _extend_query(
+        kv_dtype="float8_e4m3fn", batch_size=8, query_len=48, use_cuda_graph=False
+    )
+    assert {
+        c.extend_fp8_pv_repack
+        for _, c in _tuning.TUNING.choices(q_fp8_eager_ok, SM121_48)
+    } == {False, True}
+
+    # Non-SM12x future compute capability (e.g. (13, 0)) keeps both extend knobs None.
+    future_dev = DeviceIdentity("nvidia", (13, 0), 128, "Future SM130")
+    q_bf16 = _extend_query(kv_dtype="bfloat16", batch_size=1, query_len=2048)
+    cfg_future = _tuning.TUNING.default_config(q_bf16, future_dev)
+    assert cfg_future.extend_bf16_wide_tile is None
+    with pytest.raises(ValueError, match="extend_bf16_wide_tile"):
+        _tuning.TUNING.validate_config(
+            q_bf16, replace(cfg_future, extend_bf16_wide_tile=True), future_dev
+        )
+
+
+@pytest.mark.cpu_only
+def test_effort_off_defaults_match_runtime_heuristics_on_batched_and_unaligned_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_cuda_device(monkeypatch, SM121_48)
+
+    # 1. Batched FP8 num_qo_tiles boundary: batch=16, q_heads=32, kv_heads=4 (g=8),
+    # 48 SMs (2 CTAs/SM -> 16-wave cutoff = 1536 CTAs = 384 qo_tiles * 4 kv_heads).
+    # total_q=2960 -> ceil(2960*8/64) + 15 = 385 qo_tiles -> active_ctas=1540 > 1536 -> False.
+    # total_q=2952 -> ceil(2952*8/64) + 15 = 384 qo_tiles -> active_ctas=1536 <= 1536 -> True.
+    for total_q, expected_repack in ((2960, False), (2952, True)):
+        q_fp8 = _extend_query(
+            kv_dtype="float8_e4m3fn",
+            q_heads=32,
+            kv_heads=4,
+            batch_size=16,
+            query_len=total_q,
+            cache_tokens=4096,
+            autotune_effort="off",
+        )
+        cfg = _tuning.TUNING.default_config(q_fp8, SM121_48)
+        assert cfg.extend_fp8_pv_repack is expected_repack
+        num_qo_tiles = planner._extend_num_qo_tiles(
+            total_q=total_q,
+            batch=16,
+            gqa_group_size=8,
+            cta_tile_q=64,
+            enable_cuda_graph=True,
+        )
+        assert (
+            use_paged_extend_fp8_pv_repack(
+                _fp8_extend_plan(num_qo_tiles=num_qo_tiles, num_kv_heads=4),
+                resident_ctas_per_sm=2,
+                num_sms=48,
+            )
+            is expected_repack
+        )
+
+    # 2. Non-page-aligned cache_tokens boundary on 48-SM SM121 BF16 extend:
+    # total_q=4096, cache_tokens=13249, page_size=64 -> page-aligned kv_chunk_size=13312
+    # -> average_visible_kv=11264 -> narrow_loop_iters=704 >= 704 -> True (N32).
+    # cache_tokens=13248 -> kv_chunk_size=13248 -> average_visible_kv=11200 -> 700 < 704 -> False (N16).
+    for cache_tokens, aligned_chunk, expected_wide in (
+        (13249, 13312, True),
+        (13248, 13248, False),
+    ):
+        q_bf16 = _extend_query(
+            kv_dtype="bfloat16",
+            batch_size=1,
+            query_len=4096,
+            cache_tokens=cache_tokens,
+            page_size=64,
+            autotune_effort="off",
+        )
+        cfg = _tuning.TUNING.default_config(q_bf16, SM121_48)
+        assert cfg.extend_bf16_wide_tile is expected_wide
+        plan = _bf16_extend_plan(total_q=4096, kv_chunk_size=aligned_chunk)
+        assert (
+            select_paged_forward_traits_from_plan(plan).cta_tile_kv == 32
+        ) is expected_wide
 
 
 @pytest.mark.cpu_only
@@ -848,7 +1055,7 @@ def _run_extend_cuda_graph_parity(
     kv_dtype: torch.dtype,
     override_field: str,
     override_value: bool,
-) -> None:
+) -> object:
     q_heads, kv_heads = 24, 4
     head_dim = 256
     page_size = 64
@@ -1017,30 +1224,45 @@ def _run_extend_cuda_graph_parity(
                 )
         finally:
             graph.reset()
+        from b12x._lib.compile_plan import program_keys
+
+        return program_keys(launcher.forward)
 
 
-@pytest.mark.parametrize("wide_tile", [False, True])
-def test_cuda_extend_bf16_wide_tile_parity_and_cuda_graph(wide_tile: bool) -> None:
+def test_cuda_extend_bf16_wide_tile_parity_and_cuda_graph() -> None:
     require_b12x()
     device = torch.device("cuda", torch.cuda.current_device())
-    _run_extend_cuda_graph_parity(
+    key_false = _run_extend_cuda_graph_parity(
         device=device,
         kv_dtype=torch.bfloat16,
         override_field="extend_bf16_wide_tile",
-        override_value=wide_tile,
+        override_value=False,
     )
+    key_true = _run_extend_cuda_graph_parity(
+        device=device,
+        kv_dtype=torch.bfloat16,
+        override_field="extend_bf16_wide_tile",
+        override_value=True,
+    )
+    assert key_false != key_true
 
 
-@pytest.mark.parametrize("fp8_pv_repack", [False, True])
-def test_cuda_extend_fp8_pv_repack_parity_and_cuda_graph(fp8_pv_repack: bool) -> None:
+def test_cuda_extend_fp8_pv_repack_parity_and_cuda_graph() -> None:
     require_b12x()
     device = torch.device("cuda", torch.cuda.current_device())
-    _run_extend_cuda_graph_parity(
+    key_false = _run_extend_cuda_graph_parity(
         device=device,
         kv_dtype=torch.float8_e4m3fn,
         override_field="extend_fp8_pv_repack",
-        override_value=fp8_pv_repack,
+        override_value=False,
     )
+    key_true = _run_extend_cuda_graph_parity(
+        device=device,
+        kv_dtype=torch.float8_e4m3fn,
+        override_field="extend_fp8_pv_repack",
+        override_value=True,
+    )
+    assert key_false != key_true
 
 
 @pytest.mark.parametrize(

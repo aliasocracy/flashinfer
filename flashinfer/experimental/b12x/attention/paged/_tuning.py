@@ -87,6 +87,7 @@ class GqaQuery:
     force_split_kv: bool | None
     abi: FrozenMapping
     controls: FrozenMapping
+    use_cuda_graph: bool = True
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     @property
@@ -114,6 +115,7 @@ class GqaQuery:
             "force_split_kv": self.force_split_kv,
             "abi": self.abi,
             "controls": self.controls,
+            "use_cuda_graph": self.use_cuda_graph,
             "autotune_effort": self.autotune_effort,
         }
 
@@ -316,19 +318,39 @@ def _extend_total_q(query: GqaQuery) -> int:
     return max(int(query.query_len), max(int(query.batch_size), 1))
 
 
-def _extend_num_qo_tiles(query: GqaQuery) -> int:
-    batch_capacity = max(int(query.batch_size), 1)
-    total_q = _extend_total_q(query)
-    group_size = query.q_heads // query.kv_heads
-    max_q_len = max(total_q - batch_capacity + 1, 1)
-    return (batch_capacity - 1) * ((group_size + 63) // 64) + (
-        (max_q_len * group_size + 63) // 64
+def _extend_cta_tile_q_is_64(query: GqaQuery) -> bool:
+    import torch
+
+    from .planner import _extend_cta_tile_q
+
+    pages = max(
+        (int(query.cache_tokens) + int(query.page_size) - 1) // int(query.page_size), 1
+    )
+    return (
+        _extend_cta_tile_q(
+            total_q=_extend_total_q(query),
+            batch=query.batch_size,
+            gqa_group_size=query.q_heads // query.kv_heads,
+            head_dim_qk=query.head_dim_qk,
+            kv_dtype=getattr(torch, query.kv_dtype),
+            page_size=query.page_size,
+            max_effective_kv_pages=pages,
+            enable_cuda_graph=bool(query.use_cuda_graph),
+        )
+        == 64
     )
 
 
-def _extend_cta_tile_q_is_64(query: GqaQuery) -> bool:
-    group_size = query.q_heads // query.kv_heads
-    return max(int(query.query_len), 1) * group_size > 16
+def _extend_num_qo_tiles(query: GqaQuery) -> int:
+    from .planner import _extend_num_qo_tiles as _planner_extend_num_qo_tiles
+
+    return _planner_extend_num_qo_tiles(
+        total_q=_extend_total_q(query),
+        batch=query.batch_size,
+        gqa_group_size=query.q_heads // query.kv_heads,
+        cta_tile_q=64,
+        enable_cuda_graph=bool(query.use_cuda_graph),
+    )
 
 
 def _pinned_extend_bf16_wide_tile(query: GqaQuery) -> bool | None:
@@ -349,6 +371,7 @@ def _pinned_extend_fp8_pv_repack(query: GqaQuery) -> bool | None:
 def _extend_bf16_wide_tile_shape_eligible(query: GqaQuery) -> bool:
     return (
         query.mode == "extend"
+        and bool(query.use_cuda_graph)
         and query.q_dtype == "bfloat16"
         and query.kv_dtype == "bfloat16"
         and query.head_dim_qk == 256
@@ -364,7 +387,7 @@ def _extend_bf16_wide_tile_eligible(
 ) -> bool:
     return (
         device is not None
-        and device.compute_capability[0] >= 12
+        and device.compute_capability in ((12, 0), (12, 1))
         and query.force_split_kv is not True
         and _extend_bf16_wide_tile_shape_eligible(query)
     )
@@ -406,12 +429,21 @@ def _default_extend_bf16_wide_tile(
     pinned = _pinned_extend_bf16_wide_tile(query)
     if pinned is not None:
         return pinned
+    from .planner import _extend_unsplit_kv_chunk_size
     from .traits import _decide_extend_bf16_wide_tile
 
     batch_capacity = max(int(query.batch_size), 1)
     total_q = _extend_total_q(query)
     average_q_len = (total_q + batch_capacity - 1) // batch_capacity
-    average_visible_kv = max(int(query.cache_tokens) - average_q_len // 2, 1)
+    kv_chunk_size = _extend_unsplit_kv_chunk_size(
+        cache_tokens=query.cache_tokens,
+        total_q=total_q,
+        batch=batch_capacity,
+        page_size=query.page_size,
+        window_left=query.window_left,
+        enable_cuda_graph=bool(query.use_cuda_graph),
+    )
+    average_visible_kv = max(kv_chunk_size - average_q_len // 2, 1)
     if query.window_left >= 0:
         average_visible_kv = min(average_visible_kv, int(query.window_left) + 1)
     # Narrow BF16 H256 extend uses cta_tile_kv=16 (2 CTAs/SM) and wide uses
@@ -597,10 +629,13 @@ def _validate(
         if (
             config.max_partial_rows != 0
             or not _extend_bf16_wide_tile_shape_eligible(query)
-            or (_device is not None and _device.compute_capability[0] < 12)
+            or (
+                _device is not None
+                and _device.compute_capability not in ((12, 0), (12, 1))
+            )
         ):
             raise ValueError(
-                "paged GQA extend_bf16_wide_tile is only valid for unsplit SM120+ BF16 H256 extend"
+                "paged GQA extend_bf16_wide_tile is only valid for unsplit SM12x BF16 H256 graph extend"
             )
         pinned_bf16 = _pinned_extend_bf16_wide_tile(query)
         if pinned_bf16 is not None and config.extend_bf16_wide_tile is not pinned_bf16:
@@ -773,7 +808,7 @@ def _materialize_tuning(
 
 TUNING = TuningContract(
     component_id="attention.gqa",
-    query_schema_version=23,
+    query_schema_version=24,
     config_schema_version=23,
     semantic_version=1,
     candidate_contract_version=10,
