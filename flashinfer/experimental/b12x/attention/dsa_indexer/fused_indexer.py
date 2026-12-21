@@ -55,6 +55,7 @@ from b12x.attention._shared.fused_indexer_scratch import (
     _GLM32_FUSED_MAX_ROWS,
     _SM121_TOPK512_FUSED_MAX_ROWS,
     _SM121_TOPK2048_FUSED_MAX_ROWS,
+    default_fused_ctas_per_group,
     fused_indexer_scratch_capacity,
     fused_indexer_scratch_max_rows,
 )
@@ -1038,9 +1039,11 @@ def _resolve_default_ctas_per_group(
     num_sms = effective_cooperative_sms(
         device, reserve_sms, available_sms=available_sms
     )
-    # Target a single CTA wave (rows * ctas_per_group ~ num_sms): more CTAs
-    # only add last-CTA merge work + a second wave. Never split below 1 page.
-    return max(1, min(int(max_pages), num_sms // max(1, int(num_rows))))
+    return default_fused_ctas_per_group(
+        num_rows=num_rows,
+        max_pages=max_pages,
+        num_sms=num_sms,
+    )
 
 
 def _resolve_default_merge_threshold(

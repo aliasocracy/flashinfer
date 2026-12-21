@@ -24,6 +24,9 @@ from b12x._lib.utils.device import (
     validate_active_sm_count,
     validate_reserve_sms,
 )
+from b12x.attention._shared.fused_indexer_scratch import (
+    default_fused_ctas_per_group,
+)
 from b12x.attention.dsa_indexer._impl import (
     IndexerContiguousMetadata,
     IndexerPagedDecodeMetadata,
@@ -969,7 +972,8 @@ def _resolve_indexer_paged_route(
     supertile_tokens: int,
     compute_capability: tuple[int, int] | None = None,
 ) -> tuple[str, int | None]:
-    route = str(caps.route)
+    explicit_route = str(caps.route)
+    route = explicit_route
     prefill_block_k: int | None = None
     if compute_capability is None:
         device = torch.device(caps.device)
@@ -1059,6 +1063,15 @@ def _resolve_indexer_paged_route(
                 f"prefill_block_k={prefill_block_k}"
             )
     elif route == INDEXER_PAGED_ROUTE_FUSED:
+        if (
+            explicit_route == INDEXER_PAGED_ROUTE_FUSED
+            and compute_capability is not None
+            and compute_capability not in {(12, 0), (12, 1)}
+        ):
+            raise ValueError(
+                "fused paged indexer route requires an SM120 or SM121 device, "
+                f"got compute_capability={compute_capability}"
+            )
         if bool(caps.shared_page_table) or str(caps.mode) == "prefill":
             raise ValueError("fused paged indexer route is decode-only")
         from b12x.attention.dsa_indexer.fused_indexer import (
@@ -1086,6 +1099,14 @@ def _resolve_indexer_paged_route(
                 f"width={width}, num_q_heads={int(caps.num_q_heads)}"
             )
     elif route == INDEXER_PAGED_ROUTE_PREFILL_FUSED:
+        if compute_capability is not None and compute_capability not in {
+            (12, 0),
+            (12, 1),
+        }:
+            raise ValueError(
+                "prefill_fused paged indexer route requires an SM120 or SM121 device, "
+                f"got compute_capability={compute_capability}"
+            )
         from b12x.attention.dsa_indexer.fp8_prefill_fused import (
             supports_fp8_prefill_fused,
         )
@@ -1236,6 +1257,14 @@ def _indexer_paged_scratch_layout(
             )
 
             if caps.fused_ctas_per_group is not None:
+                if compute_capability is not None and compute_capability not in {
+                    (12, 0),
+                    (12, 1),
+                }:
+                    raise ValueError(
+                        "fused_ctas_per_group requires an SM120 or SM121 device, "
+                        f"got compute_capability={compute_capability}"
+                    )
                 fused_ctas_per_group = int(caps.fused_ctas_per_group)
                 if fused_ctas_per_group > int(caps.max_page_table_width):
                     raise ValueError(
@@ -1243,12 +1272,24 @@ def _indexer_paged_scratch_layout(
                         f"max_page_table_width ({int(caps.max_page_table_width)})"
                     )
             else:
-                fused_ctas_per_group = max(
-                    1,
-                    min(
-                        int(caps.max_page_table_width),
-                        int(num_sms) // max(1, max_q_rows),
-                    ),
+                fused_ctas_per_group = default_fused_ctas_per_group(
+                    num_rows=max_q_rows,
+                    max_pages=int(caps.max_page_table_width),
+                    num_sms=int(num_sms),
+                )
+            if (
+                max_q_rows * fused_ctas_per_group > _MAX_KERNEL_TENSOR_ELEMENTS
+                or fused_ctas_per_group * int(caps.topk) > _MAX_KERNEL_TENSOR_ELEMENTS
+                or (
+                    fused_ctas_per_group > 1
+                    and max_q_rows * fused_ctas_per_group * int(caps.topk)
+                    > _MAX_KERNEL_TENSOR_ELEMENTS
+                )
+            ):
+                raise ValueError(
+                    "fused_ctas_per_group exceeds CUDA launch or pack bounds: "
+                    f"rows={max_q_rows}, ctas_per_group={fused_ctas_per_group}, "
+                    f"topk={int(caps.topk)}"
                 )
             oversubscribed = (
                 device.type == "cuda"

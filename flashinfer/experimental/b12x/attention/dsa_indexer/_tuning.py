@@ -6,6 +6,9 @@ import os
 from dataclasses import dataclass, field, replace
 
 from b12x._lib.utils.device import validate_active_sm_count, validate_reserve_sms
+from b12x.attention._shared.fused_indexer_scratch import (
+    default_fused_ctas_per_group,
+)
 from b12x.preparation import DeviceIdentity, FrozenMapping
 from b12x.preparation._efficiency import (
     capture_autotune_effort,
@@ -320,6 +323,24 @@ def _fp8_paged_fused_supported(
     ) in _SM12X_CAPABILITIES and _fp8_paged_fused_kernel_supported(query)
 
 
+def _descriptor_is_contiguous(shape: object, strides: object) -> bool:
+    if not isinstance(shape, (tuple, list)) or not isinstance(strides, (tuple, list)):
+        return False
+    if len(shape) != len(strides):
+        return False
+    dims = [int(dim) for dim in shape]
+    stride_vals = [int(stride) for stride in strides]
+    if any(dim == 0 for dim in dims):
+        return True
+    expected = 1
+    for dim, stride in zip(reversed(dims), reversed(stride_vals), strict=True):
+        if dim > 1:
+            if stride != expected:
+                return False
+            expected *= dim
+    return True
+
+
 def _fp8_prefill_fused_kernel_supported(query: DsaIndexerQuery) -> bool:
     """Return whether the FP8 fused prefill kernel can structurally run this query."""
     if (
@@ -330,14 +351,29 @@ def _fp8_prefill_fused_kernel_supported(query: DsaIndexerQuery) -> bool:
     ):
         return False
     w_desc = query.operands.get("query_weights")
-    if w_desc is not None and str(w_desc.get("dtype", "")) not in (
-        "float32",
-        "bfloat16",
-    ):
-        return False
+    if w_desc is not None:
+        if str(w_desc.get("dtype", "")) not in ("float32", "bfloat16"):
+            return False
+        w_shape = w_desc.get("shape")
+        w_strides = w_desc.get("strides")
+        if w_shape is not None and w_strides is not None:
+            if len(w_shape) == 3 and int(w_shape[2]) == 1:
+                if not _descriptor_is_contiguous(w_shape[:2], w_strides[:2]):
+                    return False
+            elif len(w_shape) == 2:
+                if not _descriptor_is_contiguous(w_shape, w_strides):
+                    return False
+            else:
+                return False
     q_desc = query.operands.get("q_fp8")
-    if q_desc is not None and str(q_desc.get("dtype", "")) not in ("", "float8_e4m3fn"):
-        return False
+    if q_desc is not None:
+        if str(q_desc.get("dtype", "")) not in ("", "float8_e4m3fn"):
+            return False
+        q_shape = q_desc.get("shape")
+        q_strides = q_desc.get("strides")
+        if q_shape is not None and q_strides is not None:
+            if len(q_shape) != 3 or not _descriptor_is_contiguous(q_shape, q_strides):
+                return False
     from .fp8_prefill_fused import supports_fp8_prefill_fused
 
     k_desc = query.operands.get("index_k_cache")
@@ -430,7 +466,11 @@ def _fp8_default_ctas_per_group(
     if device is None and query.active_sm_count == 0:
         return 1
     eff_sms = effective_device_sms(query, device)
-    return max(1, min(query.max_page_table_width, eff_sms // max(1, query.max_q_rows)))
+    return default_fused_ctas_per_group(
+        num_rows=query.max_q_rows,
+        max_pages=query.max_page_table_width,
+        num_sms=eff_sms,
+    )
 
 
 def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
@@ -614,6 +654,11 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
                     )
         eff_route = _resolve_fp8_effective_route(query, config, _device)
         if config.fp8_ctas_per_group is not None:
+            if (
+                _device is not None
+                and device_compute_capability(_device) not in _SM12X_CAPABILITIES
+            ):
+                raise ValueError("fp8_ctas_per_group requires an SM120 or SM121 device")
             if eff_route != FP8_ROUTE_PAGED_FUSED:
                 raise ValueError(
                     "fp8_ctas_per_group requires the paged_fused FP8 route"
@@ -623,6 +668,11 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
             if (
                 query.max_q_rows * config.fp8_ctas_per_group > 2**31 - 1
                 or config.fp8_ctas_per_group * query.top_k >= 2**31
+                or (
+                    config.fp8_ctas_per_group > 1
+                    and query.max_q_rows * config.fp8_ctas_per_group * query.top_k
+                    > 2**31 - 1
+                )
             ):
                 raise ValueError(
                     "fp8_ctas_per_group exceeds CUDA launch or pack bounds"
@@ -646,48 +696,6 @@ def _default(query, device) -> DsaIndexerConfig:
         if query.cache_format == "mxfp4"
         else None,
     )
-
-
-def _tuning_ctas(query: DsaIndexerQuery, device: DeviceIdentity | None) -> int:
-    from .fused_indexer import resolve_fused_indexer_path
-    from .kernel import _num_q_head_tiles
-
-    if (
-        query.source_layout != "paged"
-        or query.route
-        in ("paged_grouped", "paged_tiled", "packed_contiguous", "prefill_fused")
-        or (
-            query.cache_format != "mxfp4"
-            and query.operands.get("request_ids") is not None
-        )
-    ):
-        return 0
-    if query.shared_page_table or query.mode == "prefill":
-        if query.route == "paged_fused":
-            raise ValueError("fused paged DSA is decode-only")
-        return 0
-    if device is None:
-        raise ValueError("paged DSA tuning requires a device identity")
-    if query.route == "paged_fused":
-        supported = _fp8_paged_fused_kernel_supported(query)
-    else:
-        supported = (
-            os.getenv("B12X_FUSED_INDEXER", "1") != "0"
-            and resolve_fused_indexer_path(
-                topk=query.top_k,
-                num_rows=query.max_q_rows,
-                width=query.max_page_table_width * query.page_size,
-                num_heads=query.num_q_heads,
-                compute_capability=device.compute_capability,
-            )
-            and _num_q_head_tiles(query.num_q_heads) in (1, 2, 4)
-        )
-    if not supported:
-        if query.route == "paged_fused":
-            raise ValueError("fused paged DSA is unavailable for this query")
-        return 0
-    eff_sms = effective_device_sms(query, device)
-    return max(1, min(query.max_page_table_width, eff_sms // max(1, query.max_q_rows)))
 
 
 def _equivalence(query, device, config):
@@ -1041,15 +1049,22 @@ def _parameters(query, device):
     if query.cache_format == "fp8" and query.route == "auto":
         if _fp8_paged_fused_supported(query, device):
             default_c = _fp8_default_ctas_per_group(query, device)
+            eff_sms = effective_device_sms(query, device)
             max_pages = max(1, int(query.max_page_table_width))
-            rungs = tuple(
-                sorted(
-                    {
-                        default_c,
-                        max(1, default_c // 2),
-                        min(max_pages, default_c * 2),
-                    }
+            if query.max_q_rows >= eff_sms:
+                raw_rungs = (1,)
+            else:
+                raw_rungs = (
+                    default_c,
+                    max(1, default_c // 2),
+                    min(max_pages, default_c * 2),
                 )
+            rungs = tuple(
+                c
+                for c in sorted(set(raw_rungs))
+                if query.max_q_rows * c <= 2**31 - 1
+                and c * query.top_k < 2**31
+                and (c == 1 or query.max_q_rows * c * query.top_k <= 2**31 - 1)
             )
             fp8_route_values = (
                 FP8_ROUTE_AUTO,

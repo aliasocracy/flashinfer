@@ -159,11 +159,16 @@ Requirements and opt-in policy:
 - Prepared `prefill_fused` plans specialize `output_scores` presence and
   `query_weights` dtype (`float32` or `bfloat16`) and require contiguous
   `query_weights` and unit inner stride on `page_table` at bind/replay time.
-- Default `route="auto"` retains `packed_contiguous` so fixed-capacity serving
-  plans do not regress on short live contexts or small live query batches.
-  Callers opt in via explicit `route="prefill_fused"`, or set
-  `B12X_FUSED_FP8_PREFILL=1` to opt `route="auto"` in on SM121 4-head plans with
-  `max_q_rows >= 512`, `max_page_table_width * 64 >= 32768`, and 16-byte-aligned
-  cache stride and operand pointers.
+- With `--autotune-effort off` (the untuned default), `route="auto"` retains
+  `packed_contiguous` so fixed-capacity serving plans do not regress on short
+  live contexts or small live query batches unless `B12X_FUSED_FP8_PREFILL=1`
+  opts in on SM121 4-head plans with `max_q_rows >= 512`,
+  `max_page_table_width * 64 >= 32768`, and 16-byte-aligned cache stride and
+  operand pointers. With `--autotune-effort default` or `audit`, preparation
+  races `packed_contiguous` against `prefill_fused` on supported SM120/SM121
+  plans via `DsaIndexerConfig.fp8_route` without requiring an environment
+  variable (and decode plans similarly race `paged_fused` across
+  `fp8_ctas_per_group` rungs against `paged_tiled`). Callers can also select
+  `route="prefill_fused"` explicitly.
 - `benchmarks/experimental/b12x/benchmark_paged_indexer.py --mode supertile-topk --route prefill-fused`
   benchmarks the route directly.

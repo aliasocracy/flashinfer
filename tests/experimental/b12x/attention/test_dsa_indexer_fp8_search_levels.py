@@ -761,6 +761,312 @@ def test_mxfp4_mq_q_tile_generalized_by_active_sm_waves(
     assert {8, 9, 10, 11}.issubset(resolved_q_tiles)
 
 
+def _choice_configs(
+    query: DsaIndexerQuery, device: DeviceIdentity | None
+) -> list[DsaIndexerConfig]:
+    return [
+        item[-1] if isinstance(item, tuple) else item
+        for item in TUNING.choices(query, device)
+    ]
+
+
+def test_fp8_prefill_fused_requires_contiguous_weights_and_q_fp8() -> None:
+    base = _make_fp8_query(mode="prefill", rows=512, heads=4, topk=2048, max_pages=512)
+
+    # Non-contiguous 2-D query_weights is rejected so autotuning never emits a
+    # prefill_fused candidate that would fail at prepared launch time.
+    ops_strided_2d = dict(base.operands)
+    ops_strided_2d["query_weights"] = {
+        "shape": (512, 4),
+        "strides": (8, 1),
+        "dtype": "float32",
+        "alignment": 16,
+    }
+    q_strided_2d = replace(base, operands=FrozenMapping(ops_strided_2d))
+    assert _choice_configs(q_strided_2d, SM121_48) == [
+        TUNING.default_config(q_strided_2d, SM121_48)
+    ]
+    with pytest.raises(ValueError, match="prefill_fused fp8_route is unavailable"):
+        TUNING.validate_config(
+            q_strided_2d,
+            DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PREFILL_FUSED),
+            SM121_48,
+        )
+
+    # Non-contiguous 3-D (M, H, 1) query_weights and wrong-rank (M, H, 2) are rejected.
+    for bad_w in (
+        {
+            "shape": (512, 4, 1),
+            "strides": (8, 1, 1),
+            "dtype": "float32",
+            "alignment": 16,
+        },
+        {
+            "shape": (512, 4, 2),
+            "strides": (8, 2, 1),
+            "dtype": "float32",
+            "alignment": 16,
+        },
+    ):
+        ops_bad_w = dict(base.operands)
+        ops_bad_w["query_weights"] = bad_w
+        q_bad_w = replace(base, operands=FrozenMapping(ops_bad_w))
+        assert _choice_configs(q_bad_w, SM121_48) == [
+            TUNING.default_config(q_bad_w, SM121_48)
+        ]
+        with pytest.raises(ValueError, match="prefill_fused fp8_route is unavailable"):
+            TUNING.validate_config(
+                q_bad_w,
+                DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PREFILL_FUSED),
+                SM121_48,
+            )
+
+    # Contiguous 3-D (M, H, 1) query_weights matches weights.squeeze(-1).is_contiguous().
+    ops_3d_ok = dict(base.operands)
+    ops_3d_ok["query_weights"] = {
+        "shape": (512, 4, 1),
+        "strides": (4, 1, 1),
+        "dtype": "bfloat16",
+        "alignment": 16,
+    }
+    q_3d_ok = replace(base, operands=FrozenMapping(ops_3d_ok))
+    assert {
+        _resolve_fp8_effective_route(q_3d_ok, c, SM121_48)
+        for c in _choice_configs(q_3d_ok, SM121_48)
+    } == {
+        FP8_ROUTE_PACKED_CONTIGUOUS,
+        FP8_ROUTE_PREFILL_FUSED,
+    }
+    TUNING.validate_config(
+        q_3d_ok,
+        DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PREFILL_FUSED),
+        SM121_48,
+    )
+
+    # Non-contiguous q_fp8 is rejected.
+    ops_strided_q = dict(base.operands)
+    ops_strided_q["q_fp8"] = {
+        "shape": (512, 4, 128),
+        "strides": (1024, 128, 1),
+        "dtype": "float8_e4m3fn",
+        "alignment": 16,
+    }
+    q_strided_q = replace(base, operands=FrozenMapping(ops_strided_q))
+    assert _choice_configs(q_strided_q, SM121_48) == [
+        TUNING.default_config(q_strided_q, SM121_48)
+    ]
+    with pytest.raises(ValueError, match="prefill_fused fp8_route is unavailable"):
+        TUNING.validate_config(
+            q_strided_q,
+            DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PREFILL_FUSED),
+            SM121_48,
+        )
+
+
+def test_fp8_compile_context_key_tracks_fused_indexer_kill_switch(monkeypatch) -> None:
+    dec_q = _make_fp8_query(mode="decode", rows=4, heads=64, topk=512, max_pages=256)
+    q_payload = TUNING.encode_query(dec_q)
+    auto_cfg = TUNING.encode_config(DsaIndexerConfig(backend="native"))
+    fused_cfg = TUNING.encode_config(
+        DsaIndexerConfig(
+            backend="native", fp8_route=FP8_ROUTE_PAGED_FUSED, fp8_ctas_per_group=6
+        )
+    )
+    tiled_cfg = TUNING.encode_config(
+        DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PAGED_TILED)
+    )
+
+    monkeypatch.delenv("B12X_FUSED_INDEXER", raising=False)
+    monkeypatch.delenv("B12X_FUSED_FP8_PREFILL", raising=False)
+    assert _compile_indexer_context_key(q_payload, auto_cfg, 0) == ()
+    assert _compile_indexer_context_key(q_payload, fused_cfg, 0) == ()
+    assert _compile_indexer_context_key(q_payload, tiled_cfg, 0) == ()
+
+    monkeypatch.setenv("B12X_FUSED_INDEXER", "0")
+    assert _compile_indexer_context_key(q_payload, auto_cfg, 0) == (
+        ("B12X_FUSED_INDEXER", "0"),
+    )
+    assert _compile_indexer_context_key(q_payload, fused_cfg, 0) == (
+        ("B12X_FUSED_INDEXER", "0"),
+    )
+    assert _compile_indexer_context_key(q_payload, tiled_cfg, 0) == ()
+
+
+def test_fp8_pack_extent_and_sm103_consistency_across_tuning_and_scratch(
+    monkeypatch,
+) -> None:
+    # Total 1-D pack extent: rows * ctas * topk = 4096 * 512 * 2048 > 2**31 - 1,
+    # even though rows * ctas and ctas * topk are each < 2**31.
+    big_q = _make_fp8_query(
+        mode="decode", rows=4096, heads=32, topk=2048, max_pages=1024
+    )
+    with pytest.raises(ValueError, match="CUDA launch or pack bounds"):
+        TUNING.validate_config(
+            big_q,
+            DsaIndexerConfig(
+                backend="native",
+                fp8_route=FP8_ROUTE_PAGED_FUSED,
+                fp8_ctas_per_group=512,
+            ),
+            SM121_48,
+        )
+    with pytest.raises(ValueError, match="CUDA launch or pack bounds"):
+        plan_indexer_paged_scratch(
+            B12XIndexerPagedScratchCaps(
+                device="cpu",
+                num_q_heads=32,
+                max_q_rows=4096,
+                max_page_table_width=1024,
+                topk=2048,
+                page_size=64,
+                mode="decode",
+                route=FP8_ROUTE_PAGED_FUSED,
+                fused_ctas_per_group=512,
+            )
+        )
+    # Single-CTA fused decode does not allocate cross-CTA pack entries for all rows.
+    TUNING.validate_config(
+        big_q,
+        DsaIndexerConfig(
+            backend="native",
+            fp8_route=FP8_ROUTE_PAGED_FUSED,
+            fp8_ctas_per_group=1,
+        ),
+        SM121_48,
+    )
+    plan_indexer_paged_scratch(
+        B12XIndexerPagedScratchCaps(
+            device="cpu",
+            num_q_heads=32,
+            max_q_rows=4096,
+            max_page_table_width=1024,
+            topk=2048,
+            page_size=64,
+            mode="decode",
+            route=FP8_ROUTE_PAGED_FUSED,
+            fused_ctas_per_group=1,
+        )
+    )
+
+    # SM103 rejects fp8_ctas_per_group even under fp8_route="auto" on topk=2048.
+    q_sm103_2048 = _make_fp8_query(
+        mode="decode", rows=4, heads=32, topk=2048, max_pages=256
+    )
+    with pytest.raises(ValueError, match="SM120 or SM121"):
+        TUNING.validate_config(
+            q_sm103_2048,
+            DsaIndexerConfig(
+                backend="native", fp8_route=FP8_ROUTE_AUTO, fp8_ctas_per_group=4
+            ),
+            SM103_148,
+        )
+
+    # scratch.py matches _tuning.py by rejecting explicit SM12x fused routes and
+    # fused_ctas_per_group overrides on SM103 CUDA devices while keeping CPU planning valid.
+    from b12x.attention.dsa_indexer import scratch as scratch_mod
+
+    sm103_props = SimpleNamespace(
+        major=10, minor=3, multi_processor_count=148, name="mock SM103"
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: sm103_props)
+    monkeypatch.setattr(
+        scratch_mod,
+        "effective_cooperative_sms",
+        lambda _dev, reserve_sms=0, *, available_sms=None: max(
+            1, (148 if available_sms is None else int(available_sms)) - int(reserve_sms)
+        ),
+    )
+
+    with pytest.raises(ValueError, match="SM120 or SM121"):
+        plan_indexer_paged_scratch(
+            B12XIndexerPagedScratchCaps(
+                device="cuda:0",
+                num_q_heads=32,
+                max_q_rows=4,
+                max_page_table_width=256,
+                topk=2048,
+                page_size=64,
+                mode="decode",
+                route=FP8_ROUTE_PAGED_FUSED,
+            )
+        )
+    with pytest.raises(ValueError, match="SM120 or SM121"):
+        plan_indexer_paged_scratch(
+            B12XIndexerPagedScratchCaps(
+                device="cuda:0",
+                num_q_heads=4,
+                max_q_rows=512,
+                max_page_table_width=512,
+                topk=2048,
+                page_size=64,
+                mode="prefill",
+                shared_page_table=True,
+                route=FP8_ROUTE_PREFILL_FUSED,
+            )
+        )
+    with pytest.raises(ValueError, match="SM120 or SM121"):
+        plan_indexer_paged_scratch(
+            B12XIndexerPagedScratchCaps(
+                device="cuda:0",
+                num_q_heads=32,
+                max_q_rows=4,
+                max_page_table_width=256,
+                topk=2048,
+                page_size=64,
+                mode="decode",
+                route=FP8_ROUTE_AUTO,
+                fused_ctas_per_group=4,
+            )
+        )
+    # Default route="auto" with fused_ctas_per_group=None remains valid on SM103.
+    plan_indexer_paged_scratch(
+        B12XIndexerPagedScratchCaps(
+            device="cuda:0",
+            num_q_heads=32,
+            max_q_rows=4,
+            max_page_table_width=256,
+            topk=2048,
+            page_size=64,
+            mode="decode",
+            route=FP8_ROUTE_AUTO,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "device,active_sm_count,rows",
+    [
+        (SM121_48, 0, 48),
+        (SM121_48, 0, 64),
+        (SM121_40, 0, 40),
+        (SM121_48, 32, 32),
+    ],
+)
+def test_fp8_decode_large_batch_caps_cta_rungs_at_one(
+    device: DeviceIdentity, active_sm_count: int, rows: int
+) -> None:
+    q = _make_fp8_query(
+        mode="decode",
+        rows=rows,
+        heads=64,
+        topk=512,
+        max_pages=256,
+        active_sm_count=active_sm_count,
+        effort="default",
+    )
+    choices = _choice_configs(q, device)
+    assert len(choices) == 2
+    assert {_resolve_fp8_effective_route(q, c, device) for c in choices} == {
+        FP8_ROUTE_PAGED_FUSED,
+        FP8_ROUTE_PAGED_TILED,
+    }
+    fused_ctas = {
+        c.fp8_ctas_per_group for c in choices if c.fp8_route == FP8_ROUTE_PAGED_FUSED
+    }
+    assert fused_ctas == {1}
+
+
 # --- CUDA parity and CUDA-graph replay tests (require SM120/SM121 GPU) -------
 
 

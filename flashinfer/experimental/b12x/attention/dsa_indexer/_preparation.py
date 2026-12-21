@@ -6,6 +6,7 @@ created only after a session chose and admitted the immutable configuration.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import replace
 from types import MappingProxyType
@@ -20,7 +21,13 @@ from b12x._lib.utils.device import get_active_sm_count, get_num_sm
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation.types import require_prepared
 
-from ._tuning import DsaIndexerConfig, DsaIndexerQuery, FP8_ROUTE_AUTO, TUNING
+from ._tuning import (
+    DsaIndexerConfig,
+    DsaIndexerQuery,
+    FP8_ROUTE_AUTO,
+    FP8_ROUTE_PAGED_FUSED,
+    TUNING,
+)
 from ._mxfp4_preparation import (
     MXFP4PreparedState,
     compile_fused_mxfp4,
@@ -271,12 +278,16 @@ def _compile_indexer_context_key(query_payload, config_payload, ordinal):
         return _fused_mxfp4_env_key(query_payload, config_payload, ordinal)
     from .fp8_prefill_fused import fp8_prefill_fused_auto_env_enabled
 
+    fp8_route = dict(config_payload).get("fp8_route", FP8_ROUTE_AUTO)
+    env_key: list[tuple[str, str]] = []
+    if fp8_route == FP8_ROUTE_AUTO and fp8_prefill_fused_auto_env_enabled():
+        env_key.append(("B12X_FUSED_FP8_PREFILL", "1"))
     if (
-        dict(config_payload).get("fp8_route", FP8_ROUTE_AUTO) == FP8_ROUTE_AUTO
-        and fp8_prefill_fused_auto_env_enabled()
+        fp8_route in (FP8_ROUTE_AUTO, FP8_ROUTE_PAGED_FUSED)
+        and os.getenv("B12X_FUSED_INDEXER", "1") == "0"
     ):
-        return (("B12X_FUSED_FP8_PREFILL", "1"),)
-    return ()
+        env_key.append(("B12X_FUSED_INDEXER", "0"))
+    return tuple(env_key)
 
 
 @program_cache(scope="preparation", context_key=_compile_indexer_context_key)

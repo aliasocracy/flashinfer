@@ -77,3 +77,13 @@ def fused_indexer_scratch_capacity(
     pack_elems = max(1, int(num_sms)) * int(topk)
     state_words = max(1, int(max_rows)) * _COOP_STATE_WORDS
     return pack_elems, state_words
+
+
+def default_fused_ctas_per_group(
+    *,
+    num_rows: int,
+    max_pages: int,
+    num_sms: int,
+) -> int:
+    """Target one CTA wave (rows * ctas_per_group <= num_sms), never splitting below 1 page."""
+    return max(1, min(int(max_pages), int(num_sms) // max(1, int(num_rows))))
