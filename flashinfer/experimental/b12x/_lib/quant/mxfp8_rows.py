@@ -38,54 +38,8 @@ from b12x._lib.intrinsics.quantization import max_abs_32, quantize_block_fp8_mx
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
-from b12x._lib.utils import device as _device_utils
-from b12x._lib.utils.device import (
-    clamp_sm_count,
-    current_cuda_stream,
-    get_active_sm_count,
-)
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
-
-
-_DEFAULT_GET_ACTIVE_SM_COUNT = get_active_sm_count
-_TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
-
-
-def _active_sm_count(device: torch.device | int | str | None) -> int:
-    if get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
-        return int(get_active_sm_count(device))
-    if _device_utils.get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
-        return int(_device_utils.get_active_sm_count(device))
-    if torch.cuda.get_device_properties is not _TORCH_GET_DEVICE_PROPERTIES:
-        target = (
-            torch.cuda.current_device()
-            if device is None and torch.cuda.is_available()
-            else device
-        )
-        return int(
-            clamp_sm_count(
-                target,
-                int(torch.cuda.get_device_properties(target).multi_processor_count),
-                query_green_ctx=False,
-            )
-        )
-    return int(get_active_sm_count(device))
-
-
-_TORCH_CURRENT_DEVICE = torch.cuda.current_device
-
-
-def _mxfp8_rows_sm_context_key(*_args, **kwargs):
-    sm_count = kwargs.get("sm_count")
-    if sm_count is not None:
-        return (int(sm_count),)
-    device_ordinal = kwargs.get("device_ordinal")
-    if device_ordinal is None and (
-        torch.cuda.is_available()
-        or torch.cuda.current_device is not _TORCH_CURRENT_DEVICE
-    ):
-        device_ordinal = torch.cuda.current_device()
-    return (_active_sm_count(device_ordinal),)
 
 
 _THREADS = 256
@@ -515,7 +469,7 @@ class _MXFP8RowsQuantLaunch:
         st_global_u32(get_ptr_as_int64(scale_mma, Int64(scale_mma_offset)), packed_sf)
 
 
-@program_cache(context_key=_mxfp8_rows_sm_context_key)
+@program_cache
 def _get_compiled_mxfp8_rows_quant(
     k: int,
     source_dtype: torch.dtype,
@@ -533,7 +487,7 @@ def _get_compiled_mxfp8_rows_quant(
     device_ordinal = (
         torch.cuda.current_device() if device_ordinal is None else device_ordinal
     )
-    sm_count = _active_sm_count(device_ordinal) if sm_count is None else int(sm_count)
+    fixed_sm_count = None if sm_count is None else int(sm_count)
     if k <= 0 or k % 32 != 0:
         raise ValueError(f"MXFP8 CuTe quantizer requires K divisible by 32, got {k}")
     if source_dtype == torch.bfloat16:
@@ -623,7 +577,12 @@ def _get_compiled_mxfp8_rows_quant(
             )
             warps_per_cta = threads // 32
             natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
-            grid_x = min(natural_grid, sm_count * _GRID_CTAS_PER_SM)
+            active_sm = (
+                int(get_active_sm_count(device_ordinal))
+                if fixed_sm_count is None
+                else fixed_sm_count
+            )
+            grid_x = min(natural_grid, active_sm * _GRID_CTAS_PER_SM)
         else:
             total_blocks = int(source.shape[0]) * (k // 32)
             grid_x = max(1, (total_blocks + threads - 1) // threads)
@@ -1097,7 +1056,7 @@ class _SwiGLUMXFP8RowsQuantLaunch:
         )
 
 
-@program_cache(context_key=_mxfp8_rows_sm_context_key)
+@program_cache
 def _get_compiled_swiglu_mxfp8_rows_quant(
     width: int,
     physical_k: int,
@@ -1120,7 +1079,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
     device_ordinal = (
         torch.cuda.current_device() if device_ordinal is None else device_ordinal
     )
-    sm_count = _active_sm_count(device_ordinal) if sm_count is None else int(sm_count)
+    fixed_sm_count = None if sm_count is None else int(sm_count)
     if width <= 0 or physical_k < width or physical_k % 32 != 0:
         raise ValueError(
             "SwiGLU MXFP8 quantizer requires positive width and physical_k >= width "
@@ -1194,7 +1153,12 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
         )
         warps_per_cta = threads // 32
         natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
-        grid_x = min(natural_grid, sm_count * _GRID_CTAS_PER_SM)
+        active_sm = (
+            int(get_active_sm_count(device_ordinal))
+            if fixed_sm_count is None
+            else fixed_sm_count
+        )
+        grid_x = min(natural_grid, active_sm * _GRID_CTAS_PER_SM)
         if write_scale_rows and scale_rows is None:
             raise ValueError(
                 "write_scale_rows=True requires scale_rows to be allocated"
@@ -1507,7 +1471,7 @@ class _QuantizePackFFNShardLaunch:
             task += Int32(gdim) * Int32(self._warps_per_cta)
 
 
-@program_cache(context_key=_mxfp8_rows_sm_context_key)
+@program_cache
 def _get_compiled_quantize_pack_ffn_shard(
     hidden: int,
     top_k: int,
@@ -1522,7 +1486,7 @@ def _get_compiled_quantize_pack_ffn_shard(
     device_ordinal = (
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
-    sm_count = _active_sm_count(device_ordinal) if sm_count is None else int(sm_count)
+    fixed_sm_count = None if sm_count is None else int(sm_count)
     launch = _QuantizePackFFNShardLaunch(hidden, top_k, threads)
     out_align = 8 if (launch._total_bytes % 8 == 0) else 4
     cache_key = (hidden, top_k, threads, out_align)
@@ -1570,7 +1534,12 @@ def _get_compiled_quantize_pack_ffn_shard(
         weights_u32 = route_weights.contiguous().view(torch.int32)
         total_tasks = rows * group_tiles
         natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
-        grid_x = min(natural_grid, sm_count * _GRID_CTAS_PER_SM)
+        active_sm = (
+            int(get_active_sm_count(device_ordinal))
+            if fixed_sm_count is None
+            else fixed_sm_count
+        )
+        grid_x = min(natural_grid, active_sm * _GRID_CTAS_PER_SM)
         raw(
             make_ptr(
                 cutlass.BFloat16,

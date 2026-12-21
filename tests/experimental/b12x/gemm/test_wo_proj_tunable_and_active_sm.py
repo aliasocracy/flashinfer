@@ -10,17 +10,24 @@ import pytest
 import torch
 
 from b12x._lib.quant import mxfp8_rows
+from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x._lib.utils import device as _device_utils
 from b12x._lib.utils.device import limit_active_sm_count
 from b12x.attention import relative_decode, relative_prefill
-from b12x.attention.relative_decode import _preparation as rel_dec_prep
-from b12x.attention.relative_prefill import _preparation as rel_pre_prep
 from b12x.gemm import wo_projection as wo
 from b12x.gemm._shared import wo_mxfp8
 from b12x.gemm._tuning import (
     TUNING as DENSE_TUNING,
     DenseGemmConfig,
     DenseGemmQuery,
+)
+from b12x.gemm.block_fp8_linear._tuning import (
+    TUNING as BLOCK_FP8_TUNING,
+    BlockFp8LinearQuery,
+)
+from b12x.gemm.blockscaled._tuning import (
+    TUNING as BS_TUNING,
+    BlockscaledQuery,
 )
 from b12x.gemm.wo_projection import _quant_cute as wo_quant_cute
 from b12x.gemm.wo_projection._tuning import (
@@ -343,41 +350,102 @@ def test_wo_non_sm12x_plain_never_admits_a16_tc_gemv(dev):
 
 
 # ---------------------------------------------------------------------------
-# CPU-only active-SM sweep tests (monkeypatch-safe & limit_active_sm_count)
+# CPU-only contract tests: block_fp8_linear and blockscaled low-SM reach
 # ---------------------------------------------------------------------------
 
 
-def test_active_sm_count_helpers_respect_limit_and_monkeypatches(monkeypatch):
-    """Every active-SM helper honors limit_active_sm_count and legacy/module monkeypatches."""
-    modules = (wo_mxfp8, wo_quant_cute, rel_dec_prep, rel_pre_prep, mxfp8_rows)
-    fake_props = SimpleNamespace(multi_processor_count=188)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: fake_props)
+def test_block_fp8_linear_and_blockscaled_low_sm_tile_256_reach_and_default_invariance():
+    """block_fp8_linear (block=32) and blockscaled admit tile_n=256 on low-SM SM120/SM103 without changing defaults."""
+    assert (
+        BLOCK_FP8_TUNING.candidate_contract_version
+        == DENSE_TUNING.candidate_contract_version
+        == 54
+    )
 
-    for mod in modules:
-        assert mod._active_sm_count(torch.device("cuda", 0)) == 188
-        with limit_active_sm_count(40):
-            assert mod._active_sm_count(torch.device("cuda", 0)) == 40
-            assert mod._active_sm_count(0) == 40
-        assert mod._active_sm_count(torch.device("cuda", 0)) == 188
+    for dev in (SM120_LOW, SM103_LOW):
+        q32 = BlockFp8LinearQuery(
+            max_tokens=1024,
+            in_features=4096,
+            out_features=4096,
+            source_dtype="bfloat16",
+            output_dtype="bfloat16",
+            output_mode="provided",
+            weight_block_size=32,
+            autotune_effort="default",
+        )
+        def32 = BLOCK_FP8_TUNING.default_config(q32, dev)
+        assert def32.tile_n == 128
+        BLOCK_FP8_TUNING.validate_config(q32, def32, dev)
+        def32_set = {c for _, c in BLOCK_FP8_TUNING.choices(q32, dev)}
+        aud32_set = {
+            c
+            for _, c in BLOCK_FP8_TUNING.choices(
+                replace(q32, autotune_effort="audit"), dev
+            )
+        }
+        assert def32 in def32_set <= aud32_set
+        assert any(c.tile_n == 256 for c in def32_set)
+        assert any(c.tile_n == 256 for c in aud32_set)
 
-    # Monkeypatching b12x._lib.utils.device.get_active_sm_count overrides all helpers.
-    monkeypatch.setattr(_device_utils, "get_active_sm_count", lambda _dev: 36)
-    for mod in modules:
-        assert mod._active_sm_count(torch.device("cuda", 0)) == 36
+        # weight_block_size=128 sets sfb_k_replicated=True and must still exclude tile_n=256.
+        q128 = replace(q32, weight_block_size=128)
+        for effort in ("off", "default", "audit"):
+            choices_128 = [
+                c
+                for _, c in BLOCK_FP8_TUNING.choices(
+                    replace(q128, autotune_effort=effort), dev
+                )
+            ]
+            assert all(c.tile_n != 256 for c in choices_128)
 
-    # Monkeypatching a module-local get_active_sm_count takes highest priority.
-    for mod in modules:
-        monkeypatch.setattr(mod, "get_active_sm_count", lambda _dev: 28)
-        assert mod._active_sm_count(torch.device("cuda", 0)) == 28
+        # gemm.blockscaled delegates dense_config choices to gemm._tuning.
+        bq = BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=1024,
+            in_features=4096,
+            padded_in_features=4096,
+            out_features=4096,
+            expected_m=1024,
+            workspace_form="provided",
+            workspace_nbytes=32 * 1024 * 1024,
+            autotune_effort="default",
+        )
+        b_def = BS_TUNING.default_config(bq, dev)
+        assert b_def.dense_config is None or b_def.dense_config.get("tile_n") != 256
+        BS_TUNING.validate_config(bq, b_def, dev)
+        b_def_set = {c for _, c in BS_TUNING.choices(bq, dev)}
+        b_aud_set = {
+            c for _, c in BS_TUNING.choices(replace(bq, autotune_effort="audit"), dev)
+        }
+        assert b_def in b_def_set <= b_aud_set
+        assert any(
+            c.dense_config is not None and c.dense_config.get("tile_n") == 256
+            for c in b_def_set
+        )
+        assert any(
+            c.dense_config is not None and c.dense_config.get("tile_n") == 256
+            for c in b_aud_set
+        )
+
+
+# ---------------------------------------------------------------------------
+# CPU-only active-SM sweep tests (direct get_active_sm_count & frozen capture)
+# ---------------------------------------------------------------------------
+
+
+def _mock_physical_sms(monkeypatch: pytest.MonkeyPatch, sms: int = 188) -> None:
+    """Patch device_utils so get_active_sm_count resolves deterministic physical SMs on CPU."""
+    monkeypatch.setattr(_device_utils, "get_num_sm", lambda _dev: sms)
+    monkeypatch.setattr(
+        _device_utils,
+        "_active_green_ctx_sm_count",
+        lambda _ordinal, *, stream=None: None,
+    )
 
 
 def test_relative_decode_and_prefill_make_plan_use_active_sm_count_cpu(monkeypatch):
     """relative_decode.plan and relative_prefill.plan record active SM count in query.sm_count."""
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _dev: SimpleNamespace(multi_processor_count=188),
-    )
+    _mock_physical_sms(monkeypatch, 188)
 
     dec_caps = relative_decode.Caps(
         device="cuda:0",
@@ -411,121 +479,228 @@ def test_relative_decode_and_prefill_make_plan_use_active_sm_count_cpu(monkeypat
     assert relative_decode.plan(dec_caps).query.sm_count == 188
     assert relative_prefill.plan(pre_caps).query.sm_count == 188
 
+    # Green Context partition count is also honored directly via get_active_sm_count.
+    monkeypatch.setattr(
+        _device_utils,
+        "_active_green_ctx_sm_count",
+        lambda _ordinal, *, stream=None: 56,
+    )
+    assert relative_decode.plan(dec_caps).query.sm_count == 56
+    assert relative_prefill.plan(pre_caps).query.sm_count == 56
 
-def test_mxfp8_rows_program_cache_respects_active_sm_budget_cpu(monkeypatch):
-    """All three mxfp8_rows @program_cache factories cap grid_x by active SMs without stale cache aliasing."""
+
+def test_mxfp8_rows_program_cache_respects_active_sm_under_frozen_capture_cpu(
+    monkeypatch,
+):
+    """All three mxfp8_rows factories track active SMs inside kernel_resolution_guard('capture') without cache misses."""
     observed_grids: list[int] = []
+    compile_calls = 0
 
     def fake_compile(*_args, **_kwargs):
+        nonlocal compile_calls
+        compile_calls += 1
+
         def fake_raw(*raw_args):
             # grid_x is the penultimate positional arg (immediately before stream) in all 3 launches.
             observed_grids.append(int(raw_args[-2]))
 
         return fake_raw
 
+    _mock_physical_sms(monkeypatch, 188)
     monkeypatch.setattr(mxfp8_rows, "b12x_compile", fake_compile)
     monkeypatch.setattr(mxfp8_rows, "current_cuda_stream", lambda: 0)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _dev: SimpleNamespace(multi_processor_count=188),
-    )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "device", lambda _idx: nullcontext())
 
-    # Clear all 3 program caches so the test starts clean.
     mxfp8_rows._get_compiled_mxfp8_rows_quant.cache_clear()
     mxfp8_rows._get_compiled_swiglu_mxfp8_rows_quant.cache_clear()
     mxfp8_rows._get_compiled_quantize_pack_ffn_shard.cache_clear()
 
-    # Use large row count so natural_grid >> 188 * _GRID_CTAS_PER_SM.
-    rows = 4096
-    k = 4096
-    src = torch.empty((rows, k), dtype=torch.bfloat16)
-    vals = torch.empty((rows, k), dtype=torch.float8_e4m3fn)
-    s_rows = torch.empty((rows, k // 32), dtype=torch.uint8)
-    s_mma = torch.empty((rows, k // 32), dtype=torch.uint8)
+    try:
+        rows = 4096
+        k = 4096
+        src = torch.empty((rows, k), dtype=torch.bfloat16)
+        vals = torch.empty((rows, k), dtype=torch.float8_e4m3fn)
+        s_rows = torch.empty((rows, k // 32), dtype=torch.uint8)
+        s_mma = torch.empty((rows, k // 32), dtype=torch.uint8)
+        gate_up = torch.empty((rows, 2 * k), dtype=torch.bfloat16)
+        top_k = 8
+        total_bytes = k + k // 32 + 8 * top_k
+        route_ids = torch.zeros((rows, top_k), dtype=torch.int32)
+        route_weights = torch.ones((rows, top_k), dtype=torch.float32)
+        out_shard = torch.empty((rows * total_bytes,), dtype=torch.uint8)
 
-    # 1. _get_compiled_mxfp8_rows_quant: 188 -> 40 -> 188 (must not hit stale 188 entry at 40!)
-    observed_grids.clear()
-    mxfp8_rows._get_compiled_mxfp8_rows_quant(
-        k, torch.bfloat16, 8, 256, "linear", device_ordinal=0
-    )(src, vals, s_rows, s_mma)
-    with limit_active_sm_count(40):
-        mxfp8_rows._get_compiled_mxfp8_rows_quant(
+        # 1. Warm all three factories at full SM count (188) outside frozen capture.
+        compile_calls = 0
+        quant_fn = mxfp8_rows._get_compiled_mxfp8_rows_quant(
             k, torch.bfloat16, 8, 256, "linear", device_ordinal=0
-        )(src, vals, s_rows, s_mma)
-    mxfp8_rows._get_compiled_mxfp8_rows_quant(
-        k, torch.bfloat16, 8, 256, "linear", device_ordinal=0
-    )(src, vals, s_rows, s_mma)
-    assert observed_grids == [
-        188 * mxfp8_rows._GRID_CTAS_PER_SM,
-        40 * mxfp8_rows._GRID_CTAS_PER_SM,
-        188 * mxfp8_rows._GRID_CTAS_PER_SM,
-    ]
-
-    # 2. _get_compiled_swiglu_mxfp8_rows_quant: 188 -> 40 -> 188
-    gate_up = torch.empty((rows, 2 * k), dtype=torch.bfloat16)
-    observed_grids.clear()
-    mxfp8_rows._get_compiled_swiglu_mxfp8_rows_quant(
-        k, k, 8, 128, 0.0, False, False, 1.0, 0.0, device_ordinal=0
-    )(gate_up, vals, s_rows, s_mma)
-    with limit_active_sm_count(40):
-        mxfp8_rows._get_compiled_swiglu_mxfp8_rows_quant(
-            k, k, 8, 128, 0.0, False, False, 1.0, 0.0, device_ordinal=0
-        )(gate_up, vals, s_rows, s_mma)
-    mxfp8_rows._get_compiled_swiglu_mxfp8_rows_quant(
-        k, k, 8, 128, 0.0, False, False, 1.0, 0.0, device_ordinal=0
-    )(gate_up, vals, s_rows, s_mma)
-    assert observed_grids == [
-        188 * mxfp8_rows._GRID_CTAS_PER_SM,
-        40 * mxfp8_rows._GRID_CTAS_PER_SM,
-        188 * mxfp8_rows._GRID_CTAS_PER_SM,
-    ]
-
-    # 3. _get_compiled_quantize_pack_ffn_shard: 188 -> 40 -> 188
-    top_k = 8
-    total_bytes = k + k // 32 + 8 * top_k
-    route_ids = torch.zeros((rows, top_k), dtype=torch.int32)
-    route_weights = torch.ones((rows, top_k), dtype=torch.float32)
-    out_shard = torch.empty((rows * total_bytes,), dtype=torch.uint8)
-    observed_grids.clear()
-    mxfp8_rows._get_compiled_quantize_pack_ffn_shard(k, top_k, device_ordinal=0)(
-        src, route_ids, route_weights, out_shard
-    )
-    with limit_active_sm_count(40):
-        mxfp8_rows._get_compiled_quantize_pack_ffn_shard(k, top_k, device_ordinal=0)(
-            src, route_ids, route_weights, out_shard
         )
-    mxfp8_rows._get_compiled_quantize_pack_ffn_shard(k, top_k, device_ordinal=0)(
-        src, route_ids, route_weights, out_shard
-    )
-    assert observed_grids == [
-        188 * mxfp8_rows._GRID_CTAS_PER_SM,
-        40 * mxfp8_rows._GRID_CTAS_PER_SM,
-        188 * mxfp8_rows._GRID_CTAS_PER_SM,
-    ]
+        swiglu_fn = mxfp8_rows._get_compiled_swiglu_mxfp8_rows_quant(
+            k, k, 8, 128, 0.0, False, False, 1.0, 0.0, device_ordinal=0
+        )
+        pack_fn = mxfp8_rows._get_compiled_quantize_pack_ffn_shard(
+            k, top_k, device_ordinal=0
+        )
+        pinned_fn = mxfp8_rows._get_compiled_mxfp8_rows_quant(
+            k, torch.bfloat16, 8, 256, "linear", device_ordinal=0, sm_count=32
+        )
+        assert compile_calls == 4
 
-    mxfp8_rows._get_compiled_mxfp8_rows_quant.cache_clear()
-    mxfp8_rows._get_compiled_swiglu_mxfp8_rows_quant.cache_clear()
-    mxfp8_rows._get_compiled_quantize_pack_ffn_shard.cache_clear()
+        observed_grids.clear()
+        quant_fn(src, vals, s_rows, s_mma)
+        swiglu_fn(gate_up, vals, s_rows, s_mma)
+        pack_fn(src, route_ids, route_weights, out_shard)
+        pinned_fn(src, vals, s_rows, s_mma)
+        assert observed_grids == [
+            188 * mxfp8_rows._GRID_CTAS_PER_SM,
+            188 * mxfp8_rows._GRID_CTAS_PER_SM,
+            188 * mxfp8_rows._GRID_CTAS_PER_SM,
+            32 * mxfp8_rows._GRID_CTAS_PER_SM,
+        ]
+
+        # 2. Inside kernel_resolution_guard("capture") + limit_active_sm_count(40):
+        #    - Fresh @program_cache lookups MUST hit cache (zero KernelResolutionFrozenError)
+        #    - Both fresh lookups and retained closures MUST cap grid_x at 40 SMs
+        #    - Explicit sm_count=32 closure stays pinned at 32 SMs
+        observed_grids.clear()
+        with kernel_resolution_guard("capture"), limit_active_sm_count(40):
+            mxfp8_rows._get_compiled_mxfp8_rows_quant(
+                k, torch.bfloat16, 8, 256, "linear", device_ordinal=0
+            )(src, vals, s_rows, s_mma)
+            mxfp8_rows._get_compiled_swiglu_mxfp8_rows_quant(
+                k, k, 8, 128, 0.0, False, False, 1.0, 0.0, device_ordinal=0
+            )(gate_up, vals, s_rows, s_mma)
+            mxfp8_rows._get_compiled_quantize_pack_ffn_shard(
+                k, top_k, device_ordinal=0
+            )(src, route_ids, route_weights, out_shard)
+            quant_fn(src, vals, s_rows, s_mma)
+            swiglu_fn(gate_up, vals, s_rows, s_mma)
+            pack_fn(src, route_ids, route_weights, out_shard)
+            pinned_fn(src, vals, s_rows, s_mma)
+        assert compile_calls == 4
+        assert observed_grids == [
+            40 * mxfp8_rows._GRID_CTAS_PER_SM,
+            40 * mxfp8_rows._GRID_CTAS_PER_SM,
+            40 * mxfp8_rows._GRID_CTAS_PER_SM,
+            40 * mxfp8_rows._GRID_CTAS_PER_SM,
+            40 * mxfp8_rows._GRID_CTAS_PER_SM,
+            40 * mxfp8_rows._GRID_CTAS_PER_SM,
+            32 * mxfp8_rows._GRID_CTAS_PER_SM,
+        ]
+
+        # 3. After exiting limit_active_sm_count(40), retained closures return to 188 SMs.
+        observed_grids.clear()
+        quant_fn(src, vals, s_rows, s_mma)
+        swiglu_fn(gate_up, vals, s_rows, s_mma)
+        pack_fn(src, route_ids, route_weights, out_shard)
+        assert observed_grids == [
+            188 * mxfp8_rows._GRID_CTAS_PER_SM,
+            188 * mxfp8_rows._GRID_CTAS_PER_SM,
+            188 * mxfp8_rows._GRID_CTAS_PER_SM,
+        ]
+    finally:
+        mxfp8_rows._get_compiled_mxfp8_rows_quant.cache_clear()
+        mxfp8_rows._get_compiled_swiglu_mxfp8_rows_quant.cache_clear()
+        mxfp8_rows._get_compiled_quantize_pack_ffn_shard.cache_clear()
 
 
-def test_wo_mxfp8_exact_b16_uses_active_sm_count_cpu(monkeypatch):
-    """wo_mxfp8 exact-B16 policy flips when active SMs drop to <= 64 under limit_active_sm_count."""
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _dev: SimpleNamespace(multi_processor_count=188),
-    )
+def test_wo_mxfp8_passes_stream_to_get_active_sm_count_and_quant_cute_uses_active_sm_cpu(
+    monkeypatch,
+):
+    """wo_mxfp8 forwards stream_int to get_active_sm_count and wo_quant_cute caps grid_x by active SMs."""
+    seen_streams: list[object] = []
+
+    def fake_green_ctx(_ordinal, *, stream=None):
+        seen_streams.append(stream)
+        return 44 if stream == 0xCAFE else None
+
+    monkeypatch.setattr(_device_utils, "get_num_sm", lambda _dev: 188)
+    monkeypatch.setattr(_device_utils, "_active_green_ctx_sm_count", fake_green_ctx)
+
     dev = torch.device("cuda", 0)
     assert not wo_mxfp8._should_use_exact_b16_wo(
-        tokens=16, sm_count=wo_mxfp8._active_sm_count(dev)
+        tokens=16, sm_count=int(wo_mxfp8.get_active_sm_count(dev, stream=None))
     )
-    with limit_active_sm_count(40):
-        assert wo_mxfp8._should_use_exact_b16_wo(
-            tokens=16, sm_count=wo_mxfp8._active_sm_count(dev)
+    assert wo_mxfp8._should_use_exact_b16_wo(
+        tokens=16, sm_count=int(wo_mxfp8.get_active_sm_count(dev, stream=0xCAFE))
+    )
+    assert seen_streams == [None, 0xCAFE]
+
+    # Verify _wo_projection_inv_rope_mxfp8_fused_op forwards stream_int directly.
+    recorded_calls: list[tuple[object, object]] = []
+    monkeypatch.setattr(wo_mxfp8, "_cached_alpha_one", lambda _d: torch.ones(1))
+    monkeypatch.setattr(
+        wo_mxfp8,
+        "quantize_wo_a_input_inv_rope_mxfp8",
+        lambda *a, **kw: SimpleNamespace(),
+    )
+
+    def _capture_active_sm(device, *, stream=None):
+        recorded_calls.append((device, stream))
+        raise RuntimeError("stop-after-sm-query")
+
+    monkeypatch.setattr(wo_mxfp8, "get_active_sm_count", _capture_active_sm)
+    dummy = torch.empty((16, 4, 512), dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="stop-after-sm-query"):
+        wo_mxfp8._wo_projection_inv_rope_mxfp8_fused_op(
+            dummy,
+            torch.zeros(16, dtype=torch.int64),
+            torch.zeros((16, 64), dtype=torch.float32),
+            dummy,
+            None,
+            dummy,
+            None,
+            dummy,
+            None,
+            dummy,
+            None,
+            4,
+            512,
+            1024,
+            4096,
+            1,
+            448,
+            64,
+            16,
+            False,
+            0xBEEF,
         )
+    assert recorded_calls == [(dummy.device, 0xBEEF)]
+
+    # Verify wo_projection._quant_cute dynamically caps grid_x under limit_active_sm_count(40).
+    quant_grids: list[int] = []
+    monkeypatch.setattr(
+        wo_quant_cute,
+        "b12x_compile",
+        lambda *_a, **_kw: (lambda *raw_args: quant_grids.append(int(raw_args[-2]))),
+    )
+    monkeypatch.setattr(wo_quant_cute, "current_cuda_stream", lambda: 0)
+    wo_quant_cute._get_compiled_wo_quant.cache_clear()
+    try:
+        launcher = wo_quant_cute._get_compiled_wo_quant(
+            "grouped",
+            2048,
+            512,
+            torch.bfloat16,
+            True,
+            512,
+            448,
+            64,
+            torch.int64,
+            torch.float32,
+        )
+        m_big = 2048
+        src_t = SimpleNamespace(device=dev, data_ptr=lambda: 0)
+        aux_t = SimpleNamespace(data_ptr=lambda: 0, numel=lambda: 64)
+        launcher(src_t, aux_t, aux_t, aux_t, aux_t, aux_t, m_big)
+        with kernel_resolution_guard("capture"), limit_active_sm_count(40):
+            launcher(src_t, aux_t, aux_t, aux_t, aux_t, aux_t, m_big)
+        assert quant_grids == [
+            188 * wo_quant_cute._GRID_CTAS_PER_SM,
+            40 * wo_quant_cute._GRID_CTAS_PER_SM,
+        ]
+    finally:
+        wo_quant_cute._get_compiled_wo_quant.cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -807,63 +982,56 @@ def test_live_limit_active_sm_count_40_gpu():
     assert relative_decode.plan(dec_caps).query.sm_count == full_sms
     assert relative_prefill.plan(pre_caps).query.sm_count == full_sms
 
-    with limit_active_sm_count(cap_sms):
-        assert relative_decode.plan(dec_caps).query.sm_count == cap_sms
-        assert relative_prefill.plan(pre_caps).query.sm_count == cap_sms
-
-        # quantize_mxfp8_rows_cute under limit_active_sm_count + CUDAGraph parity
-        m, k = 64, 1024
-        torch.manual_seed(20261224)
-        src = (torch.randn((m, k), device=device) * 0.5).bfloat16()
-        vals_cap = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device)
-        s_rows_cap = torch.empty((m, k // 32), dtype=torch.uint8, device=device)
-        _, _, s_mma_cap = wo_mxfp8.empty_mxfp8_rows_bases(
-            m, k, num_groups=1, device=device, initialize_scales=True
-        )
-        mxfp8_rows.quantize_mxfp8_rows_cute(src, vals_cap, s_rows_cap, s_mma_cap)
-        torch.cuda.synchronize()
-
-        # swiglu_quantize_mxfp8_rows_cute under limit_active_sm_count
-        gate_up = (torch.randn((m, 2 * k), device=device) * 0.5).bfloat16()
-        vals_sg = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device)
-        s_rows_sg = torch.empty((m, k // 32), dtype=torch.uint8, device=device)
-        s_mma_sg = torch.empty_like(s_mma_cap)
-        mxfp8_rows.swiglu_quantize_mxfp8_rows_cute(
-            gate_up, vals_sg, s_rows_sg, s_mma_sg
-        )
-        torch.cuda.synchronize()
-
-        # quantize_pack_ffn_shard_cute under limit_active_sm_count
-        top_k = 8
-        total_bytes = k + k // 32 + 8 * top_k
-        route_ids = torch.zeros((m, top_k), dtype=torch.int32, device=device)
-        route_weights = torch.ones((m, top_k), dtype=torch.float32, device=device)
-        out_shard_cap = torch.zeros(
-            (m * total_bytes,), dtype=torch.uint8, device=device
-        )
-        mxfp8_rows.quantize_pack_ffn_shard_cute(
-            src, route_ids, route_weights, out_shard_cap
-        )
-        torch.cuda.synchronize()
-
-    # Compare bit-exact parity against full-SM execution outside the cap.
-    vals_full = torch.empty_like(vals_cap)
-    s_rows_full = torch.empty_like(s_rows_cap)
-    s_mma_full = torch.empty_like(s_mma_cap)
+    # Warm all three mxfp8_rows kernels at full SM count first so the frozen-capture
+    # limit_active_sm_count(cap_sms) block below proves zero KernelResolutionFrozenError.
+    m, k = 64, 1024
+    torch.manual_seed(20261224)
+    src = (torch.randn((m, k), device=device) * 0.5).bfloat16()
+    vals_full = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device)
+    s_rows_full = torch.empty((m, k // 32), dtype=torch.uint8, device=device)
+    _, _, s_mma_full = wo_mxfp8.empty_mxfp8_rows_bases(
+        m, k, num_groups=1, device=device, initialize_scales=True
+    )
     mxfp8_rows.quantize_mxfp8_rows_cute(src, vals_full, s_rows_full, s_mma_full)
 
-    vals_sg_full = torch.empty_like(vals_sg)
-    s_rows_sg_full = torch.empty_like(s_rows_sg)
-    s_mma_sg_full = torch.empty_like(s_mma_sg)
+    gate_up = (torch.randn((m, 2 * k), device=device) * 0.5).bfloat16()
+    vals_sg_full = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device)
+    s_rows_sg_full = torch.empty((m, k // 32), dtype=torch.uint8, device=device)
+    s_mma_sg_full = torch.empty_like(s_mma_full)
     mxfp8_rows.swiglu_quantize_mxfp8_rows_cute(
         gate_up, vals_sg_full, s_rows_sg_full, s_mma_sg_full
     )
 
-    out_shard_full = torch.zeros_like(out_shard_cap)
+    top_k = 8
+    total_bytes = k + k // 32 + 8 * top_k
+    route_ids = torch.zeros((m, top_k), dtype=torch.int32, device=device)
+    route_weights = torch.ones((m, top_k), dtype=torch.float32, device=device)
+    out_shard_full = torch.zeros((m * total_bytes,), dtype=torch.uint8, device=device)
     mxfp8_rows.quantize_pack_ffn_shard_cute(
         src, route_ids, route_weights, out_shard_full
     )
     torch.cuda.synchronize()
+
+    vals_cap = torch.empty_like(vals_full)
+    s_rows_cap = torch.empty_like(s_rows_full)
+    s_mma_cap = torch.empty_like(s_mma_full)
+    vals_sg = torch.empty_like(vals_sg_full)
+    s_rows_sg = torch.empty_like(s_rows_sg_full)
+    s_mma_sg = torch.empty_like(s_mma_sg_full)
+    out_shard_cap = torch.zeros_like(out_shard_full)
+
+    with limit_active_sm_count(cap_sms):
+        assert relative_decode.plan(dec_caps).query.sm_count == cap_sms
+        assert relative_prefill.plan(pre_caps).query.sm_count == cap_sms
+        with kernel_resolution_guard("capture"):
+            mxfp8_rows.quantize_mxfp8_rows_cute(src, vals_cap, s_rows_cap, s_mma_cap)
+            mxfp8_rows.swiglu_quantize_mxfp8_rows_cute(
+                gate_up, vals_sg, s_rows_sg, s_mma_sg
+            )
+            mxfp8_rows.quantize_pack_ffn_shard_cute(
+                src, route_ids, route_weights, out_shard_cap
+            )
+        torch.cuda.synchronize()
 
     torch.testing.assert_close(vals_cap.view(torch.uint8), vals_full.view(torch.uint8))
     torch.testing.assert_close(s_rows_cap, s_rows_full)
