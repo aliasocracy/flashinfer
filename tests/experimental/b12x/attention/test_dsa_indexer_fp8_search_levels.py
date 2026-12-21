@@ -400,17 +400,6 @@ def test_fp8_prefill_ineligible_shapes_do_not_admit_prefill_fused() -> None:
                 }
             ),
         ),
-        replace(
-            base,
-            operands=FrozenMapping(
-                {
-                    **dict(base.operands),
-                    "query_weights": FrozenMapping(
-                        {**dict(base.operands["query_weights"]), "dtype": "float16"}
-                    ),
-                }
-            ),
-        ),
     ]
     for query in ineligible_queries:
         for dev in (SM121_48, SM120_188):
@@ -424,6 +413,31 @@ def test_fp8_prefill_ineligible_shapes_do_not_admit_prefill_fused() -> None:
                     ),
                     dev,
                 )
+    # float16 query_weights is invalid for both prefill_fused and packed_contiguous.
+    q_f16 = replace(
+        base,
+        operands=FrozenMapping(
+            {
+                **dict(base.operands),
+                "query_weights": FrozenMapping(
+                    {**dict(base.operands["query_weights"]), "dtype": "float16"}
+                ),
+            }
+        ),
+    )
+    for dev in (SM121_48, SM120_188):
+        with pytest.raises(ValueError, match="prefill_fused"):
+            TUNING.validate_config(
+                q_f16,
+                DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PREFILL_FUSED),
+                dev,
+            )
+        with pytest.raises(ValueError, match="float32 query_weights"):
+            TUNING.validate_config(
+                q_f16,
+                DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_AUTO),
+                dev,
+            )
 
 
 @pytest.mark.parametrize("device", [SM103_148, None])
@@ -892,42 +906,56 @@ def test_fp8_prefill_bfloat16_weights_guard_packed_contiguous(monkeypatch) -> No
     }
     q_bf16 = replace(base, operands=FrozenMapping(ops_bf16))
 
-    # Explicit packed_contiguous rejects bfloat16 weights; explicit prefill_fused accepts them.
+    # Both with B12X_FUSED_FP8_PREFILL unset and set to "1", bfloat16 prefill
+    # defaults to and emits only prefill_fused on SM121 and SM120 across all efforts.
+    for env_val in (None, "1"):
+        if env_val is None:
+            monkeypatch.delenv("B12X_FUSED_FP8_PREFILL", raising=False)
+        else:
+            monkeypatch.setenv("B12X_FUSED_FP8_PREFILL", env_val)
+        for dev in (SM121_48, SM120_188):
+            for effort in ("off", "default", "audit"):
+                q_eff = replace(q_bf16, autotune_effort=effort)
+                default_cfg = TUNING.default_config(q_eff, dev)
+                assert default_cfg.fp8_route == FP8_ROUTE_PREFILL_FUSED
+                TUNING.validate_config(q_eff, default_cfg, dev)
+                choices = _choice_configs(q_eff, dev)
+                assert choices == [default_cfg]
+                assert len(choices) == 1
+                assert {
+                    _resolve_fp8_effective_route(q_eff, c, dev) for c in choices
+                } == {FP8_ROUTE_PREFILL_FUSED}
+            with pytest.raises(ValueError, match="float32 query_weights"):
+                TUNING.validate_config(
+                    q_bf16,
+                    DsaIndexerConfig(
+                        backend="native", fp8_route=FP8_ROUTE_PACKED_CONTIGUOUS
+                    ),
+                    dev,
+                )
+
+    # FP8_ROUTE_AUTO resolving to packed_contiguous on bfloat16 weights is rejected
+    # symmetrically (both with env unset on SM121 and regardless of env on SM120).
+    monkeypatch.delenv("B12X_FUSED_FP8_PREFILL", raising=False)
+    for dev in (SM121_48, SM120_188):
+        with pytest.raises(ValueError, match="float32 query_weights"):
+            TUNING.validate_config(
+                q_bf16,
+                DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_AUTO),
+                dev,
+            )
+    monkeypatch.setenv("B12X_FUSED_FP8_PREFILL", "1")
+    TUNING.validate_config(
+        q_bf16,
+        DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_AUTO),
+        SM121_48,
+    )
     with pytest.raises(ValueError, match="float32 query_weights"):
         TUNING.validate_config(
             q_bf16,
-            DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PACKED_CONTIGUOUS),
-            SM121_48,
+            DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_AUTO),
+            SM120_188,
         )
-    TUNING.validate_config(
-        q_bf16,
-        DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PREFILL_FUSED),
-        SM121_48,
-    )
-
-    # effort="off" keeps default_config unchanged.
-    q_bf16_off = replace(q_bf16, autotune_effort="off")
-    assert _choice_configs(q_bf16_off, SM121_48) == [
-        TUNING.default_config(q_bf16_off, SM121_48)
-    ]
-
-    # Under effort="default", packed_contiguous is never emitted for bfloat16 weights.
-    monkeypatch.delenv("B12X_FUSED_FP8_PREFILL", raising=False)
-    for dev in (SM121_48, SM120_188):
-        choices = _choice_configs(q_bf16, dev)
-        assert FP8_ROUTE_PACKED_CONTIGUOUS not in {c.fp8_route for c in choices}
-        assert FP8_ROUTE_PREFILL_FUSED in {c.fp8_route for c in choices}
-        for cfg in choices:
-            TUNING.validate_config(q_bf16, cfg, dev)
-
-    # With B12X_FUSED_FP8_PREFILL=1 on SM121 4-head long-context prefill, auto resolves
-    # to prefill_fused and deduplicates to a single legal prefill_fused candidate.
-    monkeypatch.setenv("B12X_FUSED_FP8_PREFILL", "1")
-    choices_env = _choice_configs(q_bf16, SM121_48)
-    assert len(choices_env) == 1
-    assert {_resolve_fp8_effective_route(q_bf16, c, SM121_48) for c in choices_env} == {
-        FP8_ROUTE_PREFILL_FUSED
-    }
 
 
 def test_fp8_compile_context_key_tracks_fused_indexer_kill_switch(monkeypatch) -> None:
@@ -1678,16 +1706,20 @@ def test_fp8_prefill_autotune_default_races_without_env_and_replays_cuda(
         torch.testing.assert_close(got, ref_scores, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize("env_flag", [None, "1"])
 @torch.no_grad()
 def test_fp8_prefill_bfloat16_autotune_default_replays_cuda(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, env_flag: str | None
 ) -> None:
     device = require_b12x()
     from b12x.attention import dsa_indexer
     from b12x.preparation import PreparationSession, PreparedCall
 
     monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "default")
-    monkeypatch.setenv("B12X_FUSED_FP8_PREFILL", "1")
+    if env_flag is None:
+        monkeypatch.delenv("B12X_FUSED_FP8_PREFILL", raising=False)
+    else:
+        monkeypatch.setenv("B12X_FUSED_FP8_PREFILL", env_flag)
     rows, heads, topk, page_size, max_pages, kv_len = 512, 4, 2048, 64, 512, 32768
     cache, k_fp8, k_scales = _make_cuda_fp8_pool(max_pages + 4, page_size, device, 521)
     g = torch.Generator(device="cpu").manual_seed(522)

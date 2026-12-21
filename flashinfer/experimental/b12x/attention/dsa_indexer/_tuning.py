@@ -658,10 +658,6 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
             elif config.fp8_route == FP8_ROUTE_PACKED_CONTIGUOUS:
                 if not (query.shared_page_table or query.mode == "prefill"):
                     raise ValueError("packed_contiguous fp8_route is prefill-only")
-                if not _fp8_packed_contiguous_weights_supported(query):
-                    raise ValueError(
-                        "packed_contiguous fp8_route requires float32 query_weights"
-                    )
             elif config.fp8_route == FP8_ROUTE_PREFILL_FUSED:
                 if _device is not None and cap not in _SM12X_CAPABILITIES:
                     raise ValueError(
@@ -678,6 +674,13 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
         ):
             raise ValueError(f"{query.route} route requires an SM120 or SM121 device")
         eff_route = _resolve_fp8_effective_route(query, config, _device)
+        if (
+            eff_route == FP8_ROUTE_PACKED_CONTIGUOUS
+            and not _fp8_packed_contiguous_weights_supported(query)
+        ):
+            raise ValueError(
+                "packed_contiguous fp8_route requires float32 query_weights"
+            )
         if config.fp8_ctas_per_group is not None:
             if (
                 _device is not None
@@ -715,11 +718,20 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
 
 
 def _default(query, device) -> DsaIndexerConfig:
+    fp8_route = FP8_ROUTE_AUTO
+    if (
+        query.cache_format == "fp8"
+        and query.route == "auto"
+        and _fp8_prefill_fused_supported(query, device)
+        and not _fp8_packed_contiguous_weights_supported(query)
+    ):
+        fp8_route = FP8_ROUTE_PREFILL_FUSED
     return DsaIndexerConfig(
         backend=_BACKEND,
         mxfp4=default_fused_config(query, device)
         if query.cache_format == "mxfp4"
         else None,
+        fp8_route=fp8_route,
     )
 
 
@@ -1109,10 +1121,7 @@ def _parameters(query, device):
                     FP8_ROUTE_PREFILL_FUSED,
                 )
             else:
-                fp8_route_values = (
-                    FP8_ROUTE_AUTO,
-                    FP8_ROUTE_PREFILL_FUSED,
-                )
+                fp8_route_values = (FP8_ROUTE_PREFILL_FUSED,)
 
     return ParameterSpace.create(
         TUNING.knobs,
