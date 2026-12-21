@@ -92,7 +92,6 @@ class _State:
     device: torch.device
     launcher: object
     word_mode: int = 0
-    grid: int = 0
     tile: int = 8
 
     def run(self, peer_bases, owners, slots, counts, out):
@@ -188,7 +187,7 @@ def compile_gather(payload, ordinal):
                 grid=(grid,),
                 num_warps=4,
             )
-            return attach_programs(_State(q, device, launcher, 1, grid, tile), launcher)
+            return attach_programs(_State(q, device, launcher, 1, tile), launcher)
         if q.record_bytes % 4 == 0:
             words = q.record_bytes // 4
             chunk = 4096
@@ -207,9 +206,7 @@ def compile_gather(payload, ordinal):
                 grid=(q.rows * q.topk, splits, 1),
                 num_warps=8,
             )
-            return attach_programs(
-                _State(q, device, launcher, 2, q.rows * q.topk, chunk), launcher
-            )
+            return attach_programs(_State(q, device, launcher, 2, chunk), launcher)
         launcher = _gather_records.warmup(
             torch.int64,
             torch.int32,

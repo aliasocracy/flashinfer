@@ -131,7 +131,6 @@ def test_peer_record_gather_honors_active_sm_count_and_frozen_capture(
         with cache.activate():
             state = gather_prep.compile_gather(payload, 0)
             assert warmup_grids == [(192,)]
-            assert state.grid == 192
 
             with kernel_resolution_guard("capture"):
                 with prep_api.limit_active_sm_count(40, device=0):
@@ -145,9 +144,8 @@ def test_peer_record_gather_honors_active_sm_count_and_frozen_capture(
 
         cache.clear()
         with cache.activate(), prep_api.limit_active_sm_count(40, device=0):
-            capped_state = gather_prep.compile_gather(payload, 0)
+            gather_prep.compile_gather(payload, 0)
         assert warmup_grids == [(192,), (160,)]
-        assert capped_state.grid == 160
     finally:
         cache.clear()
 
@@ -209,7 +207,6 @@ def test_interleaved_record_stage_honors_active_sm_count_and_frozen_capture(
         with cache.activate():
             state = stage_mod.compile_stage(payload, 8, 0)
             assert warmup_grids == [(192,)]
-            assert state.grid == 192
 
             with kernel_resolution_guard("capture"):
                 with prep_api.limit_active_sm_count(40, device=0):
@@ -223,9 +220,8 @@ def test_interleaved_record_stage_honors_active_sm_count_and_frozen_capture(
 
         cache.clear()
         with cache.activate(), prep_api.limit_active_sm_count(40, device=0):
-            capped_state = stage_mod.compile_stage(payload, 8, 0)
+            stage_mod.compile_stage(payload, 8, 0)
         assert warmup_grids == [(192,), (160,)]
-        assert capped_state.grid == 160
     finally:
         cache.clear()
 
@@ -417,6 +413,124 @@ def test_trellismx_smallm_compile_and_plan_use_active_sm_count(
         trellismx_smallm.TrellisMxSmallM.plan(fake_experts, max_tokens=2, top_k=2)
 
     assert layout_sms_seen == [48, 40]
+
+
+def test_fused_moe_and_trellismx_smallm_scratch_layout_match_under_active_sm_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fused_moe._impl._smallm_scratch_layout and TrellisMxSmallM.plan produce identical layouts."""
+    from b12x.moe._shared.kernels import trellismx_boundary_fused, trellismx_smallm
+    from b12x.moe._shared.kernels.w4a16 import prepare as w4a16_prepare
+    from b12x.moe._shared.kernels.w4a16.kernel import config as w4a16_config
+    from b12x.moe.fused_moe import _impl as fused_impl
+
+    _patch_virtual_48sm_device(monkeypatch)
+
+    hidden = 4096
+    intermediate = 512
+    num_experts = 288
+    top_k = 8
+    max_tokens = 16
+    device = torch.device("cuda", 0)
+
+    @dataclass
+    class _FakeTrellis:
+        intermediate_hadamard: bool = False
+        intermediate_rotations: object = None
+
+    @dataclass
+    class _FakePrepared:
+        trellis: _FakeTrellis
+        weight_layout: str = trellismx_smallm._ARM_WEIGHT_LAYOUT
+        is_gated: bool = True
+        intermediate_rotations: object = None
+
+    fake_fused = SimpleNamespace(
+        fc1_tile_k=64,
+        fc1_tile_n=128,
+        fc2_tile_k=64,
+        fc2_tile_n=128,
+        trellis_direct_lut=False,
+        __b12x_programs__=(ProgramKey("cute", "fake-fused"),),
+    )
+    fake_programs = SimpleNamespace(
+        block_size_m=8,
+        fused={max_tokens: fake_fused},
+        boundary={max_tokens: SimpleNamespace()},
+        route_pack=SimpleNamespace(),
+        __b12x_programs__=(ProgramKey("cute", "fake-programs"),),
+    )
+
+    monkeypatch.setattr(
+        trellismx_smallm,
+        "_boundary_vectors",
+        lambda *a, **kw: (
+            torch.ones(hidden, dtype=torch.float32),
+            torch.ones(hidden, dtype=torch.float32),
+            torch.ones((num_experts, 3 * intermediate), dtype=torch.float32),
+        ),
+    )
+    monkeypatch.setattr(
+        trellismx_smallm, "compile_smallm_programs", lambda **kw: fake_programs
+    )
+    monkeypatch.setattr(
+        w4a16_config, "_trellis256_execution_lut", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        w4a16_prepare,
+        "prepare_trellis256_moe_weights",
+        lambda **kw: _FakePrepared(trellis=_FakeTrellis()),
+    )
+    monkeypatch.setattr(
+        trellismx_boundary_fused,
+        "TrellisMxFusedBoundary",
+        lambda h, mode="fp16": SimpleNamespace(hidden=h, mode=mode),
+    )
+
+    fake_experts = SimpleNamespace(
+        _impl=SimpleNamespace(
+            source_format="trellismx",
+            representation=None,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            num_experts=num_experts,
+            plan=SimpleNamespace(trellis_bits=4),
+            w1_fp4=SimpleNamespace(device=device),
+            w2_fp4=None,
+            w1_blockscale=None,
+            w2_blockscale=None,
+        )
+    )
+
+    arena_layout_48 = fused_impl._smallm_scratch_layout(
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        num_experts=num_experts,
+        top_k=top_k,
+        max_tokens=max_tokens,
+        device=device,
+    )
+    plan_48 = trellismx_smallm.TrellisMxSmallM.plan(
+        fake_experts, max_tokens=max_tokens, top_k=top_k
+    )
+    assert arena_layout_48 == plan_48.layout
+
+    with prep_api.limit_active_sm_count(40, device=0):
+        arena_layout_40 = fused_impl._smallm_scratch_layout(
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            num_experts=num_experts,
+            top_k=top_k,
+            max_tokens=max_tokens,
+            device=device,
+        )
+        plan_40 = trellismx_smallm.TrellisMxSmallM.plan(
+            fake_experts, max_tokens=max_tokens, top_k=top_k
+        )
+
+    assert arena_layout_40 == plan_40.layout
+    assert arena_layout_40 != arena_layout_48
+    assert arena_layout_40.nbytes < arena_layout_48.nbytes
 
 
 def test_x4t_scales_decode_uses_active_sm_count_and_frozen_capture(

@@ -79,7 +79,6 @@ class _State:
     query: InterleavedStageQuery
     device: torch.device
     launch: object
-    grid: int
     layout: tuple
     tile: int = 8
 
@@ -171,7 +170,7 @@ def compile_stage(payload, tile, ordinal):
             grid=(grid,),
             num_warps=4,
         )
-    return attach_programs(_State(q, device, launch, grid, layout, tile), launch)
+    return attach_programs(_State(q, device, launch, layout, tile), launch)
 
 
 def plan_interleaved_stage(query, *, device, override=None):

@@ -12298,7 +12298,7 @@ def _smallm_scratch_layout(
         num_experts=int(num_experts),
         top_k=int(top_k),
         max_tokens=int(max_tokens),
-        sms=int(torch.cuda.get_device_properties(device).multi_processor_count),
+        sms=int(get_active_sm_count(device)),
     )
 
 
