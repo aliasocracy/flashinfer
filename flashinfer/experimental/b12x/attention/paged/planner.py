@@ -24,7 +24,35 @@ from ._controls import DECODE_GRAPH_CHUNK_POLICY_CONTROLS, paged_control
 
 import torch
 
+from b12x._lib.utils import device as _device_utils
+from b12x._lib.utils.device import clamp_sm_count, get_active_sm_count
+
 from ._tuning import GqaConfig
+
+_DEFAULT_GET_ACTIVE_SM_COUNT = get_active_sm_count
+_TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
+
+
+def _active_sm_count(device: torch.device | int | str | None) -> int:
+    if get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(get_active_sm_count(device))
+    if _device_utils.get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(_device_utils.get_active_sm_count(device))
+    if torch.cuda.get_device_properties is not _TORCH_GET_DEVICE_PROPERTIES:
+        target = (
+            torch.cuda.current_device()
+            if device is None and torch.cuda.is_available()
+            else device
+        )
+        return int(
+            clamp_sm_count(
+                target,
+                int(torch.cuda.get_device_properties(target).multi_processor_count),
+                query_green_ctx=False,
+            )
+        )
+    return int(get_active_sm_count(device))
+
 
 _FP8_KV_DTYPE = torch.float8_e4m3fn
 
@@ -115,11 +143,24 @@ def _align_up(x: int, y: int) -> int:
     return _ceil_div(x, y) * y
 
 
+def _decide_extend_fp8_pv_repack(
+    *,
+    active_ctas: int,
+    resident_ctas_per_sm: int,
+    num_sms: int,
+) -> bool:
+    resident_wave_capacity = max(int(num_sms), 1) * max(int(resident_ctas_per_sm), 1)
+    return int(active_ctas) <= (
+        _FP8_PV_REPACK_MAX_RESIDENT_WAVES * resident_wave_capacity
+    )
+
+
 def use_paged_extend_fp8_pv_repack(
     plan: "PagedPlan",
     *,
     resident_ctas_per_sm: int,
     num_sms: int | None = None,
+    override: bool | None = None,
 ) -> bool:
     """Select CTA-wide FP8 V widening for low-wave dense extend grids."""
 
@@ -135,15 +176,16 @@ def use_paged_extend_fp8_pv_repack(
         or bool(plan.msa_block_sparse)
     ):
         return False
-    resident_ctas_per_sm = max(int(resident_ctas_per_sm), 1)
+    if override is not None:
+        return bool(override)
     if num_sms is None:
-        num_sms = int(
-            torch.cuda.get_device_properties(plan.device).multi_processor_count
-        )
-    num_sms = max(int(num_sms), 1)
+        num_sms = _active_sm_count(plan.device)
     active_ctas = int(plan.num_qo_tiles) * int(plan.num_kv_heads)
-    resident_wave_capacity = num_sms * resident_ctas_per_sm
-    return active_ctas <= (_FP8_PV_REPACK_MAX_RESIDENT_WAVES * resident_wave_capacity)
+    return _decide_extend_fp8_pv_repack(
+        active_ctas=active_ctas,
+        resident_ctas_per_sm=resident_ctas_per_sm,
+        num_sms=num_sms,
+    )
 
 
 def _msa_decode_chunk_tokens(policy_batch: int) -> int:
@@ -248,7 +290,7 @@ def _graph_max_batch_size_if_split(
         raise ValueError("graph_ctas_per_sm must be positive")
     if num_kv_heads <= 0:
         raise ValueError("num_kv_heads must be positive")
-    num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    num_sms = max(_active_sm_count(device), 1)
     return max((num_sms * blocks_per_sm) // num_kv_heads, 1)
 
 
@@ -358,7 +400,7 @@ def _h256_gqa8_decode_chunk_budget(
         return None
     # Preserve the measured chunks-per-SM knees while the device LUT adapts to
     # every live length captured by the same graph.
-    num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    num_sms = max(_active_sm_count(device), 1)
     reference_sm_count = 48
     max_pages = int(max_effective_kv_pages)
     if 224 <= max_pages <= 288:
@@ -412,7 +454,7 @@ def _h256_one_wave_decode_chunk_budget(
     ):
         return None
 
-    num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    num_sms = max(_active_sm_count(device), 1)
     ctas_per_request_chunk = (
         int(batch) * int(num_kv_heads) * int(query_tiles_per_request)
     )

@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import torch
 
 from b12x._lib.smem import make_tma_aligned_payload_storage
+from b12x._lib.utils import device as _device_utils
+from b12x._lib.utils.device import clamp_sm_count, get_active_sm_count
 
 from .planner import PagedPlan, _is_sm12x_capability
 from ._controls import paged_control
@@ -16,6 +18,49 @@ _FP8_KV_DTYPE = torch.float8_e4m3fn
 _BF16_EXTEND_LOW_SM_MAX_SMS = 64
 _BF16_EXTEND_WIDE_TILE_MIN_NARROW_ITERS_PER_LOST_CTA = 704
 _BF16_EXTEND_HIGH_SM_MIN_NARROW_ITERS = 3
+_DEFAULT_GET_ACTIVE_SM_COUNT = get_active_sm_count
+_TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
+
+
+def _active_sm_count(device: torch.device | int | str | None) -> int:
+    if get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(get_active_sm_count(device))
+    if _device_utils.get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(_device_utils.get_active_sm_count(device))
+    if torch.cuda.get_device_properties is not _TORCH_GET_DEVICE_PROPERTIES:
+        target = (
+            torch.cuda.current_device()
+            if device is None and torch.cuda.is_available()
+            else device
+        )
+        return int(
+            clamp_sm_count(
+                target,
+                int(torch.cuda.get_device_properties(target).multi_processor_count),
+                query_green_ctx=False,
+            )
+        )
+    return int(get_active_sm_count(device))
+
+
+def _decide_extend_bf16_wide_tile(
+    *,
+    narrow_loop_iters: int,
+    lost_resident_ctas: int,
+    active_ctas: int,
+    num_sms: int,
+) -> bool:
+    min_narrow_loop_iters = _BF16_EXTEND_WIDE_TILE_MIN_NARROW_ITERS_PER_LOST_CTA * max(
+        int(lost_resident_ctas), 1
+    )
+    resolved_sms = max(int(num_sms), 1)
+    # N32 loses one resident CTA.  Retain N16 for the two-iteration region
+    # unless the N32 grid occupies at most one quarter of the SMs.
+    high_sm_wide_tile = resolved_sms > _BF16_EXTEND_LOW_SM_MAX_SMS and (
+        int(narrow_loop_iters) >= _BF16_EXTEND_HIGH_SM_MIN_NARROW_ITERS
+        or int(active_ctas) * 4 <= resolved_sms
+    )
+    return bool(high_sm_wide_tile or int(narrow_loop_iters) >= min_narrow_loop_iters)
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -370,6 +415,7 @@ def select_paged_forward_traits_from_plan(
     plan: PagedPlan,
     *,
     o_dtype: torch.dtype | None = None,
+    extend_bf16_wide_tile: bool | None = None,
 ) -> PagedForwardTraits:
     resolved_o_dtype = plan.dtype if o_dtype is None else o_dtype
     device_capability = tuple(torch.cuda.get_device_capability(plan.device))
@@ -537,6 +583,8 @@ def select_paged_forward_traits_from_plan(
     )
     if not wide_bf16_extend_family or force_narrow_bf16_extend:
         return traits
+    if not force_wide_bf16_extend and extend_bf16_wide_tile is False:
+        return traits
 
     wide_traits = select_paged_forward_traits(
         cta_tile_q=plan.cta_tile_q,
@@ -551,6 +599,9 @@ def select_paged_forward_traits_from_plan(
         compact_sync_rows=compact_sync_rows,
         kv_tile_divisor=128 if plan.page_size == 128 else None,
     )
+    if force_wide_bf16_extend or extend_bf16_wide_tile is True:
+        return wide_traits
+
     batch_capacity = max(int(plan.page_table_shape[0]), 1)
     average_q_len = (int(plan.total_q) + batch_capacity - 1) // batch_capacity
     average_visible_kv = max(int(plan.kv_chunk_size) - average_q_len // 2, 1)
@@ -563,21 +614,15 @@ def select_paged_forward_traits_from_plan(
         int(traits.num_ctas_per_sm) - int(wide_traits.num_ctas_per_sm),
         1,
     )
-    min_narrow_loop_iters = (
-        _BF16_EXTEND_WIDE_TILE_MIN_NARROW_ITERS_PER_LOST_CTA * lost_resident_ctas
-    )
-    num_sms = int(torch.cuda.get_device_properties(plan.device).multi_processor_count)
+    num_sms = _active_sm_count(plan.device)
     active_ctas = int(plan.num_qo_tiles) * int(plan.num_kv_heads)
-    # N32 loses one resident CTA.  Retain N16 for the two-iteration region
-    # unless the N32 grid occupies at most one quarter of the SMs.
-    high_sm_wide_tile = num_sms > _BF16_EXTEND_LOW_SM_MAX_SMS and (
-        narrow_loop_iters >= _BF16_EXTEND_HIGH_SM_MIN_NARROW_ITERS
-        or active_ctas * 4 <= num_sms
-    )
     return (
         wide_traits
-        if force_wide_bf16_extend
-        or high_sm_wide_tile
-        or narrow_loop_iters >= min_narrow_loop_iters
+        if _decide_extend_bf16_wide_tile(
+            narrow_loop_iters=narrow_loop_iters,
+            lost_resident_ctas=lost_resident_ctas,
+            active_ctas=active_ctas,
+            num_sms=num_sms,
+        )
         else traits
     )
