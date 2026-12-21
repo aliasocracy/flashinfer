@@ -221,6 +221,45 @@ def test_validate_and_default_in_choices_across_all_devices_and_none(
             contract.validate_config(query, sp_cfg, device)
 
 
+def test_compressed_sparse_mla_pdl_key_tracks_prefill_pdl_for_single_pass_decode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_compressed_sparse_mla_pdl_key includes B12X_MLA_PREFILL_PDL when single_pass=True on decode."""
+    import b12x._lib.utils.pdl as pdl_utils
+    from b12x.attention.compressed_sparse_mla._preparation import (
+        _compressed_sparse_mla_pdl_key,
+    )
+
+    monkeypatch.setattr(pdl_utils, "get_sm_version", lambda _dev=None: 120)
+    monkeypatch.delenv("B12X_MLA_DECODE_PDL", raising=False)
+    monkeypatch.delenv("B12X_MLA_MERGE_PDL", raising=False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+
+    monkeypatch.setenv("B12X_MLA_PREFILL_PDL", "1")
+    k_sp_on = _compressed_sparse_mla_pdl_key(
+        {"mode": "decode"}, {"single_pass": True}, 0
+    )
+    k_split_on = _compressed_sparse_mla_pdl_key(
+        {"mode": "decode"}, {"single_pass": False}, 0
+    )
+    k_none_on = _compressed_sparse_mla_pdl_key({"mode": "decode"}, None, 0)
+
+    monkeypatch.setenv("B12X_MLA_PREFILL_PDL", "0")
+    k_sp_off = _compressed_sparse_mla_pdl_key(
+        {"mode": "decode"}, {"single_pass": True}, 0
+    )
+    k_split_off = _compressed_sparse_mla_pdl_key(
+        {"mode": "decode"}, {"single_pass": False}, 0
+    )
+    k_none_off = _compressed_sparse_mla_pdl_key({"mode": "decode"}, None, 0)
+
+    assert k_sp_on[3] is True
+    assert k_sp_off[3] is False
+    assert k_sp_on != k_sp_off
+    assert k_split_on[3] is False and k_split_on == k_split_off
+    assert k_none_on[3] is False and k_none_on == k_none_off
+
+
 def test_cmla_lower_launch_uses_get_active_sm_count_when_sm_count_is_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -616,16 +655,21 @@ def test_sm12x_decode_single_pass_and_split_parity_and_cudagraph(
         assert (out_sp[1:].float() - ref_out[1:].float()).abs().max().item() < 3e-2
         assert (out_split[1:].float() - ref_out[1:].float()).abs().max().item() < 3e-2
 
-        # CUDA graph capture and replay parity for single-pass decode.
-        g = torch.cuda.CUDAGraph()
-        mla.run(binding=sp_binding, **run_args, out=out_graph)
-        torch.cuda.synchronize()
-        out_graph.fill_(float("nan"))
-        with torch.cuda.graph(g):
-            mla.run(binding=sp_binding, **run_args, out=out_graph)
-        try:
-            g.replay()
+        # CUDA graph capture and replay parity for both single-pass and split decode.
+        out_split_graph = torch.full_like(q, float("nan"))
+        for binding_case, expected_out, graph_out in (
+            (sp_binding, out_sp, out_graph),
+            (split_binding, out_split, out_split_graph),
+        ):
+            g = torch.cuda.CUDAGraph()
+            mla.run(binding=binding_case, **run_args, out=graph_out)
             torch.cuda.synchronize()
-            assert torch.equal(out_graph, out_sp)
-        finally:
-            g.reset()
+            graph_out.fill_(float("nan"))
+            with torch.cuda.graph(g):
+                mla.run(binding=binding_case, **run_args, out=graph_out)
+            try:
+                g.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(graph_out, expected_out)
+            finally:
+                g.reset()

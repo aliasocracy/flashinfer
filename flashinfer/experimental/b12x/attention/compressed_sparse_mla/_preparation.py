@@ -883,9 +883,14 @@ class _CompressedSparseMlaPrograms:
 def _compressed_sparse_mla_pdl_key(
     query_payload, config_payload, ordinal, sm_count=None
 ):
-    del config_payload, sm_count
+    del sm_count
     mode = query_payload.get("mode") if isinstance(query_payload, Mapping) else None
-    is_prefill = mode in ("extend", "verify", "draft_extend")
+    single_pass = (
+        bool(config_payload.get("single_pass"))
+        if isinstance(config_payload, Mapping)
+        else False
+    )
+    is_prefill = mode in ("extend", "verify", "draft_extend") or single_pass
     return (
         sm120_consumer_pdl_enabled(
             ordinal, env_var="B12X_MLA_DECODE_PDL", default=True
