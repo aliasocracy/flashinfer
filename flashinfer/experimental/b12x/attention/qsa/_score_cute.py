@@ -487,9 +487,6 @@ def compile_score_representatives(
         workers,
         bool(indices_only),
     )
-    device_index = prepared_query.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
     with torch.cuda.device(device_index):
         compile_key = (geometry, tuple(t.dtype for t in tensors))
         key = (device_index, compile_key)

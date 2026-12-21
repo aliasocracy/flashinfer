@@ -15,8 +15,6 @@ from b12x.attention.qsa._tuning import QsaConfig, QsaQuery, TUNING as QSA_TUNING
 from b12x.attention.varlen._tuning import (
     TUNING as VARLEN_TUNING,
     VarlenAttentionQuery,
-    _sm121_single_wave_ctas,
-    _smem_capacity_for_device,
 )
 from b12x.preparation import (
     DeviceIdentity,
@@ -427,29 +425,13 @@ def test_varlen_single_wave_cta_target_scales_with_active_sm_count(
 
 
 @pytest.mark.cpu_only
-def test_varlen_device_smem_capacity_and_fallbacks() -> None:
-    assert _sm121_single_wave_ctas(None) == 48
-    assert _sm121_single_wave_ctas(SM121_40) == 40
-    assert _sm121_single_wave_ctas(SM121_32) == 32
-
-    sm120_cap = _smem_capacity_for_device(SM120_5090)
-    sm121_cap = _smem_capacity_for_device(SM121_40)
-    sm103_cap = _smem_capacity_for_device(SM103_B300)
-    none_cap = _smem_capacity_for_device(None)
-    unknown_cap = _smem_capacity_for_device(
-        DeviceIdentity("nvidia", (99, 0), 64, "Synthetic Arch")
-    )
-
-    assert sm121_cap == sm120_cap
-    assert none_cap == sm120_cap
-    assert unknown_cap == sm120_cap
-    assert sm103_cap > sm120_cap
-
-    # SM103 parameter space reflects SM103 SMEM capacity while remaining valid.
+def test_varlen_parameter_space_stays_aligned_with_sm120_smem_across_devices() -> None:
     q = _varlen_query(q_head_dim=128, v_head_dim=128)
     sm120_space = VARLEN_TUNING.parameter_space(q, SM120_5090)
     sm103_space = VARLEN_TUNING.parameter_space(q, SM103_B300)
-    assert max(sm103_space.knobs[1].values) > max(sm120_space.knobs[1].values)
+    sm120_knobs = {knob.name: knob.values for knob in sm120_space.knobs}
+    sm103_knobs = {knob.name: knob.values for knob in sm103_space.knobs}
+    assert sm103_knobs == sm120_knobs
     for dev in (SM121_48, SM121_44, SM121_40, SM121_32, SM120_5090, SM103_B300, None):
         cfg = VARLEN_TUNING.default_config(q, dev)
         VARLEN_TUNING.validate_config(q, cfg, dev)

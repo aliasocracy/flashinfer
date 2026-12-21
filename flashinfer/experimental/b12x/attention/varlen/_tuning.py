@@ -92,31 +92,8 @@ def _clamp_default_to_accum_budget(
     return 64, 16
 
 
-# Fallback single-wave CTA target when no DeviceIdentity is provided; active
-# SM121 devices use their reported sm_count (40-48 SMs or Green Context slice).
-_DEFAULT_SM121_SINGLE_WAVE_CTAS = 48
-
-
 def _is_sm121_device(device: DeviceIdentity | None) -> bool:
     return device is not None and device.compute_capability == (12, 1)
-
-
-def _sm121_single_wave_ctas(device: DeviceIdentity | None) -> int:
-    if device is None:
-        return _DEFAULT_SM121_SINGLE_WAVE_CTAS
-    return device.sm_count
-
-
-def _smem_capacity_for_device(device: DeviceIdentity | None) -> int:
-    import cutlass.utils as utils
-
-    if device is not None:
-        major, minor = device.compute_capability
-        try:
-            return utils.get_smem_capacity_in_bytes(f"sm_{major}{minor}")
-        except ValueError:
-            pass
-    return utils.get_smem_capacity_in_bytes("sm_120")
 
 
 def _is_sm121_aligned_causal_dims(query: VarlenAttentionQuery) -> bool:
@@ -142,16 +119,16 @@ def _default_config(
     # wave of active SMs either eliminates >= 64 padded Q rows (max_seqlen_q <= 64)
     # or doubles active SM parallelism without adding a second wave, while
     # halving causal diagonal waste.
-    single_wave_ctas = _sm121_single_wave_ctas(device)
     sm121_single_wave_causal = (
         is_sm121_flash
+        and device is not None
         and query.causal
         and _is_sm121_aligned_causal_dims(query)
         and query.batch_size > 0
         and query.q_heads > 0
         and query.max_seqlen_q > 0
         and query.batch_size * query.q_heads * ((query.max_seqlen_q + 63) // 64)
-        <= single_wave_ctas
+        <= device.sm_count
     )
     if query.q_head_dim <= 64:
         if sm121_single_wave_causal:
@@ -293,8 +270,10 @@ def _validate_config(
 
 def _tuning_parameters(
     query: VarlenAttentionQuery,
-    device: DeviceIdentity | None,
+    _device: DeviceIdentity | None,
 ):
+    import cutlass.utils as utils
+
     # Production fixes four compute warps, one stage and 160 threads. These
     # independent bounds contain every tile that can fit shared storage;
     # materialization applies the exact joint can_implement predicate.
@@ -306,7 +285,9 @@ def _tuning_parameters(
             values={"tile_m": (query.block_tile_m,), "tile_n": (query.block_tile_n,)},
             autotune_effort=query.autotune_effort,
         )
-    capacity = _smem_capacity_for_device(device)
+    # ContiguousAttentionForwardKernel.can_implement and __call__ bound shared
+    # memory to SM120 capacity; keep parameter-space bounds aligned with it.
+    capacity = utils.get_smem_capacity_in_bytes("sm_120")
     q_width = (query.q_head_dim + 15) // 16 * 16
     v_width = (query.v_head_dim + 15) // 16 * 16
     return ParameterSpace.create(

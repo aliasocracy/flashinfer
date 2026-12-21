@@ -198,8 +198,11 @@ def _default_config(
     is_sm121 = getattr(device, "compute_capability", None) == (12, 1)
     if is_sm121:
         sm_count = _active_sm_count(device)
-        two_wave_cap = 2 * sm_count if sm_count is not None else 96
-        split_cta_cap = two_wave_cap if query.max_q_rows <= 4 else 256
+        split_cta_cap = (
+            (2 * sm_count if sm_count is not None else 0)
+            if query.max_q_rows <= 4
+            else 256
+        )
     else:
         split_cta_cap = 0
     direct_kv_warps = 4 if _force_direct_4warps(query, device) else 2

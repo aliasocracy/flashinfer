@@ -180,7 +180,7 @@ def test_sm121_direct_kv_warps_default_policy(
 @pytest.mark.parametrize("device", [SM120_5090, SM120_5080, SM103, SM89, None])
 @pytest.mark.parametrize("kv_dtype", ["bfloat16", "float8_e4m3fn", "nvfp4_4o6kv"])
 @pytest.mark.parametrize("max_q_rows", [4, 64, 65, 256, 1024])
-def test_non_sm121_defaults_and_choices_unchanged(
+def test_non_sm121_defaults_and_sm_relative_choices(
     device: DeviceIdentity | None,
     kv_dtype: str,
     max_q_rows: int,
