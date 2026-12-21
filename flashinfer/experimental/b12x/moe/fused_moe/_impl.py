@@ -5053,12 +5053,17 @@ def _heuristic_moe_decode_config(
             quarter = max(1, sms // 4)
             half = max(1, sms // 2)
             if query.num_tokens < 12:
-                max_active_clusters = quarter if 4 * quarter >= sms else half
-            elif query.num_tokens <= 48:
-                if 16 <= sms <= 64:
+                if 4 * quarter >= sms:
+                    max_active_clusters = quarter
+                elif 32 <= sms <= 64:
                     max_active_clusters = 16
-                elif sms < 16:
-                    max_active_clusters = sms
+                else:
+                    max_active_clusters = half
+            elif query.num_tokens <= 48:
+                if 32 <= sms <= 64:
+                    max_active_clusters = 16
+                elif sms < 32:
+                    max_active_clusters = half
                 else:
                     max_active_clusters = quarter if 4 * quarter >= sms else half
             else:

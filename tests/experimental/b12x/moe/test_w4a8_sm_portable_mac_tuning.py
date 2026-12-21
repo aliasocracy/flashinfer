@@ -34,6 +34,7 @@ _SM121_44 = DeviceIdentity("nvidia", (12, 1), 44, "SM121-44")
 _SM121_40 = DeviceIdentity("nvidia", (12, 1), 40, "SM121-40")
 _SM121_32 = DeviceIdentity("nvidia", (12, 1), 32, "SM121-32-GC")
 _SM121_16 = DeviceIdentity("nvidia", (12, 1), 16, "SM121-16-GC")
+_SM121_46 = DeviceIdentity("nvidia", (12, 1), 46, "SM121-46-GC")
 _SM121_45 = DeviceIdentity("nvidia", (12, 1), 45, "SM121-45-GC")
 _SM121_42 = DeviceIdentity("nvidia", (12, 1), 42, "SM121-42-GC")
 _SM121_39 = DeviceIdentity("nvidia", (12, 1), 39, "SM121-39-GC")
@@ -85,6 +86,7 @@ def test_candidate_contract_version_bumped() -> None:
         _SM121_40,
         _SM121_32,
         _SM121_16,
+        _SM121_46,
         _SM121_45,
         _SM121_42,
         _SM121_39,
@@ -100,11 +102,21 @@ def test_compact_defaults_valid_and_in_choices_across_sm_counts(
     device: DeviceIdentity | None,
 ) -> None:
     """Compact W4A8 defaults stay on each device's MAC ladder across SM counts and efforts."""
+    sm121_wide_micro_macs: list[int] = []
     for tokens in (1, 2, 4, 8, 9, 10, 12, 16, 32, 48, 64, 65):
         for effort in ("off", "default", "audit"):
             q = _compact_query(tokens, effort=effort)
             cfg = TUNING.default_config(q, device)
             validate_moe_decode_config(q, cfg, device)
+            if (
+                effort == "off"
+                and device is not None
+                and device.compute_capability == (12, 1)
+                and 9 <= tokens <= 64
+                and cfg.backend == "micro"
+                and cfg.max_active_clusters is not None
+            ):
+                sm121_wide_micro_macs.append(cfg.max_active_clusters)
             if device is None:
                 continue
             configuration = TUNING.configure(q, device=device)
@@ -114,6 +126,8 @@ def test_compact_defaults_valid_and_in_choices_across_sm_counts(
             assert cfg in choices
             if effort == "off":
                 assert choices == (cfg,)
+    if sm121_wide_micro_macs:
+        assert sm121_wide_micro_macs == sorted(sm121_wide_micro_macs)
 
 
 @pytest.mark.parametrize(
@@ -176,7 +190,15 @@ def test_dsv4f_tp2_decode_default_mac_and_reachability() -> None:
     for prequant in (False, True):
         for csf in (False, True):
             for tokens in (3, 4, 5, 6):
-                for dev in (_SM121_48, _SM121_44, _SM121_40, _SM121_32, _SM121_16):
+                for dev in (
+                    _SM121_48,
+                    _SM121_45,
+                    _SM121_44,
+                    _SM121_40,
+                    _SM121_39,
+                    _SM121_32,
+                    _SM121_16,
+                ):
                     for effort in ("off", "default", "audit"):
                         q = _dsv4f_tp2_query(
                             num_tokens=tokens,
@@ -193,7 +215,7 @@ def test_dsv4f_tp2_decode_default_mac_and_reachability() -> None:
                             and cfg.dynamic_tile_m in {16, 32}
                             and not cfg.packed_m32
                         ):
-                            assert cfg.max_active_clusters == dev.sm_count // 2
+                            assert cfg.max_active_clusters == (dev.sm_count + 1) // 2
                             if effort != "off":
                                 full_sm = replace(cfg, max_active_clusters=dev.sm_count)
                                 uncapped = replace(cfg, max_active_clusters=None)

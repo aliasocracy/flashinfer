@@ -3045,8 +3045,8 @@ def _tuning_parameters(query, device):
         and not _compact_n64_w4a8_query(launch_query)
         and default_cfg_for_w4a8 is not None
     )
-    prequant_triton_lock = bool(
-        compact_w4a8
+    shared_prequant_triton = bool(
+        default_cfg_for_w4a8 is not None
         and query.prequantized_input
         and not query.deterministic_output
         and query.activation in {"silu", "situ", CLAMPED_RELU2}
@@ -3054,8 +3054,10 @@ def _tuning_parameters(query, device):
         and query.controls.get("dynamic_work_source", "materialized_queue")
         in {"materialized_queue", "persistent_grid"}
         and default_cfg_for_w4a8.backend == "dynamic"
+        and default_cfg_for_w4a8.dynamic_route_mode == "grouped"
         and default_cfg_for_w4a8.route_planner == "triton"
     )
+    prequant_triton_lock = bool(compact_w4a8 and shared_prequant_triton)
     packed_m32_band = bool(
         is_sm120
         and _W4A8_PACKED_M32_MIN_TOKENS
@@ -3211,17 +3213,7 @@ def _tuning_parameters(query, device):
             and default_cfg_for_w4a8.dynamic_tile_m == 128
             and query.controls.get("dynamic_tile_mn") is None
         )
-        sm120_wide_lock_prequant_triton = bool(
-            query.prequantized_input
-            and default_cfg_for_w4a8.backend == "dynamic"
-            and default_cfg_for_w4a8.dynamic_route_mode == "grouped"
-            and default_cfg_for_w4a8.route_planner == "triton"
-            and not query.deterministic_output
-            and query.activation in {"silu", "situ", CLAMPED_RELU2}
-            and 0 < query.routed_rows <= 131072
-            and query.controls.get("dynamic_work_source", "materialized_queue")
-            in {"materialized_queue", "persistent_grid"}
-        )
+        sm120_wide_lock_prequant_triton = shared_prequant_triton
         sm120_wide_lock_mac_none = bool(
             sm120_wide_lock_prequant_triton
             and default_cfg_for_w4a8.max_active_clusters is None

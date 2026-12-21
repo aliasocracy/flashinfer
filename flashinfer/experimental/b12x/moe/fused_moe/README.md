@@ -193,12 +193,20 @@ shards, large-batch M32 plans above `16 * num_experts`, non-SM121 devices, and
 M16/M32 inline candidates at routing densities above one tile per expert are
 searched only at `B12X_AUTOTUNE_EFFORT=audit`; the default effort omits them.
 Resident-grid caps race a power-of-two ladder plus half, three-quarter,
-seven-eighth and full rungs up to the cooperative residency bound. The
-default effort omits caps below a quarter of the SMs and omits `micro`
-candidates for `w4a8_mx` launches at `num_tokens >= 512`; the audit effort
-races every rung and retains capability-legal `micro` candidates. `off` selects
-the heuristic configuration. Effort is captured in the tuning query and does
-not affect compiled program identities. Compact MXFP4 W4A8
+seven-eighth and full rungs up to the cooperative residency bound (including
+`(sm_count + 1) // 2` on the two-CTA/SM repacked W4A8 decode ladder). On SM121,
+untuned repacked non-`packed_m32` M16/M32 decode defaults to
+`max_active_clusters=(sm_count + 1) // 2` for `(E=256, K=6144, N=1024,
+24 <= routed_rows <= 48)`, and compact W4A8 micro defaults use SM-relative
+ladder rungs that remain valid across SM counts. The default effort omits caps
+below a quarter of the ladder maximum, restricts small-SM (`sm_count <= 64`,
+`num_tokens <= 8`) compact W4A8 micro searches to exact-divisor and wave-aligned
+SM-relative rungs, omits `micro` candidates for `w4a8_mx` launches at
+`num_tokens >= 512`, and applies SM120 wide-M (`num_tokens >= 3072`) CSF prefill
+pruning only when `sm_count >= 128`. The audit effort lifts these efficiency
+predicates, races every rung, and retains capability-legal candidates. `off`
+selects the heuristic configuration. Effort is captured in the tuning query and
+does not affect compiled program identities. Compact MXFP4 W4A8
 retains reconstructed K128 scale words across both K64 pipeline steps.
 
 Packed FP4 W4A16 execution searches FC1/FC2 tile pairs, route-block sizes,
