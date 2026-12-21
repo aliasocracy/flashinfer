@@ -18,7 +18,6 @@ from b12x.preparation import (
 from b12x.preparation.device import DetectedDevice
 from b12x.preparation.tuning import CandidateIterator
 from b12x.sequence import gdn_decode, gdp_prefill, kda_prefill
-from b12x.sequence._shared.delta_prefill.config import sm120_prefill_geometry
 from b12x.sequence._shared.delta_prefill.workspace import (
     SM121_WINDOW_BYTES_BUDGET as DELTA_SM121_WINDOW_BYTES_BUDGET,
     WINDOW_BYTES_BUDGET as DELTA_WINDOW_BYTES_BUDGET,
@@ -29,10 +28,6 @@ from b12x.sequence.gdn_decode._tuning import (
     GdnConfig,
     GdnQuery,
     TUNING as GDN_DECODE_TUNING,
-)
-from b12x.sequence.gdn_prefill._tuning import (
-    GdnPrefillQuery,
-    TUNING as GDN_PREFILL_TUNING,
 )
 from b12x.sequence.gdp_prefill._tuning import (
     SM120_WINDOW_BYTES_BUDGET as GDP_SM120_WINDOW_BYTES_BUDGET,
@@ -59,7 +54,6 @@ _SM121_48 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10 48SM")
 _SM121_GREEN_32 = DeviceIdentity("nvidia", (12, 1), 32, "NVIDIA GB10 GreenCtx 32SM")
 _SM120_GREEN_32 = DeviceIdentity("nvidia", (12, 0), 32, "NVIDIA SM120 GreenCtx 32SM")
 _SM120_110 = DeviceIdentity("nvidia", (12, 0), 110, "NVIDIA RTX PRO 5000")
-_SM120_128 = DeviceIdentity("nvidia", (12, 0), 128, "NVIDIA SM120 128SM")
 _SM120_148 = DeviceIdentity("nvidia", (12, 0), 148, "NVIDIA SM120 148SM")
 _SM120_170 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
 _SM120_188 = DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000")
@@ -147,30 +141,6 @@ def _kda_prefill_query(
 ) -> KdaPrefillQuery:
     return KdaPrefillQuery(
         heads=heads,
-        head_dim=128,
-        model_dtype="bfloat16",
-        state_dtype="float32",
-        qk_l2norm=True,
-        checkpoint_export=False,
-        max_tokens=max_tokens,
-        max_seqs=max_seqs,
-        max_state_slots=max_seqs * 2 + 1,
-        null_state_index=0,
-        autotune_effort=autotune_effort,
-    )
-
-
-def _gdn_prefill_query(
-    *,
-    key_heads: int = 8,
-    value_heads: int = 16,
-    max_tokens: int = 4096,
-    max_seqs: int = 1,
-    autotune_effort: str = "default",
-) -> GdnPrefillQuery:
-    return GdnPrefillQuery(
-        key_heads=key_heads,
-        value_heads=value_heads,
         head_dim=128,
         model_dtype="bfloat16",
         state_dtype="float32",
@@ -333,8 +303,11 @@ def test_gdp_prefill_window_tiles_ladder_is_unpinned_and_bounded(
 
 
 def test_gdp_prefill_window_tiles_ladder_filters_smem_illegal_windows() -> None:
-    # At max_tokens=262144 and H=4, full capacity (16385 tiles) exceeds SM12x SMEM
-    # even at the smallest legal (v_split=16, stages=2) geometry and must be filtered out.
+    # Defense-in-depth for direct TuningContract callers beyond Caps.__post_init__:
+    # Caps caps prologue SMEM at tiles_capacity <= 6253, whereas a direct
+    # GdpPrefillQuery(max_tokens=262144, num_householder=4) has capacity=16385,
+    # exceeding SM12x recurrence SMEM even at (v_split=16, stages=2) and must be
+    # filtered out by _window_tiles_candidates.
     query = _gdp_prefill_query(
         heads=24, num_householder=4, max_tokens=262144, max_seqs=1
     )
@@ -401,95 +374,7 @@ def test_kda_prefill_includes_9mib_window_candidate_on_all_devices(
 
 
 # ---------------------------------------------------------------------------
-# 4. sequence._shared.delta_prefill.config: general high-SM threshold (>= 128)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("device", "heads", "is_gdn", "expected"),
-    [
-        # 40/44/48-SM SM121, 32-SM Green Context, 110-SM SM120, and None stay at (64, 3).
-        (_SM121_40, 16, True, (64, 3)),
-        (_SM121_44, 16, True, (64, 3)),
-        (_SM121_48, 16, True, (64, 3)),
-        (_SM121_GREEN_32, 16, False, (64, 3)),
-        (_SM120_GREEN_32, 16, False, (64, 3)),
-        (_SM120_110, 16, False, (64, 3)),
-        (_SM120_110, 16, True, (64, 3)),
-        (None, 16, False, (64, 3)),
-        (None, 16, True, (64, 3)),
-        # General high-SM Blackwell SKUs (>= 128 SMs, including 128 and 148 SMs).
-        (_SM120_128, 16, True, (16, 4)),
-        (_SM120_128, 16, False, (16, 4)),
-        (_SM120_128, 32, True, (64, 3)),
-        (_SM120_128, 32, False, (16, 3)),
-        (_SM120_148, 16, True, (16, 4)),
-        (_SM120_148, 16, False, (16, 4)),
-        (_SM120_148, 24, True, (64, 3)),
-        (_SM120_148, 24, False, (16, 3)),
-        (_SM120_148, 32, True, (64, 3)),
-        (_SM120_148, 32, False, (16, 3)),
-        # Preserved exact behavior on 170-SM and 188-SM SM120.
-        (_SM120_170, 16, True, (16, 4)),
-        (_SM120_170, 16, False, (16, 4)),
-        (_SM120_170, 32, True, (64, 3)),
-        (_SM120_170, 32, False, (16, 3)),
-        (_SM120_188, 16, True, (16, 4)),
-        (_SM120_188, 16, False, (16, 4)),
-        (_SM120_188, 32, True, (16, 3)),
-        (_SM120_188, 32, False, (16, 3)),
-        # SM103 148-SM passed directly to sm120_prefill_geometry also uses >= 128 check.
-        (_SM103_148, 16, True, (16, 4)),
-        (_SM103_148, 32, False, (16, 3)),
-    ],
-)
-def test_delta_prefill_sm120_geometry_uses_general_high_sm_threshold(
-    device: DeviceIdentity | None,
-    heads: int,
-    is_gdn: bool,
-    expected: tuple[int, int],
-) -> None:
-    query = _kda_prefill_query(heads=heads, max_tokens=4096, max_seqs=1)
-    assert sm120_prefill_geometry(query, device, is_gdn=is_gdn) == expected
-
-
-def test_delta_prefill_defaults_isolate_sm103_and_support_148sm_sm120() -> None:
-    kda_q = _kda_prefill_query(heads=16, max_tokens=4096, max_seqs=1)
-    gdn_q = _gdn_prefill_query(key_heads=8, value_heads=16, max_tokens=4096, max_seqs=1)
-
-    # 148-SM SM120 gets single-wave (16, 4) for both KDA and GDN.
-    assert (
-        KDA_PREFILL_TUNING.default_config(kda_q, _SM120_148).v_split,
-        KDA_PREFILL_TUNING.default_config(kda_q, _SM120_148).stages,
-    ) == (16, 4)
-    assert (
-        GDN_PREFILL_TUNING.default_config(gdn_q, _SM120_148).v_split,
-        GDN_PREFILL_TUNING.default_config(gdn_q, _SM120_148).stages,
-    ) == (16, 4)
-
-    # 148-SM SM103 keeps its non-SM120 default (64, 3).
-    assert (
-        KDA_PREFILL_TUNING.default_config(kda_q, _SM103_148).v_split,
-        KDA_PREFILL_TUNING.default_config(kda_q, _SM103_148).stages,
-    ) == (64, 3)
-    assert (
-        GDN_PREFILL_TUNING.default_config(gdn_q, _SM103_148).v_split,
-        GDN_PREFILL_TUNING.default_config(gdn_q, _SM103_148).stages,
-    ) == (64, 3)
-
-    # 32-SM Green Context on SM120 stays at (64, 3).
-    assert (
-        KDA_PREFILL_TUNING.default_config(kda_q, _SM120_GREEN_32).v_split,
-        KDA_PREFILL_TUNING.default_config(kda_q, _SM120_GREEN_32).stages,
-    ) == (64, 3)
-    assert (
-        GDN_PREFILL_TUNING.default_config(gdn_q, _SM120_GREEN_32).v_split,
-        GDN_PREFILL_TUNING.default_config(gdn_q, _SM120_GREEN_32).stages,
-    ) == (64, 3)
-
-
-# ---------------------------------------------------------------------------
-# 5. GPU parity and CUDAGraph replay tests (gated with require_b12x())
+# 4. GPU parity and CUDAGraph replay tests (gated with require_b12x())
 # ---------------------------------------------------------------------------
 
 

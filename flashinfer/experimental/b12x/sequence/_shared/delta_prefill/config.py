@@ -72,12 +72,10 @@ class PrefillConfig:
 def sm120_prefill_geometry(query, device, *, is_gdn: bool) -> tuple[int, int]:
     """Value split and pipeline depth for sequential BF16 prefill."""
     sm_count = getattr(device, "sm_count", None)
-    # Limit the change to high-SM GPUs (>= 128 SMs) and long single prompts.
+    # Limit the change to the measured SM120 widths and long single prompts.
     # Narrower tiles were slower at 40 and 48 heads on the RTX 5090.
     if (
-        isinstance(sm_count, bool)
-        or not isinstance(sm_count, int)
-        or sm_count < 128
+        sm_count not in (170, 188)
         or query.max_seqs != 1
         or query.max_tokens < 4096
         or not 16 <= query.heads <= 32
@@ -87,8 +85,8 @@ def sm120_prefill_geometry(query, device, *, is_gdn: bool) -> tuple[int, int]:
     # A fourth stage costs no occupancy when that grid fits in one wave.
     if 8 * query.heads <= sm_count:
         return 16, 4
-    # A second wave helped KDA on high-SM GPUs, but GDN only at >= 188 SMs.
-    if is_gdn and sm_count < 188:
+    # A second wave helped KDA on both GPUs, but GDN only on the 188 SM GPU.
+    if is_gdn and sm_count == 170:
         return 64, 3
     return 16, 3
 

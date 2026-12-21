@@ -139,8 +139,7 @@ def test_sm121_low_occupancy_v_split_and_stages_defaults(
     expected_st: int,
 ):
     sm103 = DeviceIdentity("nvidia", (10, 3), 148, "synthetic SM103")
-    sm120_low = DeviceIdentity("nvidia", (12, 0), 110, "synthetic SM120 110SM")
-    sm120_high = DeviceIdentity("nvidia", (12, 0), 148, "synthetic SM120 148SM")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 148, "synthetic SM120")
     sm121 = DeviceIdentity("nvidia", (12, 1), 48, "synthetic SM121")
 
     for policy in ("auto", "sequential_k1"):
@@ -167,21 +166,9 @@ def test_sm121_low_occupancy_v_split_and_stages_defaults(
         )
         TUNING.validate_config(query, cfg_121, sm121)
 
-        for target in (None, sm103, sm120_low):
+        for target in (None, sm103, sm120):
             cfg = TUNING.default_config(query, target)
             assert (cfg.v_split, cfg.k_split, cfg.stages) == (64, 1, 3)
-
-        cfg_120_high = TUNING.default_config(query, sm120_high)
-        expected_120_high = (
-            (16, 1, 4)
-            if max_seqs == 1 and max_tokens >= 4096 and value_heads == 16
-            else (64, 1, 3)
-        )
-        assert (
-            cfg_120_high.v_split,
-            cfg_120_high.k_split,
-            cfg_120_high.stages,
-        ) == expected_120_high
 
     fp32_query = GdnPrefillQuery(
         key_heads=key_heads,
@@ -1184,10 +1171,10 @@ def test_low_occupancy_default_matches_v64_s3_bit_exact(
     if is_sm121:
         expected_v = 32 if 2 * value_heads <= props.multi_processor_count else 64
         expected_st = 4 if 4 * value_heads <= props.multi_processor_count else 3
-    elif (props.major, props.minor) == (12, 0) and props.multi_processor_count >= 128:
-        expected_v, expected_st = sm188 if props.multi_processor_count >= 188 else sm170
     else:
-        expected_v, expected_st = (64, 3)
+        expected_v, expected_st = {170: sm170, 188: sm188}.get(
+            props.multi_processor_count, (64, 3)
+        )
 
     with PreparationSession(
         device=device, autotune=False, compile_workers=0
