@@ -4209,6 +4209,7 @@ def prepare_unified_decode_launch(
     latent_scale_per_token: bool = False,
     v41_compute_mode: str = "fp8",
     v41_heads_per_block: int | None = None,
+    dsv4_heads_per_block: int | None = None,
     traits_override: UnifiedMLATraits | None = None,
     return_lse: bool = False,
     controls=None,
@@ -4277,27 +4278,49 @@ def prepare_unified_decode_launch(
         h_blocks=max(1, heads // 8),
         sm_count=sm_count,
     )
-    h16_mode = _env_dsv4_h16_native_mode()
-    native_dsv4_h16 = bool(
-        dsv4_h16_allowed
-        and (
-            _dsv4_h16_auto(
-                rows=rows,
-                heads=heads,
-                num_chunks=h8_chunks,
-                h8_num_splits=h8_splits,
-                sm_count=sm_count,
+    if dsv4_heads_per_block is not None:
+        if int(traits.model_type) != int(ModelType.DSV4):
+            raise ValueError(
+                "dsv4_heads_per_block execution control requires ModelType.DSV4"
             )
-            if h16_mode is None
-            else h16_mode
+        if type(dsv4_heads_per_block) is not int or dsv4_heads_per_block not in (8, 16):
+            raise ValueError("DSV4 heads_per_block must be 8 or 16")
+        if dsv4_heads_per_block == 16 and not dsv4_h16_allowed:
+            raise ValueError(
+                "DSV4 heads_per_block=16 requires heads % 16 == 0 and "
+                f"total chunks <= {_DSV4_H8_MAX_CHUNKS}"
+            )
+        if dsv4_heads_per_block == 8 and not (
+            heads % 8 == 0 and h8_chunks <= _DSV4_H8_MAX_CHUNKS
+        ):
+            raise ValueError(
+                "DSV4 heads_per_block=8 requires heads % 8 == 0 and "
+                f"total chunks <= {_DSV4_H8_MAX_CHUNKS}"
+            )
+        native_dsv4_h16 = dsv4_heads_per_block == 16
+        native_dsv4_h8 = dsv4_heads_per_block == 8
+    else:
+        h16_mode = _env_dsv4_h16_native_mode()
+        native_dsv4_h16 = bool(
+            dsv4_h16_allowed
+            and (
+                _dsv4_h16_auto(
+                    rows=rows,
+                    heads=heads,
+                    num_chunks=h8_chunks,
+                    h8_num_splits=h8_splits,
+                    sm_count=sm_count,
+                )
+                if h16_mode is None
+                else h16_mode
+            )
         )
-    )
-    native_dsv4_h8 = bool(
-        int(traits.model_type) == int(ModelType.DSV4)
-        and heads % 8 == 0
-        and h8_chunks <= _DSV4_H8_MAX_CHUNKS
-        and not native_dsv4_h16
-    )
+        native_dsv4_h8 = bool(
+            int(traits.model_type) == int(ModelType.DSV4)
+            and heads % 8 == 0
+            and h8_chunks <= _DSV4_H8_MAX_CHUNKS
+            and not native_dsv4_h16
+        )
     native_glm_h8 = bool(
         int(traits.model_type) == int(ModelType.GLM_NSA)
         and heads == 8

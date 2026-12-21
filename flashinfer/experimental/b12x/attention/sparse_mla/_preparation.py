@@ -49,7 +49,14 @@ def _sparse_mla_pdl_key(caps, ordinal, prefill_mg_enabled=True, *_extra):
 
 
 @program_cache(scope="preparation", context_key=_sparse_mla_pdl_key)
-def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True, sm_count=None):
+def compile_sparse_mla(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    num_splits=None,
+    dsv4_heads_per_block=None,
+):
     """Extract real decode or prefill native programs from FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
     from b12x.attention._shared.mla.prefill import resolve_active_sm_count
@@ -121,6 +128,10 @@ def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True, sm_count=None):
                 caps, FrozenMapping({"prefill_mg_enabled": prefill_mg_enabled})
             ),
             resolved_sms,
+            config=SparseMlaConfig(
+                num_splits=num_splits,
+                dsv4_heads_per_block=dsv4_heads_per_block,
+            ),
         )
         state.prime(
             binding,
@@ -241,6 +252,7 @@ class _SparseMlaState:
     layout: object
     query: SparseMlaQuery
     sm_count: int
+    config: SparseMlaConfig = SparseMlaConfig()
     prepared: object | None = None
     _compiled: object | None = None
     _split_arrive: torch.Tensor | None = None
@@ -282,10 +294,12 @@ class _SparseMlaState:
                 swa_page_size=self.caps.page_size,
                 sm_count=self.sm_count,
                 attn_sink=attention_sink,
+                forced_num_splits=self.config.num_splits,
                 scale_format_override=self.caps.scale_format,
                 model_type_override=self.caps.model_type,
                 fp8_rope_override=self.caps.fp8_rope,
                 latent_scale_per_token=self.caps.latent_scale_per_token,
+                dsv4_heads_per_block=self.config.dsv4_heads_per_block,
                 return_lse=self.caps.return_lse,
                 controls=FrozenMapping(),
             )
@@ -415,10 +429,15 @@ def plan(
     def materialize(selection, device):
         from b12x.attention._shared.mla.prefill import resolve_active_sm_count
 
-        del selection
+        config = selection.config
         sm_count = resolve_active_sm_count(device)
         compiled = compile_sparse_mla(
-            caps, device.ordinal, query.prefill_mg_enabled, sm_count
+            caps,
+            device.ordinal,
+            query.prefill_mg_enabled,
+            sm_count,
+            config.num_splits,
+            config.dsv4_heads_per_block,
         )
         load_programs(compiled)
         split_arrive = None
@@ -436,6 +455,7 @@ def plan(
             layout,
             query,
             sm_count if sm_count is not None else device.identity.sm_count,
+            config=config,
             _compiled=compiled,
             _split_arrive=split_arrive,
         )
@@ -443,7 +463,6 @@ def plan(
     def compile_jobs(config, device):
         from b12x.attention._shared.mla.prefill import resolve_active_sm_count
 
-        del config
         return (
             CompileJob.create(
                 "b12x.attention.sparse_mla._preparation:compile_sparse_mla",
@@ -451,6 +470,8 @@ def plan(
                 CompileJob.DEVICE_ORDINAL,
                 query.prefill_mg_enabled,
                 resolve_active_sm_count(device),
+                config.num_splits,
+                config.dsv4_heads_per_block,
             ),
         )
 
