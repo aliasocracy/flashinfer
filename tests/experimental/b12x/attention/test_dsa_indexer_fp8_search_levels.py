@@ -821,12 +821,12 @@ def test_fp8_prefill_fused_requires_contiguous_weights_and_q_fp8() -> None:
                 SM121_48,
             )
 
-    # Contiguous 3-D (M, H, 1) query_weights matches weights.squeeze(-1).is_contiguous().
+    # Contiguous 3-D (M, H, 1) float32 query_weights matches weights.squeeze(-1).is_contiguous().
     ops_3d_ok = dict(base.operands)
     ops_3d_ok["query_weights"] = {
         "shape": (512, 4, 1),
         "strides": (4, 1, 1),
-        "dtype": "bfloat16",
+        "dtype": "float32",
         "alignment": 16,
     }
     q_3d_ok = replace(base, operands=FrozenMapping(ops_3d_ok))
@@ -861,6 +861,73 @@ def test_fp8_prefill_fused_requires_contiguous_weights_and_q_fp8() -> None:
             DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PREFILL_FUSED),
             SM121_48,
         )
+
+    # Synthetic partial descriptors missing shape/strides fail closed.
+    for key, partial in (
+        ("query_weights", {"dtype": "float32", "alignment": 16}),
+        ("q_fp8", {"dtype": "float8_e4m3fn", "alignment": 16}),
+    ):
+        ops_partial = dict(base.operands)
+        ops_partial[key] = partial
+        q_partial = replace(base, operands=FrozenMapping(ops_partial))
+        assert _choice_configs(q_partial, SM121_48) == [
+            TUNING.default_config(q_partial, SM121_48)
+        ]
+        with pytest.raises(ValueError, match="prefill_fused fp8_route is unavailable"):
+            TUNING.validate_config(
+                q_partial,
+                DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PREFILL_FUSED),
+                SM121_48,
+            )
+
+
+def test_fp8_prefill_bfloat16_weights_guard_packed_contiguous(monkeypatch) -> None:
+    base = _make_fp8_query(mode="prefill", rows=512, heads=4, topk=2048, max_pages=512)
+    ops_bf16 = dict(base.operands)
+    ops_bf16["query_weights"] = {
+        "shape": (512, 4),
+        "strides": (4, 1),
+        "dtype": "bfloat16",
+        "alignment": 16,
+    }
+    q_bf16 = replace(base, operands=FrozenMapping(ops_bf16))
+
+    # Explicit packed_contiguous rejects bfloat16 weights; explicit prefill_fused accepts them.
+    with pytest.raises(ValueError, match="float32 query_weights"):
+        TUNING.validate_config(
+            q_bf16,
+            DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PACKED_CONTIGUOUS),
+            SM121_48,
+        )
+    TUNING.validate_config(
+        q_bf16,
+        DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PREFILL_FUSED),
+        SM121_48,
+    )
+
+    # effort="off" keeps default_config unchanged.
+    q_bf16_off = replace(q_bf16, autotune_effort="off")
+    assert _choice_configs(q_bf16_off, SM121_48) == [
+        TUNING.default_config(q_bf16_off, SM121_48)
+    ]
+
+    # Under effort="default", packed_contiguous is never emitted for bfloat16 weights.
+    monkeypatch.delenv("B12X_FUSED_FP8_PREFILL", raising=False)
+    for dev in (SM121_48, SM120_188):
+        choices = _choice_configs(q_bf16, dev)
+        assert FP8_ROUTE_PACKED_CONTIGUOUS not in {c.fp8_route for c in choices}
+        assert FP8_ROUTE_PREFILL_FUSED in {c.fp8_route for c in choices}
+        for cfg in choices:
+            TUNING.validate_config(q_bf16, cfg, dev)
+
+    # With B12X_FUSED_FP8_PREFILL=1 on SM121 4-head long-context prefill, auto resolves
+    # to prefill_fused and deduplicates to a single legal prefill_fused candidate.
+    monkeypatch.setenv("B12X_FUSED_FP8_PREFILL", "1")
+    choices_env = _choice_configs(q_bf16, SM121_48)
+    assert len(choices_env) == 1
+    assert {_resolve_fp8_effective_route(q_bf16, c, SM121_48) for c in choices_env} == {
+        FP8_ROUTE_PREFILL_FUSED
+    }
 
 
 def test_fp8_compile_context_key_tracks_fused_indexer_kill_switch(monkeypatch) -> None:
@@ -948,7 +1015,8 @@ def test_fp8_pack_extent_and_sm103_consistency_across_tuning_and_scratch(
         )
     )
 
-    # SM103 rejects fp8_ctas_per_group even under fp8_route="auto" on topk=2048.
+    # SM103 rejects fp8_ctas_per_group even under fp8_route="auto" on topk=2048,
+    # and rejects explicit SM12x query.route pins early in _validate_config.
     q_sm103_2048 = _make_fp8_query(
         mode="decode", rows=4, heads=32, topk=2048, max_pages=256
     )
@@ -960,6 +1028,30 @@ def test_fp8_pack_extent_and_sm103_consistency_across_tuning_and_scratch(
             ),
             SM103_148,
         )
+    for bad_q in (
+        _make_fp8_query(
+            mode="decode",
+            rows=4,
+            heads=32,
+            topk=2048,
+            max_pages=256,
+            route=FP8_ROUTE_PAGED_FUSED,
+        ),
+        _make_fp8_query(
+            mode="prefill",
+            rows=512,
+            heads=4,
+            topk=2048,
+            max_pages=512,
+            route=FP8_ROUTE_PREFILL_FUSED,
+        ),
+    ):
+        with pytest.raises(ValueError, match="SM120 or SM121"):
+            TUNING.validate_config(
+                bad_q,
+                DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_AUTO),
+                SM103_148,
+            )
 
     # scratch.py matches _tuning.py by rejecting explicit SM12x fused routes and
     # fused_ctas_per_group overrides on SM103 CUDA devices while keeping CPU planning valid.
@@ -1577,6 +1669,127 @@ def test_fp8_prefill_autotune_default_races_without_env_and_replays_cuda(
             FP8_ROUTE_PACKED_CONTIGUOUS,
             FP8_ROUTE_PREFILL_FUSED,
         }
+
+        _run_cuda_graph_replay(
+            lambda: dsa_indexer.run(binding),
+            poison=lambda: (out_i.fill_(-1), out_s.fill_(float("nan"))),
+        )
+        got = torch.sort(out_s[:16], dim=-1, descending=True).values
+        torch.testing.assert_close(got, ref_scores, atol=2e-2, rtol=2e-2)
+
+
+@torch.no_grad()
+def test_fp8_prefill_bfloat16_autotune_default_replays_cuda(
+    tmp_path, monkeypatch
+) -> None:
+    device = require_b12x()
+    from b12x.attention import dsa_indexer
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "default")
+    monkeypatch.setenv("B12X_FUSED_FP8_PREFILL", "1")
+    rows, heads, topk, page_size, max_pages, kv_len = 512, 4, 2048, 64, 512, 32768
+    cache, k_fp8, k_scales = _make_cuda_fp8_pool(max_pages + 4, page_size, device, 521)
+    g = torch.Generator(device="cpu").manual_seed(522)
+    q_fp8_src = (
+        torch.randn((rows, heads, 128), generator=g)
+        .clamp(-2, 2)
+        .to(torch.float8_e4m3fn)
+        .to(device)
+    )
+    q_fp8 = q_fp8_src.clone()
+    weights = (
+        (torch.rand((rows, heads), generator=g, dtype=torch.float32) + 0.1)
+        .to(torch.bfloat16)
+        .to(device)
+    )
+    page_table = (
+        torch.arange(max_pages, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(rows, max_pages)
+    )
+    seqlens = torch.arange(
+        kv_len - rows + 1, kv_len + 1, dtype=torch.int32, device=device
+    )
+    ref_scores = _fp32_topk_reference(
+        q_fp8[:16],
+        weights[:16],
+        k_fp8,
+        k_scales,
+        page_table[:16],
+        seqlens[:16],
+        topk,
+    )
+
+    out_i = torch.empty((rows, topk), dtype=torch.int32, device=device)
+    out_s = torch.empty((rows, topk), dtype=torch.float32, device=device)
+    caps = dsa_indexer.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=max_pages,
+        topk=topk,
+        page_size=page_size,
+        mode="prefill",
+        route="auto",
+    )
+    inputs = dict(
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=cache,
+        page_table=page_table,
+        cache_lengths=seqlens,
+        active_width=None,
+        output_indices=out_i,
+        output_scores=out_s,
+    )
+    plan = dsa_indexer.plan(
+        caps,
+        invocation=dsa_indexer.invocation_from_tensors(caps, **inputs),
+    )
+    raced_routes: set[str] = set()
+    with PreparationSession(
+        device=device, autotune=True, compile_workers=0, cache_dir=tmp_path
+    ) as session:
+
+        def _prep(state):
+            raced_routes.add(str(state.layout.layout.route))
+            (spec,) = state.layout.scratch_specs()
+            cand_scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            runtime = state.bind(
+                scratch=cand_scratch,
+                real_page_table=page_table,
+                cache_seqlens_int32=seqlens,
+                expected_num_q_heads=heads,
+                shared_page_table=True,
+            )
+            return PreparedCall(
+                run=lambda: state.run(
+                    runtime,
+                    q_fp8=q_fp8,
+                    query_weights=weights,
+                    index_k_cache=cache,
+                    output_indices=out_i,
+                    output_scores=out_s,
+                ),
+                produce=lambda: q_fp8.copy_(q_fp8_src),
+                owners=(cand_scratch, runtime),
+            )
+
+        session.prepare(
+            (
+                plan.request(
+                    name="fp8_prefill_bf16_autotune",
+                    prepare_call=_prep,
+                    benchmark_call=_prep,
+                ),
+            )
+        )
+        assert raced_routes == {FP8_ROUTE_PREFILL_FUSED}
+        (win_spec,) = dsa_indexer.scratch_specs(plan, device=q_fp8.device)
+        win_scratch = torch.empty(win_spec.shape, dtype=win_spec.dtype, device=device)
+        binding = dsa_indexer.bind(plan, scratch=win_scratch, **inputs)
+        assert binding.runtime.route == FP8_ROUTE_PREFILL_FUSED
 
         _run_cuda_graph_replay(
             lambda: dsa_indexer.run(binding),

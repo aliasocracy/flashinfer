@@ -854,7 +854,7 @@ def test_sm121_multiwave_prefill_q_tile_defaults_and_invariance():
             autotune_effort=autotune_effort,
         )
 
-    # Controls (<= 18 * 48 = 864) stay unchanged on SM121.
+    # Default heuristic controls (<= 18 * 48 = 864) stay unchanged on SM121.
     for rows, expected_qt in [(256, 6), (384, 8), (512, 11), (640, 7), (768, 8)]:
         q = make_query(rows, width=32768)
         cfg = TUNING.default_config(q, dev121)
@@ -941,7 +941,7 @@ def test_sm121_multiwave_prefill_q_tile_defaults_and_invariance():
         q_h64, TUNING.default_config(q_h64, dev121), SimpleNamespace(identity=dev121)
     ) == (8, 1)
 
-    # active_sm_count scales the 18 * eff_sms threshold consistently.
+    # active_sm_count scales the SM121 default heuristic's 18 * eff_sms threshold.
     q_24 = make_query(512, width=32768, active_sm_count=24)
     assert _multiquery_dense_spec(
         q_24, TUNING.default_config(q_24, dev121), SimpleNamespace(identity=dev121)

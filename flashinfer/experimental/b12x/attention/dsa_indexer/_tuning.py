@@ -7,7 +7,13 @@ from dataclasses import dataclass, field, replace
 
 from b12x._lib.utils.device import validate_active_sm_count, validate_reserve_sms
 from b12x.attention._shared.fused_indexer_scratch import (
+    FUSED_MERGE_AUTO,
+    FUSED_MERGE_CHOICES,
+    FUSED_MERGE_COOPERATIVE,
+    FUSED_MERGE_SERIAL,
+    _FORCE_LAST_CTA,
     default_fused_ctas_per_group,
+    resolve_fused_merge_threshold,
 )
 from b12x.preparation import DeviceIdentity, FrozenMapping
 from b12x.preparation._efficiency import (
@@ -31,10 +37,6 @@ from ._mxfp4_tuning import (
     small_output_config,
 )
 
-FUSED_MERGE_AUTO = "auto"
-FUSED_MERGE_COOPERATIVE = "cooperative"
-FUSED_MERGE_SERIAL = "serial"
-FUSED_MERGE_CHOICES = (FUSED_MERGE_AUTO, FUSED_MERGE_COOPERATIVE, FUSED_MERGE_SERIAL)
 FP8_ROUTE_AUTO = "auto"
 FP8_ROUTE_PAGED_FUSED = "paged_fused"
 FP8_ROUTE_PAGED_TILED = "paged_tiled"
@@ -356,24 +358,29 @@ def _fp8_prefill_fused_kernel_supported(query: DsaIndexerQuery) -> bool:
             return False
         w_shape = w_desc.get("shape")
         w_strides = w_desc.get("strides")
-        if w_shape is not None and w_strides is not None:
-            if len(w_shape) == 3 and int(w_shape[2]) == 1:
-                if not _descriptor_is_contiguous(w_shape[:2], w_strides[:2]):
-                    return False
-            elif len(w_shape) == 2:
-                if not _descriptor_is_contiguous(w_shape, w_strides):
-                    return False
-            else:
+        if w_shape is None or w_strides is None:
+            return False
+        if len(w_shape) == 3 and int(w_shape[2]) == 1:
+            if not _descriptor_is_contiguous(w_shape[:2], w_strides[:2]):
                 return False
+        elif len(w_shape) == 2:
+            if not _descriptor_is_contiguous(w_shape, w_strides):
+                return False
+        else:
+            return False
     q_desc = query.operands.get("q_fp8")
     if q_desc is not None:
         if str(q_desc.get("dtype", "")) not in ("", "float8_e4m3fn"):
             return False
         q_shape = q_desc.get("shape")
         q_strides = q_desc.get("strides")
-        if q_shape is not None and q_strides is not None:
-            if len(q_shape) != 3 or not _descriptor_is_contiguous(q_shape, q_strides):
-                return False
+        if (
+            q_shape is None
+            or q_strides is None
+            or len(q_shape) != 3
+            or not _descriptor_is_contiguous(q_shape, q_strides)
+        ):
+            return False
     from .fp8_prefill_fused import supports_fp8_prefill_fused
 
     k_desc = query.operands.get("index_k_cache")
@@ -395,6 +402,14 @@ def _fp8_prefill_fused_kernel_supported(query: DsaIndexerQuery) -> bool:
         k_cache_alignment=k_align,
         q_fp8_alignment=q_align,
     )
+
+
+def _fp8_packed_contiguous_weights_supported(query: DsaIndexerQuery) -> bool:
+    """Return whether declared query_weights dtype is supported by packed_contiguous."""
+    w_desc = query.operands.get("query_weights")
+    if w_desc is None:
+        return True
+    return str(w_desc.get("dtype", "")) in ("", "float32")
 
 
 def _fp8_prefill_fused_supported(
@@ -643,6 +658,10 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
             elif config.fp8_route == FP8_ROUTE_PACKED_CONTIGUOUS:
                 if not (query.shared_page_table or query.mode == "prefill"):
                     raise ValueError("packed_contiguous fp8_route is prefill-only")
+                if not _fp8_packed_contiguous_weights_supported(query):
+                    raise ValueError(
+                        "packed_contiguous fp8_route requires float32 query_weights"
+                    )
             elif config.fp8_route == FP8_ROUTE_PREFILL_FUSED:
                 if _device is not None and cap not in _SM12X_CAPABILITIES:
                     raise ValueError(
@@ -652,6 +671,12 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
                     raise ValueError(
                         "prefill_fused fp8_route is unavailable for this query"
                     )
+        if (
+            query.route in (FP8_ROUTE_PAGED_FUSED, FP8_ROUTE_PREFILL_FUSED)
+            and _device is not None
+            and device_compute_capability(_device) not in _SM12X_CAPABILITIES
+        ):
+            raise ValueError(f"{query.route} route requires an SM120 or SM121 device")
         eff_route = _resolve_fp8_effective_route(query, config, _device)
         if config.fp8_ctas_per_group is not None:
             if (
@@ -720,7 +745,6 @@ def _equivalence(query, device, config):
     eff_route = _resolve_fp8_effective_route(query, config, device)
     if eff_route != FP8_ROUTE_PAGED_FUSED:
         return FrozenMapping({"fp8_route": eff_route})
-    from .fused_indexer import _FORCE_LAST_CTA, resolve_fused_merge_threshold
 
     ctas = (
         int(config.fp8_ctas_per_group)
@@ -1078,11 +1102,17 @@ def _parameters(query, device):
                 else (p["fp8_ctas_per_group"] is not None),
             )
         elif _fp8_prefill_fused_supported(query, device):
-            fp8_route_values = (
-                FP8_ROUTE_AUTO,
-                FP8_ROUTE_PACKED_CONTIGUOUS,
-                FP8_ROUTE_PREFILL_FUSED,
-            )
+            if _fp8_packed_contiguous_weights_supported(query):
+                fp8_route_values = (
+                    FP8_ROUTE_AUTO,
+                    FP8_ROUTE_PACKED_CONTIGUOUS,
+                    FP8_ROUTE_PREFILL_FUSED,
+                )
+            else:
+                fp8_route_values = (
+                    FP8_ROUTE_AUTO,
+                    FP8_ROUTE_PREFILL_FUSED,
+                )
 
     return ParameterSpace.create(
         TUNING.knobs,

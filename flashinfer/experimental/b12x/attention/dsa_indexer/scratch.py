@@ -25,7 +25,10 @@ from b12x._lib.utils.device import (
     validate_reserve_sms,
 )
 from b12x.attention._shared.fused_indexer_scratch import (
+    _FORCE_LAST_CTA,
     default_fused_ctas_per_group,
+    fused_indexer_scratch_capacity,
+    resolve_fused_merge_threshold,
 )
 from b12x.attention.dsa_indexer._impl import (
     IndexerContiguousMetadata,
@@ -1250,12 +1253,6 @@ def _indexer_paged_scratch_layout(
                 f"got {route!r}"
             )
         if route == INDEXER_PAGED_ROUTE_FUSED:
-            from b12x.attention.dsa_indexer.fused_indexer import (
-                _FORCE_LAST_CTA,
-                fused_indexer_scratch_capacity,
-                resolve_fused_merge_threshold,
-            )
-
             if caps.fused_ctas_per_group is not None:
                 if compute_capability is not None and compute_capability not in {
                     (12, 0),
