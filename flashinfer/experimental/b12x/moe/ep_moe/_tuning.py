@@ -72,6 +72,17 @@ _LARGE_BATCH_TILE_CONFIGS = (
 )
 _K32_FALLBACK_TILE_CONFIGS = ((32, 256, 128),)
 _DEFAULT_MAX_SHARED_MEM = 101_376
+_WIDE_MAX_SHARED_MEM = 232_448
+
+
+def _device_max_shared_mem(device: DeviceIdentity | None) -> int:
+    if device is None:
+        return _DEFAULT_MAX_SHARED_MEM
+    if int(device.compute_capability[0]) < 12:
+        return _WIDE_MAX_SHARED_MEM
+    return _DEFAULT_MAX_SHARED_MEM
+
+
 _DEVICE_MAX_REG_BYTES = 256 * 1024
 _DEFAULT_STAGES = 4
 
@@ -614,11 +625,21 @@ class EpMoeConfig:
         return asdict(self)
 
 
-def _direct_topk_routes_supported(query: EpMoeQuery) -> bool:
+def _direct_topk_routes_for_fields(
+    num_tokens: int,
+    route_ids_dtype: str,
+    weight_layout: str | None,
+) -> bool:
     return (
-        int(query.num_tokens) <= 8
-        and query.route_ids_dtype in {"int32", "int64"}
-        and (query.weight_layout or "packed") in _DIRECT_TOPK_WEIGHT_LAYOUTS
+        int(num_tokens) <= 8
+        and route_ids_dtype in {"int32", "int64"}
+        and (weight_layout or "packed") in _DIRECT_TOPK_WEIGHT_LAYOUTS
+    )
+
+
+def _direct_topk_routes_supported(query: EpMoeQuery) -> bool:
+    return _direct_topk_routes_for_fields(
+        query.num_tokens, query.route_ids_dtype, query.weight_layout
     )
 
 
@@ -651,9 +672,7 @@ def _fc1_problem_n(query: EpMoeQuery) -> int:
 
 def _trellis_coupled_layout(query: EpMoeQuery) -> bool:
     return query.weight_layout == "trellis_t256" and (
-        bool(query.intermediate_hadamard)
-        or bool(query.trellis_pair_kinds)
-        or query.trellis_tile_config is not None
+        bool(query.intermediate_hadamard) or bool(query.trellis_pair_kinds)
     )
 
 
@@ -706,7 +725,8 @@ def _resolve_default_tile_config(
     if query.trellis_tile_config is not None:
         return tuple(int(v) for v in query.trellis_tile_config)
     sms = int(device.sm_count) if device is not None and device.sm_count > 0 else 120
-    fc1_cols = moe_activation_w1_rows(query.activation, int(query.intermediate_size))
+    max_shared_mem = _device_max_shared_mem(device)
+    fc1_cols = _fc1_problem_n(query)
     routed_rows = int(query.num_tokens) * int(query.top_k)
     weight_bits = _weight_bits_for_query(query)
     allow_tail = _allow_native_logical_tail(query)
@@ -717,7 +737,7 @@ def _resolve_default_tile_config(
         top_k=query.top_k,
         moe_block_size=block_size_m,
         sms=sms,
-        max_shared_mem=_DEFAULT_MAX_SHARED_MEM,
+        max_shared_mem=max_shared_mem,
         scale_format=query.scale_format,
         weight_layout=query.weight_layout,
         weight_bits=weight_bits,
@@ -731,7 +751,7 @@ def _resolve_default_tile_config(
         top_k=1,
         moe_block_size=block_size_m,
         sms=sms,
-        max_shared_mem=_DEFAULT_MAX_SHARED_MEM,
+        max_shared_mem=max_shared_mem,
         scale_format=query.scale_format,
         weight_layout=query.weight_layout,
         weight_bits=weight_bits,
@@ -749,7 +769,7 @@ def _resolve_default_tile_config(
             top_k=query.top_k,
             moe_block_size=block_size_m,
             sms=sms,
-            max_shared_mem=_DEFAULT_MAX_SHARED_MEM,
+            max_shared_mem=max_shared_mem,
             required_cta_threads=common,
             scale_format=query.scale_format,
             weight_layout=query.weight_layout,
@@ -764,7 +784,7 @@ def _resolve_default_tile_config(
             top_k=1,
             moe_block_size=block_size_m,
             sms=sms,
-            max_shared_mem=_DEFAULT_MAX_SHARED_MEM,
+            max_shared_mem=max_shared_mem,
             required_cta_threads=common,
             scale_format=query.scale_format,
             weight_layout=query.weight_layout,
@@ -774,7 +794,34 @@ def _resolve_default_tile_config(
         )
         if fc1 is None or fc2 is None or fc1[2] != fc2[2]:
             return None
-    return (fc1[0], fc1[1], fc2[0], fc2[1])
+    fc1_tile_k, fc1_tile_n, fc1_cta_threads = fc1[0], fc1[1], fc1[2]
+    fc2_tile_k, fc2_tile_n = fc2[0], fc2[1]
+    # Mirror w4a16/kernel/fused_launch.py packed small-M FC2 wide-N override.
+    if (
+        query.weight_layout == "packed"
+        and int(block_size_m) == 8
+        and int(query.num_tokens) <= 8
+        and int(query.hidden_size) % 256 == 0
+        and fc2_tile_n == 128
+        and fc1_cta_threads == 256
+    ):
+        wide_fc2_tile_k = 64
+        if _candidate_tile_fits(
+            problem_n=query.hidden_size,
+            problem_k=query.intermediate_size,
+            cta_m_blocks=_covering_count(block_size_m, 16),
+            tile_n=256,
+            tile_k=wide_fc2_tile_k,
+            cta_threads=256,
+            max_shared_mem=int(max_shared_mem) - 512,
+            scale_format=query.scale_format,
+            weight_layout=query.weight_layout,
+            weight_bits=weight_bits,
+            small_m_occupancy=small_m_occupancy,
+        ):
+            fc2_tile_n = 256
+            fc2_tile_k = wide_fc2_tile_k
+    return (fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n)
 
 
 def _tiles_fit_query(
@@ -784,6 +831,7 @@ def _tiles_fit_query(
     block_size_m: int,
     pipeline_stages: int | None,
     small_m_occupancy: int,
+    max_shared_mem: int = _DEFAULT_MAX_SHARED_MEM,
 ) -> bool:
     fc1_k, fc1_n, fc2_k, fc2_n = tiles
     fc1_threads = (fc1_n * fc1_k) // 64
@@ -805,7 +853,7 @@ def _tiles_fit_query(
             tile_n=tn,
             tile_k=tk,
             cta_threads=fc1_threads,
-            max_shared_mem=_DEFAULT_MAX_SHARED_MEM - 512,
+            max_shared_mem=int(max_shared_mem) - 512,
             scale_format=query.scale_format,
             weight_layout=query.weight_layout,
             weight_bits=weight_bits,
@@ -987,6 +1035,8 @@ def validate_config(
         if config.pipeline_stages is not None and config.pipeline_stages > 3:
             raise ValueError("small_m_occupancy=2 requires at most 3 pipeline stages")
 
+    max_shared_mem = _device_max_shared_mem(device)
+    coupled_trellis = _trellis_coupled_layout(query)
     if config.tile_config is not None:
         tiles = config.tile_config
         if (
@@ -995,15 +1045,19 @@ def validate_config(
             or any(type(v) is not int for v in tiles)
         ):
             raise ValueError("tile_config must be a 4-tuple of integers")
-        if query.trellis_tile_config is not None and tiles != query.trellis_tile_config:
-            raise ValueError(
-                "tile_config cannot override a weight-pinned trellis_tile_config"
-            )
-        if query.trellis_tile_config is None and _trellis_coupled_layout(query):
-            raise ValueError(
-                "explicit tile_config is not supported for coupled trellis_t256 layouts"
-            )
-        if query.trellis_tile_config is None and (
+        if coupled_trellis:
+            if (
+                query.trellis_tile_config is not None
+                and tiles != query.trellis_tile_config
+            ):
+                raise ValueError(
+                    "tile_config cannot override a coupled trellis_tile_config"
+                )
+            if query.trellis_tile_config is None:
+                raise ValueError(
+                    "explicit tile_config is not supported for coupled trellis_t256 layouts"
+                )
+        if tiles != query.trellis_tile_config and (
             tiles[:2] not in _W4A16_MOE_TILES or tiles[2:] not in _W4A16_MOE_TILES
         ):
             raise ValueError(f"unsupported W4A16 tile_config {tiles!r}")
@@ -1015,6 +1069,7 @@ def validate_config(
             block_size_m=resolved_bsm,
             pipeline_stages=config.pipeline_stages,
             small_m_occupancy=config.small_m_occupancy,
+            max_shared_mem=max_shared_mem,
         ):
             raise ValueError(
                 "W4A16 tile_config/pipeline_stages exceeds geometry or SMEM limits"
@@ -1037,6 +1092,7 @@ def validate_config(
             block_size_m=resolved_bsm,
             pipeline_stages=config.pipeline_stages,
             small_m_occupancy=config.small_m_occupancy,
+            max_shared_mem=max_shared_mem,
         ):
             raise ValueError(
                 "heuristic W4A16 tile with requested pipeline_stages exceeds SMEM limits"

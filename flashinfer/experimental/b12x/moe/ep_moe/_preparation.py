@@ -28,10 +28,16 @@ from b12x.moe._shared.kernels.w4a16.route_pack import (
     compile_w4a16_route_id_sanitize_launch,
     compile_w4a16_route_pack_launches,
 )
-from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+from b12x.moe._shared.trellis_codebooks import LUT_E4M3, normalize_trellis_bits
 from ..fused_moe._impl import B12XFP4ExpertWeights, plan_b12x_fp4_moe_weights
 from ._impl import EPExpertMap, EPMoEFP4Binding, EPMoEScratchCaps, _materialize_layout
-from ._tuning import EpMoeConfig, EpMoeQuery, TUNING, _resolve_block_size_m
+from ._tuning import (
+    EpMoeConfig,
+    EpMoeQuery,
+    TUNING,
+    _direct_topk_routes_for_fields,
+    _resolve_block_size_m,
+)
 
 
 def _alignment(tensor: torch.Tensor) -> int:
@@ -89,7 +95,7 @@ def _weight_payload(experts: B12XFP4ExpertWeights) -> dict[str, object]:
         "trellis_rate_granularity": plan.trellis_rate_granularity,
         "trellis_pair_kinds": None
         if plan.trellis_pair_kinds is None
-        else tuple(plan.trellis_pair_kinds),
+        else tuple(sorted(str(v) for v in plan.trellis_pair_kinds)),
         "intermediate_hadamard_blocks": plan.intermediate_hadamard_blocks,
     }
 
@@ -102,23 +108,43 @@ def _prepared_metadata(weight_payload):
     return plan_b12x_fp4_moe_weights(**args)
 
 
-_DIRECT_TOPK_WEIGHT_LAYOUTS = frozenset({"packed", "iq2_xs", "iq2_xxs", "q8_0"})
-
-
 def _direct_topk_routes(
     num_tokens: int,
     route_ids_dtype: str | torch.dtype,
     weight_layout: str | None,
 ) -> bool:
-    if isinstance(route_ids_dtype, str):
-        dtype_ok = route_ids_dtype in {"int32", "int64"}
-    else:
-        dtype_ok = route_ids_dtype in (torch.int32, torch.int64)
-    return (
-        int(num_tokens) <= 8
-        and dtype_ok
-        and (weight_layout or "packed") in _DIRECT_TOPK_WEIGHT_LAYOUTS
+    dtype_name = (
+        route_ids_dtype
+        if isinstance(route_ids_dtype, str)
+        else str(route_ids_dtype).removeprefix("torch.")
     )
+    return _direct_topk_routes_for_fields(num_tokens, dtype_name, weight_layout)
+
+
+def _effective_trellis_decode_table(
+    *,
+    weight_layout: str,
+    trellis_codebook: str | None,
+    intermediate_hadamard: bool,
+    trellis_bits: int | float | None,
+    trellis_pair_kinds: object | None,
+    requested: str | None = None,
+) -> str:
+    """Resolve trellis_decode_table without forwarding "full" to ineligible kernels."""
+    if weight_layout != "trellis_t256":
+        return "auto"
+    raw = trellis_decode_table() if requested is None else str(requested)
+    if raw != "full":
+        return raw
+    codebook = LUT_E4M3 if trellis_codebook is None else str(trellis_codebook).lower()
+    bits = 3 if trellis_bits is None else normalize_trellis_bits(trellis_bits)
+    full_eligible = (
+        codebook == LUT_E4M3
+        and bool(intermediate_hadamard)
+        and bits == 2
+        and not trellis_pair_kinds
+    )
+    return "full" if full_eligible else "auto"
 
 
 def _compile_arguments(
@@ -189,7 +215,14 @@ def _compile_arguments(
             use_expert_map=direct,
             force_tile_config=force_tile_config,
             pipeline_stages=config.pipeline_stages,
-            trellis_decode_table=query.trellis_decode_table,
+            trellis_decode_table=_effective_trellis_decode_table(
+                weight_layout=weight_layout,
+                trellis_codebook=prepared.trellis_codebook,
+                intermediate_hadamard=bool(prepared.intermediate_hadamard),
+                trellis_bits=prepared.trellis_bits,
+                trellis_pair_kinds=prepared.trellis_pair_kinds,
+                requested=query.trellis_decode_table,
+            ),
             small_m_occupancy=int(config.small_m_occupancy),
             split_projections=config.packed_schedule == "split",
             reserve_sms=query.reserve_sms,
@@ -397,10 +430,16 @@ def _query(
         trellis_pair_kinds=(
             None
             if weight_plan.trellis_pair_kinds is None
-            else tuple(weight_plan.trellis_pair_kinds)
+            else tuple(sorted(str(v) for v in weight_plan.trellis_pair_kinds))
         ),
         intermediate_hadamard=bool(weight_plan.intermediate_hadamard),
-        trellis_decode_table=trellis_decode_table(),
+        trellis_decode_table=_effective_trellis_decode_table(
+            weight_layout=weight_plan.w4a16_weight_layout or "packed",
+            trellis_codebook=weight_plan.trellis_codebook,
+            intermediate_hadamard=bool(weight_plan.intermediate_hadamard),
+            trellis_bits=weight_plan.trellis_bits,
+            trellis_pair_kinds=weight_plan.trellis_pair_kinds,
+        ),
         small_m_occupancy_env=small_m_occupancy_env,
     )
 
@@ -574,6 +613,6 @@ def _weight_payload_placeholder(caps):
         "trellis_rate_granularity": plan.trellis_rate_granularity,
         "trellis_pair_kinds": None
         if plan.trellis_pair_kinds is None
-        else tuple(plan.trellis_pair_kinds),
+        else tuple(sorted(str(v) for v in plan.trellis_pair_kinds)),
         "intermediate_hadamard_blocks": plan.intermediate_hadamard_blocks,
     }

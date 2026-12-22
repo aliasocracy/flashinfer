@@ -234,6 +234,7 @@ def test_validate_config_rejects_illegal_configurations() -> None:
         w13_layout="packed",
         trellis_bits=3,
         trellis_tile_config=(128, 128, 128, 128),
+        intermediate_hadamard=True,
     )
 
     with pytest.raises(ValueError, match="backend"):
@@ -313,9 +314,10 @@ def test_small_m_occupancy_env_pin_not_shadowed() -> None:
         if _resolve_block_size_m(q_m8_pin2, c.block_size_m) == 8
     )
 
-    # Large-M query with env=2 keeps occ=1 on default_bsm=16, occ=2 on bsm=8.
+    # Large-M query (num_tokens=32 -> default_bsm=16, band={8,16,32}) with env=2
+    # keeps occ=1 on default_bsm=16 and pins occ=2 on every bsm=8 candidate.
     q_m16_pin2 = _query(
-        num_tokens=64,
+        num_tokens=32,
         max_tokens=64,
         top_k=4,
         num_experts=16,
@@ -323,11 +325,11 @@ def test_small_m_occupancy_env_pin_not_shadowed() -> None:
     )
     cfg_l, cands_l = _assert_contract_invariants(q_m16_pin2, dev)
     assert cfg_l.small_m_occupancy == 1
-    assert all(
-        c.small_m_occupancy == 2
-        for c in cands_l
-        if _resolve_block_size_m(q_m16_pin2, c.block_size_m) == 8
-    )
+    m8_cands = [
+        c for c in cands_l if _resolve_block_size_m(q_m16_pin2, c.block_size_m) == 8
+    ]
+    assert m8_cands, "default band around bsm=16 must include bsm=8 candidates"
+    assert all(c.small_m_occupancy == 2 for c in m8_cands)
 
     # Explicit env=1 locks small_m_occupancy to 1.
     q_m8_pin1 = replace(q_m8_pin2, small_m_occupancy_env=1)
@@ -1091,3 +1093,370 @@ def test_gpu_ep_moe_autotune_freeze_cuda_graph_and_sm40(tmp_path) -> None:
         ep_moe.run(binding=binding)
         torch.cuda.synchronize(dev)
         torch.testing.assert_close(replayed, binding.output, rtol=0, atol=0)
+
+
+def test_small_m_fc2_wide_n_override_matches_fused_launch_and_deduplicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.moe._shared.kernels.w4a16.kernel import fused_launch
+
+    dev = DEVICES[2]  # 48-SM SM121
+
+    class _StopAfterInit(Exception):
+        def __init__(self, tile):
+            self.tile = tile
+
+    def _capture_kernel(**kwargs):
+        raise _StopAfterInit(
+            (
+                kwargs["fc1_tile_k"],
+                kwargs["fc1_tile_n"],
+                kwargs["fc2_tile_k"],
+                kwargs["fc2_tile_n"],
+            )
+        )
+
+    monkeypatch.setattr(fused_launch, "W4A16FusedMoeKernel", _capture_kernel)
+    monkeypatch.setattr(
+        fused_launch, "effective_cooperative_sms", lambda *_a, **_kw: 48
+    )
+
+    for m, h, inter in ((4, 2048, 1024), (8, 2048, 1024), (4, 256, 256)):
+        q = _query(
+            max_tokens=max(m, 8),
+            num_tokens=m,
+            top_k=2,
+            num_experts=16,
+            local_num_experts=8,
+            hidden_size=h,
+            intermediate_size=inter,
+            weight_layout="packed",
+            scale_format="e4m3_k16",
+        )
+        ours = _resolve_default_tile_config(q, dev, block_size_m=8, small_m_occupancy=1)
+        with pytest.raises(_StopAfterInit) as exc_info:
+            fused_launch.compile_w4a16_fused_moe(
+                size_m=m,
+                hidden_size=h,
+                intermediate_size=inter,
+                num_experts=8,
+                top_k=2,
+                activation="silu",
+                apply_router_weight_on_input=False,
+                zero_fc2_output=False,
+                moe_block_size=8,
+                max_m_blocks=m * 2,
+                element_dtype="bf16",
+                fast_math=True,
+                sms=48,
+                max_shared_mem=101_376,
+                weight_layout="packed",
+                scale_format="e4m3_k16",
+                w13_layout="w13",
+                direct_topk_routes=True,
+                use_expert_map=True,
+                small_m_occupancy=1,
+            )
+        assert ours == exc_info.value.tile == (128, 128, 64, 256)
+
+        # (128, 128, 128, 128) must NOT be pruned, while None deduplicates against (128, 128, 64, 256).
+        default_cfg = TUNING.default_config(q, dev)
+        wide_cfg = replace(default_cfg, tile_config=(128, 128, 64, 256))
+        square_cfg = replace(default_cfg, tile_config=(128, 128, 128, 128))
+        assert TUNING.equivalence_key(q, dev, default_cfg) == TUNING.equivalence_key(
+            q, dev, wide_cfg
+        )
+        assert TUNING.equivalence_key(q, dev, default_cfg) != TUNING.equivalence_key(
+            q, dev, square_cfg
+        )
+        cands = [c for _, c in TUNING.choices(q, dev)]
+        assert default_cfg in cands
+        assert square_cfg in cands
+        assert wide_cfg not in cands
+
+
+def test_trellis_decode_table_full_env_does_not_break_non_trellis_or_ineligible_trellis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
+
+    monkeypatch.setenv("B12X_TRELLIS_DECODE_TABLE", "full")
+    monkeypatch.setattr(ep_impl, "get_active_sm_count", lambda _dev: 48)
+    monkeypatch.setattr(ep_prep, "get_active_sm_count", lambda _dev: 48)
+    monkeypatch.setattr(ep_prep, "effective_cooperative_sms", lambda *_a, **_kw: 48)
+
+    # Non-Trellis packed NVFP4 plan must ignore B12X_TRELLIS_DECODE_TABLE=full.
+    wp_packed = plan_b12x_fp4_moe_weights(
+        quant_modes="w4a16",
+        source_format="modelopt_nvfp4",
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        num_experts=4,
+        hidden_size=256,
+        intermediate_size=256,
+        w13_layout="w13",
+    )
+    emap = ep_moe.prepare_expert_map(
+        torch.tensor([0, -1, 1, -1, 2, -1, 3, -1], dtype=torch.int32),
+        local_num_experts=4,
+        global_num_experts=8,
+        device="cpu",
+    )
+    caps = ep_moe.Caps(
+        max_tokens=4,
+        num_topk=2,
+        global_num_experts=8,
+        device="cpu",
+        weight_plan=wp_packed,
+    )
+    p = ep_moe.plan(caps, expert_map=emap)
+    assert p.query.trellis_decode_table == "auto"
+
+    captured: list[dict[str, object]] = []
+
+    class _NoopDevice:
+        def __init__(self, _dev):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "device", _NoopDevice)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _ord: SimpleNamespace(shared_memory_per_block_optin=101_376),
+    )
+    monkeypatch.setattr(
+        ep_prep,
+        "compile_w4a16_fused_moe",
+        lambda **kw: captured.append(kw) or SimpleNamespace(tag="fused"),
+    )
+    monkeypatch.setattr(
+        ep_prep, "compile_w4a16_topk_sum", lambda **kw: SimpleNamespace(tag="sum")
+    )
+    monkeypatch.setattr(
+        ep_prep,
+        "compile_w4a16_route_pack_launches",
+        lambda **kw: SimpleNamespace(tag="pack"),
+    )
+
+    weights = ep_prep._weight_payload_placeholder(caps)
+    # Even a hand-built query with trellis_decode_table="full" is clamped to "auto" for packed.
+    ep_prep._compile_arguments(
+        replace(p.query, trellis_decode_table="full"),
+        TUNING.default_config(p.query, DEVICES[2]),
+        FrozenMapping(),
+        weights,
+        0,
+    )
+    assert captured[-1]["trellis_decode_table"] == "auto"
+
+    # Real W4A16FusedMoeKernel construction succeeds with the forwarded trellis_decode_table="auto".
+    kernel = W4A16FusedMoeKernel(
+        size_m=4,
+        hidden_size=256,
+        intermediate_size=256,
+        num_experts=4,
+        top_k=2,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        fc1_tile_n=128,
+        fc1_tile_k=128,
+        fc2_tile_n=256,
+        fc2_tile_k=64,
+        moe_block_size=8,
+        max_m_blocks=8,
+        element_dtype="bf16",
+        fast_math=True,
+        weight_layout="packed",
+        scale_format="e4m3_k16",
+        w13_layout="w13",
+        direct_topk_routes=True,
+        use_expert_map=True,
+        trellis_decode_table=captured[-1]["trellis_decode_table"],
+    )
+    assert kernel.trellis_direct_lut is False
+
+    # Ineligible 3-bpw trellis_t256 resolves "auto"; eligible 2-bpw lut_e4m3 + hadamard resolves "full".
+    assert (
+        ep_prep._effective_trellis_decode_table(
+            weight_layout="trellis_t256",
+            trellis_codebook="lut_e4m3",
+            intermediate_hadamard=False,
+            trellis_bits=3,
+            trellis_pair_kinds=None,
+        )
+        == "auto"
+    )
+    assert (
+        ep_prep._effective_trellis_decode_table(
+            weight_layout="trellis_t256",
+            trellis_codebook="lut_e4m3",
+            intermediate_hadamard=True,
+            trellis_bits=2,
+            trellis_pair_kinds=None,
+        )
+        == "full"
+    )
+
+
+def test_trellis_proj_fc1_problem_n_and_uniform_trellis_tile_tuning() -> None:
+    dev = DEVICES[2]
+    # trellis_t256_proj uses problem_n=intermediate_size for FC1, not 2*intermediate_size.
+    for inter, num_tokens in ((320, 4), (640, 256)):
+        q_proj = _query(
+            max_tokens=max(num_tokens, 64),
+            num_tokens=num_tokens,
+            top_k=4,
+            num_experts=16,
+            local_num_experts=8,
+            hidden_size=1024,
+            intermediate_size=inter,
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            w13_layout="trellis_t256_proj",
+            trellis_bits=3,
+        )
+        cfg = TUNING.default_config(q_proj, dev)
+        TUNING.validate_config(q_proj, cfg, dev)
+
+    # Uniform trellis_t256 through real ep_moe.plan() retains trellis_tile_config=(64,256,64,256)
+    # as its default anchor while still exposing tile_config tuning choices.
+    wp_trellis = plan_b12x_fp4_moe_weights(
+        quant_modes="w4a16",
+        source_format="b12x_trellis",
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        num_experts=4,
+        hidden_size=1024,
+        intermediate_size=512,
+        w13_layout="w13",
+        trellis_bits=3,
+        trellis_codebook="lut_e4m3",
+    )
+    assert wp_trellis.trellis_tile_config == (64, 256, 64, 256)
+    emap = ep_moe.prepare_expert_map(
+        torch.tensor([0, -1, 1, -1, 2, -1, 3, -1], dtype=torch.int32),
+        local_num_experts=4,
+        global_num_experts=8,
+        device="cpu",
+    )
+    caps = ep_moe.Caps(
+        max_tokens=16,
+        num_topk=2,
+        global_num_experts=8,
+        device="cpu",
+        weight_plan=wp_trellis,
+    )
+    p = ep_moe.plan(caps, expert_map=emap)
+    cands = [c for _, c in TUNING.choices(p.query, dev)]
+    explicit_tiles = {c.tile_config for c in cands if c.tile_config is not None}
+    assert (64, 128, 64, 128) in explicit_tiles
+    assert (128, 128, 128, 128) in explicit_tiles
+    assert (64, 256, 64, 256) not in explicit_tiles  # deduplicated against None default
+
+
+def test_trellis_pair_kinds_deterministic_ordering() -> None:
+    wp_a = plan_b12x_fp4_moe_weights(
+        quant_modes="w4a16",
+        source_format="b12x_trellis",
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        num_experts=4,
+        hidden_size=256,
+        intermediate_size=256,
+        w13_layout="w13",
+        trellis_bits=3,
+        trellis_codebook="lut_e4m3",
+        trellis_rate_granularity="per_expert_pair",
+        trellis_pair_kinds=("P43", "P33"),
+    )
+    wp_b = replace(wp_a, trellis_pair_kinds=("P33", "P43"))
+    emap = ep_moe.prepare_expert_map(
+        torch.tensor([0, -1, 1, -1, 2, -1, 3, -1], dtype=torch.int32),
+        local_num_experts=4,
+        global_num_experts=8,
+        device="cpu",
+    )
+    caps_a = ep_moe.Caps(
+        max_tokens=8, num_topk=2, global_num_experts=8, device="cpu", weight_plan=wp_a
+    )
+    caps_b = ep_moe.Caps(
+        max_tokens=8, num_topk=2, global_num_experts=8, device="cpu", weight_plan=wp_b
+    )
+    qa = ep_moe.plan(caps_a, expert_map=emap).query
+    qb = ep_moe.plan(caps_b, expert_map=emap).query
+    assert qa.trellis_pair_kinds == ("P33", "P43")
+    assert TUNING.encode_query(qa) == TUNING.encode_query(qb)
+    assert (
+        ep_prep._weight_payload_placeholder(caps_a)["trellis_pair_kinds"]
+        == ep_prep._weight_payload_placeholder(caps_b)["trellis_pair_kinds"]
+        == (
+            "P33",
+            "P43",
+        )
+    )
+
+
+def test_smem_capacity_architecture_aware_bsm64() -> None:
+    from b12x.moe._shared.kernels.w4a16.kernel import config as kcfg
+
+    dev_sm121 = DEVICES[2]  # (12, 1), 48 SMs, 101_376 B opt-in SMEM
+    dev_wide = DEVICES[6]  # (10, 3), 148 SMs, 232_448 B opt-in SMEM
+    q = _query(
+        max_tokens=256,
+        num_tokens=128,
+        top_k=4,
+        num_experts=8,
+        local_num_experts=4,
+        hidden_size=1024,
+        intermediate_size=512,
+        weight_layout="packed",
+        scale_format="e4m3_k16",
+    )
+    tile_sm121 = _resolve_default_tile_config(
+        q, dev_sm121, block_size_m=64, small_m_occupancy=1
+    )
+    tile_wide = _resolve_default_tile_config(
+        q, dev_wide, block_size_m=64, small_m_occupancy=1
+    )
+    ref_fc1_wide = kcfg._select_tile_config(
+        problem_m=128,
+        problem_n=1024,
+        problem_k=1024,
+        top_k=4,
+        moe_block_size=64,
+        sms=148,
+        max_shared_mem=232_448,
+        scale_format="e4m3_k16",
+        weight_layout="packed",
+        weight_bits=4,
+    )
+    ref_fc2_wide = kcfg._select_tile_config(
+        problem_m=512,
+        problem_n=1024,
+        problem_k=512,
+        top_k=1,
+        moe_block_size=64,
+        sms=148,
+        max_shared_mem=232_448,
+        scale_format="e4m3_k16",
+        weight_layout="packed",
+        weight_bits=4,
+    )
+    assert (
+        tile_wide
+        == (
+            ref_fc1_wide[0],
+            ref_fc1_wide[1],
+            ref_fc2_wide[0],
+            ref_fc2_wide[1],
+        )
+        == (64, 128, 64, 128)
+    )
+    assert tile_sm121 == (64, 256, 64, 256)
