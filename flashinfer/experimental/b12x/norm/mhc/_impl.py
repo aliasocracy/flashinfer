@@ -233,8 +233,11 @@ _FUSED_L2_LEGACY_BUDGET_BYTES = 46 * 1024 * 1024
 _FUSED_L2_REFERENCE_BYTES = 128 * 1024 * 1024
 _FUSED_L2_LEGACY_MIN_BYTES = 96 * 1024 * 1024
 _FUSED_L2_DEFAULT_ALIGN = 64
+_TORCH_CURRENT_STREAM = torch.cuda.current_stream
 _TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
 _DEVICE_L2_CACHE_BYTES: dict[int, int] = {}
+_DEVICE_ACTIVE_SMS: dict[tuple[int, int | None, int | None], int] = {}
+_DEVICE_ACTIVE_SMS_MAX_ENTRIES = 256
 
 
 def _normalize_cuda_ordinal_no_init(
@@ -262,6 +265,20 @@ def _normalize_cuda_ordinal_no_init(
         offline = getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
         if offline is not None:
             return int(offline)
+    return None
+
+
+def _current_raw_stream_no_init(ordinal: int) -> int | None:
+    """Return the current CUDA stream handle via PyTorch TLS without driver calls."""
+    if not torch.cuda.is_initialized():
+        return None
+    if torch.cuda.current_stream is _TORCH_CURRENT_STREAM and hasattr(
+        torch._C, "_cuda_getCurrentRawStream"
+    ):
+        try:
+            return int(torch._C._cuda_getCurrentRawStream(ordinal))
+        except (AssertionError, RuntimeError, TypeError, ValueError):
+            return None
     return None
 
 
@@ -302,22 +319,57 @@ def _resolve_device_l2_cache_bytes(
 def _resolve_device_active_sms(
     device: torch.device | int | str | None,
 ) -> int | None:
-    """Return active SM count for ``device`` without triggering CUDA lazy initialization."""
+    """Return active SM count for ``device``, memoized by ``(ordinal, stream, sm_limit)``.
+
+    Uses ``b12x._lib.utils.device.get_active_sm_count`` (respecting CUDA Green
+    Contexts and ``limit_active_sm_count`` scopes) and memoizes the result per
+    ``(ordinal, raw_stream, sm_limit)`` while device-query helpers remain
+    unpatched, avoiding per-launch CUDA driver probes.
+    """
     ordinal = _normalize_cuda_ordinal_no_init(device)
     if ordinal is None:
         return None
     get_props = torch.cuda.get_device_properties
-    if get_props is _TORCH_GET_DEVICE_PROPERTIES:
+    props_unpatched = get_props is _TORCH_GET_DEVICE_PROPERTIES
+
+    try:
+        from b12x._lib.utils import device as device_utils
+    except ImportError:
+        device_utils = None
+
+    if props_unpatched:
         if not torch.cuda.is_available():
             return None
-        try:
-            from b12x._lib.utils.device import get_active_sm_count
+        if device_utils is not None:
+            mod_name = device_utils.__name__
+            use_cache = (
+                getattr(device_utils.get_active_sm_count, "__module__", None)
+                == mod_name
+                and getattr(device_utils.get_num_sm, "__module__", None) == mod_name
+                and getattr(device_utils._active_green_ctx_sm_count, "__module__", None)
+                == mod_name
+                and torch.cuda.current_stream is _TORCH_CURRENT_STREAM
+            )
+            limit = device_utils.active_sm_count_limit(ordinal)
+            raw_stream = _current_raw_stream_no_init(ordinal)
+            cache_key = (ordinal, raw_stream, limit)
+            if use_cache:
+                cached = _DEVICE_ACTIVE_SMS.get(cache_key)
+                if cached is not None:
+                    return cached
+            try:
+                sms = int(
+                    device_utils.get_active_sm_count(torch.device("cuda", ordinal))
+                )
+            except (AssertionError, RuntimeError, TypeError, ValueError):
+                sms = 0
+            if sms > 0:
+                if use_cache:
+                    if len(_DEVICE_ACTIVE_SMS) >= _DEVICE_ACTIVE_SMS_MAX_ENTRIES:
+                        _DEVICE_ACTIVE_SMS.clear()
+                    _DEVICE_ACTIVE_SMS[cache_key] = sms
+                return sms
 
-            sms = int(get_active_sm_count(torch.device("cuda", ordinal)))
-        except (AssertionError, ImportError, RuntimeError, TypeError, ValueError):
-            sms = 0
-        if sms > 0:
-            return sms
     try:
         props = get_props(ordinal)
         sms = int(getattr(props, "multi_processor_count", 0) or 0)
@@ -325,14 +377,10 @@ def _resolve_device_active_sms(
         return None
     if sms <= 0:
         return None
-    try:
-        from b12x._lib.utils.device import active_sm_count_limit
-
-        limit = active_sm_count_limit(ordinal)
+    if device_utils is not None:
+        limit = device_utils.active_sm_count_limit(ordinal)
         if limit is not None and limit > 0:
             sms = min(sms, int(limit))
-    except (ImportError, RuntimeError, TypeError, ValueError):
-        pass
     return sms
 
 
@@ -351,30 +399,29 @@ def _fused_l2_chunk_tokens(
     ``_FusedPartial`` and ``_FusedFinalize``.
 
     Preserves the 46 MiB legacy target (1408 tokens at ``hidden_size=4096``)
-    when hardware L2 capacity is at least 96 MiB or unavailable. On smaller-L2
-    GPUs (below 96 MiB), skips chunking when the full ``residual_out`` already
-    fits in L2, scales the target budget proportionally (``46 / 128`` of L2),
-    and raises the chunk floor to at least one full SM wave of
-    ``_FusedPartial`` CTAs when ``k_splits`` and active SM count are known.
+    when hardware L2 capacity is at least 96 MiB or unavailable. Below 96 MiB
+    L2, skips chunking when the full ``residual_out`` fits in L2, scales the
+    base target proportionally (``46 / 128`` of L2), and floors the chunk to at
+    least one full SM wave of ``_FusedPartial`` CTAs (``ceil(active_sms / k_splits) * tile_m``,
+    capped at the legacy chunk size) so low-``k_splits`` configs do not starve
+    active SMs.
     """
-    if isinstance(hidden_size, bool) or int(hidden_size) <= 0:
-        raise ValueError(f"hidden_size must be a positive integer, got {hidden_size!r}")
-    if isinstance(align, bool) or int(align) <= 0:
-        raise ValueError(f"align must be a positive integer, got {align!r}")
+    for name, value in (
+        ("hidden_size", hidden_size),
+        ("align", align),
+        ("tile_m", tile_m),
+    ):
+        if isinstance(value, bool) or int(value) <= 0:
+            raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    for name, value in (("k_splits", k_splits), ("active_sms", active_sms)):
+        if value is not None and (isinstance(value, bool) or int(value) <= 0):
+            raise ValueError(f"{name} must be a positive integer, got {value!r}")
     if l2_cache_bytes is not None and isinstance(l2_cache_bytes, bool):
         raise ValueError(
             f"l2_cache_bytes must be an integer or None, got {l2_cache_bytes!r}"
         )
     if tokens is not None and (isinstance(tokens, bool) or int(tokens) < 0):
         raise ValueError(f"tokens must be a non-negative integer, got {tokens!r}")
-    if k_splits is not None and (isinstance(k_splits, bool) or int(k_splits) <= 0):
-        raise ValueError(f"k_splits must be a positive integer, got {k_splits!r}")
-    if isinstance(tile_m, bool) or int(tile_m) <= 0:
-        raise ValueError(f"tile_m must be a positive integer, got {tile_m!r}")
-    if active_sms is not None and (
-        isinstance(active_sms, bool) or int(active_sms) <= 0
-    ):
-        raise ValueError(f"active_sms must be a positive integer, got {active_sms!r}")
 
     hidden_size = int(hidden_size)
     align = int(align)

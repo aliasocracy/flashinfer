@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
-from torch._subclasses.fake_tensor import FakeTensorMode
 
 from b12x.norm import mhc
-from b12x.norm.mhc import _impl
-from b12x.norm.mhc._tuning import MhcConfig, MhcQuery
+from b12x.norm.mhc import _alias, _impl
+from b12x.norm.mhc._tuning import MhcConfig, MhcQuery, TUNING
 from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 from b12x.preparation.types import require_prepared
 from b12x.testing.mhc import make_inputs, pre_reference
@@ -20,6 +20,72 @@ from ..conftest import require_b12x
 
 
 _MIB = 1024 * 1024
+
+
+class _FakeCudaTensor:
+    """Minimal CUDA-shaped tensor double backed by a meta tensor (zero CUDA allocations)."""
+
+    def __init__(
+        self,
+        backing: torch.Tensor,
+        *,
+        device: torch.device = torch.device("cuda", 0),
+    ) -> None:
+        self._backing = backing
+        self.device = device
+
+    @property
+    def shape(self) -> torch.Size:
+        return self._backing.shape
+
+    @property
+    def ndim(self) -> int:
+        return self._backing.ndim
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self._backing.dtype
+
+    def numel(self) -> int:
+        return self._backing.numel()
+
+    def stride(self):
+        return self._backing.stride()
+
+    def storage_offset(self) -> int:
+        return self._backing.storage_offset()
+
+    def element_size(self) -> int:
+        return self._backing.element_size()
+
+    def is_contiguous(self) -> bool:
+        return self._backing.is_contiguous()
+
+    def data_ptr(self) -> int:
+        return 0
+
+    def __getitem__(self, item) -> _FakeCudaTensor:
+        return _FakeCudaTensor(self._backing[item], device=self.device)
+
+
+def _fake_cuda_empty(
+    shape: tuple[int, ...],
+    *,
+    dtype: torch.dtype,
+    device: torch.device = torch.device("cuda", 0),
+) -> _FakeCudaTensor:
+    return _FakeCudaTensor(
+        torch.empty(shape, dtype=dtype, device="meta"), device=device
+    )
+
+
+def _patch_fake_overlaps(monkeypatch) -> None:
+    def _fake_overlaps(left, right) -> bool:
+        l_tensor = left._backing if isinstance(left, _FakeCudaTensor) else left
+        r_tensor = right._backing if isinstance(right, _FakeCudaTensor) else right
+        return _alias.overlaps(l_tensor, r_tensor)
+
+    monkeypatch.setattr(_impl, "overlaps", _fake_overlaps)
 
 
 def _make_fake_mhc_state(
@@ -74,6 +140,90 @@ def _make_fake_mhc_state(
         query=query,
         launchers=launchers,
     )
+
+
+def _invoke_fake_mhc(
+    *,
+    operation: str,
+    state: _impl._MhcState,
+    tokens: int,
+    hidden_size: int,
+    device: torch.device,
+    residual: _FakeCudaTensor | None = None,
+    residual_out: _FakeCudaTensor | None = None,
+) -> None:
+    if residual is None:
+        residual = _fake_cuda_empty(
+            (tokens, _impl.MHC_MULT, hidden_size),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+    if residual_out is None:
+        residual_out = _fake_cuda_empty(
+            (tokens, _impl.MHC_MULT, hidden_size),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+    fn = _fake_cuda_empty(
+        (_impl.MHC_MIXES, _impl.MHC_MULT * hidden_size),
+        dtype=torch.float32,
+        device=device,
+    )
+    hc_scale = _fake_cuda_empty((3,), dtype=torch.float32, device=device)
+    hc_base = _fake_cuda_empty((_impl.MHC_MIXES,), dtype=torch.float32, device=device)
+    partials = _fake_cuda_empty(
+        (tokens, *state.partial_shape), dtype=torch.float32, device=device
+    )
+    binding = _impl.B12XMHCBinding(
+        state=state,
+        partials=partials,
+        out=residual_out,
+        y=_fake_cuda_empty((tokens, hidden_size), dtype=torch.bfloat16, device=device),
+        post_buffer=_fake_cuda_empty(
+            (tokens, _impl.MHC_MULT), dtype=torch.float32, device=device
+        ),
+        comb_buffer=_fake_cuda_empty(
+            (tokens, _impl.MHC_MULT, _impl.MHC_MULT),
+            dtype=torch.float32,
+            device=device,
+        ),
+    )
+    if operation == "pre":
+        _impl._b12x_mhc_pre_impl(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps=1.0e-5,
+            hc_eps=1.0e-6,
+            sinkhorn_iters=20,
+            binding=binding,
+            _state=state,
+        )
+    else:
+        x = _fake_cuda_empty((tokens, hidden_size), dtype=torch.bfloat16, device=device)
+        prev_post = _fake_cuda_empty(
+            (tokens, _impl.MHC_MULT), dtype=torch.float32, device=device
+        )
+        prev_comb = _fake_cuda_empty(
+            (tokens, _impl.MHC_MULT, _impl.MHC_MULT),
+            dtype=torch.float32,
+            device=device,
+        )
+        _impl._b12x_mhc_post_pre_impl(
+            x,
+            residual,
+            prev_post,
+            prev_comb,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps=1.0e-5,
+            hc_eps=1.0e-6,
+            sinkhorn_iters=20,
+            binding=binding,
+            _state=state,
+        )
 
 
 def test_fused_l2_chunk_tokens_preserves_legacy_for_96_and_128_mib_and_fallbacks():
@@ -162,12 +312,30 @@ def test_fused_l2_chunk_tokens_l2_fit_skip_and_wave_floor():
         == 512
     )
 
-    # Full-wave floor prevents SM starvation on low k_splits (ks=4 -> 12*64=768 on 48 SMs).
+    # Full-wave floor prevents SM starvation on low k_splits (ks=1/3/4/6 on 48 SMs).
+    assert (
+        _impl._fused_l2_chunk_tokens(
+            4096, l2_cache_bytes=l2_24, tokens=2048, k_splits=1, active_sms=48
+        )
+        == 1408
+    )
+    assert (
+        _impl._fused_l2_chunk_tokens(
+            4096, l2_cache_bytes=l2_24, tokens=2048, k_splits=3, active_sms=48
+        )
+        == 1024
+    )
     assert (
         _impl._fused_l2_chunk_tokens(
             5120, l2_cache_bytes=l2_24, tokens=768, k_splits=4, active_sms=48
         )
         == 768
+    )
+    assert (
+        _impl._fused_l2_chunk_tokens(
+            5120, l2_cache_bytes=l2_24, tokens=2048, k_splits=6, active_sms=48
+        )
+        == 512
     )
     assert (
         _impl._fused_l2_chunk_tokens(
@@ -353,6 +521,7 @@ def test_fused_l2_chunk_tokens_rejects_invalid_arguments():
 def test_resolve_device_l2_cpu_only_assertion_error_and_no_lazy_init(monkeypatch):
     """CPU-only AssertionError and uninitialized CUDA never crash or trigger lazy init."""
     monkeypatch.setattr(_impl, "_DEVICE_L2_CACHE_BYTES", {})
+    monkeypatch.setattr(_impl, "_DEVICE_ACTIVE_SMS", {})
 
     def _raise_assertion(ordinal):
         raise AssertionError("Torch not compiled with CUDA enabled")
@@ -400,6 +569,7 @@ def test_resolve_device_l2_cpu_only_assertion_error_and_no_lazy_init(monkeypatch
 def test_resolve_device_l2_uses_offline_compile_ordinal_without_lazy_init(monkeypatch):
     """Offline compile workers resolve index-less cuda via _OFFLINE_COMPILE_DEVICE_ORDINAL."""
     monkeypatch.setattr(_impl, "_DEVICE_L2_CACHE_BYTES", {})
+    monkeypatch.setattr(_impl, "_DEVICE_ACTIVE_SMS", {})
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     monkeypatch.setattr(
         torch.cuda,
@@ -465,6 +635,8 @@ def test_resolve_device_l2_memoizes_per_ordinal_and_isolates_monkeypatches(monke
         (24, 48, 4, 512, 4096, [512]),
         (24, 48, 4, 768, 4096, [768]),
         (24, 48, 4, 768, 5120, [768]),
+        (24, 48, 4, 1024, 4096, [768, 256]),
+        (24, 48, 6, 1024, 4096, [512, 512]),
         (24, 48, 8, 1024, 4096, [384, 384, 256]),
         (24, 48, 8, 2048, 4096, [384, 384, 384, 384, 384, 128]),
         (24, 48, 8, 1024, 5120, [384, 384, 256]),
@@ -494,7 +666,9 @@ def test_mhc_pre_and_post_pre_impl_chunk_wiring_by_hardware_l2(
     expected_chunk_sizes: list[int],
 ):
     """Live _b12x_mhc_pre_impl and _b12x_mhc_post_pre_impl chunking tracks L2 and active SMs."""
+    _patch_fake_overlaps(monkeypatch)
     monkeypatch.setattr(_impl, "_DEVICE_L2_CACHE_BYTES", {})
+    monkeypatch.setattr(_impl, "_DEVICE_ACTIVE_SMS", {})
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -527,78 +701,22 @@ def test_mhc_pre_and_post_pre_impl_chunk_wiring_by_hardware_l2(
         k_splits=k_splits,
         launchers={"partial": _record_partial, "finalize": _record_finalize},
     )
-
-    with FakeTensorMode():
-        residual = torch.empty(
-            (tokens, _impl.MHC_MULT, hidden_size), dtype=torch.bfloat16, device=device
-        )
-        fn = torch.empty(
-            (_impl.MHC_MIXES, _impl.MHC_MULT * hidden_size),
-            dtype=torch.float32,
-            device=device,
-        )
-        hc_scale = torch.empty((3,), dtype=torch.float32, device=device)
-        hc_base = torch.empty((_impl.MHC_MIXES,), dtype=torch.float32, device=device)
-        partials = torch.empty(
-            (tokens, *state.partial_shape), dtype=torch.float32, device=device
-        )
-        binding = _impl.B12XMHCBinding(
-            state=state,
-            partials=partials,
-            out=torch.empty_like(residual),
-            y=torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=device),
-            post_buffer=torch.empty(
-                (tokens, _impl.MHC_MULT), dtype=torch.float32, device=device
-            ),
-            comb_buffer=torch.empty(
-                (tokens, _impl.MHC_MULT, _impl.MHC_MULT),
-                dtype=torch.float32,
-                device=device,
-            ),
-        )
-        if operation == "pre":
-            _impl._b12x_mhc_pre_impl(
-                residual,
-                fn,
-                hc_scale,
-                hc_base,
-                rms_eps=1.0e-5,
-                hc_eps=1.0e-6,
-                sinkhorn_iters=20,
-                binding=binding,
-                _state=state,
-            )
-        else:
-            x = torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=device)
-            prev_post = torch.empty(
-                (tokens, _impl.MHC_MULT), dtype=torch.float32, device=device
-            )
-            prev_comb = torch.empty(
-                (tokens, _impl.MHC_MULT, _impl.MHC_MULT),
-                dtype=torch.float32,
-                device=device,
-            )
-            _impl._b12x_mhc_post_pre_impl(
-                x,
-                residual,
-                prev_post,
-                prev_comb,
-                fn,
-                hc_scale,
-                hc_base,
-                rms_eps=1.0e-5,
-                hc_eps=1.0e-6,
-                sinkhorn_iters=20,
-                binding=binding,
-                _state=state,
-            )
-        assert partial_chunks == expected_chunk_sizes
-        assert finalize_chunks == expected_chunk_sizes
+    _invoke_fake_mhc(
+        operation=operation,
+        state=state,
+        tokens=tokens,
+        hidden_size=hidden_size,
+        device=device,
+    )
+    assert partial_chunks == expected_chunk_sizes
+    assert finalize_chunks == expected_chunk_sizes
 
 
 def test_mhc_impl_disables_chunking_for_non_tf32_fused_backend(monkeypatch):
     """Non-tf32_fused backends stay unchunked even on 24 MiB L2 GPUs."""
+    _patch_fake_overlaps(monkeypatch)
     monkeypatch.setattr(_impl, "_DEVICE_L2_CACHE_BYTES", {})
+    monkeypatch.setattr(_impl, "_DEVICE_ACTIVE_SMS", {})
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -622,53 +740,22 @@ def test_mhc_impl_disables_chunking_for_non_tf32_fused_backend(monkeypatch):
             "finalize": lambda **kw: seen_finalize.append(int(kw["residual"].shape[0])),
         },
     )
-    with FakeTensorMode():
-        residual = torch.empty(
-            (tokens, _impl.MHC_MULT, hidden_size), dtype=torch.bfloat16, device=device
-        )
-        fn = torch.empty(
-            (_impl.MHC_MIXES, _impl.MHC_MULT * hidden_size),
-            dtype=torch.float32,
-            device=device,
-        )
-        hc_scale = torch.empty((3,), dtype=torch.float32, device=device)
-        hc_base = torch.empty((_impl.MHC_MIXES,), dtype=torch.float32, device=device)
-        partials = torch.empty(
-            (tokens, *state.partial_shape), dtype=torch.float32, device=device
-        )
-        _impl._b12x_mhc_pre_impl(
-            residual,
-            fn,
-            hc_scale,
-            hc_base,
-            rms_eps=1.0e-5,
-            hc_eps=1.0e-6,
-            sinkhorn_iters=20,
-            binding=_impl.B12XMHCBinding(
-                state=state,
-                partials=partials,
-                out=torch.empty_like(residual),
-                y=torch.empty(
-                    (tokens, hidden_size), dtype=torch.bfloat16, device=device
-                ),
-                post_buffer=torch.empty(
-                    (tokens, _impl.MHC_MULT), dtype=torch.float32, device=device
-                ),
-                comb_buffer=torch.empty(
-                    (tokens, _impl.MHC_MULT, _impl.MHC_MULT),
-                    dtype=torch.float32,
-                    device=device,
-                ),
-            ),
-            _state=state,
-        )
+    _invoke_fake_mhc(
+        operation="pre",
+        state=state,
+        tokens=tokens,
+        hidden_size=hidden_size,
+        device=device,
+    )
     assert seen_partial == [tokens]
     assert seen_finalize == [tokens]
 
 
 def test_mhc_impl_disables_chunking_on_cross_chunk_overlap(monkeypatch):
     """Cross-chunk storage overlap disables L2 chunking even on 24 MiB L2 GPUs."""
+    _patch_fake_overlaps(monkeypatch)
     monkeypatch.setattr(_impl, "_DEVICE_L2_CACHE_BYTES", {})
+    monkeypatch.setattr(_impl, "_DEVICE_ACTIVE_SMS", {})
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -692,69 +779,59 @@ def test_mhc_impl_disables_chunking_on_cross_chunk_overlap(monkeypatch):
             "finalize": lambda **kw: seen_finalize.append(int(kw["residual"].shape[0])),
         },
     )
-    with FakeTensorMode():
-        backing = torch.empty(
-            (tokens + 1, _impl.MHC_MULT, hidden_size),
-            dtype=torch.bfloat16,
-            device=device,
-        )
-        residual = backing[:tokens]
-        residual_out = backing[1:]
-        fn = torch.empty(
-            (_impl.MHC_MIXES, _impl.MHC_MULT * hidden_size),
-            dtype=torch.float32,
-            device=device,
-        )
-        hc_scale = torch.empty((3,), dtype=torch.float32, device=device)
-        hc_base = torch.empty((_impl.MHC_MIXES,), dtype=torch.float32, device=device)
-        partials = torch.empty(
-            (tokens, *state.partial_shape), dtype=torch.float32, device=device
-        )
-        _impl._b12x_mhc_pre_impl(
-            residual,
-            fn,
-            hc_scale,
-            hc_base,
-            rms_eps=1.0e-5,
-            hc_eps=1.0e-6,
-            sinkhorn_iters=20,
-            binding=_impl.B12XMHCBinding(
-                state=state,
-                partials=partials,
-                out=residual_out,
-                y=torch.empty(
-                    (tokens, hidden_size), dtype=torch.bfloat16, device=device
-                ),
-                post_buffer=torch.empty(
-                    (tokens, _impl.MHC_MULT), dtype=torch.float32, device=device
-                ),
-                comb_buffer=torch.empty(
-                    (tokens, _impl.MHC_MULT, _impl.MHC_MULT),
-                    dtype=torch.float32,
-                    device=device,
-                ),
-            ),
-            _state=state,
-        )
+    backing = _fake_cuda_empty(
+        (tokens + 1, _impl.MHC_MULT, hidden_size),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    _invoke_fake_mhc(
+        operation="pre",
+        state=state,
+        tokens=tokens,
+        hidden_size=hidden_size,
+        device=device,
+        residual=backing[:tokens],
+        residual_out=backing[1:],
+    )
     assert seen_partial == [tokens]
     assert seen_finalize == [tokens]
 
 
 @pytest.mark.parametrize("operation", ["pre", "post_pre"])
-def test_mhc_impl_hits_memoized_l2_cache_without_cuda_property_queries(
+def test_mhc_impl_memoizes_l2_and_active_sms_across_repeated_launches(
     monkeypatch, operation: str
 ):
-    """Once cached per ordinal, live mHC launches never call get_device_properties."""
-    monkeypatch.setattr(_impl, "_DEVICE_L2_CACHE_BYTES", {0: 24 * _MIB})
+    """Repeated live mHC launches avoid per-call property and active-SM driver probes."""
+    from b12x._lib.utils import device as device_utils
 
-    def _forbidden_props(ordinal: int):
-        raise AssertionError(
-            f"unexpected get_device_properties({ordinal}) during cached launch"
-        )
+    _patch_fake_overlaps(monkeypatch)
+    monkeypatch.setattr(_impl, "_DEVICE_L2_CACHE_BYTES", {})
+    monkeypatch.setattr(_impl, "_DEVICE_ACTIVE_SMS", {})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
 
-    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbidden_props)
-    monkeypatch.setattr(_impl, "_TORCH_GET_DEVICE_PROPERTIES", _forbidden_props)
-    monkeypatch.setattr(_impl, "_resolve_device_active_sms", lambda device: 48)
+    prop_calls: list[int] = []
+    sm_probe_calls: list[tuple[int, int | None]] = []
+    current_stream = [100]
+
+    def _props(ordinal: int):
+        prop_calls.append(ordinal)
+        return SimpleNamespace(L2_cache_size=24 * _MIB, multi_processor_count=48)
+
+    def _fake_get_active_sm_count(dev, **kwargs):
+        ordinal = int(torch.device(dev).index)
+        sm_probe_calls.append((ordinal, current_stream[0]))
+        base_sms = 48 if current_stream[0] == 100 else 32
+        limit = device_utils.active_sm_count_limit(ordinal)
+        return min(base_sms, limit) if limit is not None else base_sms
+
+    _fake_get_active_sm_count.__module__ = device_utils.__name__
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _props)
+    monkeypatch.setattr(_impl, "_TORCH_GET_DEVICE_PROPERTIES", _props)
+    monkeypatch.setattr(
+        _impl, "_current_raw_stream_no_init", lambda ordinal: current_stream[0]
+    )
+    monkeypatch.setattr(device_utils, "get_active_sm_count", _fake_get_active_sm_count)
 
     partial_chunks: list[int] = []
     finalize_chunks: list[int] = []
@@ -773,91 +850,70 @@ def test_mhc_impl_hits_memoized_l2_cache_without_cuda_property_queries(
             ),
         },
     )
-    with FakeTensorMode():
-        residual = torch.empty(
-            (tokens, _impl.MHC_MULT, hidden_size), dtype=torch.bfloat16, device=device
-        )
-        fn = torch.empty(
-            (_impl.MHC_MIXES, _impl.MHC_MULT * hidden_size),
-            dtype=torch.float32,
+
+    def _run_once():
+        partial_chunks.clear()
+        finalize_chunks.clear()
+        _invoke_fake_mhc(
+            operation=operation,
+            state=state,
+            tokens=tokens,
+            hidden_size=hidden_size,
             device=device,
         )
-        hc_scale = torch.empty((3,), dtype=torch.float32, device=device)
-        hc_base = torch.empty((_impl.MHC_MIXES,), dtype=torch.float32, device=device)
-        partials = torch.empty(
-            (tokens, *state.partial_shape), dtype=torch.float32, device=device
-        )
-        binding = _impl.B12XMHCBinding(
-            state=state,
-            partials=partials,
-            out=torch.empty_like(residual),
-            y=torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=device),
-            post_buffer=torch.empty(
-                (tokens, _impl.MHC_MULT), dtype=torch.float32, device=device
-            ),
-            comb_buffer=torch.empty(
-                (tokens, _impl.MHC_MULT, _impl.MHC_MULT),
-                dtype=torch.float32,
-                device=device,
-            ),
-        )
-        for _ in range(2):
-            partial_chunks.clear()
-            finalize_chunks.clear()
-            if operation == "pre":
-                _impl._b12x_mhc_pre_impl(
-                    residual,
-                    fn,
-                    hc_scale,
-                    hc_base,
-                    rms_eps=1.0e-5,
-                    hc_eps=1.0e-6,
-                    sinkhorn_iters=20,
-                    binding=binding,
-                    _state=state,
-                )
-            else:
-                x = torch.empty(
-                    (tokens, hidden_size), dtype=torch.bfloat16, device=device
-                )
-                prev_post = torch.empty(
-                    (tokens, _impl.MHC_MULT), dtype=torch.float32, device=device
-                )
-                prev_comb = torch.empty(
-                    (tokens, _impl.MHC_MULT, _impl.MHC_MULT),
-                    dtype=torch.float32,
-                    device=device,
-                )
-                _impl._b12x_mhc_post_pre_impl(
-                    x,
-                    residual,
-                    prev_post,
-                    prev_comb,
-                    fn,
-                    hc_scale,
-                    hc_base,
-                    rms_eps=1.0e-5,
-                    hc_eps=1.0e-6,
-                    sinkhorn_iters=20,
-                    binding=binding,
-                    _state=state,
-                )
-            assert partial_chunks == [384, 384, 256]
-            assert finalize_chunks == [384, 384, 256]
+
+    # First launch probes once; second launch on same stream hits both L2 and active-SM caches.
+    _run_once()
+    assert partial_chunks == [384, 384, 256]
+    assert finalize_chunks == [384, 384, 256]
+    assert prop_calls == [0]
+    assert sm_probe_calls == [(0, 100)]
+
+    _run_once()
+    assert partial_chunks == [384, 384, 256]
+    assert finalize_chunks == [384, 384, 256]
+    assert prop_calls == [0]
+    assert sm_probe_calls == [(0, 100)]
+
+    # Entering limit_active_sm_count(40) switches cache key cleanly and caches repeated calls.
+    with device_utils.limit_active_sm_count(40, device=device):
+        _run_once()
+        assert partial_chunks == [320, 320, 320, 64]
+        assert sm_probe_calls == [(0, 100), (0, 100)]
+        _run_once()
+        assert partial_chunks == [320, 320, 320, 64]
+        assert sm_probe_calls == [(0, 100), (0, 100)]
+
+    # Exiting limit_active_sm_count returns to the cached (0, 100, None) entry without re-probing.
+    _run_once()
+    assert partial_chunks == [384, 384, 256]
+    assert sm_probe_calls == [(0, 100), (0, 100)]
+
+    # Switching streams (e.g. a 32-SM Green Context stream) probes once and caches per stream.
+    current_stream[0] = 200
+    _run_once()
+    assert partial_chunks == [256, 256, 256, 256]
+    assert sm_probe_calls == [(0, 100), (0, 100), (0, 200)]
+    _run_once()
+    assert partial_chunks == [256, 256, 256, 256]
+    assert sm_probe_calls == [(0, 100), (0, 100), (0, 200)]
+    assert prop_calls == [0]
 
 
 @pytest.mark.parametrize("operation", ["pre", "post_pre"])
 @pytest.mark.parametrize(
-    ("hidden_size", "tokens", "sm_limit"),
+    ("hidden_size", "tokens", "sm_limit", "k_splits_override"),
     [
-        (4096, 1024, None),
-        (4096, 1408, None),
-        (4096, 2048, None),
-        (5120, 1024, None),
-        (5120, 2048, None),
-        (7168, 1024, None),
-        (4096, 1024, 40),
-        (5120, 768, 40),
+        (4096, 1024, None, None),
+        (4096, 1408, None, None),
+        (4096, 2048, None, None),
+        (4096, 1024, None, 4),
+        (4096, 1024, None, 6),
+        (5120, 1024, None, None),
+        (5120, 2048, None, None),
+        (7168, 1024, None, None),
+        (4096, 1024, 40, None),
+        (5120, 768, 40, None),
     ],
 )
 @torch.no_grad()
@@ -867,6 +923,7 @@ def test_mhc_l2_scaled_chunking_gpu_parity_and_cuda_graph_replay(
     hidden_size: int,
     tokens: int,
     sm_limit: int | None,
+    k_splits_override: int | None,
 ):
     """Default hardware-L2-scaled chunking is bit-exact against legacy chunking under CUDAGraph."""
     device = require_b12x()
@@ -908,10 +965,20 @@ def test_mhc_l2_scaled_chunking_gpu_parity_and_cuda_graph_replay(
                 norm_eps=1e-5,
             )
         )
-        plan = mhc.plan(caps, invocation=inv)
+        base_plan = mhc.plan(caps, invocation=inv)
         with PreparationSession(
             device=device, autotune=False, compile_workers=0
         ) as session:
+            if k_splits_override is not None:
+                default_cfg = TUNING.default_config(
+                    base_plan.query, session.device.identity
+                )
+                override_cfg = replace(
+                    default_cfg, projection_k_splits=k_splits_override
+                )
+                plan = mhc.plan(caps, invocation=inv, override=override_cfg)
+            else:
+                plan = base_plan
             session.prepare(
                 (
                     plan.request(
@@ -1029,3 +1096,29 @@ def test_mhc_l2_scaled_chunking_gpu_parity_and_cuda_graph_replay(
             assert torch.isfinite(default_binding.y).all()
             assert torch.isfinite(default_binding.post_buffer).all()
             assert torch.isfinite(default_binding.comb_buffer).all()
+
+
+@torch.no_grad()
+def test_resolve_device_active_sms_memoizes_live_streams_and_sm_limits_gpu():
+    """Live GPU active-SM resolution caches per (ordinal, stream, sm_limit)."""
+    device = require_b12x()
+    from b12x._lib.utils import device as device_utils
+
+    _impl._DEVICE_ACTIVE_SMS.clear()
+    physical_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    assert _impl._resolve_device_active_sms(device) == physical_sms
+    cache_size_after_first = len(_impl._DEVICE_ACTIVE_SMS)
+    assert cache_size_after_first == 1
+    assert _impl._resolve_device_active_sms(device) == physical_sms
+    assert len(_impl._DEVICE_ACTIVE_SMS) == cache_size_after_first
+
+    if physical_sms > 40:
+        with device_utils.limit_active_sm_count(40, device=device):
+            assert _impl._resolve_device_active_sms(device) == 40
+            assert len(_impl._DEVICE_ACTIVE_SMS) == cache_size_after_first + 1
+        assert _impl._resolve_device_active_sms(device) == physical_sms
+
+    side_stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(side_stream):
+        assert _impl._resolve_device_active_sms(device) == physical_sms
+    assert len(_impl._DEVICE_ACTIVE_SMS) >= cache_size_after_first + 1
