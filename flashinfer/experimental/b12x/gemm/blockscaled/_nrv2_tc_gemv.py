@@ -66,8 +66,7 @@ from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
     SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM,
     estimate_dsmem_ctas_per_sm,
-    get_active_sm_count,
-    sm120_dsmem_auto_enabled,
+    sm120_dsmem_auto_policy,
     sm120_dsmem_cluster_feasible,
     validate_launcher_dsmem_cluster,
 )
@@ -1481,24 +1480,46 @@ def _compile_nrv2_tc_gemv_cached(
     return attach_programs(run, raw_a32, raw_a16)
 
 
-def _nrv2_tc_gemv_auto_dsmem(
-    ordinal: int,
+def prq_dsmem_single_wave_eligible(
+    *,
+    compute_capability: tuple[int, int] | None,
+    active_sm_count: int,
     n: int,
     k: int,
     max_rows: int,
     tile_n: int,
     split_k: int,
     warps_k: int,
+    base_regs: int,
+    smem_bytes: int,
+    allowed_split_k: tuple[int, ...] = (2, 4),
+    env_var: str | None = "B12X_TC_GEMV_DSMEM_SPLIT",
+    env_override: bool | None = None,
+    global_env_override: bool | None = None,
+    smem_per_sm: int = 102400,
+    regs_per_sm: int = 65536,
 ) -> bool:
+    """Device-free single-wave SM12x DSMEM eligibility predicate for PRQ2/PRQ3 TC-GEMV.
+
+    Compact PRQ CTAs sustain 4-10 CTAs/SM unclustered, whereas clustered launches
+    cap at ``SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM`` (2 CTAs/SM). Bounding DSMEM
+    candidates to a single hardware cluster wave on both SM120 and SM121 avoids
+    turning a 1-wave unclustered launch into a 2-wave clustered launch.
+    """
+    split_k = int(split_k)
+    if split_k not in allowed_split_k:
+        return False
     tile_n = int(tile_n)
     warps_n = max(1, tile_n // 16)
     n_blocks = (int(n) + tile_n - 1) // tile_n
     eff_warps_k = effective_nrv2_tc_gemv_warps(k, split_k, warps_k)
     total_warps = warps_n * eff_warps_k
     max_m_tiles = (int(max_rows) + 7) // 8
-    est_regs = 48 + 16 * max_m_tiles
-    if not sm120_dsmem_auto_enabled(
-        ordinal,
+    est_regs = int(base_regs) + 16 * max_m_tiles
+    if not sm120_dsmem_auto_policy(
+        compute_capability=compute_capability,
+        active_sm_count=active_sm_count,
+        physical_sm_count=active_sm_count,
         n_blocks=n_blocks,
         split_k=split_k,
         warps=total_warps,
@@ -1506,29 +1527,67 @@ def _nrv2_tc_gemv_auto_dsmem(
         n_tiles=warps_n,
         estimated_regs_per_thread=est_regs,
         max_rows_for_split4=None,
-        env_var="B12X_TC_GEMV_DSMEM_SPLIT",
+        env_var=env_var,
+        env_override=env_override,
+        global_env_override=global_env_override,
+        smem_per_sm=smem_per_sm,
+        regs_per_sm=regs_per_sm,
     ):
         return False
-    # Compact NRV2 CTAs sustain 4-10 CTAs/SM unclustered, whereas clustered launches
-    # cap at SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM (2 CTAs/SM). Bound automatic DSMEM
-    # to a single hardware cluster wave on both SM120 and SM121 so auto-selection
-    # never turns a 1-wave unclustered launch into a 2-wave clustered launch.
-    active_sms = get_active_sm_count(ordinal)
-    smem_bytes = nrv2_tc_gemv_dynamic_smem_bytes(
-        max_rows, tile_n, k, split_k, warps_k, use_dsmem=True
-    )
     ctas_per_sm = estimate_dsmem_ctas_per_sm(
-        ordinal,
+        None,
         threads_per_block=total_warps * _LANES,
         smem_bytes=smem_bytes,
         estimated_regs_per_thread=est_regs,
+        smem_per_sm=smem_per_sm,
+        regs_per_sm=regs_per_sm,
     )
     if ctas_per_sm < 1:
         return False
-    max_clusters_per_wave = (active_sms // int(split_k)) * min(
+    max_clusters_per_wave = (int(active_sm_count) // split_k) * min(
         ctas_per_sm, SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM
     )
     return n_blocks <= max_clusters_per_wave
+
+
+def nrv2_tc_gemv_dsmem_single_wave_eligible(
+    *,
+    compute_capability: tuple[int, int] | None,
+    active_sm_count: int,
+    n: int,
+    k: int,
+    max_rows: int,
+    tile_n: int,
+    split_k: int,
+    warps_k: int,
+    env_var: str | None = "B12X_TC_GEMV_DSMEM_SPLIT",
+    env_override: bool | None = None,
+    global_env_override: bool | None = None,
+    smem_per_sm: int = 102400,
+    regs_per_sm: int = 65536,
+) -> bool:
+    """Device-free single-wave SM12x DSMEM eligibility predicate for NRV2 TC-GEMV."""
+    smem_bytes = nrv2_tc_gemv_dynamic_smem_bytes(
+        max_rows, tile_n, k, split_k, warps_k, use_dsmem=True
+    )
+    return prq_dsmem_single_wave_eligible(
+        compute_capability=compute_capability,
+        active_sm_count=active_sm_count,
+        n=n,
+        k=k,
+        max_rows=max_rows,
+        tile_n=tile_n,
+        split_k=split_k,
+        warps_k=warps_k,
+        base_regs=48,
+        smem_bytes=smem_bytes,
+        allowed_split_k=(2, 4),
+        env_var=env_var,
+        env_override=env_override,
+        global_env_override=global_env_override,
+        smem_per_sm=smem_per_sm,
+        regs_per_sm=regs_per_sm,
+    )
 
 
 def compile_nrv2_tc_gemv(
@@ -1543,21 +1602,14 @@ def compile_nrv2_tc_gemv(
     group_size: int = 128,
     has_global_scale: bool = False,
     *,
-    use_dsmem: bool | None = None,
+    use_dsmem: bool | None = False,
 ):
-    auto_dsmem = use_dsmem is None
-    if auto_dsmem:
-        resolved_dsmem = _nrv2_tc_gemv_auto_dsmem(
-            ordinal, n, k, max_rows, tile_n, split_k, warps_k
+    """Compile NRV2 TC-GEMV; defaults to GMEM split-K unless ``use_dsmem=True`` is requested."""
+    resolved_dsmem = bool(use_dsmem)
+    if resolved_dsmem and not sm120_dsmem_cluster_feasible(ordinal, num_splits=split_k):
+        raise ValueError(
+            f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
         )
-    else:
-        resolved_dsmem = bool(use_dsmem)
-        if resolved_dsmem and not sm120_dsmem_cluster_feasible(
-            ordinal, num_splits=split_k
-        ):
-            raise ValueError(
-                f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
-            )
     launcher = _compile_nrv2_tc_gemv_cached(
         ordinal,
         n,
@@ -1588,23 +1640,9 @@ def compile_nrv2_tc_gemv(
             cluster_size=split_k,
             threads_per_block=warps_n * eff_warps_k * _LANES,
             dynamic_smem_bytes=dynamic_smem,
-            require_single_wave=auto_dsmem,
+            require_single_wave=False,
             ordinal=ordinal,
         ):
-            if auto_dsmem:
-                return _compile_nrv2_tc_gemv_cached(
-                    ordinal,
-                    n,
-                    k,
-                    max_rows,
-                    tile_n,
-                    split_k,
-                    warps_k,
-                    source_contiguous,
-                    group_size,
-                    has_global_scale,
-                    False,
-                )
             from b12x.preparation.types import CandidateResourceIneligibleError
 
             raise CandidateResourceIneligibleError(

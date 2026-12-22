@@ -27,7 +27,7 @@ _FAMILIES = [
         nrv2_mod.NRV2MultiRowTCGemvKernel,
         nrv2_mod.compile_nrv2_tc_gemv,
         nrv2_mod._compile_nrv2_tc_gemv_cached,
-        nrv2_mod._nrv2_tc_gemv_auto_dsmem,
+        nrv2_mod.nrv2_tc_gemv_dsmem_single_wave_eligible,
         nrv2_mod.nrv2_tc_gemv_dynamic_smem_bytes,
         nrv2_mod.nrv2_tc_gemv_workspace_bytes,
         "gemm.blockscaled.nrv2_tc_gemv",
@@ -40,7 +40,7 @@ _FAMILIES = [
         nrv3_mod.NRV3MultiRowTCGemvKernel,
         nrv3_mod.compile_nrv3_tc_gemv,
         nrv3_mod._compile_nrv3_tc_gemv_cached,
-        nrv3_mod._nrv3_tc_gemv_auto_dsmem,
+        nrv3_mod.nrv3_tc_gemv_dsmem_single_wave_eligible,
         nrv3_mod.nrv3_tc_gemv_dynamic_smem_bytes,
         nrv3_mod.nrv3_tc_gemv_workspace_bytes,
         "gemm.blockscaled.nrv3_tc_gemv",
@@ -168,7 +168,7 @@ def test_compile_signature_and_kernel_dsmem_contract(
     ]
     assert "use_dsmem" in sig.parameters
     assert sig.parameters["use_dsmem"].kind == inspect.Parameter.KEYWORD_ONLY
-    assert sig.parameters["use_dsmem"].default is None
+    assert sig.parameters["use_dsmem"].default is False
     assert compile_fn.cache_clear == cached_fn.cache_clear
     assert compile_fn.cache_info == cached_fn.cache_info
 
@@ -242,15 +242,26 @@ def test_compile_spec_and_program_cache_separate_use_dsmem(
     spec_version,
     auto_splits,
 ) -> None:
-    """use_dsmem=False and use_dsmem=True produce distinct KernelCompileSpec keys and cache entries."""
+    """Default (False/None) stays on GMEM split-K; explicit use_dsmem=True uses a distinct spec and cache entry."""
     _configure_fake_sm_env(monkeypatch, sm_version=121, physical_sms=48)
     monkeypatch.setattr(mod, "validate_launcher_dsmem_cluster", lambda *a, **kw: True)
     records = _install_fake_compile(monkeypatch, mod)
     compile_fn.cache_clear()
     try:
+        launcher_default = compile_fn(0, 384, 4096, 8, 16, 4, 4, True, group_size=16)
+        assert launcher_default.use_dsmem is False
+        assert len(records) == 2
+
+        launcher_none = compile_fn(
+            0, 384, 4096, 8, 16, 4, 4, True, group_size=16, use_dsmem=None
+        )
+        assert launcher_none is launcher_default
+        assert len(records) == 2
+
         launcher_gmem = compile_fn(
             0, 384, 4096, 8, 16, 4, 4, True, group_size=16, use_dsmem=False
         )
+        assert launcher_gmem is launcher_default
         assert launcher_gmem.use_dsmem is False
         assert len(records) == 2
 
@@ -287,17 +298,17 @@ def test_compile_spec_and_program_cache_separate_use_dsmem(
 
 
 @pytest.mark.parametrize(
-    "mod,kernel_cls,compile_fn,cached_fn,auto_fn,smem_fn,ws_fn,spec_name,spec_version,auto_splits",
+    "mod,kernel_cls,compile_fn,cached_fn,eligible_fn,smem_fn,ws_fn,spec_name,spec_version,auto_splits",
     _FAMILIES,
 )
 @pytest.mark.parametrize("sm121_sms", [40, 44, 48])
-def test_sm121_auto_dsmem_single_wave_and_green_ctx_gating(
+def test_sm121_dsmem_single_wave_eligibility_and_green_ctx_gating(
     monkeypatch: pytest.MonkeyPatch,
     mod,
     kernel_cls,
     compile_fn,
     cached_fn,
-    auto_fn,
+    eligible_fn,
     smem_fn,
     ws_fn,
     spec_name,
@@ -305,54 +316,226 @@ def test_sm121_auto_dsmem_single_wave_and_green_ctx_gating(
     auto_splits,
     sm121_sms: int,
 ) -> None:
-    """SM121 40/44/48 SMs bound automatic DSMEM to one hardware cluster wave and honor Green Contexts."""
-    _configure_fake_sm_env(monkeypatch, sm_version=121, physical_sms=sm121_sms)
+    """SM121 40/44/48 SMs bound single-wave DSMEM eligibility and honor Green Contexts."""
+    monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
 
     sk4_max_blocks = (sm121_sms // 4) * 2
     sk2_max_blocks = (sm121_sms // 2) * 2
 
-    # split_k=4 is auto-enabled for tile_n=16 within one cluster wave and disabled above it.
-    assert auto_fn(0, sk4_max_blocks * 16, 4096, 8, 16, 4, 4) is True
-    assert auto_fn(0, (sk4_max_blocks + 1) * 16, 4096, 8, 16, 4, 4) is False
+    # split_k=4 is eligible for tile_n=16 within one cluster wave and ineligible above it.
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=sm121_sms,
+            n=sk4_max_blocks * 16,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=4,
+            warps_k=4,
+        )
+        is True
+    )
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=sm121_sms,
+            n=(sk4_max_blocks + 1) * 16,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=4,
+            warps_k=4,
+        )
+        is False
+    )
 
-    # split_k=2 follows each kernel's auto split policy (NRV2 enables single-wave sk=2; NRV3 gates auto to sk=4).
-    assert auto_fn(0, sk2_max_blocks * 16, 4096, 8, 16, 2, 8) is (2 in auto_splits)
-    assert auto_fn(0, (sk2_max_blocks + 1) * 16, 4096, 8, 16, 2, 8) is False
+    # split_k=2 follows each kernel's allowed split set (NRV2 allows single-wave sk=2; NRV3 scopes to sk=4).
+    assert eligible_fn(
+        compute_capability=(12, 1),
+        active_sm_count=sm121_sms,
+        n=sk2_max_blocks * 16,
+        k=4096,
+        max_rows=8,
+        tile_n=16,
+        split_k=2,
+        warps_k=8,
+    ) is (2 in auto_splits)
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=sm121_sms,
+            n=(sk2_max_blocks + 1) * 16,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=2,
+            warps_k=8,
+        )
+        is False
+    )
 
-    # split_k=1, split_k=8, and multi-N-tile CTAs stay off in auto mode.
-    assert auto_fn(0, 256, 4096, 8, 16, 1, 8) is False
-    assert auto_fn(0, 128, 4096, 8, 16, 8, 2) is False
-    assert auto_fn(0, 256, 4096, 16, 32, 4, 4) is False
-    assert auto_fn(0, 256, 4096, 16, 64, 4, 2) is False
+    # split_k=1, split_k=8, and multi-N-tile CTAs are ineligible for single-wave DSMEM.
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=sm121_sms,
+            n=256,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=1,
+            warps_k=8,
+        )
+        is False
+    )
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=sm121_sms,
+            n=128,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=8,
+            warps_k=2,
+        )
+        is False
+    )
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=sm121_sms,
+            n=256,
+            k=4096,
+            max_rows=16,
+            tile_n=32,
+            split_k=4,
+            warps_k=4,
+        )
+        is False
+    )
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=sm121_sms,
+            n=256,
+            k=4096,
+            max_rows=16,
+            tile_n=64,
+            split_k=4,
+            warps_k=2,
+        )
+        is False
+    )
 
-    # Kill switches disable auto DSMEM on SM121.
+    # Kill switches disable single-wave DSMEM eligibility on SM121.
     monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
-    assert auto_fn(0, 256, 4096, 8, 16, 4, 4) is False
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=sm121_sms,
+            n=256,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=4,
+            warps_k=4,
+        )
+        is False
+    )
     monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT")
     monkeypatch.setenv("B12X_SM120_DSMEM_SPLIT", "0")
-    assert auto_fn(0, 256, 4096, 8, 16, 4, 4) is False
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=sm121_sms,
+            n=256,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=4,
+            warps_k=4,
+        )
+        is False
+    )
     monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT")
 
     # Partitioned SM121 Green Context (24 active SMs): max_clusters_per_wave = (24 // 4) * 2 = 12 blocks (N=192).
-    _configure_fake_sm_env(
-        monkeypatch, sm_version=121, physical_sms=sm121_sms, green_ctx_sms=24
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=24,
+            n=192,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=4,
+            warps_k=4,
+        )
+        is True
     )
-    assert auto_fn(0, 192, 4096, 8, 16, 4, 4) is True
-    assert auto_fn(0, 208, 4096, 8, 16, 4, 4) is False
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=24,
+            n=208,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=4,
+            warps_k=4,
+        )
+        is False
+    )
 
-    # Tiny Green Context (2 active SMs) rejects split_k=4 in both auto and explicit modes.
+    # Tiny Green Context (2 active SMs) rejects split_k=4 in both eligibility and explicit compile.
+    assert eligible_fn(
+        compute_capability=(12, 1),
+        active_sm_count=2,
+        n=32,
+        k=4096,
+        max_rows=8,
+        tile_n=16,
+        split_k=2,
+        warps_k=4,
+    ) is (2 in auto_splits)
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=2,
+            n=48,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=2,
+            warps_k=4,
+        )
+        is False
+    )
+    assert (
+        eligible_fn(
+            compute_capability=(12, 1),
+            active_sm_count=2,
+            n=32,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=4,
+            warps_k=4,
+        )
+        is False
+    )
     _configure_fake_sm_env(
         monkeypatch, sm_version=121, physical_sms=sm121_sms, green_ctx_sms=2
     )
-    assert auto_fn(0, 32, 4096, 8, 16, 2, 4) is (2 in auto_splits)
-    assert auto_fn(0, 48, 4096, 8, 16, 2, 4) is False
-    assert auto_fn(0, 32, 4096, 8, 16, 4, 4) is False
     with pytest.raises(ValueError, match="not supported"):
         compile_fn(0, 32, 4096, 8, 16, 4, 4, use_dsmem=True)
 
 
 @pytest.mark.parametrize(
-    "mod,kernel_cls,compile_fn,cached_fn,auto_fn,smem_fn,ws_fn,spec_name,spec_version,auto_splits",
+    "mod,kernel_cls,compile_fn,cached_fn,eligible_fn,smem_fn,ws_fn,spec_name,spec_version,auto_splits",
     _FAMILIES,
 )
 @pytest.mark.parametrize(
@@ -362,13 +545,13 @@ def test_sm121_auto_dsmem_single_wave_and_green_ctx_gating(
         (188, 94, 188),
     ],
 )
-def test_sm120_auto_dsmem_single_wave_boundaries(
+def test_sm120_dsmem_single_wave_boundaries(
     monkeypatch: pytest.MonkeyPatch,
     mod,
     kernel_cls,
     compile_fn,
     cached_fn,
-    auto_fn,
+    eligible_fn,
     smem_fn,
     ws_fn,
     spec_name,
@@ -378,47 +561,116 @@ def test_sm120_auto_dsmem_single_wave_boundaries(
     sk4_max_blocks: int,
     sk2_max_blocks: int,
 ) -> None:
-    """SM120 170/188 SMs enforce single-wave auto DSMEM ceilings and reject pre-SM120."""
-    _configure_fake_sm_env(monkeypatch, sm_version=120, physical_sms=sm120_sms)
+    """SM120 170/188 SMs enforce single-wave DSMEM ceilings and reject pre-SM120."""
+    monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
 
-    assert auto_fn(0, sk4_max_blocks * 16, 4096, 8, 16, 4, 4) is True
-    assert auto_fn(0, (sk4_max_blocks + 1) * 16, 4096, 8, 16, 4, 4) is False
-    assert auto_fn(0, sk2_max_blocks * 16, 4096, 8, 16, 2, 8) is (2 in auto_splits)
-    assert auto_fn(0, (sk2_max_blocks + 1) * 16, 4096, 8, 16, 2, 8) is False
-    assert auto_fn(0, 256, 4096, 8, 16, 8, 2) is False
+    assert (
+        eligible_fn(
+            compute_capability=(12, 0),
+            active_sm_count=sm120_sms,
+            n=sk4_max_blocks * 16,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=4,
+            warps_k=4,
+        )
+        is True
+    )
+    assert (
+        eligible_fn(
+            compute_capability=(12, 0),
+            active_sm_count=sm120_sms,
+            n=(sk4_max_blocks + 1) * 16,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=4,
+            warps_k=4,
+        )
+        is False
+    )
+    assert eligible_fn(
+        compute_capability=(12, 0),
+        active_sm_count=sm120_sms,
+        n=sk2_max_blocks * 16,
+        k=4096,
+        max_rows=8,
+        tile_n=16,
+        split_k=2,
+        warps_k=8,
+    ) is (2 in auto_splits)
+    assert (
+        eligible_fn(
+            compute_capability=(12, 0),
+            active_sm_count=sm120_sms,
+            n=(sk2_max_blocks + 1) * 16,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=2,
+            warps_k=8,
+        )
+        is False
+    )
+    assert (
+        eligible_fn(
+            compute_capability=(12, 0),
+            active_sm_count=sm120_sms,
+            n=256,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=8,
+            warps_k=2,
+        )
+        is False
+    )
 
-    # Pre-SM120 and missing cluster launch attribute reject both auto and explicit DSMEM.
+    # Pre-SM120 and missing cluster launch attribute reject both eligibility and explicit DSMEM.
+    assert (
+        eligible_fn(
+            compute_capability=(9, 0),
+            active_sm_count=sm120_sms,
+            n=256,
+            k=4096,
+            max_rows=8,
+            tile_n=16,
+            split_k=4,
+            warps_k=4,
+        )
+        is False
+    )
     _configure_fake_sm_env(monkeypatch, sm_version=90, physical_sms=sm120_sms)
-    assert auto_fn(0, 256, 4096, 8, 16, 4, 4) is False
     with pytest.raises(ValueError, match="not supported"):
         compile_fn(0, 256, 4096, 8, 16, 4, 4, use_dsmem=True)
 
     _configure_fake_sm_env(
         monkeypatch, sm_version=120, physical_sms=sm120_sms, cluster_launch=False
     )
-    assert auto_fn(0, 256, 4096, 8, 16, 4, 4) is False
     with pytest.raises(ValueError, match="not supported"):
         compile_fn(0, 256, 4096, 8, 16, 4, 4, use_dsmem=True)
 
 
 @pytest.mark.parametrize(
-    "mod,kernel_cls,compile_fn,cached_fn,auto_fn,smem_fn,ws_fn,spec_name,spec_version,auto_splits",
+    "mod,kernel_cls,compile_fn,cached_fn,eligible_fn,smem_fn,ws_fn,spec_name,spec_version,auto_splits",
     _FAMILIES,
 )
-def test_dsmem_validator_fallback_and_explicit_rejection(
+def test_dsmem_default_gmem_and_explicit_validator_rejection(
     monkeypatch: pytest.MonkeyPatch,
     mod,
     kernel_cls,
     compile_fn,
     cached_fn,
-    auto_fn,
+    eligible_fn,
     smem_fn,
     ws_fn,
     spec_name,
     spec_version,
     auto_splits,
 ) -> None:
-    """Failed cluster occupancy validation falls back in auto mode and raises CandidateResourceIneligibleError explicitly."""
+    """Default compile stays on GMEM without validating DSMEM; explicit use_dsmem=True validates and raises on failure."""
     _configure_fake_sm_env(monkeypatch, sm_version=121, physical_sms=48)
     _install_fake_compile(monkeypatch, mod)
     compile_fn.cache_clear()
@@ -431,16 +683,17 @@ def test_dsmem_validator_fallback_and_explicit_rejection(
 
     monkeypatch.setattr(mod, "validate_launcher_dsmem_cluster", fail_validator)
     try:
-        fallback = compile_fn(0, 384, 4096, 8, 16, 4, 4, use_dsmem=None)
-        assert fallback.use_dsmem is False
+        default_launcher = compile_fn(0, 384, 4096, 8, 16, 4, 4)
+        assert default_launcher.use_dsmem is False
+        assert validator_calls == []
+
+        with pytest.raises(CandidateResourceIneligibleError, match="cannot launch"):
+            compile_fn(0, 384, 4096, 8, 16, 4, 4, use_dsmem=True)
         assert len(validator_calls) == 1
         assert validator_calls[0]["grid_x"] == 24
         assert validator_calls[0]["cluster_size"] == 4
         assert validator_calls[0]["threads_per_block"] == 128
-        assert validator_calls[0]["require_single_wave"] is True
-
-        with pytest.raises(CandidateResourceIneligibleError, match="cannot launch"):
-            compile_fn(0, 384, 4096, 8, 16, 4, 4, use_dsmem=True)
+        assert validator_calls[0]["require_single_wave"] is False
     finally:
         compile_fn.cache_clear()
 
@@ -845,7 +1098,7 @@ def test_prq_tc_gemv_gpu_dsmem_cudagraph_and_min_compute_sms(family: str) -> Non
         True,
         group_size=group_size,
         has_global_scale=True,
-        use_dsmem=None,
+        use_dsmem=True,
     )
     assert dsmem_fn.use_dsmem is True
 
