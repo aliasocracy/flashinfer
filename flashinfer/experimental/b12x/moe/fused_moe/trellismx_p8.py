@@ -2193,6 +2193,59 @@ def _mac_ladder(sm_count: int) -> tuple[int, ...]:
     return tuple(sorted({0, *(rung for rung in rungs if rung <= sm_count)}))
 
 
+def _p8_default_macs(sm_count: int, macs: tuple[int, ...]) -> frozenset[int]:
+    """Resident-grid caps kept by DEFAULT effort from the full legal ladder.
+
+    On GPUs with sm_count > 128, mac=0 selects the 128-SM policy at
+    M > 16 while top selects full residency. On 0 < sm_count <= 128,
+    direct_grid_capacity (128 or 188) clamps to sm_count, so DEFAULT
+    also includes the SM-relative sub-grid rungs sm_count // 2 and
+    3 * sm_count // 4.
+    """
+
+    top = macs[-1]
+    if sm_count <= 0 or top == 0:
+        return frozenset((0,))
+    if sm_count <= 128:
+        return frozenset(
+            {
+                0,
+                max(1, sm_count // 2),
+                max(1, 3 * sm_count // 4),
+                top,
+            }
+            & set(macs)
+        )
+    return frozenset((0, top))
+
+
+def _p8_equivalence_key(
+    query: TrellisMxP8Query, device, config: P8LaunchConfig
+) -> tuple[object, ...]:
+    """Deduplicate mac encodings that resolve to the same runtime grid cap.
+
+    On 0 < sm_count <= 64 (including 40-, 44-, and 48-SM SM121 variants and
+    small Green Context partitions), every mac=0 fallback (direct_grid_capacity
+    of 128/188, the 64-SM materialized arm default, and non-cooperative full-SM
+    launch) clamps to effective_sms, matching mac=sm_count identically.
+    """
+
+    sm_count = 0 if device is None else int(device.sm_count)
+    effective_mac = int(config.mac)
+    if not int(query.mac_pin) and 0 < sm_count <= 64 and effective_mac in (0, sm_count):
+        effective_mac = sm_count
+    return (
+        config.backend,
+        config.arm,
+        config.direct_tile_m,
+        config.grouped_tile_m,
+        config.fc1_pipeline_stages,
+        config.fc1_warps,
+        config.rp2_stride,
+        effective_mac,
+    )
+
+
 # Measured SM121 (GB10, 48 SMs) direct-arm and grouped-arm default bounds.
 _SM121_DIRECT_CSF_MAX_TOKENS = 24
 _SM121_DIRECT_CSF_MIN_EXPERTS = 256
@@ -2321,12 +2374,9 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
     else:
         grouped_tile = 32 if tokens > 256 else 64
         grouped_tiles = (0, grouped_tile)
-    macs = (
-        (0,)
-        if int(query.mac_pin)
-        else _mac_ladder(0 if device is None else device.sm_count)
-    )
-    top = macs[-1]
+    sm_count = 0 if device is None else int(device.sm_count)
+    macs = (0,) if int(query.mac_pin) else _mac_ladder(sm_count)
+    default_macs = _p8_default_macs(sm_count, macs)
     auto_routed = min(tokens, direct_tokens) * top_k
     default_stride = default_rp2_stride(auto_routed)
     direct_routed = tokens * top_k
@@ -2393,9 +2443,9 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
         },
         predicates=(stride_fits, arm_axes_consistent),
         efficiency_predicates=(
-            # The serving grid policy and the full residency bound; the audit
-            # effort races every rung between them.
-            lambda p: p["mac"] in (0, top),
+            # The serving grid policy, full residency bound, and SM-relative
+            # sub-grid rungs when sm_count <= 128; audit races the full ladder.
+            lambda p: p["mac"] in default_macs,
         ),
         autotune_effort=query.autotune_effort,
     )
@@ -2465,7 +2515,7 @@ P8_TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=39,
     config_schema_version=33,
-    candidate_contract_version=2,
+    candidate_contract_version=3,
     query_fields=frozenset(field.name for field in fields(TrellisMxP8Query)),
     config_fields=frozenset(field.name for field in fields(P8LaunchConfig)),
     encode_query=lambda query: {
@@ -2478,6 +2528,7 @@ P8_TUNING = TuningContract(
     default_config=_p8_default_config,
     knobs=_P8_KNOBS,
     parameters=_p8_parameter_space,
+    equivalence_key=_p8_equivalence_key,
 )
 
 

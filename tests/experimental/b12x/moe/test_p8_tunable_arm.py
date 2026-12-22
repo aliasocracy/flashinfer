@@ -110,7 +110,7 @@ def test_p8_launch_config_arm_validation_and_round_trip() -> None:
     assert "arm" in P8_LAUNCH_AXES
     assert "arm" in P8_TUNING.config_fields
     assert P8_TUNING.config_schema_version == 33
-    assert P8_TUNING.candidate_contract_version == 2
+    assert P8_TUNING.candidate_contract_version == 3
     assert P8LaunchConfig.serving().arm == "auto"
 
     identities = set()
@@ -207,21 +207,23 @@ def test_plan_select_arm_and_capacity_declaration() -> None:
 
 def test_parameter_space_crossover_band_disjoint_union_and_stride_scaling() -> None:
     """Crossover band races grouped vs direct as a disjoint union with legal rp2_stride."""
-    # DS4.1 (csf=True, e2m1, K=6): direct band M=16 unchanged, crossover M=17..32 = 4+8=12,
-    # pure grouped M=33 = 4.
+    # DS4.1 (csf=True, e2m1, K=6) on 48-SM SM121: DEFAULT races 3 distinct
+    # deduplicated mac values (0=48, 24, 36): direct band M=16 = 8*3=24,
+    # crossover M=17..32 = 6+12=18, pure grouped M=33 = 6.
     q16 = _make_query(num_tokens=16)
     c16 = [cfg for _, cfg in P8_TUNING.choices(q16, _SM121_48)]
     assert {cfg.arm for cfg in c16} == {"auto"}
-    assert len(c16) == 16  # 2 stages x 2 warps x 2 strides (192,128) x 2 mac
+    assert {cfg.mac for cfg in c16} == {0, 24, 36}
+    assert len(c16) == 24  # 2 stages x 2 warps x 2 strides (192,128) x 3 mac
 
     for tokens, expected_direct_stride in ((18, 192), (20, 192), (24, 192), (32, 256)):
         q = _make_query(num_tokens=tokens)
         choices = [cfg for _, cfg in P8_TUNING.choices(q, _SM121_48)]
         auto_cfgs = [cfg for cfg in choices if cfg.arm == "auto"]
         direct_cfgs = [cfg for cfg in choices if cfg.arm == "direct"]
-        assert len(auto_cfgs) == 4
-        assert len(direct_cfgs) == 8
-        assert len(choices) == 12
+        assert len(auto_cfgs) == 6
+        assert len(direct_cfgs) == 12
+        assert len(choices) == 18
         # Auto (grouped) arm pins direct axes to serving values and uses auto stride.
         assert all(
             cfg.direct_tile_m == 0
@@ -246,10 +248,11 @@ def test_parameter_space_crossover_band_disjoint_union_and_stride_scaling() -> N
     q33 = _make_query(num_tokens=33)
     c33 = [cfg for _, cfg in P8_TUNING.choices(q33, _SM121_48)]
     assert {cfg.arm for cfg in c33} == {"auto"}
-    assert len(c33) == 4
+    assert len(c33) == 6
 
-    # GLM-5.3 (csf=False, e4m3, K=8): direct_tile_m in (0, 32) -> 4 grouped + 16 direct = 20,
-    # and rp2_stride steps to 256 at M=24 (24*8=192) and 320 at M=32 (32*8=256).
+    # GLM-5.3 (csf=False, e4m3, K=8) on 48-SM SM121: direct_tile_m in (0, 32) ->
+    # 6 grouped + 24 direct = 30, and rp2_stride steps to 256 at M=24 (24*8=192)
+    # and 320 at M=32 (32*8=256).
     for tokens, expected_direct_stride in ((18, 192), (24, 256), (32, 320)):
         q = _make_query(
             num_experts=256,
@@ -263,9 +266,9 @@ def test_parameter_space_crossover_band_disjoint_union_and_stride_scaling() -> N
         choices = [cfg for _, cfg in P8_TUNING.choices(q, _SM121_48)]
         auto_cfgs = [cfg for cfg in choices if cfg.arm == "auto"]
         direct_cfgs = [cfg for cfg in choices if cfg.arm == "direct"]
-        assert len(auto_cfgs) == 4
-        assert len(direct_cfgs) == 16
-        assert len(choices) == 20
+        assert len(auto_cfgs) == 6
+        assert len(direct_cfgs) == 24
+        assert len(choices) == 30
         assert all(cfg.rp2_stride == 192 for cfg in auto_cfgs)
         assert all(cfg.rp2_stride == expected_direct_stride for cfg in direct_cfgs)
         assert {cfg.direct_tile_m for cfg in direct_cfgs} == {0, 32}
@@ -667,7 +670,13 @@ def test_p8_tunable_arm_end_to_end_autotuner_race_cuda(tmp_path) -> None:
     identity = detect_device(dev).identity
     candidates = [cfg for _, cfg in plan.contract.choices(plan.query, identity)]
     assert {"auto", "direct"} == {cfg.arm for cfg in candidates}
-    assert len(candidates) == 12
+    sm_count = int(identity.sm_count)
+    expected_mac_count = (
+        len({0, max(1, sm_count // 2), max(1, 3 * sm_count // 4)} - {sm_count})
+        if sm_count <= 64
+        else (4 if sm_count <= 128 else 2)
+    )
+    assert len(candidates) == 6 * expected_mac_count
 
     torch.manual_seed(6000)
     x = torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.25
