@@ -207,7 +207,7 @@ def test_prefill_and_mixed_race_tiled_token_blocks_and_respect_sm_count():
 
     assert {cfg.token_block for cfg in mid_default} == {1, 16, 32}
     assert {cfg.token_block for cfg in mid_audit} == {1, 4, 8, 16, 32, 64}
-    assert len(mid_audit) == 92
+    assert len(mid_audit) == 85
     # block_c=256, token_block=16 launches 40 * 8 = 320 >= 4 * 48 CTAs.
     assert (
         ShortConvConfig(backend="triton", block_c=256, token_block=16, num_warps=8)
@@ -224,13 +224,23 @@ def test_prefill_and_mixed_race_tiled_token_blocks_and_respect_sm_count():
     assert {cfg.token_block for cfg in long_default} == {16, 32}
     assert len(long_default) == 4
 
-    # 64 * 256 = 16384 > 8192 is rejected even in audit and explicit override.
-    oversized = ShortConvConfig(
-        backend="triton", block_c=256, token_block=64, num_warps=8
+    # 64 * 256 = 16384 > 8192 and per-thread spilling configs (> 64 elems/thread)
+    # are rejected even in audit and explicit override.
+    for bad in (
+        ShortConvConfig(backend="triton", block_c=256, token_block=64, num_warps=8),
+        ShortConvConfig(backend="triton", block_c=128, token_block=64, num_warps=1),
+        ShortConvConfig(backend="triton", block_c=256, token_block=32, num_warps=2),
+    ):
+        assert bad not in mid_audit
+        with pytest.raises(ValueError, match="element footprint"):
+            TUNING.validate_config(mid, bad, SM121)
+
+    # Boundary 64 elems/thread (8192 / 128 threads) stays legal in audit.
+    boundary_ok = ShortConvConfig(
+        backend="triton", block_c=128, token_block=64, num_warps=4
     )
-    assert oversized not in mid_audit
-    with pytest.raises(ValueError, match="element footprint"):
-        TUNING.validate_config(mid, oversized, SM121)
+    assert boundary_ok in mid_audit
+    TUNING.validate_config(mid, boundary_ok, SM121)
 
 
 def test_non_spec_decode_races_compact_triton_space_with_sm_fill_guard():

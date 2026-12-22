@@ -27,7 +27,6 @@ from ._tuning import (
     TUNING,
     ShortConvConfig,
     ShortConvQuery,
-    default_config,
 )
 
 _SCRATCH = frozenset(("gathered_state", "request_ids"))
@@ -398,7 +397,7 @@ class PreparedShortConv:
     query: ShortConvQuery
     device: torch.device
     programs: tuple
-    config: ShortConvConfig | None = None
+    config: ShortConvConfig
 
     def _check(self, tensors):
         for name, tensor, alignment in zip(
@@ -589,7 +588,7 @@ class PreparedShortConv:
             )
         )
         q, p = self.query, self.programs
-        c = self.config if self.config is not None else default_config(q, None)
+        c = self.config
         channels = triton.cdiv(q.channels, c.block_c)
         with torch.cuda.device(self.device):
             if c.backend == "cute":

@@ -41,6 +41,7 @@ _BLOCK_C_VALUES = (32, 64, 128, 256)
 _TOKEN_BLOCK_VALUES = (1, 4, 8, 16, 32, 64)
 _TRITON_WARPS = (1, 2, 4, 8)
 _MAX_TILED_ELEMENTS = 8_192
+_MAX_TILED_ELEMENTS_PER_THREAD = 64
 _VALID_MODES = frozenset(("decode", "prefill", "mixed"))
 _VALID_DTYPES = frozenset(("bfloat16", "float32"))
 _VALID_EFFORTS = frozenset(("off", "default", "audit"))
@@ -320,13 +321,16 @@ def _validate_config(
     if query.mode == "decode":
         if config.token_block != 1:
             raise ValueError("decode short convolution requires token_block=1")
-    elif (
-        config.token_block > 1
-        and config.token_block * config.block_c > _MAX_TILED_ELEMENTS
-    ):
-        raise ValueError(
-            "tiled short convolution exceeds the maximum per-program element footprint"
-        )
+    elif config.token_block > 1:
+        tile_elements = config.token_block * config.block_c
+        if (
+            tile_elements > _MAX_TILED_ELEMENTS
+            or tile_elements > _MAX_TILED_ELEMENTS_PER_THREAD * 32 * config.num_warps
+        ):
+            raise ValueError(
+                "tiled short convolution exceeds the maximum per-program or "
+                "per-thread element footprint"
+            )
 
 
 def _default_token_blocks(max_tokens: int) -> frozenset[int]:
@@ -374,9 +378,6 @@ def _tuning_parameters(
     default = default_config(query, device)
     default_payload = default.to_dict()
     is_spec_decode = query.mode == "decode" and query.max_speculative_tokens > 0
-    cute_available = is_spec_decode and any(
-        cute_speculative_legal(query, block_c) for block_c in _BLOCK_C_VALUES
-    )
     default_tbs = _default_token_blocks(query.max_tokens)
     sm_count = _device_sm_count(device)
     active_sms = sm_count if sm_count is not None else 48
@@ -392,7 +393,14 @@ def _tuning_parameters(
             return False
         if query.mode == "decode":
             return token_block == 1
-        return token_block == 1 or token_block * block_c <= _MAX_TILED_ELEMENTS
+        if token_block == 1:
+            return True
+        tile_elements = token_block * block_c
+        return (
+            tile_elements <= _MAX_TILED_ELEMENTS
+            and tile_elements
+            <= _MAX_TILED_ELEMENTS_PER_THREAD * 32 * choice["num_warps"]
+        )
 
     def _is_default_candidate(choice) -> bool:
         if (
@@ -406,7 +414,7 @@ def _tuning_parameters(
         token_block = choice["token_block"]
         num_warps = choice["num_warps"]
         if is_spec_decode:
-            if cute_available:
+            if default.backend == "cute":
                 # CuTe block_c=32 uses warp-only sync without CTA barriers and
                 # avoids cold-DRAM regressions from larger multi-warp tiles;
                 # wider CuTe block_c values and Triton remain reachable in audit.
