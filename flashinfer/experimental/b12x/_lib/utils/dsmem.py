@@ -211,6 +211,20 @@ def sm120_dsmem_split_eligible(num_splits: int) -> bool:
     return int(num_splits) in SM120_DSMEM_CLUSTER_SIZES
 
 
+def sm120_dsmem_env_disabled(
+    env_var: str | None = "B12X_TC_GEMV_DSMEM_SPLIT",
+) -> bool:
+    """Return True when DSMEM cluster split-K is explicitly disabled via env kill switch."""
+    if env_var is not None:
+        specific = parse_pdl_env(os.environ.get(env_var))
+        if specific is not None:
+            return not specific
+    global_override = parse_pdl_env(os.environ.get("B12X_SM120_DSMEM_SPLIT"))
+    if global_override is not None:
+        return not global_override
+    return False
+
+
 def sm120_dsmem_cluster_feasible(
     device: int | torch.device | str | None = None,
     *,
@@ -230,6 +244,27 @@ def sm120_dsmem_cluster_feasible(
     if get_active_sm_count(ordinal, stream=stream) < int(num_splits):
         return False
     return True
+
+
+def validate_explicit_dsmem_cluster(
+    device: int | torch.device | str | None,
+    *,
+    num_splits: int,
+    stream: object | None = None,
+    feasible_fn=None,
+) -> None:
+    """Validate explicit ``use_dsmem=True`` split count and live cluster feasibility."""
+    if not sm120_dsmem_split_eligible(num_splits):
+        raise ValueError(
+            f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {num_splits}"
+        )
+    check = sm120_dsmem_cluster_feasible if feasible_fn is None else feasible_fn
+    if not planning() and not check(device, num_splits=num_splits, stream=stream):
+        from b12x.preparation.types import CandidateResourceIneligibleError
+
+        raise CandidateResourceIneligibleError(
+            f"DSMEM cluster split-K (split_k={num_splits}) is not supported on device {device} / active stream context"
+        )
 
 
 def sm120_dsmem_split_enabled(
@@ -784,8 +819,10 @@ __all__ = [
     "sm120_dsmem_auto_requires_single_wave",
     "sm120_dsmem_cluster_feasible",
     "sm120_dsmem_context_key",
+    "sm120_dsmem_env_disabled",
     "sm120_dsmem_occupancy_ok",
     "sm120_dsmem_split_eligible",
     "sm120_dsmem_split_enabled",
+    "validate_explicit_dsmem_cluster",
     "validate_launcher_dsmem_cluster",
 ]

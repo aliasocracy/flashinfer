@@ -47,6 +47,7 @@ from b12x._lib.utils.dsmem import (
     sm120_dsmem_auto_enabled,
     sm120_dsmem_auto_requires_single_wave,
     sm120_dsmem_cluster_feasible,
+    validate_explicit_dsmem_cluster,
     validate_launcher_dsmem_cluster,
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
@@ -1997,21 +1998,11 @@ def compile_mxfp8_tc_gemv(
     else:
         resolved_dsmem = bool(use_dsmem)
         if resolved_dsmem:
-            from b12x._lib.compile_plan import planning
-            from b12x._lib.utils.dsmem import sm120_dsmem_split_eligible
-
-            if not sm120_dsmem_split_eligible(split_k):
-                raise ValueError(
-                    f"DSMEM cluster split-K requires split_k in (2, 4, 8), got {split_k}"
-                )
-            if not planning() and not sm120_dsmem_cluster_feasible(
-                ordinal, num_splits=split_k
-            ):
-                from b12x.preparation.types import CandidateResourceIneligibleError
-
-                raise CandidateResourceIneligibleError(
-                    f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
-                )
+            validate_explicit_dsmem_cluster(
+                ordinal,
+                num_splits=split_k,
+                feasible_fn=sm120_dsmem_cluster_feasible,
+            )
     launcher = _compile_mxfp8_tc_gemv_cached(
         ordinal,
         n,
@@ -2313,21 +2304,11 @@ def compile_mxfp8_tc_gemv_rope(
     else:
         resolved_dsmem = bool(use_dsmem)
         if resolved_dsmem:
-            from b12x._lib.compile_plan import planning
-            from b12x._lib.utils.dsmem import sm120_dsmem_split_eligible
-
-            if not sm120_dsmem_split_eligible(split_k):
-                raise ValueError(
-                    f"DSMEM cluster split-K requires split_k in (2, 4, 8), got {split_k}"
-                )
-            if not planning() and not sm120_dsmem_cluster_feasible(
-                ordinal, num_splits=split_k
-            ):
-                from b12x.preparation.types import CandidateResourceIneligibleError
-
-                raise CandidateResourceIneligibleError(
-                    f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
-                )
+            validate_explicit_dsmem_cluster(
+                ordinal,
+                num_splits=split_k,
+                feasible_fn=sm120_dsmem_cluster_feasible,
+            )
     launcher = _compile_mxfp8_tc_gemv_rope_cached(
         ordinal,
         n,

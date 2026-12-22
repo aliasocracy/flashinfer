@@ -73,18 +73,18 @@ def _device_sm_count(device) -> int | None:
     return sm_count
 
 
-def _tc_dsmem_env_disabled() -> bool:
-    """Return True when DSMEM cluster split-K is explicitly disabled via env kill switch."""
-    import os
-    from b12x._lib.utils.pdl import parse_pdl_env
-
-    specific = parse_pdl_env(os.environ.get("B12X_TC_GEMV_DSMEM_SPLIT"))
-    if specific is not None:
-        return not specific
-    global_override = parse_pdl_env(os.environ.get("B12X_SM120_DSMEM_SPLIT"))
-    if global_override is not None:
-        return not global_override
-    return False
+def _sm120_nvfp4_legacy_n128_upgrade(query, device, split_k: int) -> bool:
+    """Return True when SM120 wide NVFP4/MXFP4 M=17..96 uses n_per_cta=128."""
+    if not (
+        device is not None
+        and device.compute_capability == (12, 0)
+        and 17 <= query.num_tokens <= 96
+        and query.out_features % 128 == 0
+    ):
+        return False
+    sms = _device_sm_count(device)
+    min_n128_ctas = min(128, max(2, (sms * 3) // 2)) if sms is not None else 128
+    return (query.out_features // 128) * int(split_k) >= min_n128_ctas
 
 
 def _sm_relative_split_bounds(
@@ -624,7 +624,13 @@ def _tc_gemv_default_config(query, device=None):
     elif (
         chunks_per_split > 4
         and chunks_per_split % warps8_div == 0
-        and (query.num_tokens <= 16 or (device is not None and device.sm_count <= 64))
+        and (
+            query.num_tokens <= 16
+            or (
+                (_device_sm_count(device) or 0) > 0
+                and (_device_sm_count(device) or 0) <= 64
+            )
+        )
         and not (sm121 and n_per_cta == 16 and sk in (2, 4) and active_k <= 2048)
     ):
         warps = 8
@@ -714,7 +720,13 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
     else:
         sk = splits[0]
     if n_per_cta == 64:
-        warps = 8 if m > 32 else 4
+        if _sm120_nvfp4_legacy_n128_upgrade(
+            query, device, sk
+        ) and sk in nvfp4_a16_tc_gemv_splits(query, 128, device=device):
+            n_per_cta = 128
+            warps = 8
+        else:
+            warps = 8 if m > 32 else 4
     else:
         chunks_per_split = (k // 64) // sk
         if (
@@ -962,7 +974,7 @@ def _sm121_block_codec_default_config(query, device):
         return None
     if m > 64:
         return None
-    sms = device.sm_count
+    sms = _device_sm_count(device) or 48
     if n >= 128 * sms:
         if m <= 8:
             return BlockscaledConfig(
@@ -1004,7 +1016,7 @@ def _a16_default_config(query, device):
     if sm121_block_codec is not None:
         return sm121_block_codec
     m, n, k = query.num_tokens, query.out_features, query.in_features
-    sms = device.sm_count
+    sms = _device_sm_count(device) or 48
     iq2 = query.recipe in ("iq2_xs", "iq2_xxs", *PRQ_DENSE_CODECS)
     if query.recipe == "nrv2" and m == 1 and n >= k:
         return BlockscaledConfig(mode="a16", tile_m=1, tile_n=4, tile_k=256, split_k=1)
@@ -1737,11 +1749,7 @@ def _validate_config(query, config, device):
                 )
             from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
 
-            sm_count = (
-                int(device.sm_count)
-                if device is not None and getattr(device, "sm_count", None)
-                else 188
-            )
+            sm_count = _device_sm_count(device) or 188
             if (
                 streamk_required_bytes(
                     query.num_tokens,
@@ -1882,6 +1890,7 @@ def _tuning_parameters(query, device):
     from b12x._lib.utils.dsmem import (
         SM120_DSMEM_AUTO_CLUSTER_SIZES,
         SM120_DSMEM_CLUSTER_SIZES,
+        sm120_dsmem_env_disabled,
     )
     from ._mxfp8_tc_gemv import (
         effective_mxfp8_tc_gemv_warps,
@@ -1901,7 +1910,7 @@ def _tuning_parameters(query, device):
     tc_gemv = mxfp8_tc_gemv or nvfp4_tc_gemv or q8_tc_gemv or prq_tc_gemv
     sm120_plus = device is not None and device.compute_capability in ((12, 0), (12, 1))
     dev_sm_count = _device_sm_count(device)
-    dsmem_env_disabled = _tc_dsmem_env_disabled()
+    dsmem_env_disabled = sm120_dsmem_env_disabled()
     tc_act_bytes = _tc_gemv_activation_staging_bytes(query)
 
     def _legal_mxfp8_splits(tile_n: int, active_k: int) -> tuple[int, ...]:
@@ -1965,6 +1974,8 @@ def _tuning_parameters(query, device):
         )
         tc_n64_ok = False
         tc_splits_64 = ()
+        tc_n128_sm121 = False
+        tc_n128_sm120_legacy_sk = None
         tc_n128_ok = False
         tc_splits_128 = ()
     elif nvfp4_tc_gemv:
@@ -1995,7 +2006,20 @@ def _tuning_parameters(query, device):
         tc_splits_64 = (
             nvfp4_a16_tc_gemv_splits(query, 64, device=device) if tc_n64_ok else ()
         )
-        tc_n128_ok = query.out_features >= 1024 and query.num_tokens >= 9
+        tc_n128_sm121 = (
+            _is_sm121_device(device)
+            and query.out_features >= 1024
+            and query.num_tokens >= 9
+        )
+        tc_n128_sm120_legacy_sk = (
+            tc_splits_64[0]
+            if (
+                tc_splits_64
+                and _sm120_nvfp4_legacy_n128_upgrade(query, device, tc_splits_64[0])
+            )
+            else None
+        )
+        tc_n128_ok = tc_n128_sm121 or tc_n128_sm120_legacy_sk is not None
         tc_splits_128 = (
             nvfp4_a16_tc_gemv_splits(query, 128, device=device) if tc_n128_ok else ()
         )
@@ -2009,6 +2033,8 @@ def _tuning_parameters(query, device):
         tc_splits_32 = ()
         tc_n64_ok = False
         tc_splits_64 = ()
+        tc_n128_sm121 = False
+        tc_n128_sm120_legacy_sk = None
         tc_n128_ok = False
         tc_splits_128 = ()
         tc_active_k = query.padded_in_features
@@ -2070,11 +2096,7 @@ def _tuning_parameters(query, device):
         and query.activation_mode != "a16"
         and query.num_tokens >= 512
     )
-    sm_count_for_sk = (
-        int(device.sm_count)
-        if device is not None and getattr(device, "sm_count", None)
-        else 188
-    )
+    sm_count_for_sk = _device_sm_count(device) or 188
     sk_bytes_for_params = streamk_required_bytes(
         query.num_tokens,
         query.out_features,
@@ -2514,6 +2536,8 @@ def _tuning_parameters(query, device):
         elif tile_n == 128:
             if not tc_n128_ok or sk not in tc_splits_128:
                 return False
+            if not tc_n128_sm121 and sk != tc_n128_sm120_legacy_sk:
+                return False
             return warps == 8
         else:
             return False
@@ -2574,17 +2598,16 @@ def _tuning_parameters(query, device):
             return False
         if not (
             _is_sm121_device(device)
+            and not dsmem_env_disabled
             and dev_sm_count is not None
             and parameters["split_k"] in SM120_DSMEM_AUTO_CLUSTER_SIZES
             and dev_sm_count >= parameters["split_k"]
         ):
             return False
-        if query.recipe == "mxfp8":
-            return parameters["tile_n"] == 16
-        return query.recipe in ("nvfp4", "mxfp4")
+        return query.recipe in _DSMEM_TC_GEMV_RECIPES and parameters["tile_n"] == 16
 
     def compact_tc_gemv_evict_ck128(parameters):
-        return parameters["tc_gemv_evict_ck128"] is not True
+        return parameters["tc_gemv_evict_ck128"] is None
 
     dsmem_knob_eligible = (
         (mxfp8_tc_gemv or nvfp4_tc_gemv)
@@ -2597,18 +2620,14 @@ def _tuning_parameters(query, device):
         if not dsmem_knob_eligible
         else ((None, False) if dsmem_env_disabled else (None, False, True))
     )
-    evict_ck128_possible = (
-        nvfp4_tc_gemv
-        and (query.out_features * query.padded_in_features // 2) >= (16 << 20)
-        and (
-            any(
-                _nvfp4_tc_gemv_evict_ck128_applicable(query, 64, sk, 4)
-                for sk in tc_legal_64
-            )
-            or any(
-                _nvfp4_tc_gemv_evict_ck128_applicable(query, 128, sk, 8)
-                for sk in tc_legal_128
-            )
+    evict_ck128_possible = nvfp4_tc_gemv and (
+        any(
+            _nvfp4_tc_gemv_evict_ck128_applicable(query, 64, sk, 4)
+            for sk in tc_legal_64
+        )
+        or any(
+            _nvfp4_tc_gemv_evict_ck128_applicable(query, 128, sk, 8)
+            for sk in tc_legal_128
         )
     )
     evict_ck128_values = (None, False, True) if evict_ck128_possible else (None,)
@@ -2755,11 +2774,7 @@ def _equivalence(query, device, config):
                     streamk_should_auto_enable,
                 )
 
-                sm_c = (
-                    int(device.sm_count)
-                    if device is not None and getattr(device, "sm_count", None)
-                    else 188
-                )
+                sm_c = _device_sm_count(device) or 188
                 pv = (
                     "v15_241_sk"
                     if streamk_should_auto_enable(

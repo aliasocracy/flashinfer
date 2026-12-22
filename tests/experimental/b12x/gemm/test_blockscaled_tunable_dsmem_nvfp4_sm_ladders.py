@@ -284,11 +284,13 @@ def test_unified_tc_gemv_dsmem_validation_choices_kill_switches_and_memory(
             with pytest.raises(ValueError):
                 TUNING.validate_config(q, bad, SM121_48)
 
-        # SM121 default races (None, False) on split_k in (2, 4), never True.
+        # SM121 default races (None, False) ONLY on tile_n=16 split_k in (2, 4),
+        # never True and never duplicating non-DSMEM on tile_n in (32, 64, 128).
         def_121 = [
             c for _, c in TUNING.choices(q, SM121_48) if c.a16_backend == "tc_gemv"
         ]
         assert not any(c.tc_gemv_dsmem is True for c in def_121)
+        assert all(c.tc_gemv_dsmem is None for c in def_121 if c.tile_n != 16)
         for sk in (2, 4):
             assert {
                 c.tc_gemv_dsmem for c in def_121 if c.tile_n == 16 and c.split_k == sk
@@ -339,6 +341,8 @@ def test_unified_tc_gemv_dsmem_validation_choices_kill_switches_and_memory(
                             if c.a16_backend == "tc_gemv"
                         ]
                         assert not any(c.tc_gemv_dsmem is True for c in cands)
+                        if effort == "default":
+                            assert all(c.tc_gemv_dsmem is None for c in cands)
 
         # Memory requirements obey explicit tc_gemv_dsmem=True/False regardless of auto-DSMEM.
         decl = blockscaled.plan(q)
@@ -610,6 +614,29 @@ def test_nvfp4_tile_n128_and_evict_ck128_validation_choices_and_distinct_compile
             TUNING.validate_config(q_bad, cfg_bad, SM121_48)
 
     # 2. Default vs audit search-space reachability for tile_n=128 and tc_gemv_evict_ck128.
+    #    - tc_gemv_evict_ck128 stays None at default effort (preserving eviction-on)
+    #      and reaches {None, False, True} at audit effort on both SM121 and SM120.
+    #    - SM120 default_config preserves legacy n_per_cta=128 lowering on M=17..80, N>=16384
+    #      and keeps tile_n=128 audit-only on non-legacy SM120 shapes (e.g. M=32, N=8192).
+    assert TUNING.default_config(q_ck128, SM120_188).tile_n == 128
+    assert TUNING.default_config(q_ck128, SM120_188).mma_warps == 8
+    assert TUNING.default_config(q_ck128, SM121_48).tile_n == 64
+    q_sm120_non_legacy = _q("nvfp4", m=32, n=8192, k=2048)
+    assert TUNING.default_config(q_sm120_non_legacy, SM120_188).tile_n == 64
+    sm120_non_legacy_def = [
+        c
+        for _, c in TUNING.choices(q_sm120_non_legacy, SM120_188)
+        if c.a16_backend == "tc_gemv"
+    ]
+    sm120_non_legacy_aud = [
+        c
+        for _, c in TUNING.choices(
+            replace(q_sm120_non_legacy, autotune_effort="audit"), SM120_188
+        )
+        if c.a16_backend == "tc_gemv"
+    ]
+    assert 128 not in {c.tile_n for c in sm120_non_legacy_def}
+    assert 128 in {c.tile_n for c in sm120_non_legacy_aud}
     for dev in (SM121_48, SM120_188):
         def_cands = [
             c for _, c in TUNING.choices(q_ck128, dev) if c.a16_backend == "tc_gemv"
@@ -624,7 +651,7 @@ def test_nvfp4_tile_n128_and_evict_ck128_validation_choices_and_distinct_compile
             c.tc_gemv_evict_ck128
             for c in def_cands
             if c.tile_n == 128 and c.split_k == 1
-        } == {None, False}
+        } == {None}
         assert {
             c.tc_gemv_evict_ck128
             for c in aud_cands
@@ -994,6 +1021,39 @@ def test_nvfp4_mxfp4_tile_n128_evict_ck128_and_dsmem_gpu_parity_and_cudagraph(
                 assert_close(out2, src2.float() @ dec2.T)
 
         assert dsmem_keys[False] != dsmem_keys[True]
+
+    # 3. NVFP4 & MXFP4 split_k=8 explicit tc_gemv_dsmem=True GPU parity (4 blocks * 8 = 32 CTAs <= 48 SMs).
+    for recipe in ("nvfp4", "mxfp4"):
+        m8, n8, k8 = 8, 64, 2048
+        torch.manual_seed(6425 if recipe == "nvfp4" else 6426)
+        w8, dec8, _ = (
+            _make_mxfp4_weight(n8, k8)
+            if recipe == "mxfp4"
+            else make_weight("nvfp4", n8, k8)
+        )
+        src8 = (torch.randn((m8, k8), device=device) * 0.25).to(torch.bfloat16)
+        out8 = torch.full((m8, n8), float("nan"), device=device, dtype=torch.bfloat16)
+        cfg8 = BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=16,
+            tile_k=64,
+            split_k=8,
+            mma_warps=4,
+            a16_backend="tc_gemv",
+            tc_gemv_dsmem=True,
+        )
+        with prepared_execution(
+            src8, w8, activation_mode="a16", out=out8, workspace=None, config=cfg8
+        ) as (_, plan8):
+            assert (
+                getattr(plan8.prepared.state.programs["gemm"], "use_dsmem", None)
+                is True
+            )
+            blockscaled.mm(src8, w8, out=out8, workspace=None, plan=plan8)
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(out8).all()
+            assert_close(out8, src8.float() @ dec8.T)
 
 
 def test_blockscaled_limit_active_sm_count_40_and_live_preparation_session_gpu(
