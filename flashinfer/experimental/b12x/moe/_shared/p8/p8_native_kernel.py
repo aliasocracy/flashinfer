@@ -94,8 +94,8 @@ from b12x.moe.fused_moe._impl import (
 from b12x._lib.utils.device import (
     current_cuda_stream,
     effective_cooperative_sms,
+    get_active_sm_count,
     get_hardware_info,
-    get_visible_sm_count,
 )
 from b12x.moe._shared.p8.options import GLM53_SERVING_OPTIONS, P8RuntimeOptions
 
@@ -1662,7 +1662,7 @@ class P8NativeTPMoE:
         effective_sms = effective_cooperative_sms(
             self.device,
             reserve_sms,
-            available_sms=get_visible_sm_count(self.device),
+            available_sms=get_active_sm_count(self.device),
         )
         config_mac = 0 if config is None else config.mac
         noncoop_grouped = bool(is_m16_1plane or is_m64_prefill)
@@ -2072,7 +2072,7 @@ class P8NativeTPMoE:
         effective_sms = effective_cooperative_sms(
             self.device,
             reserve_sms,
-            available_sms=get_visible_sm_count(self.device),
+            available_sms=get_active_sm_count(self.device),
         )
         config_mac = 0 if config is None else config.mac
         noncoop_grouped = bool(is_m16_1plane or is_m64_prefill)

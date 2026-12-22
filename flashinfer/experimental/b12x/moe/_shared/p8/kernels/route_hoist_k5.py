@@ -370,22 +370,80 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         base_tasks: Int32,
         input_k128_tiles: Int32,
         allocated_scale_bytes: Int64,
+        sm_budget: Int32 | None = None,
     ) -> Int32:
         split_k = Int32(1)
         if cutlass.const_expr(self._split_k_supported()):
+            eff_sm = Int32(188)
+            if cutlass.const_expr(sm_budget is not None):
+                eff_sm = sm_budget
+            if eff_sm < Int32(1):
+                eff_sm = Int32(1)
             cand = Int32(1)
-            if base_tasks <= Int32(64) and (input_k128_tiles % Int32(10)) == Int32(0):
-                cand = Int32(10)
-            elif base_tasks <= Int32(64) and (input_k128_tiles & Int32(3)) == Int32(0):
-                cand = Int32(8)
-            elif base_tasks <= Int32(144) and (input_k128_tiles % Int32(5)) == Int32(0):
-                cand = Int32(5)
-            elif base_tasks <= Int32(640) and (input_k128_tiles & Int32(3)) == Int32(0):
-                cand = Int32(4)
-            elif base_tasks <= Int32(1024) and (input_k128_tiles & Int32(3)) == Int32(
-                0
-            ):
-                cand = Int32(2)
+            if eff_sm >= Int32(188):
+                if base_tasks <= Int32(64) and (input_k128_tiles % Int32(10)) == Int32(
+                    0
+                ):
+                    cand = Int32(10)
+                elif base_tasks <= Int32(64) and (input_k128_tiles & Int32(3)) == Int32(
+                    0
+                ):
+                    cand = Int32(8)
+                elif base_tasks <= Int32(144) and (
+                    input_k128_tiles % Int32(5)
+                ) == Int32(0):
+                    cand = Int32(5)
+                elif base_tasks <= Int32(640) and (
+                    input_k128_tiles & Int32(3)
+                ) == Int32(0):
+                    cand = Int32(4)
+                elif base_tasks <= Int32(1024) and (
+                    input_k128_tiles & Int32(3)
+                ) == Int32(0):
+                    cand = Int32(2)
+            else:
+                wave_ctas = eff_sm * Int32(4)
+                if base_tasks <= wave_ctas:
+                    # Single-wave regime on smaller SM budgets: cap split_k so
+                    # base_tasks * split_k stays within one 4-CTA/SM wave,
+                    # preserving single_wave=1 early PDL and avoiding
+                    # work-stealing loop overhead.
+                    if (
+                        base_tasks * Int32(10) <= wave_ctas
+                        and base_tasks <= Int32(64)
+                        and (input_k128_tiles % Int32(10)) == Int32(0)
+                    ):
+                        cand = Int32(10)
+                    elif (
+                        base_tasks * Int32(8) <= wave_ctas
+                        and base_tasks <= Int32(64)
+                        and (input_k128_tiles & Int32(3)) == Int32(0)
+                    ):
+                        cand = Int32(8)
+                    elif (
+                        base_tasks * Int32(5) <= wave_ctas
+                        and base_tasks <= Int32(144)
+                        and (input_k128_tiles % Int32(5)) == Int32(0)
+                    ):
+                        cand = Int32(5)
+                    elif base_tasks * Int32(4) <= wave_ctas and (
+                        input_k128_tiles & Int32(3)
+                    ) == Int32(0):
+                        cand = Int32(4)
+                    elif base_tasks * Int32(2) <= wave_ctas and (
+                        input_k128_tiles & Int32(3)
+                    ) == Int32(0):
+                        cand = Int32(2)
+                elif base_tasks <= Int32(640) and (
+                    input_k128_tiles & Int32(3)
+                ) == Int32(0):
+                    # Multi-wave regime: retain split-K tail smoothing across
+                    # heterogeneous per-expert rates and work-stealing waves.
+                    cand = Int32(4)
+                elif base_tasks <= Int32(1024) and (
+                    input_k128_tiles & Int32(3)
+                ) == Int32(0):
+                    cand = Int32(2)
             if cand > Int32(1):
                 partials_base = self._split_k_partials_base(
                     num_routes, input_k128_tiles
@@ -436,7 +494,11 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 * Int64(input_k128_tiles * Int32(16))
             )
             split_k = self._choose_split_k(
-                num_routes, base_tasks, input_k128_tiles, allocated_scale_bytes
+                num_routes,
+                base_tasks,
+                input_k128_tiles,
+                allocated_scale_bytes,
+                sm_budget,
             )
             grid_z = base_tasks * split_k
             if cutlass.const_expr(self.num_warps == 4 and self.p8_pipeline_stages == 2):
@@ -475,6 +537,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 input_k128_tiles,
                 intermediate_tiles,
                 packed_w13_tiles,
+                sm_budget,
             ).launch(
                 grid=(1, 1, grid_z),
                 block=[self.threads_per_cta, 1, 1],
@@ -508,6 +571,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 input_k128_tiles,
                 intermediate_tiles,
                 packed_w13_tiles,
+                sm_budget,
             ).launch(
                 grid=(1, 1, grid_z),
                 block=[self.threads_per_cta, 1, 1],
@@ -4312,6 +4376,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         input_k128_tiles: Int32,
         intermediate_tiles: Int32,
         packed_w13_tiles: Int32,
+        sm_budget: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         _, _, bidz = cute.arch.block_idx()
@@ -4443,7 +4508,11 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             )
             partials_base = self._split_k_partials_base(num_routes, input_k128_tiles)
             split_k = self._choose_split_k(
-                num_routes, base_tasks, input_k128_tiles, allocated_scale_bytes
+                num_routes,
+                base_tasks,
+                input_k128_tiles,
+                allocated_scale_bytes,
+                sm_budget,
             )
             active_base_tasks = base_tasks
             if cutlass.const_expr(getattr(self, "p8_grouped_rp2", False)):
