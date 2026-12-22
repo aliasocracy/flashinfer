@@ -257,6 +257,29 @@ def create_l2_evict_first_policy(*, loc=None, ip=None) -> Uint64:
 
 
 @dsl_user_op
+def create_l2_evict_normal_policy(*, loc=None, ip=None) -> Uint64:
+    """Synthesize an L2 evict-normal cache descriptor for multi-pass reuse.
+
+    Used by decode kernels when an active expert receives more routes than fit in
+    one ``token_chunk`` SMEM pass (``count > token_chunk``) so weights remain
+    L2-resident across consecutive chunk passes.
+    """
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_normal.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def ld_global_nc_l2evict_u8(
     addr: Int64, policy: Uint64, *, loc=None, ip=None
 ) -> Uint32:

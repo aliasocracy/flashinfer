@@ -16,11 +16,13 @@ import textwrap
 
 import pytest
 
-from b12x._lib.source_dependencies import callable_sources, source_dependencies
-from b12x.moe.situ_moe import _decode_mxfp8 as dm
-from b12x.moe.situ_moe import _decode_nvfp4 as dn
-from b12x.moe.situ_moe import _math as sm
-from b12x.moe.situ_moe import _prefill as pf
+pytest.importorskip("cutlass")
+
+from b12x._lib.source_dependencies import callable_sources, source_dependencies  # noqa: E402
+from b12x.moe.situ_moe import _decode_mxfp8 as dm  # noqa: E402
+from b12x.moe.situ_moe import _decode_nvfp4 as dn  # noqa: E402
+from b12x.moe.situ_moe import _math as sm  # noqa: E402
+from b12x.moe.situ_moe import _prefill as pf  # noqa: E402
 
 _PACKAGE_ROOT = Path(sm.__file__).resolve().parents[2]
 _PTXAS_MIN_VERSION = (12, 9)
@@ -88,11 +90,22 @@ def _called_names(tree: ast.AST) -> set[str]:
     return names
 
 
-def test_l2_evict_first_policy_ptx_and_side_effects() -> None:
-    ptx, constraints, has_side_effects = _extract_ptx_template(
-        sm.create_l2_evict_first_policy
-    )
-    assert ptx == "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;"
+@pytest.mark.parametrize(
+    ("helper", "expected_ptx"),
+    [
+        (
+            sm.create_l2_evict_first_policy,
+            "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
+        ),
+        (
+            sm.create_l2_evict_normal_policy,
+            "createpolicy.fractional.L2::evict_normal.b64 $0, 1.0;",
+        ),
+    ],
+)
+def test_l2_policy_helpers_ptx_and_side_effects(helper, expected_ptx: str) -> None:
+    ptx, constraints, has_side_effects = _extract_ptx_template(helper)
+    assert ptx == expected_ptx
     assert constraints == "=l"
     assert has_side_effects is False
 
@@ -143,12 +156,15 @@ def test_streaming_load_helpers_have_exact_ptx_and_side_effects(
     assert has_side_effects is True
 
 
-def test_updated_situ_moe_kernels_hoist_policy_once_per_cta() -> None:
+def test_updated_situ_moe_kernels_hoist_policy_and_gate_multichunk_decode() -> None:
+    decode_kernels = (
+        dm.SituDecodeFC1MXFP8Kernel,
+        dm.SituDecodeFC2MXFP8Kernel,
+        dn.SituDecodeFC1NVFP4Kernel,
+        dn.SituDecodeFC2NVFP4Kernel,
+    )
     for cls, policy_fn_name in (
-        (dm.SituDecodeFC1MXFP8Kernel, "create_l2_evict_first_policy"),
-        (dm.SituDecodeFC2MXFP8Kernel, "create_l2_evict_first_policy"),
-        (dn.SituDecodeFC1NVFP4Kernel, "create_l2_evict_first_policy"),
-        (dn.SituDecodeFC2NVFP4Kernel, "create_l2_evict_first_policy"),
+        *((k, "create_l2_evict_first_policy") for k in decode_kernels),
         (pf.SituPrefillNVFP4Kernel, "_create_pure_l2_evict_first_policy"),
     ):
         kernel_fn = _method_node(cls, "kernel")
@@ -166,6 +182,18 @@ def test_updated_situ_moe_kernels_hoist_policy_once_per_cta() -> None:
             f"{cls.__name__} must synthesize policy once per CTA"
         )
 
+    # All 4 decode kernels select evict_normal when count > token_chunk (outside loops).
+    for cls in decode_kernels:
+        kernel_fn = _method_node(cls, "kernel")
+        normal_calls = _calls_by_name(kernel_fn, "create_l2_evict_normal_policy")
+        assert len(normal_calls) == 1, (
+            f"{cls.__name__} must gate multi-chunk decode with create_l2_evict_normal_policy"
+        )
+        for node in ast.walk(kernel_fn):
+            if isinstance(node, (ast.For, ast.While)):
+                assert _calls_by_name(node, "create_l2_evict_normal_policy") == []
+                assert _calls_by_name(node, "create_l2_evict_first_policy") == []
+
     # Inner helpers consume the CTA-hoisted policy instead of synthesizing their own.
     for helper in (
         dm._accum_mxfp8_v4_chunk,
@@ -174,6 +202,7 @@ def test_updated_situ_moe_kernels_hoist_policy_once_per_cta() -> None:
     ):
         tree = _parse_object_ast(helper)
         assert _calls_by_name(tree, "create_l2_evict_first_policy") == []
+        assert _calls_by_name(tree, "create_l2_evict_normal_policy") == []
         assert "l2_policy" in inspect.signature(helper).parameters
 
 
@@ -194,7 +223,7 @@ def test_decode_and_csf_loads_route_through_evict_first_while_reused_loads_stay_
             f"{sorted(plain_nc_names & called)}"
         )
 
-    # Decode MXFP8: L1-cached L2::evict_first on weights & UE8M0 scales; activations coherent.
+    # Decode MXFP8: L1-cached L2::cache_hint on weights & UE8M0 scales; activations coherent.
     dm_called = _called_names(_parse_module_ast(dm))
     assert {
         "ld_global_nc_l2evict_v4_u32",
@@ -203,7 +232,7 @@ def test_decode_and_csf_loads_route_through_evict_first_while_reused_loads_stay_
     } <= dm_called
     assert {"ld_global_v4_u32", "ld_global_u8"} <= dm_called
 
-    # Decode NVFP4: L1-cached L2::evict_first on weights & CSF/dense slab decode; activations coherent.
+    # Decode NVFP4: L1-cached L2::cache_hint on weights & CSF/dense slab decode; activations coherent.
     dn_called = _called_names(_parse_module_ast(dn))
     assert {
         "ld_global_nc_l2evict_v2_u32",
@@ -339,7 +368,8 @@ def test_streaming_ptx_templates_assemble_cleanly_for_sm12x(
     if ptxas is None:
         pytest.skip("ptxas >= 12.9 not available in CPU environment")
 
-    policy_ptx, _, _ = _extract_ptx_template(sm.create_l2_evict_first_policy)
+    ef_ptx, _, _ = _extract_ptx_template(sm.create_l2_evict_first_policy)
+    en_ptx, _, _ = _extract_ptx_template(sm.create_l2_evict_normal_policy)
     u8_l2, _, _ = _extract_ptx_template(sm.ld_global_nc_l2evict_u8)
     u16_l2, _, _ = _extract_ptx_template(sm.ld_global_nc_l2evict_u16_zext_u32)
     u32_l2, _, _ = _extract_ptx_template(sm.ld_global_nc_l2evict_u32)
@@ -348,14 +378,15 @@ def test_streaming_ptx_templates_assemble_cleanly_for_sm12x(
     v4_na, _, _ = _extract_ptx_template(sm.ld_global_nc_noalloc_l2evict_v4_u32)
 
     insns = [
-        policy_ptx.replace("$0", "%rd2"),
+        ef_ptx.replace("$0", "%rd2"),
+        en_ptx.replace("$0", "%rd3"),
         u8_l2.replace("$0", "%r0").replace("$1", "%rd0").replace("$2", "%rd2"),
-        u16_l2.replace("$0", "%r1").replace("$1", "%rd0+2").replace("$2", "%rd2"),
+        u16_l2.replace("$0", "%r1").replace("$1", "%rd0+2").replace("$2", "%rd3"),
         u32_l2.replace("$0", "%r2").replace("$1", "%rd0+4").replace("$2", "%rd2"),
         v2_l2.replace("$0", "%r3")
         .replace("$1", "%r4")
         .replace("$2", "%rd0+8")
-        .replace("$3", "%rd2"),
+        .replace("$3", "%rd3"),
         v4_l2.replace("$0", "%r5")
         .replace("$1", "%r6")
         .replace("$2", "%r7")
@@ -378,7 +409,7 @@ def test_streaming_ptx_templates_assemble_cleanly_for_sm12x(
 .target {arch}
 .address_size 64
 .visible .entry situ_moe_evict_smoke(.param .u64 src, .param .u64 dst) {{
-    .reg .b64 %rd<3>;
+    .reg .b64 %rd<4>;
     .reg .b32 %r<13>;
     ld.param.u64 %rd0, [src];
     ld.param.u64 %rd1, [dst];

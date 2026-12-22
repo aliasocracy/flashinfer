@@ -5,9 +5,10 @@
 
 Targets Inkling 2 Mini MXFP8 expert layers (L20-23, block-32 UE8M0 E4M3) for
 decode batch sizes (M <= 16):
-  - Coalesced 256B/128B ``ld.global.nc.L2::cache_hint.v4.u32`` (with CTA-hoisted
-    ``L2::evict_first`` policy) weight streaming with register reuse across up to 4
-    routed tokens per active expert.
+  - Coalesced 256B/128B ``ld.global.nc.L2::cache_hint.v4.u32`` weight streaming
+    with register reuse across up to ``token_chunk`` routed tokens per active expert
+    (``L2::evict_first`` when ``count <= token_chunk``; ``L2::evict_normal`` when
+    multiple chunk passes re-read the expert weights).
   - Vectorized 16B ``ld_shared_v4_u32`` activation staging/reads combining 4x
     ``e4m3x4_dot_f32`` per ``_scale_dot_ue8m0`` and warp-hoisted 32-bit/16-bit
     global UE8M0 weight-scale loads (4x-8x fewer global scale loads).
@@ -35,6 +36,7 @@ from b12x._lib.intrinsics.memory import (
 
 from ._math import (
     create_l2_evict_first_policy,
+    create_l2_evict_normal_policy,
     e4m3x4_dot_f32,
     ld_global_nc_l2evict_u16_zext_u32,
     ld_global_nc_l2evict_u32,
@@ -258,7 +260,7 @@ class SituDecodeFC1MXFP8Kernel:
         tile = Int32(cute.arch.block_idx()[0])
         slot = Int32(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
-        l2_policy = create_l2_evict_first_policy()
+        l2_evict_first = create_l2_evict_first_policy()
 
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
@@ -267,6 +269,14 @@ class SituDecodeFC1MXFP8Kernel:
         count = mActiveCounts[slot]
 
         if expert >= Int32(0) and count > Int32(0):
+            l2_policy = l2_evict_first
+            if const_expr(self.max_tokens > self.token_chunk):
+                l2_evict_normal = create_l2_evict_normal_policy()
+                l2_policy = (
+                    l2_evict_first
+                    if count <= Int32(self.token_chunk)
+                    else l2_evict_normal
+                )
             smem = cutlass.memory.SmemAllocator()
             storage = smem.allocate(self._get_shared_storage_cls())
             act_base = shared_ptr_to_u32(storage.payload.data_ptr())
@@ -487,13 +497,21 @@ class SituDecodeFC2MXFP8Kernel:
         tile = Int32(cute.arch.block_idx()[0])
         slot = Int32(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
-        l2_policy = create_l2_evict_first_policy()
+        l2_evict_first = create_l2_evict_first_policy()
 
         # Route metadata and weight/scale addresses were ready before quant_fc2.
         expert = mActiveExperts[slot]
         count = mActiveCounts[slot]
 
         if expert >= Int32(0) and count > Int32(0):
+            l2_policy = l2_evict_first
+            if const_expr(self.max_tokens > self.token_chunk):
+                l2_evict_normal = create_l2_evict_normal_policy()
+                l2_policy = (
+                    l2_evict_first
+                    if count <= Int32(self.token_chunk)
+                    else l2_evict_normal
+                )
             smem = cutlass.memory.SmemAllocator()
             storage = smem.allocate(self._get_shared_storage_cls())
             act_base = shared_ptr_to_u32(storage.payload.data_ptr())
