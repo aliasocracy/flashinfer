@@ -363,6 +363,19 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             base = aligned
         return base
 
+    def _grouped_rp2_wave_ctas_per_sm(self) -> int:
+        """CTAs per SM in one resident wave of the grouped RP2 FC1 kernel."""
+        if (
+            self.num_warps == 4
+            and self.p8_pipeline_stages == 2
+            and self._use_fast_warp_rp2_epilogue()
+            and getattr(self, "p8_grouped_rp2", False)
+        ):
+            return 4
+        if getattr(self, "p8_grouped_rp2", False):
+            return 2
+        return 4
+
     @cute.jit
     def _choose_split_k(
         self,
@@ -402,12 +415,17 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 ) == Int32(0):
                     cand = Int32(2)
             else:
-                wave_ctas = eff_sm * Int32(4)
-                if base_tasks <= wave_ctas:
-                    # Single-wave regime on smaller SM budgets: cap split_k so
-                    # base_tasks * split_k stays within one 4-CTA/SM wave,
-                    # preserving single_wave=1 early PDL and avoiding
-                    # work-stealing loop overhead.
+                wave_ctas = eff_sm * Int32(self._grouped_rp2_wave_ctas_per_sm())
+                single_wave_cap = wave_ctas
+                if single_wave_cap > Int32(144):
+                    single_wave_cap = Int32(144)
+                if base_tasks <= single_wave_cap:
+                    # Single-wave small-task regime on smaller SM budgets: cap
+                    # split_k so base_tasks * split_k stays within one resident
+                    # wave (preserving single_wave=1 early PDL and avoiding
+                    # work-stealing loop overhead). Bounding to <= 144 keeps
+                    # base_tasks in [145, 640] on the multi-wave split_k=4 rung
+                    # so 148-187 active-SM budgets have no 4 -> 1 cliff.
                     if (
                         base_tasks * Int32(10) <= wave_ctas
                         and base_tasks <= Int32(64)
@@ -507,15 +525,15 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     and getattr(self, "p8_grouped_rp2", False)
                 ):
                     min_blocks = 4
-                    max_grid_4 = sm_budget * Int32(4)
-                    if grid_z > max_grid_4:
-                        grid_z = max_grid_4
+                    max_grid = sm_budget * Int32(self._grouped_rp2_wave_ctas_per_sm())
+                    if grid_z > max_grid:
+                        grid_z = max_grid
                 else:
                     min_blocks = 3
             elif cutlass.const_expr(getattr(self, "p8_grouped_rp2", False)):
-                max_grid_2 = sm_budget * Int32(2)
-                if grid_z > max_grid_2:
-                    grid_z = max_grid_2
+                max_grid = sm_budget * Int32(self._grouped_rp2_wave_ctas_per_sm())
+                if grid_z > max_grid:
+                    grid_z = max_grid
             self.kernel(
                 cute.recast_tensor(packed_a_storage, cutlass.Uint32),
                 scale_storage,

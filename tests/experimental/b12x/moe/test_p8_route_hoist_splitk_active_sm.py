@@ -7,7 +7,6 @@ import contextlib
 import inspect
 import textwrap
 import types
-from types import SimpleNamespace
 
 import cutlass
 import pytest
@@ -70,111 +69,204 @@ def _bind_cpu_route_hoist_k5(
 def test_choose_split_k_preserves_exact_188sm_thresholds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """At sm_budget >= 188 (and when omitted), _choose_split_k is bit-exact with 188-SM thresholds."""
-    kernel = _bind_cpu_route_hoist_k5(monkeypatch)
+    """At sm_budget >= 188 (and when omitted), _choose_split_k is bit-exact across warp/stage configs."""
     huge_scale = 1 << 30
-    for k128 in (40, 32, 30, 25, 22):
-        for base_tasks in range(1, 1100):
-            expected = _reference_188_split_k(base_tasks, k128)
-            assert (
-                kernel._choose_split_k(8, base_tasks, k128, huge_scale) == expected
-            ), (k128, base_tasks, "default")
-            for sm_budget in (188, 192, 256):
-                got = kernel._choose_split_k(8, base_tasks, k128, huge_scale, sm_budget)
-                assert got == expected, (k128, base_tasks, sm_budget)
+    for num_warps, stages in ((4, 2), (8, 2), (4, 3), (8, 3)):
+        kernel = _bind_cpu_route_hoist_k5(
+            monkeypatch, num_warps=num_warps, p8_pipeline_stages=stages
+        )
+        for k128 in (40, 32, 30, 25, 22):
+            for base_tasks in range(1, 1100):
+                expected = _reference_188_split_k(base_tasks, k128)
+                assert (
+                    kernel._choose_split_k(8, base_tasks, k128, huge_scale) == expected
+                ), (num_warps, stages, k128, base_tasks, "default")
+                for sm_budget in (188, 192, 256):
+                    got = kernel._choose_split_k(
+                        8, base_tasks, k128, huge_scale, sm_budget
+                    )
+                    assert got == expected, (
+                        num_warps,
+                        stages,
+                        k128,
+                        base_tasks,
+                        sm_budget,
+                    )
 
 
-def test_choose_split_k_single_wave_bounds_and_monotonicity(
+def test_choose_split_k_single_wave_bounds_residency_and_no_148_187_cliff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """For 0 < sm_budget < 188, single-wave shapes keep base_tasks * split_k <= sm_budget * 4."""
-    kernel = _bind_cpu_route_hoist_k5(monkeypatch)
+    """Verify residency-matched wave_ctas, monotonicity across 1..256 SMs, and no 4->1 cliff on 148..187 SMs."""
     huge_scale = 1 << 30
-    sm_counts = (1, 8, 16, 24, 32, 40, 44, 48, 70, 84, 128, 170, 188, 256)
 
-    for k128 in (40, 32, 30, 25, 22):
-        for sm_budget in sm_counts:
-            eff = max(1, sm_budget)
-            wave_ctas = eff * 4
+    # Verify _grouped_rp2_wave_ctas_per_sm matches actual grouped RP2 residency.
+    for num_warps, stages, grouped_rp2, expected_ctas in (
+        (4, 2, True, 4),
+        (8, 2, True, 2),
+        (4, 3, True, 2),
+        (8, 3, True, 2),
+        (4, 2, False, 4),
+        (8, 3, False, 4),
+    ):
+        kernel = _bind_cpu_route_hoist_k5(
+            monkeypatch,
+            num_warps=num_warps,
+            p8_pipeline_stages=stages,
+            p8_grouped_rp2=grouped_rp2,
+        )
+        assert kernel._grouped_rp2_wave_ctas_per_sm() == expected_ctas
 
-            # Inside the single-wave regime (base_tasks <= wave_ctas), split_k must
-            # stay non-increasing in base_tasks and preserve base_tasks * split_k <= wave_ctas.
-            prev_split = 10
-            for bt in range(1, min(wave_ctas, 752) + 1):
-                got = kernel._choose_split_k(8, bt, k128, huge_scale, sm_budget)
-                assert got in (1, 2, 4, 5, 8, 10)
-                ref_188 = _reference_188_split_k(bt, k128)
-                assert got <= ref_188, (k128, sm_budget, bt, got, ref_188)
-                if eff < 188:
-                    assert bt * got <= wave_ctas, (
-                        f"overflowed single wave: k128={k128}, sm={sm_budget}, bt={bt}, sk={got}"
-                    )
-                    assert got <= prev_split, (
-                        f"non-monotonic in base_tasks: k128={k128}, sm={sm_budget}, bt={bt}"
-                    )
-                prev_split = got
+    for num_warps, stages in ((4, 2), (8, 2), (4, 3), (8, 3)):
+        kernel = _bind_cpu_route_hoist_k5(
+            monkeypatch,
+            num_warps=num_warps,
+            p8_pipeline_stages=stages,
+            p8_grouped_rp2=True,
+        )
+        ctas_per_sm = 4 if (num_warps == 4 and stages == 2) else 2
 
-            # Beyond one wave (base_tasks > wave_ctas), multi-wave tail smoothing
-            # retains split_k=4 (<=640), 2 (<=1024), 1 (>1024) when k128 % 4 == 0.
-            if eff < 188:
-                for bt in (wave_ctas + 1, 216, 432, 640, 641, 864, 1024, 1025):
-                    if bt <= wave_ctas:
+        for k128 in (40, 32, 30, 25, 22):
+            # Full 1..256 SM sweep checking invariants and no 4 -> 1 cliff for base_tasks in [145, 640].
+            for sm_budget in range(1, 257):
+                wave_ctas = sm_budget * ctas_per_sm
+                single_wave_cap = min(wave_ctas, 144)
+
+                # Inside the small-task single-wave regime (bt <= min(wave_ctas, 144)),
+                # split_k must be non-increasing in bt and keep bt * split_k <= wave_ctas.
+                prev_split = 10
+                for bt in range(1, single_wave_cap + 1):
+                    got = kernel._choose_split_k(8, bt, k128, huge_scale, sm_budget)
+                    assert got in (1, 2, 4, 5, 8, 10)
+                    assert got <= _reference_188_split_k(bt, k128)
+                    if sm_budget < 188:
+                        assert bt * got <= wave_ctas, (
+                            f"overflowed wave: w={num_warps}, s={stages}, k128={k128}, "
+                            f"sm={sm_budget}, bt={bt}, sk={got}"
+                        )
+                        assert got <= prev_split, (
+                            f"non-monotonic in bt: w={num_warps}, s={stages}, "
+                            f"k128={k128}, sm={sm_budget}, bt={bt}"
+                        )
+                    prev_split = got
+
+                # Outside single_wave_cap (including all base_tasks in [145, 640] on 148..187 SMs),
+                # multi-wave split-K must match the exact 4/2/1 tail-smoothing rungs (no 4->1 cliff).
+                for bt in (
+                    single_wave_cap + 1,
+                    145,
+                    192,
+                    216,
+                    432,
+                    640,
+                    641,
+                    864,
+                    1024,
+                    1025,
+                ):
+                    if bt <= single_wave_cap or sm_budget >= 188:
                         continue
                     got = kernel._choose_split_k(8, bt, k128, huge_scale, sm_budget)
                     if (k128 & 3) == 0:
                         expected_mw = 4 if bt <= 640 else (2 if bt <= 1024 else 1)
                     else:
                         expected_mw = 1
-                    assert got == expected_mw, (k128, sm_budget, bt, got, expected_mw)
+                    assert got == expected_mw, (
+                        num_warps,
+                        stages,
+                        k128,
+                        sm_budget,
+                        bt,
+                        got,
+                        expected_mw,
+                    )
 
-        # Across increasing SM budgets while staying inside single-wave (bt <= sm*4),
-        # split_k must be monotonically non-decreasing in sm_budget.
-        for bt in (1, 8, 16, 32, 48, 54, 64, 96, 108, 128, 144, 192):
-            prev_sm_split = 1
-            for sm_budget in sm_counts:
-                if sm_budget < 188 and bt > sm_budget * 4:
-                    continue
-                got = kernel._choose_split_k(8, bt, k128, huge_scale, sm_budget)
-                assert got >= prev_sm_split, (
-                    f"non-monotonic in sm_budget: k128={k128}, bt={bt}, sm={sm_budget}"
-                )
-                prev_sm_split = got
+            # Across increasing SM budgets in 1..256 while inside single_wave_cap,
+            # split_k must be monotonically non-decreasing in sm_budget.
+            for bt in (1, 8, 16, 24, 32, 48, 54, 64, 96, 108, 128, 144):
+                prev_sm_split = 1
+                for sm_budget in range(1, 257):
+                    if sm_budget < 188 and bt > min(sm_budget * ctas_per_sm, 144):
+                        continue
+                    got = kernel._choose_split_k(8, bt, k128, huge_scale, sm_budget)
+                    assert got >= prev_sm_split, (
+                        f"non-monotonic in sm_budget: w={num_warps}, s={stages}, "
+                        f"k128={k128}, bt={bt}, sm={sm_budget}"
+                    )
+                    prev_sm_split = got
 
-    # Non-positive sm_budget clamps to 1 SM cleanly.
-    for bad_sm in (0, -1, -48):
-        for bt in (1, 2, 4, 32):
-            assert kernel._choose_split_k(
-                8, bt, 40, huge_scale, bad_sm
-            ) == kernel._choose_split_k(8, bt, 40, huge_scale, 1)
+        # Non-positive sm_budget clamps to 1 SM cleanly.
+        for bad_sm in (0, -1, -48):
+            for bt in (1, 2, 4, 32):
+                assert kernel._choose_split_k(
+                    8, bt, 40, huge_scale, bad_sm
+                ) == kernel._choose_split_k(8, bt, 40, huge_scale, 1)
 
 
-def test_choose_split_k_gb10_48sm_decode_shapes(
+def test_choose_split_k_gb10_48sm_and_reserved_sm_shapes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """48-SM GB10 preserves single_wave=1 for bt <= 192 and multi-wave smoothing for bt > 192."""
-    kernel = _bind_cpu_route_hoist_k5(monkeypatch)
+    """Check 48-SM GB10 (fc1_warps=4 and fc1_warps=8) plus 148/170/180-SM reserved-SM preservation."""
     huge_scale = 1 << 30
 
-    # DeepSeek-V4.1 inline-CSF (H=5120 -> k128=40, topk=6, I=1152 -> 9 tiles).
-    assert kernel._choose_split_k(6, 54, 40, huge_scale, 48) == 2
-    assert kernel._choose_split_k(12, 108, 40, huge_scale, 48) == 1
-    assert kernel._choose_split_k(24, 216, 40, huge_scale, 48) == 4
-    assert kernel._choose_split_k(48, 432, 40, huge_scale, 48) == 4
-    assert kernel._choose_split_k(96, 864, 40, huge_scale, 48) == 2
+    # 1. 48-SM GB10 with fc1_warps=4, stages=2 (4 CTAs/SM -> wave_ctas=192, single_wave_cap=144).
+    k_w4 = _bind_cpu_route_hoist_k5(
+        monkeypatch, num_warps=4, p8_pipeline_stages=2, p8_grouped_rp2=True
+    )
+    # DSv4.1 TP2 (k128=40, K=6, I=1152 -> 9 tiles).
+    assert k_w4._choose_split_k(6, 54, 40, huge_scale, 48) == 2
+    assert k_w4._choose_split_k(12, 108, 40, huge_scale, 48) == 1
+    assert k_w4._choose_split_k(24, 216, 40, huge_scale, 48) == 4
+    assert k_w4._choose_split_k(48, 432, 40, huge_scale, 48) == 4
+    assert k_w4._choose_split_k(96, 864, 40, huge_scale, 48) == 2
+    # GLM-5.3 Flash (k128=32, K=8, I=512/1024).
+    assert k_w4._choose_split_k(8, 32, 32, huge_scale, 48) == 4
+    assert k_w4._choose_split_k(16, 64, 32, huge_scale, 48) == 2
+    assert k_w4._choose_split_k(32, 128, 32, huge_scale, 48) == 1
+    assert k_w4._choose_split_k(64, 256, 32, huge_scale, 48) == 4
+    assert k_w4._choose_split_k(64, 512, 32, huge_scale, 48) == 4
+    assert k_w4._choose_split_k(128, 1024, 32, huge_scale, 48) == 2
+    # Tiny decode shapes still reach split_k=10/8/5.
+    assert k_w4._choose_split_k(4, 16, 40, huge_scale, 48) == 10
+    assert k_w4._choose_split_k(4, 16, 32, huge_scale, 48) == 8
+    assert k_w4._choose_split_k(4, 24, 32, huge_scale, 48) == 8
+    assert k_w4._choose_split_k(4, 36, 40, huge_scale, 48) == 5
 
-    # GLM-5.3 Flash (H=4096 -> k128=32, topk=8, I=512 -> 4 tiles, I=1024 -> 8 tiles).
-    assert kernel._choose_split_k(8, 32, 32, huge_scale, 48) == 4
-    assert kernel._choose_split_k(16, 64, 32, huge_scale, 48) == 2
-    assert kernel._choose_split_k(32, 128, 32, huge_scale, 48) == 1
-    assert kernel._choose_split_k(64, 256, 32, huge_scale, 48) == 4
-    assert kernel._choose_split_k(64, 512, 32, huge_scale, 48) == 4
-    assert kernel._choose_split_k(128, 1024, 32, huge_scale, 48) == 2
+    # 2. 48-SM GB10 with SM121 default fc1_warps=8 (2 CTAs/SM -> wave_ctas=96, single_wave_cap=96).
+    for num_warps, stages in ((8, 2), (4, 3), (8, 3)):
+        k_w8 = _bind_cpu_route_hoist_k5(
+            monkeypatch,
+            num_warps=num_warps,
+            p8_pipeline_stages=stages,
+            p8_grouped_rp2=True,
+        )
+        # Single-wave shapes (bt <= 96): keep bt * sk <= 96.
+        assert k_w8._choose_split_k(4, 8, 40, huge_scale, 48) == 10
+        assert k_w8._choose_split_k(4, 12, 32, huge_scale, 48) == 8
+        assert k_w8._choose_split_k(4, 16, 40, huge_scale, 48) == 5
+        assert k_w8._choose_split_k(4, 24, 32, huge_scale, 48) == 4
+        assert k_w8._choose_split_k(8, 32, 32, huge_scale, 48) == 2
+        assert k_w8._choose_split_k(6, 54, 40, huge_scale, 48) == 1
+        assert k_w8._choose_split_k(16, 64, 32, huge_scale, 48) == 1
+        # Multi-wave shapes (bt > 96): preserve multi-wave split_k=4/2 smoothing.
+        assert k_w8._choose_split_k(12, 108, 40, huge_scale, 48) == 4
+        assert k_w8._choose_split_k(32, 128, 32, huge_scale, 48) == 4
+        assert k_w8._choose_split_k(24, 216, 40, huge_scale, 48) == 4
+        assert k_w8._choose_split_k(48, 432, 40, huge_scale, 48) == 4
+        assert k_w8._choose_split_k(96, 864, 40, huge_scale, 48) == 2
 
-    # Tiny decode shapes (bt * 10 <= 192 or bt * 8 <= 192) still reach split_k=10/8.
-    assert kernel._choose_split_k(4, 16, 40, huge_scale, 48) == 10
-    assert kernel._choose_split_k(4, 16, 32, huge_scale, 48) == 8
-    assert kernel._choose_split_k(4, 24, 32, huge_scale, 48) == 8
-    assert kernel._choose_split_k(4, 36, 40, huge_scale, 48) == 5
+    # 3. 148-SM SM103, 170-SM SM120, and 180-SM (188 with reserve_sms=8) keep split_k=4 on [145, 640].
+    for sm in (148, 170, 180, 187):
+        for bt in (145, 192, 256, 432, 640):
+            assert k_w4._choose_split_k(32, bt, 40, huge_scale, sm) == 4
+            assert k_w4._choose_split_k(32, bt, 32, huge_scale, sm) == 4
+        # At 180 SMs (reserve_sms=8 on 188-SM GPU), wave_ctas=720 preserves 188-SM across all bt!
+        if sm == 180:
+            for k128 in (40, 32):
+                for bt in (1, 32, 64, 108, 144, 145, 432, 640, 864, 1024, 1025):
+                    assert k_w4._choose_split_k(
+                        8, bt, k128, huge_scale, 180
+                    ) == _reference_188_split_k(bt, k128)
 
 
 def test_split_k_scratch_capacity_bounds_and_fallback(
@@ -187,54 +279,61 @@ def test_split_k_scratch_capacity_bounds_and_fallback(
         (288, 4096, 1024, 8),
         (4, 4096, 512, 8),
     ):
-        kernel = _bind_cpu_route_hoist_k5(monkeypatch, num_topk=topk, rp2_stride=192)
-        k128 = hidden // 128
-        inter_tiles = intermediate // 128
-        for tokens in (1, 2, 4, 8, 16):
-            layout = p8_launch_layout(
-                tokens=tokens,
-                tile_m=16,
-                direct=True,
-                intermediate=intermediate,
-                hidden=hidden,
-                experts=experts,
-                topk=topk,
-                grouped_scales=False,
+        for num_warps, stages in ((4, 2), (8, 2)):
+            kernel = _bind_cpu_route_hoist_k5(
+                monkeypatch,
+                num_topk=topk,
                 rp2_stride=192,
+                num_warps=num_warps,
+                p8_pipeline_stages=stages,
             )
-            num_routes = tokens * topk
-            base_tasks = num_routes * inter_tiles
-            allocated_scale_bytes = (experts + 1 + num_routes) * 16 * (k128 * 16)
-            assert layout.region("scale_flat").nbytes >= allocated_scale_bytes
-
-            partials_base = kernel._split_k_partials_base(num_routes, k128)
-            for sm_budget in (16, 40, 44, 48, 84, 128, 170, 188):
-                split_k = kernel._choose_split_k(
-                    num_routes, base_tasks, k128, allocated_scale_bytes, sm_budget
+            k128 = hidden // 128
+            inter_tiles = intermediate // 128
+            for tokens in (1, 2, 4, 8, 16):
+                layout = p8_launch_layout(
+                    tokens=tokens,
+                    tile_m=16,
+                    direct=True,
+                    intermediate=intermediate,
+                    hidden=hidden,
+                    experts=experts,
+                    topk=topk,
+                    grouped_scales=False,
+                    rp2_stride=192,
                 )
-                if split_k > 1:
-                    need_bytes = partials_base + base_tasks * split_k * 1024
-                    assert need_bytes <= allocated_scale_bytes
-                    assert need_bytes <= layout.region("scale_flat").nbytes
+                num_routes = tokens * topk
+                base_tasks = num_routes * inter_tiles
+                allocated_scale_bytes = (experts + 1 + num_routes) * 16 * (k128 * 16)
+                assert layout.region("scale_flat").nbytes >= allocated_scale_bytes
 
-            # Tight scratch (1 byte short of required partials) must fall back to split_k=1.
-            sk_48 = kernel._choose_split_k(
-                num_routes, base_tasks, k128, allocated_scale_bytes, 48
-            )
-            if sk_48 > 1:
-                need_bytes = partials_base + base_tasks * sk_48 * 1024
-                assert (
-                    kernel._choose_split_k(
-                        num_routes, base_tasks, k128, need_bytes - 1, 48
+                partials_base = kernel._split_k_partials_base(num_routes, k128)
+                for sm_budget in (16, 40, 44, 48, 84, 128, 148, 170, 188):
+                    split_k = kernel._choose_split_k(
+                        num_routes, base_tasks, k128, allocated_scale_bytes, sm_budget
                     )
-                    == 1
+                    if split_k > 1:
+                        need_bytes = partials_base + base_tasks * split_k * 1024
+                        assert need_bytes <= allocated_scale_bytes
+                        assert need_bytes <= layout.region("scale_flat").nbytes
+
+                # Tight scratch (1 byte short of required partials) must fall back to split_k=1.
+                sk_48 = kernel._choose_split_k(
+                    num_routes, base_tasks, k128, allocated_scale_bytes, 48
                 )
+                if sk_48 > 1:
+                    need_bytes = partials_base + base_tasks * sk_48 * 1024
+                    assert (
+                        kernel._choose_split_k(
+                            num_routes, base_tasks, k128, need_bytes - 1, 48
+                        )
+                        == 1
+                    )
 
 
 def test_route_hoist_k5_call_threads_sm_budget_to_kernel_and_grid_z(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Host __call__ threads sm_budget into both _choose_split_k and self.kernel on all branches."""
+    """Host __call__ threads sm_budget and matches wave_ctas_per_sm grid caps across warp/stage configs."""
 
     class _FakeTensor:
         def __init__(self, shape: tuple[int, ...]):
@@ -242,9 +341,18 @@ def test_route_hoist_k5_call_threads_sm_budget_to_kernel_and_grid_z(
 
     monkeypatch.setattr(rhk5.cute, "recast_tensor", lambda t, _dtype: t)
 
-    for split_k_enabled in (True, False):
+    for split_k_enabled, num_warps, stages in (
+        (True, 4, 2),
+        (True, 8, 2),
+        (True, 4, 3),
+        (False, 4, 2),
+    ):
         kernel = _bind_cpu_route_hoist_k5(
-            monkeypatch, p8_grouped_rp2=True, split_k_enabled=split_k_enabled
+            monkeypatch,
+            p8_grouped_rp2=True,
+            num_warps=num_warps,
+            p8_pipeline_stages=stages,
+            split_k_enabled=split_k_enabled,
         )
         recorded: list[tuple[tuple, dict]] = []
 
@@ -259,8 +367,8 @@ def test_route_hoist_k5_call_threads_sm_budget_to_kernel_and_grid_z(
         dummy = _FakeTensor((1,))
         alpha = _FakeTensor((384,))
         # M=2, topk=6 -> 12 routes, inter_tiles=9 -> base_tasks=108, k128=40.
-        # At 48 SMs: single-wave split_k=1 -> grid_z=108; at 188 SMs: split_k=5 -> grid_z=540.
         task_expert = _FakeTensor((12,))
+        ctas_per_sm = kernel._grouped_rp2_wave_ctas_per_sm()
 
         for sm_budget in (0, 48, 188):
             recorded.clear()
@@ -294,10 +402,13 @@ def test_route_hoist_k5_call_threads_sm_budget_to_kernel_and_grid_z(
             # Final argument to kernel(...) is sm_budget so device matches host.
             assert k_args[-1] == expected_sm
             if split_k_enabled:
-                expected_split = (
-                    5 if expected_sm == 188 else (1 if expected_sm == 48 else 4)
-                )
-                expected_grid_z = min(108 * expected_split, expected_sm * 4)
+                if expected_sm == 188:
+                    expected_split = 5
+                elif expected_sm == 48 and ctas_per_sm == 4:
+                    expected_split = 1
+                else:
+                    expected_split = 4
+                expected_grid_z = min(108 * expected_split, expected_sm * ctas_per_sm)
                 assert launch_kw["grid"] == (1, 1, expected_grid_z)
             else:
                 assert launch_kw["grid"] == (1, 1, expected_sm * kernel.cta_budget)
@@ -495,15 +606,15 @@ def test_dynamic_backend_m64_prefill_forwards_effective_mac_to_prologue(
     assert captured == {"prologue_mac": 44, "phase1_mac": 44, "phase2_mac": 44}
 
 
-def test_p8_native_kernel_uses_get_active_sm_count_on_both_launch_paths(
+def test_p8_native_kernel_uses_effective_cooperative_sms_on_both_launch_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """run_routed_fc1_fc2 and forward use get_active_sm_count and honor limit_active_sm_count/Green Contexts."""
+    """run_routed_fc1_fc2 and forward delegate directly to effective_cooperative_sms -> get_active_sm_count."""
     from b12x.moe._shared.p8.options import P8RuntimeOptions
     from b12x.moe._shared.p8.plan import P8ProgramSpec
 
-    assert p8_native_kernel.get_active_sm_count is device_utils.get_active_sm_count
     assert not hasattr(p8_native_kernel, "get_visible_sm_count")
+    assert not hasattr(p8_native_kernel, "get_active_sm_count")
 
     class _FakeCudaTensor(torch.Tensor):
         @staticmethod
@@ -559,14 +670,14 @@ def test_p8_native_kernel_uses_get_active_sm_count_on_both_launch_paths(
     monkeypatch.setattr(p8_native_kernel, "_gptr", lambda *_a, **_kw: 0)
     monkeypatch.setattr(p8_native_kernel, "current_cuda_stream", lambda: object())
 
-    active_sm_calls: list[torch.device] = []
+    active_sm_calls: list[tuple[object, object]] = []
     real_get_active = device_utils.get_active_sm_count
 
     def _spy_get_active(device=None, **kwargs):
-        active_sm_calls.append(device)
+        active_sm_calls.append((device, kwargs.get("available_sms")))
         return real_get_active(device, **kwargs)
 
-    monkeypatch.setattr(p8_native_kernel, "get_active_sm_count", _spy_get_active)
+    monkeypatch.setattr(device_utils, "get_active_sm_count", _spy_get_active)
 
     checked_macs: list[int] = []
     compiled_macs: list[int] = []
@@ -697,7 +808,7 @@ def test_p8_native_kernel_uses_get_active_sm_count_on_both_launch_paths(
                     prepacked_input=False,
                     reserve_sms=reserve_sms,
                 )
-                assert active_sm_calls == [dev]
+                assert active_sm_calls == [(dev, None)]
                 assert checked_macs == [expected_mac]
                 assert compiled_macs == [expected_mac]
 
@@ -713,13 +824,13 @@ def test_p8_native_kernel_uses_get_active_sm_count_on_both_launch_paths(
                     scratch=scratch,
                     reserve_sms=reserve_sms,
                 )
-                assert active_sm_calls == [dev]
+                assert active_sm_calls == [(dev, None)]
                 assert checked_macs == [expected_mac]
                 assert compiled_macs == [expected_mac]
 
 
 def test_p8_route_hoist_splitk_and_m64_prologue_cuda_parity_and_graph() -> None:
-    """CUDA parity for SM-relative split-K decode and M64 prefill across active SM budgets and CUDAGraph."""
+    """CUDA parity for SM-relative split-K decode (fc1_warps=4 and 8) and M64 prefill across active SM budgets."""
     require_b12x()
     if torch.cuda.get_device_capability()[0] < 12:
         pytest.skip("requires SM120/SM121 Blackwell GPU")
@@ -756,9 +867,13 @@ def test_p8_route_hoist_splitk_and_m64_prologue_cuda_parity_and_graph() -> None:
         options=opts,
     )
 
-    # Compile direct RP2 decode (M=1..16), unsplit direct reference (direct_tile_m=32),
+    # Compile direct RP2 decode (fc1_warps=4 and fc1_warps=8), unsplit reference (direct_tile_m=32),
     # and grouped M64 prefill (M=512..1024).
     rt.install_compiled_programs(compile_p8_programs(rt.program_spec, 16, 0), 16)
+    cfg_w8 = P8LaunchConfig(fc1_warps=8)
+    rt.install_compiled_programs(
+        compile_p8_programs(rt.launch_spec(cfg_w8), 16, 0), 16, cfg_w8
+    )
     cfg_unsplit = P8LaunchConfig(direct_tile_m=32)
     unsplit_spec = rt.launch_spec(cfg_unsplit)
     rt.install_compiled_programs(
@@ -773,9 +888,8 @@ def test_p8_route_hoist_splitk_and_m64_prologue_cuda_parity_and_graph() -> None:
     scratch_ref = torch.full((spec_ref.nbytes,), 0x5A, dtype=torch.uint8, device=dev)
     scratch_pre = torch.full((spec_pre.nbytes,), 0x5A, dtype=torch.uint8, device=dev)
 
-    # 1. Direct RP2 decode across M in {1, 2, 4, 8, 16} (bt = 54, 108, 216, 432, 864):
-    # verify parity against unsplit direct_tile_m=32 reference, limit_active_sm_count(24),
-    # and CUDA graph capture/replay with NaN-poisoned outputs.
+    # 1. Direct RP2 decode across M in {1, 2, 4, 8, 16} (bt = 54, 108, 216, 432, 864)
+    # for both fc1_warps=4 (4 CTAs/SM) and fc1_warps=8 (2 CTAs/SM).
     for m in (1, 2, 4, 8, 16):
         torch.manual_seed(300 + m)
         x = torch.randn(m, hidden, device=dev, dtype=torch.bfloat16) * 0.25
@@ -787,38 +901,43 @@ def test_p8_route_hoist_splitk_and_m64_prologue_cuda_parity_and_graph() -> None:
 
         out_ref = torch.full_like(x, float("nan"))
         rt(x, w, ids, out=out_ref, scratch=scratch_ref, config=cfg_unsplit)
-
-        out_full = torch.full_like(x, float("nan"))
-        rt(x, w, ids, out=out_full, scratch=scratch_dec)
-
-        out_lim = torch.full_like(x, float("nan"))
-        with device_utils.limit_active_sm_count(24, device=0):
-            rt(x, w, ids, out=out_lim, scratch=scratch_dec)
-
-        # CUDA graph capture and replay at full active SMs.
-        out_graph = torch.full_like(x, float("nan"))
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            rt(x, w, ids, out=out_graph, scratch=scratch_dec)
-        out_graph.fill_(float("nan"))
-        scratch_dec.fill_(0x5A)
-        graph.replay()
         torch.cuda.synchronize()
-
         assert torch.isfinite(out_ref).all()
-        assert torch.isfinite(out_full).all()
-        assert torch.isfinite(out_lim).all()
-        assert torch.isfinite(out_graph).all()
         rms = float(out_ref.float().pow(2).mean().sqrt().item())
         assert rms > 0.05
-        # Relative tolerance accommodates FP32 split-K reduction order vs unsplit accumulation.
-        assert (
-            float((out_full.float() - out_ref.float()).abs().max().item()) / rms <= 0.05
-        )
-        assert (
-            float((out_lim.float() - out_ref.float()).abs().max().item()) / rms <= 0.05
-        )
-        assert torch.equal(out_graph, out_full)
+
+        for cfg in (None, cfg_w8):
+            out_full = torch.full_like(x, float("nan"))
+            rt(x, w, ids, out=out_full, scratch=scratch_dec, config=cfg)
+
+            out_lim = torch.full_like(x, float("nan"))
+            with device_utils.limit_active_sm_count(24, device=0):
+                rt(x, w, ids, out=out_lim, scratch=scratch_dec, config=cfg)
+
+            out_graph = torch.full_like(x, float("nan"))
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    rt(x, w, ids, out=out_graph, scratch=scratch_dec, config=cfg)
+                out_graph.fill_(float("nan"))
+                scratch_dec.fill_(0x5A)
+                graph.replay()
+                torch.cuda.synchronize()
+            finally:
+                graph.reset()
+
+            assert torch.isfinite(out_full).all()
+            assert torch.isfinite(out_lim).all()
+            assert torch.isfinite(out_graph).all()
+            assert (
+                float((out_full.float() - out_ref.float()).abs().max().item()) / rms
+                <= 0.05
+            )
+            assert (
+                float((out_lim.float() - out_ref.float()).abs().max().item()) / rms
+                <= 0.05
+            )
+            assert torch.equal(out_graph, out_full)
 
     # 2. Grouped M64 prefill across M in {512, 1024} (exercising SM-scaled input_grid and route_grid):
     # verify full-SM eager, limit_active_sm_count(24), Green Context (16 SMs), and CUDAGraph parity.
@@ -846,12 +965,15 @@ def test_p8_route_hoist_splitk_and_m64_prologue_cuda_parity_and_graph() -> None:
 
         out_graph = torch.full_like(x, float("nan"))
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            rt(x, w, ids, out=out_graph, scratch=scratch_pre)
-        out_graph.fill_(float("nan"))
-        scratch_pre.fill_(0x5A)
-        graph.replay()
-        torch.cuda.synchronize()
+        try:
+            with torch.cuda.graph(graph):
+                rt(x, w, ids, out=out_graph, scratch=scratch_pre)
+            out_graph.fill_(float("nan"))
+            scratch_pre.fill_(0x5A)
+            graph.replay()
+            torch.cuda.synchronize()
+        finally:
+            graph.reset()
 
         assert torch.isfinite(out_full).all()
         assert torch.isfinite(out_lim).all()
