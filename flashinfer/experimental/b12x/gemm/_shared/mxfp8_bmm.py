@@ -46,7 +46,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
-from functools import lru_cache
 from collections.abc import Iterable
 from typing import Optional, Tuple
 
@@ -82,16 +81,24 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import register_program_cache
+from ._mxfp8_bmm_policy import (
+    MAX_M as _MAX_M,
+    PREFILL_MIN_M as _PREFILL_MIN_M,
+    QUALIFIED_BATCHES as _QUALIFIED_BATCHES,
+    QUALIFIED_GEOMETRIES as _POLICY_QUALIFIED_GEOMETRIES,
+    SCHEDULE_SPECS as _SCHEDULE_SPECS,
+    TILE_K as _TILE_K,
+    TILE_N as _TILE_N,
+    TINY_CTA_THREADS as _CTA_THREADS,
+    TINY_STAGES as _STAGES,
+    default_prefill_tile_config as _default_prefill_tile_config,
+    supports_ptx92_e4m3_to_bf16 as _supports_ptx92_e4m3_to_bf16,
+    tiny_tile_m_for_m as _tile_m_for_m,
+)
 
 # ---------------------------------------------------------------------------
 # Qualified tile configuration: tiny-M tiles and a 3-stage cp.async pipeline.
 # ---------------------------------------------------------------------------
-_TILE_N = 128
-_TILE_K = 64
-_STAGES = 3
-_CTA_THREADS = 128  # 4 warps; each warp owns a 32-wide N slice of the tile.
-_MAX_M = 4096
-_PREFILL_MIN_M = 64
 _KERNEL_ID = "gemm.bmm.mxfp8"
 _KERNEL_VERSION = 3
 _MLA_QUERY_KERNEL_ID = "gemm.mla_query_projection.mxfp8"
@@ -2220,60 +2227,58 @@ _LAUNCH_CACHE: dict[tuple[object, ...], _Mxfp8Launch] = {}
 _MLA_QUERY_LAUNCH_CACHE: dict[tuple[object, ...], _Mxfp8Launch] = {}
 register_program_cache(_LAUNCH_CACHE)
 register_program_cache(_MLA_QUERY_LAUNCH_CACHE)
-_QUALIFIED_BATCHES = frozenset((8, 16, 32, 64))
 _QUALIFIED_GEOMETRIES = {
-    _BMajor.N: frozenset(((192, 512), (256, 512))),
-    _BMajor.K: frozenset(((512, 256),)),
+    _BMajor.N: _POLICY_QUALIFIED_GEOMETRIES["n"],
+    _BMajor.K: _POLICY_QUALIFIED_GEOMETRIES["k"],
 }
-
-
-def _tile_m_for_m(m: int) -> int:
-    return 16 if int(m) <= 16 else 32
-
-
-@lru_cache(maxsize=1)
-def _supports_ptx92_e4m3_to_bf16() -> bool:
-    """Return True when the active CUDA/PTX toolchain supports PTX 9.2 (CUDA >= 13.2)
-    ``cvt.rn.bf16x2.e4m3x2`` on SM120a."""
-    try:
-        from cuda.bindings import nvrtc
-
-        status, major, minor = nvrtc.nvrtcVersion()
-        if int(status) == 0:
-            return (int(major), int(minor)) >= (13, 2)
-    except Exception:
-        pass
-    cuda_ver = getattr(torch.version, "cuda", None) or ""
-    parts = cuda_ver.split(".")
-    try:
-        if len(parts) >= 2:
-            return (int(parts[0]), int(parts[1])) >= (13, 2)
-    except ValueError:
-        pass
-    return False
 
 
 def _prefill_tile_config(
     *, b_major: _BMajor, groups: int, m: int, n: int, k: int
 ) -> Optional[tuple[int, int, int, int, int]]:
     """Return (tile_m, tile_n, tile_k, stages, m_warps) for prefill M >= 64."""
-    del k
-    m_i = int(m)
-    if m_i < _PREFILL_MIN_M or not _supports_ptx92_e4m3_to_bf16():
+    return _default_prefill_tile_config(
+        b_major=b_major.name.lower(),
+        groups=groups,
+        m=m,
+        n=n,
+        k=k,
+        ptx92_supported=_supports_ptx92_e4m3_to_bf16(),
+    )
+
+
+def _resolve_schedule_prefill_config(
+    *,
+    schedule: Optional[str],
+    b_major: _BMajor,
+    groups: int,
+    m: int,
+    n: int,
+    k: int,
+) -> Optional[tuple[int, int, int, int, int]]:
+    if schedule is None:
+        return _prefill_tile_config(b_major=b_major, groups=groups, m=m, n=n, k=k)
+    spec = _SCHEDULE_SPECS.get(schedule)
+    if spec is None:
+        raise ValueError(f"unsupported MXFP8 BMM schedule {schedule!r}")
+    if spec.variant == "tiny":
         return None
-    groups_i = int(groups)
-    n_i = int(n)
-    m_tiles_128 = (m_i + 127) // 128
-    if (
-        b_major is _BMajor.K
-        and m_i >= 128
-        and n_i % 256 == 0
-        and groups_i * (n_i // 256) * m_tiles_128 >= 256
-    ):
-        return (128, 256, _TILE_K, 2, 2)
-    if m_i >= 128 and groups_i * (n_i // 128) * m_tiles_128 >= 256:
-        return (128, 128, _TILE_K, 2, 2)
-    return (64, 128, _TILE_K, 2, 1)
+    if not _supports_ptx92_e4m3_to_bf16():
+        raise ValueError(
+            f"MXFP8 BMM schedule {schedule!r} requires PTX 9.2 (CUDA/NVRTC >= 13.2)"
+        )
+    if int(n) % spec.tile_n != 0 or int(k) % spec.tile_k != 0:
+        raise ValueError(
+            f"MXFP8 BMM schedule {schedule!r} is incompatible with N={n}, K={k}"
+        )
+    assert spec.tile_m is not None
+    return (
+        int(spec.tile_m),
+        int(spec.tile_n),
+        int(spec.tile_k),
+        int(spec.stages),
+        int(spec.m_warps),
+    )
 
 
 def _compile(
@@ -2284,9 +2289,12 @@ def _compile(
     n: int,
     k: int,
     device: torch.device,
+    schedule: Optional[str] = None,
 ) -> _Mxfp8Launch:
     device_index = int(device.index if device.index is not None else 0)
-    prefill_cfg = _prefill_tile_config(b_major=b_major, groups=groups, m=m, n=n, k=k)
+    prefill_cfg = _resolve_schedule_prefill_config(
+        schedule=schedule, b_major=b_major, groups=groups, m=m, n=n, k=k
+    )
     if prefill_cfg is not None:
         tile_m, tile_n, tile_k, stages, m_warps = prefill_cfg
         cta_threads = 32 * m_warps * (tile_n // 32)
