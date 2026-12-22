@@ -1319,10 +1319,15 @@ def test_draft_lm_nvfp4_wide_n_policy_and_mhc_knobs(monkeypatch):
     monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", raising=False)
     monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", raising=False)
     monkeypatch.delenv("B12X_MHC_RO_M8_K_STEPS", raising=False)
-    assert split_lagged_cluster_size(41) == 4
-    assert split_lagged_cluster_size(42) == 2
-    assert split_lagged_cluster_size(64) == 2
-    assert split_lagged_cluster_size(65) == 1
+    assert split_lagged_cluster_size(41, sm_count=188) == 4
+    assert split_lagged_cluster_size(42, sm_count=188) == 2
+    assert split_lagged_cluster_size(64, sm_count=188) == 2
+    assert split_lagged_cluster_size(65, sm_count=188) == 1
+    assert split_lagged_cluster_size(5, sm_count=48) == 8
+    assert split_lagged_cluster_size(6, sm_count=48) == 4
+    assert split_lagged_cluster_size(10, sm_count=48) == 4
+    assert split_lagged_cluster_size(16, sm_count=48) == 2
+    assert split_lagged_cluster_size(22, sm_count=48) == 1
     assert mhc_ro_m8_k_steps(5120) == 2
     assert readonly_fn_m8_grid_ctas(5120, 188) == 80
     assert readonly_fn_m8_grid_ctas(5120, 48) == 40

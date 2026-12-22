@@ -57,6 +57,7 @@ from b12x._lib.intrinsics.sync import st_release_gpu_u32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
     _active_green_ctx_sm_count,
+    active_sm_count_limit,
     clamp_sm_count,
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
@@ -270,8 +271,11 @@ def cluster_allreduce_transport(tokens: int, world_size: int) -> str:
     return "rsag"
 
 
+_DEFAULT_MHC_POST_YNORM_CLUSTER8_MAX_M = 16
 _DEFAULT_MHC_POST_YNORM_CLUSTER4_MAX_M = 41
 _DEFAULT_MHC_POST_YNORM_CLUSTER2_MAX_M = 64
+_SPLIT_LAGGED_CLUSTER_REF_SMS = 188
+_SPLIT_LAGGED_CLUSTER_MAX_HEADROOM = 24
 _DEFAULT_MHC_RO_M8_K_STEPS = 2
 _DEFAULT_MHC_RO_K_STEPS = 2
 
@@ -281,10 +285,10 @@ def mhc_posty_early_pdl_enabled() -> bool:
     return True
 
 
-def _parse_nonneg_int_env(name: str, default: int) -> int:
+def _parse_optional_nonneg_int_env(name: str) -> int | None:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
-        return default
+        return None
     try:
         val = int(raw.strip())
     except ValueError as exc:
@@ -294,30 +298,89 @@ def _parse_nonneg_int_env(name: str, default: int) -> int:
     return val
 
 
-def mhc_post_ynorm_cluster4_max_m() -> int:
+def _resolve_active_sm_count(
+    sm_count: int | None = None,
+    *,
+    device: torch.device | int | str | None = None,
+) -> int | None:
+    """Resolve active SM count from explicit ``sm_count``, ``device``, active CUDA device, or process cap."""
+    if sm_count is not None:
+        if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
+            raise ValueError(f"sm_count must be a positive integer, got {sm_count!r}")
+        return int(sm_count)
+    if device is not None:
+        normalized = torch.device(device) if isinstance(device, str) else device
+        return _available_sm_count(normalized)
+    if torch.cuda.is_available():
+        ordinal = int(torch.cuda.current_device()) if torch.cuda.is_initialized() else 0
+        resolved = _available_sm_count(ordinal)
+        if resolved is not None:
+            return resolved
+    return active_sm_count_limit(None)
+
+
+def _split_lagged_cluster_sm_budget(sm_count: int) -> int:
+    """Return CTA budget for ``ClusterMhcPostYNorm`` reserving proportional headroom up to 24 SMs."""
+    if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
+        raise ValueError(f"sm_count must be a positive integer, got {sm_count!r}")
+    sm_i = int(sm_count)
+    headroom = min(
+        _SPLIT_LAGGED_CLUSTER_MAX_HEADROOM,
+        (sm_i * _SPLIT_LAGGED_CLUSTER_MAX_HEADROOM) // _SPLIT_LAGGED_CLUSTER_REF_SMS,
+    )
+    return max(0, sm_i - headroom)
+
+
+def _split_lagged_cluster_thresholds(
+    sm_count: int | None = None,
+    *,
+    cluster4_max_m_override: int | None = None,
+    cluster2_max_m_override: int | None = None,
+) -> tuple[int, int, int]:
+    """Return ``(cluster8_max_m, cluster4_max_m, cluster2_max_m)`` scaled to ``sm_count``."""
+    if sm_count is None:
+        c8 = _DEFAULT_MHC_POST_YNORM_CLUSTER8_MAX_M
+        c4 = _DEFAULT_MHC_POST_YNORM_CLUSTER4_MAX_M
+        c2 = _DEFAULT_MHC_POST_YNORM_CLUSTER2_MAX_M
+    else:
+        budget = _split_lagged_cluster_sm_budget(sm_count)
+        c8 = min(_DEFAULT_MHC_POST_YNORM_CLUSTER8_MAX_M, budget // 8)
+        c4 = min(_DEFAULT_MHC_POST_YNORM_CLUSTER4_MAX_M, budget // 4)
+        c2 = min(_DEFAULT_MHC_POST_YNORM_CLUSTER2_MAX_M, budget // 2)
+    if cluster4_max_m_override is not None:
+        c4 = int(cluster4_max_m_override)
+    if cluster2_max_m_override is not None:
+        c2 = int(cluster2_max_m_override)
+    return (c8, c4, c2)
+
+
+def mhc_post_ynorm_cluster4_max_m(sm_count: int | None = None) -> int:
     """Return max tokens using 4-CTA DSM cluster for ``ClusterMhcPostYNorm``.
 
-    Guarded by ``B12X_MHC_POST_YNORM_CLUSTER4_MAX_M`` (default ``41``: at
-    ``M=41``, ``4 * 41 = 164`` CTAs leave 24 SMs of headroom on 188-SM SM120,
-    avoiding exact-188-SM 4-CTA cluster starvation when a concurrent auxiliary
-    kernel holds SMs by dropping ``M=42..64`` to ``cluster=2``).
+    Explicit ``B12X_MHC_POST_YNORM_CLUSTER4_MAX_M`` overrides the SM-derived
+    default. Without an override, defaults to ``41`` when ``sm_count`` is
+    omitted or ``>= 188`` (at ``M=41``, ``4 * 41 = 164`` CTAs leave 24 SMs of
+    headroom on 188-SM SM120) and scales smoothly as ``(sm_count - headroom) // 4``
+    on smaller GPUs and Green Context partitions.
     """
-    return _parse_nonneg_int_env(
-        "B12X_MHC_POST_YNORM_CLUSTER4_MAX_M",
-        _DEFAULT_MHC_POST_YNORM_CLUSTER4_MAX_M,
-    )
+    override = _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M")
+    if override is not None:
+        return override
+    return _split_lagged_cluster_thresholds(sm_count)[1]
 
 
-def mhc_post_ynorm_cluster2_max_m() -> int:
+def mhc_post_ynorm_cluster2_max_m(sm_count: int | None = None) -> int:
     """Return max tokens using 2-CTA DSM cluster for ``ClusterMhcPostYNorm``.
 
-    Guarded by ``B12X_MHC_POST_YNORM_CLUSTER2_MAX_M`` (default ``64``, so
-    ``42..64`` runs with ``cluster=2`` -> <= 128 <= 188 SMs on SM120).
+    Explicit ``B12X_MHC_POST_YNORM_CLUSTER2_MAX_M`` overrides the SM-derived
+    default. Without an override, defaults to ``64`` when ``sm_count`` is
+    omitted or ``>= 188`` and scales smoothly as ``(sm_count - headroom) // 2``
+    on smaller GPUs and Green Context partitions.
     """
-    return _parse_nonneg_int_env(
-        "B12X_MHC_POST_YNORM_CLUSTER2_MAX_M",
-        _DEFAULT_MHC_POST_YNORM_CLUSTER2_MAX_M,
-    )
+    override = _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M")
+    if override is not None:
+        return override
+    return _split_lagged_cluster_thresholds(sm_count)[2]
 
 
 def mhc_ro_m8_k_steps(hidden: int, *, k_steps: int | None = None) -> int:
@@ -374,10 +437,14 @@ def mhc_ro_k_steps(hidden: int, *, k_steps: int | None = None) -> int:
 
 
 def _select_split_lagged_cluster_size(
-    tokens: int, *, cluster4_max_m: int, cluster2_max_m: int
+    tokens: int,
+    *,
+    cluster8_max_m: int = _DEFAULT_MHC_POST_YNORM_CLUSTER8_MAX_M,
+    cluster4_max_m: int,
+    cluster2_max_m: int,
 ) -> int:
     tokens = int(tokens)
-    if tokens <= 16:
+    if tokens <= cluster8_max_m:
         return 8
     if tokens <= cluster4_max_m:
         return 4
@@ -386,22 +453,36 @@ def _select_split_lagged_cluster_size(
     return 1
 
 
-def split_lagged_cluster_size(tokens: int) -> int:
-    """Return the SM120 CTA-per-row cluster size for ``ClusterMhcPostYNorm``.
+def split_lagged_cluster_size(
+    tokens: int,
+    sm_count: int | None = None,
+    *,
+    device: torch.device | int | str | None = None,
+) -> int:
+    """Return the CTA-per-row cluster size for ``ClusterMhcPostYNorm``.
 
-    By default:
-    - ``tokens <= 16``: 8-CTA DSM cluster (at most 128 CTAs <= 188 SMs).
-    - ``17 <= tokens <= 41`` (``B12X_MHC_POST_YNORM_CLUSTER4_MAX_M``): 4-CTA DSM
-      cluster (at ``M=41``, 164 CTAs <= 188 SMs with 24-SM headroom for
-      concurrent auxiliary streams).
-    - ``42 <= tokens <= 64`` (``B12X_MHC_POST_YNORM_CLUSTER2_MAX_M``): 2-CTA DSM
-      cluster (at most 128 CTAs <= 188 SMs, avoiding 4-CTA oversubscription).
-    - ``tokens > 64``: 1 CTA per row.
+    Derives the 8/4/2-CTA DSM cluster thresholds from the active SM count (or
+    explicit ``sm_count`` / ``device``) with proportional headroom capped at 24
+    SMs, avoiding multi-wave DSM cluster oversubscription on smaller GPUs and
+    Green Context partitions while preserving the 188-SM thresholds
+    (``<=16 -> 8``, ``17..41 -> 4``, ``42..64 -> 2``, ``>64 -> 1``) when
+    ``sm_count >= 188`` or when no CUDA device or SM cap is active. Explicit
+    ``B12X_MHC_POST_YNORM_CLUSTER4_MAX_M`` and
+    ``B12X_MHC_POST_YNORM_CLUSTER2_MAX_M`` overrides take precedence when set.
     """
+    resolved_sms = _resolve_active_sm_count(sm_count, device=device)
+    c4_override = _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M")
+    c2_override = _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M")
+    c8_max, c4_max, c2_max = _split_lagged_cluster_thresholds(
+        resolved_sms,
+        cluster4_max_m_override=c4_override,
+        cluster2_max_m_override=c2_override,
+    )
     return _select_split_lagged_cluster_size(
         tokens,
-        cluster4_max_m=mhc_post_ynorm_cluster4_max_m(),
-        cluster2_max_m=mhc_post_ynorm_cluster2_max_m(),
+        cluster8_max_m=c8_max,
+        cluster4_max_m=c4_max,
+        cluster2_max_m=c2_max,
     )
 
 
@@ -444,18 +525,20 @@ def readonly_fn_m8_grid_ctas(
 ) -> int:
     """Return ``ReadOnlyFnPartialM8`` grid CTAs for ``hidden`` on ``sm_count`` SMs.
 
-    On low-SM GPUs (``sm_count < 128``, such as 48-SM SM121), cap the auxiliary
-    partial grid to leave at least 8 SMs free so concurrent 4-CTA communication
-    kernels launch immediately without waiting behind a full-chip wave.
+    On GPUs with ``sm_count < 128`` (such as 48-SM SM121, 70/84-SM desktop
+    Blackwell, or Green Context partitions), cap the auxiliary partial grid to
+    leave at least 8 SMs free while staying within ``k_tiles // mhc_ro_m8_k_steps``
+    so partials never exceed ``split_lagged_partials_shape``.
     On high-SM GPUs (``sm_count >= 128``), fold ``mhc_ro_m8_k_steps(hidden)``
     K-tiles per CTA (default 2 -> 80 CTAs at ``hidden=5120``) so the auxiliary
     stream halves launch/reduction overhead while leaving ample SM headroom.
     """
     k_tiles = int(hidden) // 32
+    default_ctas = k_tiles // mhc_ro_m8_k_steps(hidden, k_steps=k_steps)
     if int(sm_count) < 128 and k_steps is None:
         budget = max(8, ((int(sm_count) - 8) // 8) * 8)
-        return min(k_tiles, budget)
-    return k_tiles // mhc_ro_m8_k_steps(hidden, k_steps=k_steps)
+        return min(default_ctas, budget)
+    return default_ctas
 
 
 def readonly_fn_wide_grid_ctas(
@@ -463,17 +546,21 @@ def readonly_fn_wide_grid_ctas(
 ) -> int:
     """Return ``ReadOnlyFnPartial`` split-K CTAs per M-tile for ``hidden`` on ``sm_count`` SMs.
 
-    On small-SM GPUs (``sm_count <= 64``, such as 48-SM SM121), cap split-K
-    CTAs per 32-token M-tile while reserving at least 4 SMs and keeping
-    ``num_partials`` divisible by 8 for ``_SplitFinalize`` warp reduction.
-    On high-SM GPUs (``sm_count > 64``), fold ``mhc_ro_k_steps(hidden)``
+    On GPUs with ``sm_count < 128`` (such as 48-SM SM121, 70-SM RTX 5070 Ti,
+    84-SM RTX 5080, or Green Context partitions), cap split-K CTAs per 32-token
+    M-tile while reserving at least 4 SMs, keeping ``num_partials`` divisible
+    by 8 for ``_SplitFinalize`` warp reduction, and staying within
+    ``k_tiles // mhc_ro_k_steps`` so partials never exceed
+    ``split_lagged_partials_shape``.
+    On high-SM GPUs (``sm_count >= 128``), fold ``mhc_ro_k_steps(hidden)``
     K-tiles per CTA (default 2 -> 80 CTAs at ``hidden=5120``).
     """
     k_tiles = int(hidden) // 32
-    if int(sm_count) <= 64 and k_steps is None:
+    default_ctas = k_tiles // mhc_ro_k_steps(hidden, k_steps=k_steps)
+    if int(sm_count) < 128 and k_steps is None:
         budget = max(8, ((int(sm_count) - 4) // 8) * 8)
-        return min(k_tiles, budget)
-    return k_tiles // mhc_ro_k_steps(hidden, k_steps=k_steps)
+        return min(default_ctas, budget)
+    return default_ctas
 
 
 def readonly_fn_fused_m18_grid_ctas(
@@ -2182,7 +2269,12 @@ class ReadOnlyFnFusedM18:
         self.wait_pdl = bool(wait_pdl)
         self.has_done_flag = bool(has_done_flag)
         if num_ctas is None:
-            self.num_ctas = readonly_fn_fused_m18_grid_ctas(self.hidden, 188)
+            resolved_sms = _resolve_active_sm_count()
+            self.num_ctas = readonly_fn_fused_m18_grid_ctas(
+                self.hidden,
+                _SPLIT_LAGGED_CLUSTER_REF_SMS if resolved_sms is None else resolved_sms,
+                concurrent_consumer=self.has_done_flag,
+            )
         else:
             self.num_ctas = int(num_ctas)
         if (
@@ -2676,7 +2768,10 @@ def _cluster_post_y_norm_context_key(
 ):
     if cluster_size is not None:
         return ()
-    return (mhc_post_ynorm_cluster4_max_m(), mhc_post_ynorm_cluster2_max_m())
+    return (
+        _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M"),
+        _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M"),
+    )
 
 
 def _validate_mxfp8_scale_buffers(
@@ -2760,8 +2855,16 @@ def _compile_cluster_post_y_norm(
     early_pdl = bool(early_pdl)
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
     cluster_sizes = (8, 4, 2, 1) if cluster_size is None else (int(cluster_size),)
-    cluster4_max_m = mhc_post_ynorm_cluster4_max_m() if cluster_size is None else 0
-    cluster2_max_m = mhc_post_ynorm_cluster2_max_m() if cluster_size is None else 0
+    cluster4_max_m_override = (
+        _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M")
+        if cluster_size is None
+        else None
+    )
+    cluster2_max_m_override = (
+        _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M")
+        if cluster_size is None
+        else None
+    )
 
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -2835,17 +2938,31 @@ def _compile_cluster_post_y_norm(
         tokens = int(residual.shape[0])
         if tokens == 0:
             return
-        raw = (
-            fixed_raw
-            if fixed_raw is not None
-            else compiled_by_cluster[
+        stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
+        if fixed_raw is not None:
+            raw = fixed_raw
+        else:
+            residual_device = getattr(residual, "device", None)
+            sm_device = (
+                residual_device
+                if isinstance(residual_device, torch.device)
+                and residual_device.type == "cuda"
+                else ordinal
+            )
+            eff_sm_count = _available_sm_count(sm_device, stream=stream_int)
+            c8_max, c4_max, c2_max = _split_lagged_cluster_thresholds(
+                eff_sm_count,
+                cluster4_max_m_override=cluster4_max_m_override,
+                cluster2_max_m_override=cluster2_max_m_override,
+            )
+            raw = compiled_by_cluster[
                 _select_split_lagged_cluster_size(
                     tokens,
-                    cluster4_max_m=cluster4_max_m,
-                    cluster2_max_m=cluster2_max_m,
+                    cluster8_max_m=c8_max,
+                    cluster4_max_m=c4_max,
+                    cluster2_max_m=c2_max,
                 )
             ]
-        )
         x_t = residual if pre_only else x
         pp_t = incoming if pre_only else prev_post
         pc_t = incoming if pre_only else prev_comb
@@ -2866,7 +2983,6 @@ def _compile_cluster_post_y_norm(
             else y
         )
         am_t = a_scales_mma if (emit_mxfp8_dense and a_scales_mma is not None) else as_t
-        stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
         run_compiled(
             raw,
             (

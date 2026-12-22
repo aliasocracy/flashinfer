@@ -743,19 +743,19 @@ def test_cluster_allreduce_sizing_and_transport_policy():
     assert CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS == 1
     for m in (1, 2, 3, 4):
         assert cluster_allreduce_cluster_size(m) == 4
-        assert split_lagged_cluster_size(m) == 8
+        assert split_lagged_cluster_size(m, sm_count=188) == 8
     for m in (5, 8, 16):
         assert cluster_allreduce_cluster_size(m) == 1
-        assert split_lagged_cluster_size(m) == 8
+        assert split_lagged_cluster_size(m, sm_count=188) == 8
     for m in (17, 32, 41):
         assert cluster_allreduce_cluster_size(m) == 1
-        assert split_lagged_cluster_size(m) == 4
+        assert split_lagged_cluster_size(m, sm_count=188) == 4
     for m in (42, 48, 64):
         assert cluster_allreduce_cluster_size(m) == 1
-        assert split_lagged_cluster_size(m) == 2
+        assert split_lagged_cluster_size(m, sm_count=188) == 2
     for m in (65, 128):
         assert cluster_allreduce_cluster_size(m) == 1
-        assert split_lagged_cluster_size(m) == 1
+        assert split_lagged_cluster_size(m, sm_count=188) == 1
 
     for ws in (2, 3, 4, 6, 8):
         assert cluster_allreduce_transport(1, ws) == "oneshot"
