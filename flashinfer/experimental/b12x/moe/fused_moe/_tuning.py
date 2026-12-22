@@ -1244,7 +1244,9 @@ def _w4a8_l2_strip_group_eligible(query, config) -> bool:
     ):
         return False
     tile = query.controls.get("dynamic_tile_mn")
-    if tile is not None and tuple(tile)[1] != 128:
+    if tile is not None and (
+        tuple(tile)[0] != config.dynamic_tile_m or tuple(tile)[1] != 128
+    ):
         return False
     if config.dynamic_tile_m == 32:
         return bool(config.packed_m32 and _packed_m32_eligible(query, config))
@@ -3219,20 +3221,8 @@ def _tuning_parameters(query, device):
         valid_tc_fc1_warps = tuple(
             w for w in _NVFP4_DECODE_TC_FC1_WARPS if k_blocks256 % w == 0
         )
-        default_tc_fc1_warps = max(valid_tc_fc1_warps, default=1)
-        alt_high_warps = tuple(
-            w for w in valid_tc_fc1_warps if w != default_tc_fc1_warps and w >= 4
-        )
-        default_tc_fc1_warp_alts = (
-            alt_high_warps
-            if alt_high_warps
-            else tuple(
-                w for w in valid_tc_fc1_warps if w != default_tc_fc1_warps and w == 2
-            )
-        )
         extra_values["nvfp4_decode_tc_fc1_warps"] = (None, *valid_tc_fc1_warps)
     else:
-        default_tc_fc1_warp_alts = ()
         extra_values["nvfp4_decode_tc_fc1_warps"] = (None,)
 
     from ._impl import _W4A8_PACKED_M32_MAX_TOKENS, _W4A8_PACKED_M32_MIN_TOKENS
@@ -3504,27 +3494,22 @@ def _tuning_parameters(query, device):
             fc1_split_k=True,
             sm_count=device.sm_count,
         )
-        # None resolves to auto_coalesced; omit the duplicate explicit bool at
-        # default effort while keeping the full (None, False, True) domain under audit.
-        return mc != auto_coalesced
+        # At default effort, only race coalesced=True when the device default is
+        # uncoalesced (e.g. M=1 on small-SM devices). Coalesced=False remains
+        # reachable under audit effort and explicit overrides.
+        return mc is True and not auto_coalesced
 
     def w4a8_l2_strip_search(p):
-        p1 = p["w4a8_p1_group_n"]
-        p2 = p["w4a8_p2_group_n"]
-        if p1 == 12 and p2 == 8:
-            return True
-        # At default effort, explore L2 strip overrides in the prefill/mid-batch
-        # regime (num_tokens >= 64) on the uncapped grid and separate P1/P2 axes;
-        # audit effort retains the full Cartesian legal domain at all token counts.
-        if launch_query.num_tokens < 64 or p["max_active_clusters"] is not None:
-            return False
-        return (p1 == 12 and p2 in (4, 16)) or (p1 in (4, 6) and p2 == 8)
+        # Default effort keeps canonical (12, 8); audit effort and explicit
+        # overrides explore the full Cartesian L2 strip-group domain.
+        return p["w4a8_p1_group_n"] == 12 and p["w4a8_p2_group_n"] == 8
 
     def nvfp4_decode_tc_warps_search(p):
         if not p["nvfp4_decode_tc"]:
             return True
-        w = p["nvfp4_decode_tc_fc1_warps"]
-        return w is None or w in default_tc_fc1_warp_alts
+        # Default effort keeps the canonical largest legal divisor (None);
+        # audit effort and explicit overrides explore all legal divisors.
+        return p["nvfp4_decode_tc_fc1_warps"] is None
 
     final_knobs = (
         tuple(

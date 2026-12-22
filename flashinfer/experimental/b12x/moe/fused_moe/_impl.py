@@ -17733,6 +17733,8 @@ def _decode_dynamic_w4a8_p1_group_n(value: int) -> int:
     code = (
         int(value) >> _DYNAMIC_W4A8_P1_GROUP_N_SHIFT
     ) & _DYNAMIC_W4A8_P1_GROUP_N_MASK
+    if code >= len(_DYNAMIC_W4A8_P1_GROUP_NS):
+        raise ValueError(f"reserved dynamic launch_policy w4a8_p1_group_n code {code}")
     return _DYNAMIC_W4A8_P1_GROUP_NS[code]
 
 
@@ -17740,6 +17742,8 @@ def _decode_dynamic_w4a8_p2_group_n(value: int) -> int:
     code = (
         int(value) >> _DYNAMIC_W4A8_P2_GROUP_N_SHIFT
     ) & _DYNAMIC_W4A8_P2_GROUP_N_MASK
+    if code >= len(_DYNAMIC_W4A8_P2_GROUP_NS):
+        raise ValueError(f"reserved dynamic launch_policy w4a8_p2_group_n code {code}")
     return _DYNAMIC_W4A8_P2_GROUP_NS[code]
 
 

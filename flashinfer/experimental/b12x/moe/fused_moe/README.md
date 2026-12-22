@@ -238,26 +238,31 @@ width congruent to 64 modulo 128. Its micro FC1 tuning controls are
 copy groups), `micro_fc1_pipeline_stages` (1 or 2), and `micro_fc1_coalesced`
 (`None` for device-default eligibility, `False` for direct uncoalesced launch,
 or `True` for expert-coalesced launch when `num_tokens <= 170` and
-`routed_rows <= 1024`). One stage requires one pending copy group. N128 tiles
-pair gate/up projections when coalesced or when the prepared token capacity is
-4 through 8. For these paired projections, `compact_fuse_input_quantization=True`
-quantizes the input inside FC1; it requires BF16 I/O, SiLU gating, and hidden
-size divisible by 256 (and capacity 4 through 8 when `micro_fc1_coalesced=False`).
-`False` uses a separate input-quantization launch. Both support inline or
-expanded scales when the corresponding scale layout is available.
+`routed_rows <= 1024`). Default-effort autotuning races `micro_fc1_coalesced=True`
+only when the device default is uncoalesced (such as `M=1` on small-SM devices),
+while `audit` effort and explicit overrides expose both `False` and `True`. One
+stage requires one pending copy group. N128 tiles pair gate/up projections when
+coalesced or when the prepared token capacity is 4 through 8. For these paired
+projections, `compact_fuse_input_quantization=True` quantizes the input inside
+FC1; it requires BF16 I/O, SiLU gating, and hidden size divisible by 256 (and
+capacity 4 through 8 when `micro_fc1_coalesced=False`). `False` uses a separate
+input-quantization launch. Both support inline or expanded scales when the
+corresponding scale layout is available.
 
 For grouped split-materialized W4A8 MX M128 and packed-M32 dynamic plans,
 `w4a8_p1_group_n` (`(4, 6, 12)`, default `12`) and `w4a8_p2_group_n`
 (`(4, 8, 10, 16, 20, 40)`, default `8`) control Phase 1 and Phase 2 L2 output
-strip grouping. Default-effort autotuning varies the two strip widths on
-separate axes (`p1 in (4, 6)` at `p2=8`, `p2 in (4, 16)` at `p1=12`) for
-`num_tokens >= 64` on uncapped grids (`max_active_clusters=None`), while
-`audit` explores the full Cartesian product across all token counts.
+strip grouping (packed into the dynamic launch-policy word alongside a 24-bit
+`max_active_clusters` field supporting caps up to `16,777,214`). Default-effort
+autotuning keeps the canonical `(12, 8)` defaults, while `audit` effort and
+explicit overrides explore the full Cartesian product across all token counts.
 
 For SM120+ `nvfp4_decode_tc` micro plans, `nvfp4_decode_tc_fc1_warps` (`None`
 for the largest legal divisor of `hidden_size // 256` in `(1, 2, 4, 5, 6, 8)`,
 or an explicit divisor) controls FC1 K-split warp count per CTA alongside
-`nvfp4_decode_tc_chunk_groups`.
+`nvfp4_decode_tc_chunk_groups`. Default-effort autotuning keeps `None` (the
+largest legal divisor), while `audit` effort and explicit overrides explore all
+legal divisors.
 
 `materialized_fc1_cta_budget` sets the compiler's resident-CTA target per SM
 and the FC1 launch-grid multiplier to 2 (default) or 3. Three requires dynamic

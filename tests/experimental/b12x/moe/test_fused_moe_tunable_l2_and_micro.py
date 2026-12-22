@@ -228,7 +228,8 @@ def test_default_config_invariant_across_architectures_and_deviceless() -> None:
 
 
 def test_w4a8_l2_strip_group_search_space_validation_and_policy_encoding() -> None:
-    # Prefill M >= 64 exposes separate-axis (p1, p2) at default effort and all 18 under audit.
+    # Default effort keeps canonical (12, 8); audit reaches all 18 (p1, p2) pairs.
+    expected_all = {(p1, p2) for p1 in (4, 6, 12) for p2 in (4, 8, 10, 16, 20, 40)}
     for inter, act, clamp in (
         (1536, "silu", None),
         (1536, "situ", None),
@@ -244,25 +245,7 @@ def test_w4a8_l2_strip_group_search_space_validation_and_policy_encoding() -> No
             effort="default",
         )
         c_def = [c for _, c in TUNING.eligible_plan(q_def, GB10).candidates]
-        m128_pairs_def = {
-            (c.w4a8_p1_group_n, c.w4a8_p2_group_n)
-            for c in c_def
-            if c.backend == "dynamic" and c.dynamic_tile_m == 128
-        }
-        assert m128_pairs_def == {(12, 8), (4, 8), (6, 8), (12, 4), (12, 16)}
-        # Default effort only varies L2 strips on uncapped grids.
-        for c in c_def:
-            if (c.w4a8_p1_group_n, c.w4a8_p2_group_n) != (12, 8):
-                assert c.max_active_clusters is None
-
-        # Non-compact shapes also expose L2 strips on packed_m32.
-        if inter % 128 == 0:
-            pm32_pairs_def = {
-                (c.w4a8_p1_group_n, c.w4a8_p2_group_n)
-                for c in c_def
-                if c.backend == "dynamic" and c.dynamic_tile_m == 32 and c.packed_m32
-            }
-            assert pm32_pairs_def == {(12, 8), (4, 8), (6, 8), (12, 4), (12, 16)}
+        assert all((c.w4a8_p1_group_n, c.w4a8_p2_group_n) == (12, 8) for c in c_def)
 
         q_aud = replace(q_def, autotune_effort="audit")
         c_aud = [c for _, c in TUNING.eligible_plan(q_aud, GB10).candidates]
@@ -271,8 +254,14 @@ def test_w4a8_l2_strip_group_search_space_validation_and_policy_encoding() -> No
             for c in c_aud
             if c.backend == "dynamic" and c.dynamic_tile_m == 128
         }
-        expected_all = {(p1, p2) for p1 in (4, 6, 12) for p2 in (4, 8, 10, 16, 20, 40)}
         assert m128_pairs_aud == expected_all
+        if inter % 128 == 0:
+            pm32_pairs_aud = {
+                (c.w4a8_p1_group_n, c.w4a8_p2_group_n)
+                for c in c_aud
+                if c.backend == "dynamic" and c.dynamic_tile_m == 32 and c.packed_m32
+            }
+            assert pm32_pairs_aud == expected_all
 
     # Decode M < 64 omits non-default L2 strips at default effort, but audit still reaches all 18.
     q_m4_def = _query(intermediate_size=1536, num_tokens=4, effort="default")
@@ -325,6 +314,11 @@ def test_w4a8_l2_strip_group_search_space_validation_and_policy_encoding() -> No
             intermediate_size=1536,
             num_tokens=512,
             controls={"dynamic_work_source": "ready_queue"},
+        ),
+        _query(
+            intermediate_size=1536,
+            num_tokens=512,
+            controls={"dynamic_tile_mn": (64, 128)},
         ),
         _query(
             quant_mode="nvfp4",
@@ -384,6 +378,19 @@ def test_w4a8_l2_strip_group_search_space_validation_and_policy_encoding() -> No
             assert _impl._decode_dynamic_csf_inline_phase2(pol) is True
             assert _impl._decode_dynamic_w4a8_weight_pack(pol) == "canonical_presplit"
     assert len(seen_policies) == 18
+
+    # Reserved launch-policy strip codes raise ValueError instead of IndexError.
+    with pytest.raises(
+        ValueError, match="reserved dynamic launch_policy w4a8_p1_group_n"
+    ):
+        _impl._decode_dynamic_w4a8_p1_group_n(3 << _impl._DYNAMIC_W4A8_P1_GROUP_N_SHIFT)
+    for bad_p2_code in (6, 7):
+        with pytest.raises(
+            ValueError, match="reserved dynamic launch_policy w4a8_p2_group_n"
+        ):
+            _impl._decode_dynamic_w4a8_p2_group_n(
+                bad_p2_code << _impl._DYNAMIC_W4A8_P2_GROUP_N_SHIFT
+            )
 
 
 def test_w4a8_l2_strip_group_compile_spec_keys_are_distinct(monkeypatch) -> None:
@@ -487,7 +494,7 @@ def test_micro_fc1_coalesced_search_space_preconditions_and_compile_spec_keys(
     ]
     assert {c.micro_fc1_coalesced for c in c_m1_aud} == {None, False, True}
 
-    # GB10 M=4 and SM120 M=1: auto is True, default effort races {None, False}, audit reaches all 3.
+    # GB10 M=4 and SM120 M=1/4: auto is True, default effort keeps {None}, audit reaches all 3.
     for dev, tokens in ((GB10, 4), (RTX5090, 1), (RTX5090, 4)):
         q_d = _query(intermediate_size=192, num_tokens=tokens, effort="default")
         c_d = [
@@ -495,7 +502,7 @@ def test_micro_fc1_coalesced_search_space_preconditions_and_compile_spec_keys(
             for _, c in TUNING.eligible_plan(q_d, dev).candidates
             if c.backend == "micro"
         ]
-        assert {c.micro_fc1_coalesced for c in c_d} == {None, False}
+        assert {c.micro_fc1_coalesced for c in c_d} == {None}
         q_a = replace(q_d, autotune_effort="audit")
         c_a = [
             c
@@ -609,16 +616,7 @@ def test_micro_fc1_coalesced_search_space_preconditions_and_compile_spec_keys(
 def test_nvfp4_decode_tc_fc1_warps_search_space_validation_pickle_and_compile_spec_keys(
     monkeypatch,
 ) -> None:
-    expected_default_alts = {
-        1024: {None, 2},
-        1280: {None},
-        1536: {None, 2},
-        2048: {None, 4},
-        3072: {None, 4},
-        4096: {None, 4},
-        6144: {None, 4, 6},
-    }
-    for k, exp_def in expected_default_alts.items():
+    for k in (1024, 1280, 1536, 2048, 3072, 4096, 6144):
         q_def = _query(
             quant_mode="nvfp4",
             source_format="modelopt_nvfp4",
@@ -634,7 +632,7 @@ def test_nvfp4_decode_tc_fc1_warps_search_space_validation_pickle_and_compile_sp
             if c.backend == "micro" and c.nvfp4_decode_tc
         ]
         assert tc_def
-        assert {c.nvfp4_decode_tc_fc1_warps for c in tc_def} == exp_def
+        assert {c.nvfp4_decode_tc_fc1_warps for c in tc_def} == {None}
 
         q_aud = replace(q_def, autotune_effort="audit")
         tc_aud = [
@@ -709,6 +707,7 @@ def test_nvfp4_decode_tc_fc1_warps_search_space_validation_pickle_and_compile_sp
     import b12x.moe._shared.kernels.nvfp4_decode_tc as tc_mod
 
     fc1_specs: dict[int | None, tuple[int, str]] = {}
+    grp_specs: dict[int | None, str] = {}
     current_req: list[int | None] = [None]
 
     def fake_compile(kernel, *args, compile_spec=None, **kwargs):
@@ -716,6 +715,8 @@ def test_nvfp4_decode_tc_fc1_warps_search_space_validation_pickle_and_compile_sp
         assert compile_spec is not None
         if compile_spec.kernel_id == "moe.nvfp4_decode_tc.fc1":
             fc1_specs[current_req[0]] = (kernel.warps, compile_spec.hash_key)
+        elif compile_spec.kernel_id == "moe.nvfp4_decode_tc.group":
+            grp_specs[current_req[0]] = compile_spec.hash_key
         return object()
 
     monkeypatch.setattr(tc_mod, "b12x_compile", fake_compile)
@@ -741,6 +742,39 @@ def test_nvfp4_decode_tc_fc1_warps_search_space_validation_pickle_and_compile_sp
     assert fc1_specs[None] == fc1_specs[8]
     assert len({fc1_specs[w][1] for w in (1, 2, 4, 8)}) == 4
     assert [fc1_specs[w][0] for w in (1, 2, 4, 8)] == [1, 2, 4, 8]
+    # Group kernel does not depend on fc1_warps and shares one compile key across all warps.
+    assert len(set(grp_specs.values())) == 1
+
+    # Mismatch diagnostic identifies fc1_warps=None default resolution cleanly.
+    dummy_a = torch.empty((4, 4096), dtype=torch.bfloat16)
+    dummy_ids = torch.zeros((4, 8), dtype=torch.int32)
+    dummy_wts = torch.zeros((4, 8), dtype=torch.float32)
+    dummy_t = torch.empty((16,), dtype=torch.uint8)
+    dummy_f32 = torch.empty((16,), dtype=torch.float32)
+    dummy_out = torch.empty((4, 4096), dtype=torch.bfloat16)
+    with pytest.raises(
+        ValueError,
+        match=r"compiled bundle fc1_warps=4 does not match invocation fc1_warps=None \(default=8\)",
+    ):
+        tc_mod.launch_nvfp4_decode_tc(
+            a=dummy_a,
+            topk_ids=dummy_ids,
+            topk_weights=dummy_wts,
+            w1_base=dummy_t,
+            w1s_base=dummy_t,
+            w2_base=dummy_t,
+            w2s_base=dummy_t,
+            w1_alphas=dummy_f32,
+            w2_alphas=dummy_f32,
+            a1_gscale=dummy_f32,
+            a2_gscale=dummy_f32,
+            scratch=dummy_t,
+            output=dummy_out,
+            num_experts=16,
+            inter=1024,
+            compiled=bundle,
+            fc1_warps=None,
+        )
 
 
 # =========================================================================
@@ -1190,8 +1224,8 @@ def test_nvfp4_decode_tc_fc1_warps_gpu_parity_cudagraph_and_distinct_program_key
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_compact_micro_coalesced_and_l2_strip_under_limit_active_sm_count_40() -> None:
-    """Verify compact micro coalescing and W4A8 L2 strip tuning succeed under a 40-SM budget."""
+def test_compact_micro_coalesced_under_limit_active_sm_count_40() -> None:
+    """Verify compact micro coalescing succeeds under a 40-SM budget."""
     device = require_b12x()
     from b12x._lib.utils.device import limit_active_sm_count
 

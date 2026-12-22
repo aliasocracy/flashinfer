@@ -2934,7 +2934,7 @@ def compile_nvfp4_decode_tc(
     use_pdl = sm120_consumer_pdl_enabled(torch.device("cuda", dev_idx), default=True)
     w1_rows = moe_activation_w1_rows(norm_act, int(inter))
     act_spec_tail = () if norm_act == "silu" else (norm_act, norm_alpha, norm_beta)
-    spec_key = (
+    grp_spec_key = (
         int(m),
         int(k),
         int(inter),
@@ -2952,9 +2952,9 @@ def compile_nvfp4_decode_tc(
         bool(use_pdl),
         *(("csf_inline_scales",) if csf_inline_scales else ()),
         *(("chunk_groups", cg) if cg != 1 else ()),
-        *fc1_warps_tag,
         *act_spec_tail,
     )
+    spec_key = (*grp_spec_key, *fc1_warps_tag)
     key = (dev_idx, *spec_key)
     cached = None if planning() else _COMPILED_CACHE.get(key)
     if cached is not None:
@@ -3003,7 +3003,7 @@ def compile_nvfp4_decode_tc(
             Int32(r_max),
             st,
             compile_spec=KernelCompileSpec.from_key(
-                "moe.nvfp4_decode_tc.group", 5, spec_key
+                "moe.nvfp4_decode_tc.group", 5, grp_spec_key
             ),
         )
         k_qa = b12x_compile(
@@ -3341,9 +3341,14 @@ def launch_nvfp4_decode_tc(
             getattr(compiled, "fc1_warps", _select_fc1_warps(int(k)))
         )
         if compiled_fc1_warps != resolved_fc1_warps:
+            invoked_desc = (
+                f"None (default={resolved_fc1_warps})"
+                if fc1_warps is None
+                else str(resolved_fc1_warps)
+            )
             raise ValueError(
                 f"NVFP4 decode TC compiled bundle fc1_warps={compiled_fc1_warps} "
-                f"does not match invocation fc1_warps={resolved_fc1_warps}"
+                f"does not match invocation fc1_warps={invoked_desc}"
             )
         compiled_csf = bool(getattr(compiled, "csf_inline_scales", False))
         if compiled_csf != bool(csf_inline_scales):

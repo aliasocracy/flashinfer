@@ -71,9 +71,10 @@ def _coalesced_eligible(
     ):
         return False
     if cap == 1:
-        # M=1 coalescing is only profitable when dynamic FC1 split-K has enough
-        # SMs to split K across abundant CTAs; on sm_count < 64 the uncoalesced
-        # path launches single-wave tile_n=64 CTAs without split-K overhead.
+        # Untuned default heuristic: skip M=1 coalescing on sm_count < 64 so
+        # the default launches single-wave tile_n=64 CTAs without split-K
+        # overhead; autotuning or an explicit coalesced=True override can still
+        # select the coalesced path.
         if not bool(fc1_split_k):
             return False
         if sm_count is not None and int(sm_count) < 64:
