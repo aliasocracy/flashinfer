@@ -2529,10 +2529,54 @@ def test_split_lagged_cluster_size_sm_scaling_and_overrides(monkeypatch) -> None
     assert sl.split_lagged_cluster_size(65) == 1
 
     with limit_active_sm_count(40):
+        assert sl.mhc_post_ynorm_cluster4_max_m() == 8
+        assert sl.mhc_post_ynorm_cluster2_max_m() == 17
         assert sl.split_lagged_cluster_size(4) == 8
         assert sl.split_lagged_cluster_size(5) == 4
         assert sl.split_lagged_cluster_size(16) == 2
         assert sl.split_lagged_cluster_size(18) == 1
+
+    # (a) Available-but-uninitialized CUDA must not trigger lazy init / device property queries.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+
+    def _forbid_cuda_init(*_args, **_kwargs):
+        raise AssertionError("CUDA lazy initialization must not run when uninitialized")
+
+    monkeypatch.setattr(torch.cuda, "current_device", _forbid_cuda_init)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_cuda_init)
+    assert sl._resolve_active_sm_count() is None
+    assert sl.split_lagged_cluster_size(16) == 8
+    assert sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20).num_ctas == 80
+
+    # (b) Offline compile workers targeting ordinal != 0 resolve that ordinal's SM count.
+    import b12x._lib.compiler as _compiler_mod
+
+    monkeypatch.setattr(
+        _compiler_mod, "_OFFLINE_COMPILE_DEVICE_ORDINAL", 1, raising=False
+    )
+    seen_ordinals: list[int] = []
+
+    def _fake_avail_offline(dev, **_kw):
+        seen_ordinals.append(dev)
+        return 48 if dev == 1 else None
+
+    monkeypatch.setattr(sl, "_available_sm_count", _fake_avail_offline)
+    assert sl._resolve_active_sm_count() == 48
+    assert seen_ordinals == [1]
+    assert sl.split_lagged_cluster_size(16) == 2
+    assert sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20).num_ctas == 40
+    monkeypatch.setattr(
+        _compiler_mod, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None, raising=False
+    )
+
+    # (c) Deviceless explicit device=0 respects per-device limit_active_sm_count(40, device=0).
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(sl, "_available_sm_count", lambda _dev, **_kw: None)
+    with limit_active_sm_count(40, device=0):
+        assert sl._resolve_active_sm_count(device=0) == 40
+        assert sl.split_lagged_cluster_size(16, device=0) == 2
+        assert sl.split_lagged_cluster_size(5, device=0) == 4
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)

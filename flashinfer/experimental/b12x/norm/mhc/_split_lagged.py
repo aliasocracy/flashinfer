@@ -57,6 +57,7 @@ from b12x._lib.intrinsics.sync import st_release_gpu_u32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
     _active_green_ctx_sm_count,
+    _default_cuda_ordinal,
     active_sm_count_limit,
     clamp_sm_count,
     cuda_stream_from_int_or_current,
@@ -298,21 +299,30 @@ def _parse_optional_nonneg_int_env(name: str) -> int | None:
     return val
 
 
+def _post_ynorm_cluster_env_overrides() -> tuple[int | None, int | None]:
+    """Parse optional ``B12X_MHC_POST_YNORM_CLUSTER{4,2}_MAX_M`` environment overrides."""
+    return (
+        _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M"),
+        _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M"),
+    )
+
+
 def _resolve_active_sm_count(
     sm_count: int | None = None,
     *,
     device: torch.device | int | str | None = None,
 ) -> int | None:
-    """Resolve active SM count from explicit ``sm_count``, ``device``, active CUDA device, or process cap."""
+    """Resolve active SM count from explicit ``sm_count``, ``device``, initialized/offline CUDA ordinal, or process cap."""
     if sm_count is not None:
         if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
             raise ValueError(f"sm_count must be a positive integer, got {sm_count!r}")
         return int(sm_count)
     if device is not None:
         normalized = torch.device(device) if isinstance(device, str) else device
-        return _available_sm_count(normalized)
-    if torch.cuda.is_available():
-        ordinal = int(torch.cuda.current_device()) if torch.cuda.is_initialized() else 0
+        resolved = _available_sm_count(normalized)
+        return resolved if resolved is not None else active_sm_count_limit(normalized)
+    ordinal = _default_cuda_ordinal()
+    if ordinal is not None:
         resolved = _available_sm_count(ordinal)
         if resolved is not None:
             return resolved
@@ -358,29 +368,30 @@ def mhc_post_ynorm_cluster4_max_m(sm_count: int | None = None) -> int:
     """Return max tokens using 4-CTA DSM cluster for ``ClusterMhcPostYNorm``.
 
     Explicit ``B12X_MHC_POST_YNORM_CLUSTER4_MAX_M`` overrides the SM-derived
-    default. Without an override, defaults to ``41`` when ``sm_count`` is
-    omitted or ``>= 188`` (at ``M=41``, ``4 * 41 = 164`` CTAs leave 24 SMs of
-    headroom on 188-SM SM120) and scales smoothly as ``(sm_count - headroom) // 4``
+    default. Without an override, resolves ``sm_count`` (or the active SM count
+    / process cap when omitted), returning ``41`` when ``>= 188`` or when no
+    CUDA device or SM cap is active and scaling as ``(sm_count - headroom) // 4``
     on smaller GPUs and Green Context partitions.
     """
     override = _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M")
     if override is not None:
         return override
-    return _split_lagged_cluster_thresholds(sm_count)[1]
+    return _split_lagged_cluster_thresholds(_resolve_active_sm_count(sm_count))[1]
 
 
 def mhc_post_ynorm_cluster2_max_m(sm_count: int | None = None) -> int:
     """Return max tokens using 2-CTA DSM cluster for ``ClusterMhcPostYNorm``.
 
     Explicit ``B12X_MHC_POST_YNORM_CLUSTER2_MAX_M`` overrides the SM-derived
-    default. Without an override, defaults to ``64`` when ``sm_count`` is
-    omitted or ``>= 188`` and scales smoothly as ``(sm_count - headroom) // 2``
+    default. Without an override, resolves ``sm_count`` (or the active SM count
+    / process cap when omitted), returning ``64`` when ``>= 188`` or when no
+    CUDA device or SM cap is active and scaling as ``(sm_count - headroom) // 2``
     on smaller GPUs and Green Context partitions.
     """
     override = _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M")
     if override is not None:
         return override
-    return _split_lagged_cluster_thresholds(sm_count)[2]
+    return _split_lagged_cluster_thresholds(_resolve_active_sm_count(sm_count))[2]
 
 
 def mhc_ro_m8_k_steps(hidden: int, *, k_steps: int | None = None) -> int:
@@ -471,8 +482,7 @@ def split_lagged_cluster_size(
     ``B12X_MHC_POST_YNORM_CLUSTER2_MAX_M`` overrides take precedence when set.
     """
     resolved_sms = _resolve_active_sm_count(sm_count, device=device)
-    c4_override = _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M")
-    c2_override = _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M")
+    c4_override, c2_override = _post_ynorm_cluster_env_overrides()
     c8_max, c4_max, c2_max = _split_lagged_cluster_thresholds(
         resolved_sms,
         cluster4_max_m_override=c4_override,
@@ -2768,10 +2778,7 @@ def _cluster_post_y_norm_context_key(
 ):
     if cluster_size is not None:
         return ()
-    return (
-        _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M"),
-        _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M"),
-    )
+    return _post_ynorm_cluster_env_overrides()
 
 
 def _validate_mxfp8_scale_buffers(
@@ -2855,15 +2862,8 @@ def _compile_cluster_post_y_norm(
     early_pdl = bool(early_pdl)
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
     cluster_sizes = (8, 4, 2, 1) if cluster_size is None else (int(cluster_size),)
-    cluster4_max_m_override = (
-        _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M")
-        if cluster_size is None
-        else None
-    )
-    cluster2_max_m_override = (
-        _parse_optional_nonneg_int_env("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M")
-        if cluster_size is None
-        else None
+    cluster4_max_m_override, cluster2_max_m_override = (
+        _post_ynorm_cluster_env_overrides() if cluster_size is None else (None, None)
     )
 
     fake = (
