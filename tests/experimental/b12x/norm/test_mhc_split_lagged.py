@@ -2523,6 +2523,7 @@ def test_split_lagged_cluster_size_sm_scaling_and_overrides(monkeypatch) -> None
     # Deviceless fallback preserves 188-SM defaults while limit_active_sm_count and
     # active CUDA device queries scale automatically without explicit sm_count.
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     assert sl.split_lagged_cluster_size(16) == 8
     assert sl.split_lagged_cluster_size(41) == 4
     assert sl.split_lagged_cluster_size(64) == 2
@@ -2654,6 +2655,7 @@ def test_readonly_fn_fused_m18_active_sm_default_and_dynamic_post_y_norm(
 
     # 1. ReadOnlyFnFusedM18 deviceless fallback preserves 188-SM grid defaults.
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     assert sl.ReadOnlyFnFusedM18(4096, 1e-20, 1e-6, 20).num_ctas == 64
     assert sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20).num_ctas == 80
     assert sl.ReadOnlyFnFusedM18(7168, 1e-20, 1e-6, 20).num_ctas == 56
