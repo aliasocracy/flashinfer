@@ -12298,7 +12298,7 @@ def _smallm_scratch_layout(
         num_experts=int(num_experts),
         top_k=int(top_k),
         max_tokens=int(max_tokens),
-        sms=int(torch.cuda.get_device_properties(device).multi_processor_count),
+        sms=int(get_active_sm_count(device)),
     )
 
 
@@ -16007,6 +16007,8 @@ def _get_dynamic_kernel(
     skip_zero_scatter: bool = False,
     split_phase_pdl: bool = False,
     packed_m32: bool = False,
+    w4a8_p1_group_n: int = 12,
+    w4a8_p2_group_n: int = 8,
     w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     device: int | torch.device | str | None = None,
 ):
@@ -16020,6 +16022,20 @@ def _get_dynamic_kernel(
         raise ValueError("materialized FC1 CTA budget must be two or three")
     if type(split_phase_launch) is not int or split_phase_launch not in (0, 1, 2):
         raise ValueError("split_phase_launch must be 0, 1, or 2")
+    if (
+        type(w4a8_p1_group_n) is not int
+        or w4a8_p1_group_n not in _DYNAMIC_W4A8_P1_GROUP_NS
+    ):
+        raise ValueError(
+            f"w4a8_p1_group_n must be one of {_DYNAMIC_W4A8_P1_GROUP_NS}, got {w4a8_p1_group_n!r}"
+        )
+    if (
+        type(w4a8_p2_group_n) is not int
+        or w4a8_p2_group_n not in _DYNAMIC_W4A8_P2_GROUP_NS
+    ):
+        raise ValueError(
+            f"w4a8_p2_group_n must be one of {_DYNAMIC_W4A8_P2_GROUP_NS}, got {w4a8_p2_group_n!r}"
+        )
     quant_mode = _normalize_quant_mode(quant_mode)
     if (
         nvfp4_materialize_intermediate
@@ -16183,8 +16199,8 @@ def _get_dynamic_kernel(
     )
     w4a8_n256_tma = bool(w4a8_m128_fast and not w4a8_n64_repacked)
     w4a8_l2_multitile = bool(w4a8_m128_fast and (w4a8_n64_repacked or w4a8_n256_tma))
-    w4a8_p1_group_n_val = 12 if w4a8_m128_fast else 4
-    w4a8_p2_group_n_val = 8
+    w4a8_p1_group_n_val = int(w4a8_p1_group_n) if w4a8_m128_fast else 4
+    w4a8_p2_group_n_val = int(w4a8_p2_group_n) if w4a8_m128_fast else 8
     w4a8_pdl_split = bool(
         w4a8_m128_fast
         and external_route_plan
@@ -16270,6 +16286,11 @@ def _get_dynamic_kernel(
         *(
             (("w4a8_p1_group_n", int(w4a8_p1_group_n_val)),)
             if w4a8_p1_group_n_val != 4
+            else ()
+        ),
+        *(
+            (("w4a8_p2_group_n", int(w4a8_p2_group_n_val)),)
+            if w4a8_p2_group_n_val != 8
             else ()
         ),
         *(("w4a8_packed_m32",) if w4a8_packed_m32 else ()),
@@ -16830,6 +16851,8 @@ def _launch_dynamic_flat(
     precomputed_cta_counts: bool = False,
     split_phase_pdl: bool = False,
     packed_m32: bool = False,
+    w4a8_p1_group_n: int = 12,
+    w4a8_p2_group_n: int = 8,
     trellis_codebook: str = LUT_E4M3,
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
@@ -17174,6 +17197,8 @@ def _launch_dynamic_flat(
         skip_zero_scatter=bool(skip_zero_scatter),
         split_phase_pdl=bool(split_phase_pdl),
         packed_m32=bool(packed_m32),
+        w4a8_p1_group_n=int(w4a8_p1_group_n),
+        w4a8_p2_group_n=int(w4a8_p2_group_n),
         device=a.device,
         w4a8_weight_pack=resolved_w4a8_weight_pack,
     )
@@ -17508,17 +17533,25 @@ def _launch_dynamic_flat(
 
 _DYNAMIC_TILE_M_POLICY_CODES = {16: 0, 32: 1, 64: 2, 128: 3}
 _DYNAMIC_POLICY_TILE_MS = tuple(_DYNAMIC_TILE_M_POLICY_CODES)
+_DYNAMIC_W4A8_P1_GROUP_N_CODES = {12: 0, 4: 1, 6: 2}
+_DYNAMIC_W4A8_P1_GROUP_NS = tuple(_DYNAMIC_W4A8_P1_GROUP_N_CODES)
+_DYNAMIC_W4A8_P2_GROUP_N_CODES = {8: 0, 4: 1, 10: 2, 16: 3, 20: 4, 40: 5}
+_DYNAMIC_W4A8_P2_GROUP_NS = tuple(_DYNAMIC_W4A8_P2_GROUP_N_CODES)
 # Bits 10..13 encode the 4 compile-time trellis flags (exact_hadamard,
-# fp32_boundary, procedural_npk, pre_quantized_a); bits 14..40 encode
-# policy_max_active_clusters (+1); bit 41 selects asymmetric Phase-2 inline CSF;
-# bit 42 selects skip_zero_scatter; bits 43..44 encode split_phase_launch
-# (0 = fused, 1 = frontend+FC1, 2 = FC2); bit 45 signals precomputed per-CTA
-# router histograms in materialized_intermediate; bit 46 selects split-phase
-# consumer/producer PDL; bit 47 selects compact packed-M32 W4A8; bit 48 selects
-# opt-in canonical_presplit W4A8 weight pack (0 = standard); bit 52 selects
-# per-expert NRV2 scale rescaling; bits 53..60 encode reserve_sms (0..255);
-# bit 61 selects prequantized input; bit 62 selects FC1 budget three. The signed
-# high bit selects unweighted route output storage.
+# fp32_boundary, procedural_npk, pre_quantized_a); bits 14..37 encode
+# policy_max_active_clusters (+1); bits 38..40 encode w4a8_p2_group_n
+# (0 = default 8, 1 = 4, 2 = 10, 3 = 16, 4 = 20, 5 = 40); bit 41 selects
+# asymmetric Phase-2 inline CSF; bit 42 selects skip_zero_scatter; bits 43..44
+# encode split_phase_launch (0 = fused, 1 = frontend+FC1, 2 = FC2); bit 45
+# signals precomputed per-CTA router histograms in materialized_intermediate;
+# bit 46 selects split-phase consumer/producer PDL; bit 47 selects compact
+# packed-M32 W4A8; bit 48 selects opt-in canonical_presplit W4A8 weight pack
+# (0 = standard); bits 49..50 encode w4a8_p1_group_n (0 = default 12, 1 = 4,
+# 2 = 6); bit 52 selects per-expert NRV2 scale rescaling; bits 53..60 encode
+# reserve_sms (0..255); bit 61 selects prequantized input; bit 62 selects FC1
+# budget three. The signed high bit selects unweighted route output storage.
+_DYNAMIC_W4A8_P2_GROUP_N_SHIFT = 38
+_DYNAMIC_W4A8_P2_GROUP_N_MASK = 0x7
 _DYNAMIC_CSF_INLINE_PHASE2_BIT = 1 << 41
 _DYNAMIC_SKIP_ZERO_SCATTER_BIT = 1 << 42
 _DYNAMIC_SPLIT_PHASE_SHIFT = 43
@@ -17527,7 +17560,9 @@ _DYNAMIC_PRECOMPUTED_CTA_COUNTS_BIT = 1 << 45
 _DYNAMIC_SPLIT_PHASE_PDL_BIT = 1 << 46
 _DYNAMIC_PACKED_M32_BIT = 1 << 47
 _DYNAMIC_W4A8_CANONICAL_PRESPLIT_BIT = 1 << 48
-_DYNAMIC_CLUSTER_FIELD_LIMIT = _DYNAMIC_CSF_INLINE_PHASE2_BIT
+_DYNAMIC_W4A8_P1_GROUP_N_SHIFT = 49
+_DYNAMIC_W4A8_P1_GROUP_N_MASK = 0x3
+_DYNAMIC_CLUSTER_FIELD_LIMIT = 1 << _DYNAMIC_W4A8_P2_GROUP_N_SHIFT
 _DYNAMIC_NRV2_RESCALE_SCALES_SHIFT = 52
 _DYNAMIC_NRV2_RESCALE_SCALES_BIT = 1 << _DYNAMIC_NRV2_RESCALE_SCALES_SHIFT
 _DYNAMIC_RESERVE_SMS_SHIFT = 53
@@ -17558,6 +17593,8 @@ def _encode_dynamic_launch_policy(
     precomputed_cta_counts: bool = False,
     split_phase_pdl: bool = False,
     packed_m32: bool = False,
+    w4a8_p1_group_n: int = 12,
+    w4a8_p2_group_n: int = 8,
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
     trellis_procedural_npk: bool = False,
@@ -17572,9 +17609,25 @@ def _encode_dynamic_launch_policy(
         raise ValueError(
             f"planned_tile_m must be one of {_DYNAMIC_POLICY_TILE_MS}"
         ) from exc
+    if (
+        type(w4a8_p1_group_n) is not int
+        or w4a8_p1_group_n not in _DYNAMIC_W4A8_P1_GROUP_N_CODES
+    ):
+        raise ValueError(
+            f"w4a8_p1_group_n must be one of {_DYNAMIC_W4A8_P1_GROUP_NS}, got {w4a8_p1_group_n!r}"
+        )
+    if (
+        type(w4a8_p2_group_n) is not int
+        or w4a8_p2_group_n not in _DYNAMIC_W4A8_P2_GROUP_N_CODES
+    ):
+        raise ValueError(
+            f"w4a8_p2_group_n must be one of {_DYNAMIC_W4A8_P2_GROUP_NS}, got {w4a8_p2_group_n!r}"
+        )
+    p1_group_n_code = _DYNAMIC_W4A8_P1_GROUP_N_CODES[w4a8_p1_group_n]
+    p2_group_n_code = _DYNAMIC_W4A8_P2_GROUP_N_CODES[w4a8_p2_group_n]
     if policy_max_active_clusters < -1:
         raise ValueError("policy_max_active_clusters must be -1 or nonnegative")
-    if policy_max_active_clusters > (1 << (41 - 14)) - 2:
+    if policy_max_active_clusters > (1 << (_DYNAMIC_W4A8_P2_GROUP_N_SHIFT - 14)) - 2:
         raise ValueError("policy_max_active_clusters exceeds the launch policy field")
     if reserve_sms < 0 or reserve_sms > 255:
         raise ValueError("reserve_sms must be in [0, 255]")
@@ -17608,6 +17661,7 @@ def _encode_dynamic_launch_policy(
         | (_DYNAMIC_SKIP_ZERO_SCATTER_BIT if skip_zero_scatter else 0)
         | (int(split_phase_launch) << _DYNAMIC_SPLIT_PHASE_SHIFT)
         | (_DYNAMIC_PRECOMPUTED_CTA_COUNTS_BIT if precomputed_cta_counts else 0)
+        | (p2_group_n_code << _DYNAMIC_W4A8_P2_GROUP_N_SHIFT)
         | (_DYNAMIC_SPLIT_PHASE_PDL_BIT if split_phase_pdl else 0)
         | (_DYNAMIC_PACKED_M32_BIT if packed_m32 else 0)
         | (_DYNAMIC_NRV2_RESCALE_SCALES_BIT if nrv2_rescale_scales else 0)
@@ -17616,6 +17670,7 @@ def _encode_dynamic_launch_policy(
             if resolved_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
             else 0
         )
+        | (p1_group_n_code << _DYNAMIC_W4A8_P1_GROUP_N_SHIFT)
         | (int(reserve_sms) << _DYNAMIC_RESERVE_SMS_SHIFT)
         | (_DYNAMIC_PREQUANTIZED_INPUT_BIT if prequantized_input else 0)
         | (_DYNAMIC_FC1_BUDGET3_BIT if materialized_fc1_cta_budget == 3 else 0)
@@ -17672,6 +17727,24 @@ def _decode_dynamic_split_phase_pdl(value: int) -> bool:
 
 def _decode_dynamic_packed_m32(value: int) -> bool:
     return bool(int(value) & _DYNAMIC_PACKED_M32_BIT)
+
+
+def _decode_dynamic_w4a8_p1_group_n(value: int) -> int:
+    code = (
+        int(value) >> _DYNAMIC_W4A8_P1_GROUP_N_SHIFT
+    ) & _DYNAMIC_W4A8_P1_GROUP_N_MASK
+    if code >= len(_DYNAMIC_W4A8_P1_GROUP_NS):
+        raise ValueError(f"reserved dynamic launch_policy w4a8_p1_group_n code {code}")
+    return _DYNAMIC_W4A8_P1_GROUP_NS[code]
+
+
+def _decode_dynamic_w4a8_p2_group_n(value: int) -> int:
+    code = (
+        int(value) >> _DYNAMIC_W4A8_P2_GROUP_N_SHIFT
+    ) & _DYNAMIC_W4A8_P2_GROUP_N_MASK
+    if code >= len(_DYNAMIC_W4A8_P2_GROUP_NS):
+        raise ValueError(f"reserved dynamic launch_policy w4a8_p2_group_n code {code}")
+    return _DYNAMIC_W4A8_P2_GROUP_NS[code]
 
 
 def _decode_dynamic_w4a8_weight_pack(value: int) -> str:
@@ -17898,6 +17971,8 @@ def _tp_moe_dynamic_launch_op(
         precomputed_cta_counts=_decode_dynamic_precomputed_cta_counts(launch_policy),
         split_phase_pdl=_decode_dynamic_split_phase_pdl(launch_policy),
         packed_m32=_decode_dynamic_packed_m32(launch_policy),
+        w4a8_p1_group_n=_decode_dynamic_w4a8_p1_group_n(launch_policy),
+        w4a8_p2_group_n=_decode_dynamic_w4a8_p2_group_n(launch_policy),
         trellis_codebook=(PROCEDURAL_NPK if trellis_procedural_npk else LUT_E4M3),
         trellis_exact_hadamard=bool(trellis_exact_hadamard),
         trellis_fp32_boundary=bool(trellis_fp32_boundary),
@@ -18027,6 +18102,8 @@ def _launch_dynamic(
     precomputed_cta_counts: bool = False,
     split_phase_pdl: bool = False,
     packed_m32: bool = False,
+    w4a8_p1_group_n: int = 12,
+    w4a8_p2_group_n: int = 8,
     trellis_codebook: str = LUT_E4M3,
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
@@ -18077,6 +18154,8 @@ def _launch_dynamic(
         precomputed_cta_counts=precomputed_cta_counts,
         split_phase_pdl=split_phase_pdl,
         packed_m32=packed_m32,
+        w4a8_p1_group_n=w4a8_p1_group_n,
+        w4a8_p2_group_n=w4a8_p2_group_n,
         trellis_exact_hadamard=trellis_exact_hadamard,
         trellis_fp32_boundary=trellis_fp32_boundary,
         trellis_procedural_npk=(str(trellis_codebook).lower() == PROCEDURAL_NPK),
@@ -20355,6 +20434,7 @@ def b12x_moe_fp4(
             fc1_tile_n=plan.decode_config.micro_fc1_tile_n,
             fc1_max_copy_groups=plan.decode_config.micro_fc1_max_copy_groups,
             fc1_pipeline_stages=plan.decode_config.micro_fc1_pipeline_stages,
+            coalesced=plan.decode_config.micro_fc1_coalesced,
             a=a,
             topk_ids=topk_ids,
             topk_weights=topk_weights,
@@ -20455,6 +20535,7 @@ def b12x_moe_fp4(
             compiled=compiled_tc,
             max_tokens=plan.max_rows // num_topk,
             chunk_groups=plan.decode_config.nvfp4_decode_tc_chunk_groups,
+            fc1_warps=plan.decode_config.nvfp4_decode_tc_fc1_warps,
         )
         return scatter_output
 
@@ -20569,6 +20650,8 @@ def b12x_moe_fp4(
             precomputed_cta_counts=bool(binding.precomputed_cta_counts),
             split_phase_pdl=bool(getattr(decode_config, "split_phase_pdl", False)),
             packed_m32=bool(getattr(decode_config, "packed_m32", False)),
+            w4a8_p1_group_n=int(getattr(decode_config, "w4a8_p1_group_n", 12)),
+            w4a8_p2_group_n=int(getattr(decode_config, "w4a8_p2_group_n", 8)),
             share_input_across_experts=(
                 (quant_mode == "nvfp4" and decode_config.nvfp4_share_input)
                 or (

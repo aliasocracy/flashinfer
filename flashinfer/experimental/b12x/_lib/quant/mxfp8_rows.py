@@ -38,7 +38,7 @@ from b12x._lib.intrinsics.quantization import max_abs_32, quantize_block_fp8_mx
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
 
 
@@ -487,11 +487,7 @@ def _get_compiled_mxfp8_rows_quant(
     device_ordinal = (
         torch.cuda.current_device() if device_ordinal is None else device_ordinal
     )
-    sm_count = (
-        torch.cuda.get_device_properties(device_ordinal).multi_processor_count
-        if sm_count is None
-        else sm_count
-    )
+    fixed_sm_count = None if sm_count is None else int(sm_count)
     if k <= 0 or k % 32 != 0:
         raise ValueError(f"MXFP8 CuTe quantizer requires K divisible by 32, got {k}")
     if source_dtype == torch.bfloat16:
@@ -581,7 +577,12 @@ def _get_compiled_mxfp8_rows_quant(
             )
             warps_per_cta = threads // 32
             natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
-            grid_x = min(natural_grid, sm_count * _GRID_CTAS_PER_SM)
+            active_sm = (
+                int(get_active_sm_count(device_ordinal))
+                if fixed_sm_count is None
+                else fixed_sm_count
+            )
+            grid_x = min(natural_grid, active_sm * _GRID_CTAS_PER_SM)
         else:
             total_blocks = int(source.shape[0]) * (k // 32)
             grid_x = max(1, (total_blocks + threads - 1) // threads)
@@ -1078,11 +1079,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
     device_ordinal = (
         torch.cuda.current_device() if device_ordinal is None else device_ordinal
     )
-    sm_count = (
-        torch.cuda.get_device_properties(device_ordinal).multi_processor_count
-        if sm_count is None
-        else sm_count
-    )
+    fixed_sm_count = None if sm_count is None else int(sm_count)
     if width <= 0 or physical_k < width or physical_k % 32 != 0:
         raise ValueError(
             "SwiGLU MXFP8 quantizer requires positive width and physical_k >= width "
@@ -1156,7 +1153,12 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
         )
         warps_per_cta = threads // 32
         natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
-        grid_x = min(natural_grid, sm_count * _GRID_CTAS_PER_SM)
+        active_sm = (
+            int(get_active_sm_count(device_ordinal))
+            if fixed_sm_count is None
+            else fixed_sm_count
+        )
+        grid_x = min(natural_grid, active_sm * _GRID_CTAS_PER_SM)
         if write_scale_rows and scale_rows is None:
             raise ValueError(
                 "write_scale_rows=True requires scale_rows to be allocated"
@@ -1484,11 +1486,7 @@ def _get_compiled_quantize_pack_ffn_shard(
     device_ordinal = (
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
-    sm_count = (
-        torch.cuda.get_device_properties(device_ordinal).multi_processor_count
-        if sm_count is None
-        else int(sm_count)
-    )
+    fixed_sm_count = None if sm_count is None else int(sm_count)
     launch = _QuantizePackFFNShardLaunch(hidden, top_k, threads)
     out_align = 8 if (launch._total_bytes % 8 == 0) else 4
     cache_key = (hidden, top_k, threads, out_align)
@@ -1536,7 +1534,12 @@ def _get_compiled_quantize_pack_ffn_shard(
         weights_u32 = route_weights.contiguous().view(torch.int32)
         total_tasks = rows * group_tiles
         natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
-        grid_x = min(natural_grid, sm_count * _GRID_CTAS_PER_SM)
+        active_sm = (
+            int(get_active_sm_count(device_ordinal))
+            if fixed_sm_count is None
+            else fixed_sm_count
+        )
+        grid_x = min(natural_grid, active_sm * _GRID_CTAS_PER_SM)
         raw(
             make_ptr(
                 cutlass.BFloat16,

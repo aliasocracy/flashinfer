@@ -61,8 +61,10 @@ def test_nested_efforts_and_natural_heuristic_membership(groups, tokens, dynamic
 @pytest.mark.parametrize("tokens", [1, 8])
 def test_default_search_races_tp_decode_tiles_and_lowering(groups, tokens):
     q = query(groups=groups, max_tokens=tokens)
-    assert {config.decode_tile_n for config in choices(q)} == {0, 64, 128}
-    assert choices(q) == choices(replace(q, autotune_effort="audit"))
+    selected = choices(q)
+    assert {c.decode_tile_n for c in selected if c.backend == "mxfp8"} == {0, 64, 128}
+    assert any(c.backend == "a16_tc_gemv" for c in selected)
+    assert selected == choices(replace(q, autotune_effort="audit"))
     caps = wo.Caps(
         device="cuda:0",
         max_tokens=tokens,
@@ -134,7 +136,7 @@ def test_packed_weights_preserve_layout_and_selected_tile(tile):
 )
 def test_audit_preserves_fused_quantization_legality(changes):
     q = query(autotune_effort="audit", **changes)
-    assert choices(q) == {WoProjectionConfig()}
+    assert {c for c in choices(q) if c.backend == "mxfp8"} == {WoProjectionConfig()}
     with pytest.raises(ValueError, match="static BF16"):
         TUNING.validate_config(q, WoProjectionConfig(decode_tile_n=64), DEVICE)
 
@@ -202,7 +204,9 @@ def test_unset_effort_defaults_and_invalid_effort_is_rejected(monkeypatch):
         hidden=5120,
     )
     assert q.autotune_effort == "default"
-    assert {config.decode_tile_n for config in choices(q)} == {0, 64, 128}
+    assert {
+        config.decode_tile_n for config in choices(q) if config.backend == "mxfp8"
+    } == {0, 64, 128}
     monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "invalid")
     with pytest.raises(ValueError, match="B12X_AUTOTUNE_EFFORT"):
         wo.plan(

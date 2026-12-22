@@ -76,11 +76,16 @@ def compile_block_fp8(query_payload, config_payload, ordinal, sm_count):
     query = BlockFp8LinearQuery(**dict(query_payload))
     config = DenseGemmConfig(**dict(config_payload))
 
+    from b12x._lib.utils.l2 import get_l2_cache_size
+
+    l2_cache_size = get_l2_cache_size(ordinal)
+
     class _Device:
         identity = None
 
         def __init__(self):
             self.sm_count = sm_count
+            self.l2_cache_size = l2_cache_size
 
     lowering = _dense_lowering(query, config, _Device())
     subgroup_width, threads = (8, 128) if query.max_tokens <= 8 else (4, 256)
@@ -272,9 +277,7 @@ def plan(
             torch.device("cuda", device.ordinal)
         )
         resident = 0 if alpha is None else alpha.numel() * alpha.element_size()
-        workspace_nbytes = _workspace_nbytes(
-            _dense_lowering(query, config, device.identity)
-        )
+        workspace_nbytes = _workspace_nbytes(_dense_lowering(query, config, device))
         return MemoryRequirements(
             scratch=_scratch_plan(
                 caps,

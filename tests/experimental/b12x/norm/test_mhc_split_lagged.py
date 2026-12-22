@@ -691,7 +691,7 @@ def test_readonly_fn_wide_grid_cap_and_lagged_tma_threshold():
     from b12x.norm.mhc import _tuning as mhc_tuning
 
     assert mhc_tuning._LAGGED_TMA_MIN_TOKENS == 256
-    assert mhc_tuning.TUNING.candidate_contract_version == 47
+    assert mhc_tuning.TUNING.candidate_contract_version == 48
 
     for hidden in (4096, 5120, 7168):
         assert split_lagged.readonly_fn_wide_grid_ctas(hidden, 48) == 40
@@ -2441,3 +2441,572 @@ def test_lane0_sinkhorn_0ulp_parity_low_sm_done_flag_gpu(tokens: int) -> None:
                 == 32
             )
         _assert_lane0_sinkhorn_parity(5120, tokens, has_done_flag=True)
+
+
+def test_split_lagged_cluster_size_sm_scaling_and_overrides(monkeypatch) -> None:
+    """Verify SM-scaled cluster thresholds, monotonicity, env overrides, and active SM resolution."""
+    from b12x._lib.utils.device import limit_active_sm_count
+    from b12x.norm.mhc import _split_lagged as sl
+
+    monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", raising=False)
+    monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", raising=False)
+
+    # Explicit SM-count thresholds preserve 188-SM behavior for sm_count >= 188 and
+    # scale proportionally to (sm_count - headroom) // cs on smaller GPUs/partitions.
+    expected_thresholds = {
+        40: (4, 8, 17),
+        44: (4, 9, 19),
+        48: (5, 10, 21),
+        70: (7, 15, 31),
+        84: (9, 18, 37),
+        128: (14, 28, 56),
+        170: (16, 37, 64),
+        188: (16, 41, 64),
+        256: (16, 41, 64),
+    }
+    for sm_count, (c8_max, c4_max, c2_max) in expected_thresholds.items():
+        assert sl._split_lagged_cluster_thresholds(sm_count) == (
+            c8_max,
+            c4_max,
+            c2_max,
+        )
+        assert sl.mhc_post_ynorm_cluster4_max_m(sm_count) == c4_max
+        assert sl.mhc_post_ynorm_cluster2_max_m(sm_count) == c2_max
+        assert sl.split_lagged_cluster_size(c8_max, sm_count=sm_count) == 8
+        assert sl.split_lagged_cluster_size(c8_max + 1, sm_count=sm_count) == 4
+        assert sl.split_lagged_cluster_size(c4_max, sm_count=sm_count) == 4
+        assert sl.split_lagged_cluster_size(c4_max + 1, sm_count=sm_count) == 2
+        assert sl.split_lagged_cluster_size(c2_max, sm_count=sm_count) == 2
+        assert sl.split_lagged_cluster_size(c2_max + 1, sm_count=sm_count) == 1
+
+    # On 48-SM GB10, M=16 and M=41 avoid multi-wave DSM cluster oversubscription.
+    assert sl.split_lagged_cluster_size(16, sm_count=48) == 2
+    assert sl.split_lagged_cluster_size(41, sm_count=48) == 1
+
+    # Thresholds are monotonically non-decreasing across all SM counts 1..256, and
+    # no multi-CTA cluster launch ever exceeds sm_count CTAs.
+    prev = (-1, -1, -1)
+    for sm_count in range(1, 257):
+        thresholds = sl._split_lagged_cluster_thresholds(sm_count)
+        assert thresholds[0] >= prev[0]
+        assert thresholds[1] >= prev[1]
+        assert thresholds[2] >= prev[2]
+        prev = thresholds
+        for tokens in (1, 2, 4, 5, 6, 8, 10, 11, 16, 17, 21, 22, 32, 41, 42, 64, 65):
+            cs = sl.split_lagged_cluster_size(tokens, sm_count=sm_count)
+            if cs > 1:
+                assert tokens * cs <= sm_count
+
+    # Invalid sm_count values fail fast.
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="sm_count"):
+            sl.split_lagged_cluster_size(8, sm_count=bad)
+
+    # Explicit environment overrides take precedence even on smaller SM counts.
+    monkeypatch.setenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", "32")
+    assert sl.mhc_post_ynorm_cluster4_max_m(48) == 32
+    assert sl.split_lagged_cluster_size(5, sm_count=48) == 8
+    assert sl.split_lagged_cluster_size(16, sm_count=48) == 4
+    assert sl.split_lagged_cluster_size(32, sm_count=48) == 4
+    assert sl.split_lagged_cluster_size(33, sm_count=48) == 1
+
+    monkeypatch.setenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", "0")
+    monkeypatch.setenv("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", "40")
+    assert sl.mhc_post_ynorm_cluster2_max_m(48) == 40
+    assert sl.split_lagged_cluster_size(5, sm_count=48) == 8
+    assert sl.split_lagged_cluster_size(6, sm_count=48) == 2
+    assert sl.split_lagged_cluster_size(40, sm_count=48) == 2
+    assert sl.split_lagged_cluster_size(41, sm_count=48) == 1
+    monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", raising=False)
+    monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", raising=False)
+
+    # Deviceless fallback preserves 188-SM defaults while limit_active_sm_count and
+    # active CUDA device queries scale automatically without explicit sm_count.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    assert sl.split_lagged_cluster_size(16) == 8
+    assert sl.split_lagged_cluster_size(41) == 4
+    assert sl.split_lagged_cluster_size(64) == 2
+    assert sl.split_lagged_cluster_size(65) == 1
+
+    with limit_active_sm_count(40):
+        assert sl.mhc_post_ynorm_cluster4_max_m() == 8
+        assert sl.mhc_post_ynorm_cluster2_max_m() == 17
+        assert sl.split_lagged_cluster_size(4) == 8
+        assert sl.split_lagged_cluster_size(5) == 4
+        assert sl.split_lagged_cluster_size(16) == 2
+        assert sl.split_lagged_cluster_size(18) == 1
+
+    # (a) Available-but-uninitialized CUDA must not trigger lazy init / device property queries.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+
+    def _forbid_cuda_init(*_args, **_kwargs):
+        raise AssertionError("CUDA lazy initialization must not run when uninitialized")
+
+    monkeypatch.setattr(torch.cuda, "current_device", _forbid_cuda_init)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_cuda_init)
+    assert sl._resolve_active_sm_count() is None
+    assert sl.split_lagged_cluster_size(16) == 8
+    assert sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20).num_ctas == 80
+
+    # (b) Offline compile workers targeting ordinal != 0 resolve that ordinal's SM count.
+    import b12x._lib.compiler as _compiler_mod
+
+    monkeypatch.setattr(
+        _compiler_mod, "_OFFLINE_COMPILE_DEVICE_ORDINAL", 1, raising=False
+    )
+    seen_ordinals: list[int] = []
+
+    def _fake_avail_offline(dev, **_kw):
+        seen_ordinals.append(dev)
+        return 48 if dev == 1 else None
+
+    monkeypatch.setattr(sl, "_available_sm_count", _fake_avail_offline)
+    assert sl._resolve_active_sm_count() == 48
+    assert seen_ordinals == [1]
+    assert sl.split_lagged_cluster_size(16) == 2
+    assert sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20).num_ctas == 40
+    monkeypatch.setattr(
+        _compiler_mod, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None, raising=False
+    )
+
+    # (c) Deviceless explicit device=0 respects per-device limit_active_sm_count(40, device=0).
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(sl, "_available_sm_count", lambda _dev, **_kw: None)
+    with limit_active_sm_count(40, device=0):
+        assert sl._resolve_active_sm_count(device=0) == 40
+        assert sl.split_lagged_cluster_size(16, device=0) == 2
+        assert sl.split_lagged_cluster_size(5, device=0) == 4
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(sl, "_available_sm_count", lambda _dev, **_kw: 48)
+    assert sl.split_lagged_cluster_size(5) == 8
+    assert sl.split_lagged_cluster_size(10) == 4
+    assert sl.split_lagged_cluster_size(16) == 2
+    assert sl.split_lagged_cluster_size(41) == 1
+    assert sl.split_lagged_cluster_size(16, device=0) == 2
+
+
+def test_readonly_fn_grid_ctas_aligned_and_bounded_across_sm_counts(
+    monkeypatch,
+) -> None:
+    """Verify readonly_fn_wide_grid_ctas and readonly_fn_m8_grid_ctas align at <128 SMs and never exceed partials."""
+    from b12x.norm.mhc import _split_lagged as sl
+
+    monkeypatch.delenv("B12X_MHC_RO_M8_K_STEPS", raising=False)
+
+    # 65..127 SM GPUs (e.g. 70-SM RTX 5070 Ti, 84-SM RTX 5080, 110-SM partition)
+    # preserve headroom instead of jumping straight to k_tiles // 2.
+    assert sl.readonly_fn_wide_grid_ctas(4096, 70) == 64
+    assert sl.readonly_fn_wide_grid_ctas(5120, 70) == 64
+    assert sl.readonly_fn_wide_grid_ctas(7168, 70) == 64
+    assert sl.readonly_fn_wide_grid_ctas(4096, 84) == 64
+    assert sl.readonly_fn_wide_grid_ctas(5120, 84) == 80
+    assert sl.readonly_fn_wide_grid_ctas(7168, 84) == 80
+    assert sl.readonly_fn_wide_grid_ctas(7168, 110) == 104
+    assert sl.readonly_fn_wide_grid_ctas(7168, 127) == 112
+    assert sl.readonly_fn_wide_grid_ctas(7168, 128) == 112
+
+    # m8 grid CTAs never exceed split_lagged_partials_shape on 65..127 SM GPUs.
+    assert sl.readonly_fn_m8_grid_ctas(4096, 84) == 64
+    assert sl.readonly_fn_m8_grid_ctas(5120, 110) == 80
+    assert sl.readonly_fn_m8_grid_ctas(7168, 110) == 96
+
+    for hidden in (4096, 5120, 7168):
+        max_wide_partials = sl.split_lagged_partials_shape(32, hidden)[1]
+        max_m8_partials = sl.split_lagged_partials_shape(8, hidden)[1]
+        prev_wide = 0
+        prev_m8 = 0
+        for sm_count in range(1, 257):
+            wide_ctas = sl.readonly_fn_wide_grid_ctas(hidden, sm_count)
+            m8_ctas = sl.readonly_fn_m8_grid_ctas(hidden, sm_count)
+            assert wide_ctas >= prev_wide
+            assert m8_ctas >= prev_m8
+            assert wide_ctas % 8 == 0
+            assert m8_ctas % 8 == 0
+            assert wide_ctas <= max_wide_partials
+            assert m8_ctas <= max_m8_partials
+            if sm_count >= 12:
+                assert sm_count - wide_ctas >= 4
+            if sm_count >= 16:
+                assert sm_count - m8_ctas >= 8
+            prev_wide = wide_ctas
+            prev_m8 = m8_ctas
+
+        # Explicit k_steps override still bypasses the <128-SM cap.
+        assert sl.readonly_fn_wide_grid_ctas(hidden, 70, k_steps=1) == hidden // 32
+        assert sl.readonly_fn_m8_grid_ctas(hidden, 70, k_steps=1) == hidden // 32
+
+
+def test_readonly_fn_fused_m18_active_sm_default_and_dynamic_post_y_norm(
+    monkeypatch,
+) -> None:
+    """Verify ReadOnlyFnFusedM18 uses active SM count and dynamic ClusterMhcPostYNorm adapts without cache churn."""
+    from contextlib import nullcontext
+
+    from b12x._lib.utils.device import limit_active_sm_count
+    from b12x.norm.mhc import _split_lagged as sl
+
+    monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", raising=False)
+    monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", raising=False)
+
+    # 1. ReadOnlyFnFusedM18 deviceless fallback preserves 188-SM grid defaults.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    assert sl.ReadOnlyFnFusedM18(4096, 1e-20, 1e-6, 20).num_ctas == 64
+    assert sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20).num_ctas == 80
+    assert sl.ReadOnlyFnFusedM18(7168, 1e-20, 1e-6, 20).num_ctas == 56
+
+    # Process SM caps (limit_active_sm_count) and concurrent_consumer (has_done_flag)
+    # govern default num_ctas without hardcoding 188.
+    with limit_active_sm_count(48):
+        assert sl.ReadOnlyFnFusedM18(4096, 1e-20, 1e-6, 20).num_ctas == 32
+        assert sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20).num_ctas == 40
+        assert (
+            sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20, has_done_flag=True).num_ctas
+            == 32
+        )
+        assert sl.ReadOnlyFnFusedM18(7168, 1e-20, 1e-6, 20).num_ctas == 32
+    with limit_active_sm_count(40):
+        assert sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20).num_ctas == 32
+        assert (
+            sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20, has_done_flag=True).num_ctas
+            == 20
+        )
+        # Explicit num_ctas overrides active SM count.
+        assert sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20, num_ctas=16).num_ctas == 16
+
+    # Active CUDA device SM count is consulted when num_ctas is omitted.
+    active_sms = {"value": 48}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        sl, "_available_sm_count", lambda _dev, **_kw: active_sms["value"]
+    )
+    for sm_count in (40, 44, 48, 70, 84, 170, 188):
+        active_sms["value"] = sm_count
+        for has_done_flag in (False, True):
+            kernel = sl.ReadOnlyFnFusedM18(
+                5120, 1e-20, 1e-6, 20, has_done_flag=has_done_flag
+            )
+            assert kernel.num_ctas == sl.readonly_fn_fused_m18_grid_ctas(
+                5120, sm_count, concurrent_consumer=has_done_flag
+            )
+
+    # 2. _cluster_post_y_norm_context_key is SM-count-invariant (cubins for cluster
+    #    sizes (8, 4, 2, 1) are already compiled), while the cached runner dynamically
+    #    selects the SM-appropriate cluster size at launch without recompiling.
+    active_sms["value"] = 188
+    k188 = sl._cluster_post_y_norm_context_key(0, 5120, False, 1e-6, torch.bfloat16)
+    active_sms["value"] = 48
+    k48 = sl._cluster_post_y_norm_context_key(0, 5120, False, 1e-6, torch.bfloat16)
+    assert k188 == k48 == (None, None)
+
+    monkeypatch.setenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", "32")
+    assert sl._cluster_post_y_norm_context_key(
+        0, 5120, False, 1e-6, torch.bfloat16
+    ) == (32, None)
+    monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", raising=False)
+
+    compiled_clusters: list[int] = []
+    launched_clusters: list[int] = []
+
+    def fake_compile(kernel, *_args, **_kwargs):
+        compiled_clusters.append(kernel.cluster_size)
+        return ("compiled", kernel.cluster_size)
+
+    def fake_run_compiled(raw, _args):
+        launched_clusters.append(raw[1])
+
+    monkeypatch.setattr(sl.torch.cuda, "device", lambda _ord: nullcontext())
+    monkeypatch.setattr(sl, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(sl, "cuda_stream_from_int_or_current", lambda _s: 0)
+    monkeypatch.setattr(sl, "b12x_compile", fake_compile)
+    monkeypatch.setattr(sl, "run_compiled", fake_run_compiled)
+    sl.compile_cluster_post_y_norm.cache_clear()
+    try:
+        runner = sl.compile_cluster_post_y_norm(
+            0, 5120, False, 1e-6, torch.bfloat16, use_pdl=False, early_pdl=False
+        )
+        assert compiled_clusters == [8, 4, 2, 1]
+
+        def call_runner(tokens: int) -> None:
+            x = torch.zeros((tokens, 5120), dtype=torch.bfloat16)
+            res = torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16)
+            prev_post = torch.zeros((tokens, 4), dtype=torch.float32)
+            prev_comb = torch.zeros((tokens, 16), dtype=torch.float32)
+            incoming = torch.zeros((tokens, 4), dtype=torch.float32)
+            norm_w = torch.ones((5120,), dtype=torch.bfloat16)
+            out = torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16)
+            y = torch.zeros((tokens, 5120), dtype=torch.bfloat16)
+            runner(x, res, prev_post, prev_comb, incoming, norm_w, out, y)
+
+        active_sms["value"] = 48
+        for m in (5, 10, 16, 41):
+            call_runner(m)
+        active_sms["value"] = 188
+        for m in (5, 10, 16, 41):
+            call_runner(m)
+        assert launched_clusters == [8, 4, 2, 1, 8, 8, 8, 4]
+    finally:
+        sl.compile_cluster_post_y_norm.cache_clear()
+
+
+def test_split_lagged_sm_scaled_cluster_and_fused_m18_default_gpu() -> None:
+    """Verify SM-scaled ClusterMhcPostYNorm parity + CUDA Graph replay and ReadOnlyFnFusedM18 default-init on GPU."""
+    _sm120_required()
+    from b12x._lib.compiler import (
+        KernelCompileSpec,
+        compile as b12x_compile,
+        run_compiled,
+    )
+    from b12x._lib.utils.device import (
+        cuda_stream_from_int_or_current,
+        current_cuda_stream,
+        limit_active_sm_count,
+    )
+    from b12x._lib.utils.pointers import make_ptr
+    from b12x.norm.mhc import _split_lagged as sl
+    from cutlass import BFloat16
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = int(device.index or 0)
+    hidden = 5120
+    norm_eps = 1e-6
+
+    ref_runner = compile_cluster_post_y_norm(
+        ordinal,
+        hidden,
+        False,
+        norm_eps,
+        torch.bfloat16,
+        cluster_size=1,
+        emit_mxfp8=True,
+    )
+    dyn_runner = compile_cluster_post_y_norm(
+        ordinal,
+        hidden,
+        False,
+        norm_eps,
+        torch.bfloat16,
+        cluster_size=None,
+        emit_mxfp8=True,
+    )
+    load_programs(ref_runner)
+    load_programs(dyn_runner)
+
+    boundary_tokens = (5, 6, 8, 10, 11, 16, 21, 22, 32, 41, 64)
+    for sm_cap in (None, 40):
+        with limit_active_sm_count(sm_cap, device=ordinal):
+            active_sms = sl._available_sm_count(ordinal)
+            assert active_sms is not None and active_sms > 0
+            for tokens in boundary_tokens:
+                cs = split_lagged_cluster_size(tokens, device=ordinal)
+                if cs > 1:
+                    assert tokens * cs <= active_sms
+
+                torch.manual_seed(3100 + tokens + (sm_cap or 0))
+                x = (
+                    torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device)
+                    * 0.5
+                )
+                res = (
+                    torch.randn(tokens, 4, hidden, dtype=torch.bfloat16, device=device)
+                    * 0.5
+                )
+                pp = torch.rand(tokens, 4, dtype=torch.float32, device=device)
+                pc = torch.softmax(
+                    torch.randn(tokens, 4, 4, dtype=torch.float32, device=device),
+                    dim=-1,
+                ).reshape(tokens, 16)
+                inc = torch.rand(tokens, 4, dtype=torch.float32, device=device)
+                nw = (
+                    torch.randn(hidden, dtype=torch.bfloat16, device=device) * 0.25
+                    + 1.0
+                )
+
+                out_ref = torch.full_like(res, float("nan"))
+                y_ref = torch.full_like(x, float("nan"))
+                av_ref = torch.zeros((tokens, hidden), dtype=torch.uint8, device=device)
+                as_ref = torch.zeros(
+                    (tokens, hidden // 32), dtype=torch.uint8, device=device
+                )
+                ref_runner(
+                    x,
+                    res,
+                    pp,
+                    pc,
+                    inc,
+                    nw,
+                    out_ref,
+                    y_ref,
+                    a_values=av_ref,
+                    a_scales=as_ref,
+                )
+
+                out_dyn = torch.full_like(res, float("nan"))
+                y_dyn = torch.full_like(x, float("nan"))
+                av_dyn = torch.zeros_like(av_ref)
+                as_dyn = torch.zeros_like(as_ref)
+                dyn_runner(
+                    x,
+                    res,
+                    pp,
+                    pc,
+                    inc,
+                    nw,
+                    out_dyn,
+                    y_dyn,
+                    a_values=av_dyn,
+                    a_scales=as_dyn,
+                )
+                torch.cuda.synchronize()
+
+                torch.testing.assert_close(out_dyn, out_ref, rtol=0.0, atol=0.0)
+                torch.testing.assert_close(y_dyn, y_ref, rtol=1e-2, atol=2e-2)
+                assert torch.equal(as_dyn, as_ref)
+
+                # CUDA Graph capture + replay at representative SM-scaled crossover sizes.
+                if tokens in (8, 16, 41):
+                    out_g = torch.full_like(res, float("nan"))
+                    y_g = torch.full_like(x, float("nan"))
+                    av_g = torch.zeros_like(av_ref)
+                    as_g = torch.zeros_like(as_ref)
+                    capture_stream = torch.cuda.Stream(device=device)
+                    capture_stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(capture_stream):
+                        dyn_runner(
+                            x,
+                            res,
+                            pp,
+                            pc,
+                            inc,
+                            nw,
+                            out_g,
+                            y_g,
+                            a_values=av_g,
+                            a_scales=as_g,
+                        )
+                    torch.cuda.current_stream().wait_stream(capture_stream)
+                    torch.cuda.synchronize()
+                    out_g.fill_(float("nan"))
+                    y_g.fill_(float("nan"))
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, stream=capture_stream):
+                        dyn_runner(
+                            x,
+                            res,
+                            pp,
+                            pc,
+                            inc,
+                            nw,
+                            out_g,
+                            y_g,
+                            a_values=av_g,
+                            a_scales=as_g,
+                        )
+                    g.replay()
+                    torch.cuda.synchronize()
+                    torch.testing.assert_close(out_g, out_dyn, rtol=0.0, atol=0.0)
+                    torch.testing.assert_close(y_g, y_dyn, rtol=0.0, atol=0.0)
+                    assert torch.equal(av_g, av_dyn)
+                    assert torch.equal(as_g, as_dyn)
+
+    # Verify ReadOnlyFnFusedM18 default-init uses active SM count and matches reference on GPU.
+    active_sms = sl._available_sm_count(ordinal)
+    assert active_sms is not None
+    for has_done_flag in (False, True):
+        kernel = sl.ReadOnlyFnFusedM18(
+            hidden, 1e-20, 1e-6, 20, has_done_flag=has_done_flag
+        )
+        assert kernel.num_ctas == sl.readonly_fn_fused_m18_grid_ctas(
+            hidden, active_sms, concurrent_consumer=has_done_flag
+        )
+    default_kernel = sl.ReadOnlyFnFusedM18(hidden, 1e-20, 1e-6, 20)
+    fake_fused = (
+        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
+    )
+    raw = b12x_compile(
+        default_kernel,
+        *fake_fused,
+        Int32(1),
+        current_cuda_stream(),
+        compile_spec=KernelCompileSpec.from_key(
+            "norm.mhc.readonly_fn_fused_m18",
+            9,
+            (hidden, default_kernel.num_ctas, 1e-20, 1e-6, 20, True, True, False),
+        ),
+    )
+    tokens = 8
+    torch.manual_seed(3200)
+    res_out = torch.randn(tokens, 4, hidden, dtype=torch.bfloat16, device=device) * 0.5
+    fn = torch.randn(24, 4 * hidden, dtype=torch.float32, device=device) * 0.02
+    scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    bias = torch.randn(24, dtype=torch.float32, device=device) * 0.1
+    partials = torch.empty(
+        split_lagged_partials_shape(tokens, hidden), dtype=torch.float32, device=device
+    )
+    counter = torch.zeros((1,), dtype=torch.int32, device=device)
+    done_dummy = torch.zeros((1,), dtype=torch.uint32, device=device)
+    pre_f = torch.full((tokens, 4), float("nan"), dtype=torch.float32, device=device)
+    post_f = torch.full((tokens, 4), float("nan"), dtype=torch.float32, device=device)
+    comb_f = torch.full((tokens, 16), float("nan"), dtype=torch.float32, device=device)
+    run_compiled(
+        raw,
+        (
+            make_ptr(
+                BFloat16, res_out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(Float32, fn.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(
+                Float32, partials.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                Int32, counter.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            ),
+            make_ptr(
+                Float32, scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            ),
+            make_ptr(Float32, bias.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(
+                Float32, pre_f.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            ),
+            make_ptr(
+                Float32, post_f.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            ),
+            make_ptr(
+                Float32, comb_f.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            ),
+            make_ptr(
+                Uint32, done_dummy.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            ),
+            Int32(tokens),
+            cuda_stream_from_int_or_current(None),
+        ),
+    )
+
+    ref_fn = compile_readonly_fn_sinkhorn(
+        ordinal, hidden, 1e-20, 1e-6, 20, max_tokens=8
+    )
+    load_programs(ref_fn)
+    pre_r = torch.full_like(pre_f, float("nan"))
+    post_r = torch.full_like(post_f, float("nan"))
+    comb_r = torch.full_like(comb_f, float("nan"))
+    ref_fn(res_out, fn, scale, bias, partials, pre_r, post_r, comb_r)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(pre_f, pre_r, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(post_f, post_r, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(comb_f, comb_r, rtol=1e-5, atol=1e-5)

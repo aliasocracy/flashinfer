@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 
 import torch
@@ -28,6 +28,14 @@ from ._scratch import (
     B12XSparseMLAScratchCaps as Caps,
     plan_sparse_mla_scratch,
 )
+from .._shared.mla.decode_policy import (
+    DSV4_H8_MAX_CHUNKS,
+    MLA_CAND_WINDOW,
+    env_dsv4_h16_native_mode,
+    env_glm_h8_native_enabled,
+    env_num_splits_override,
+)
+from .._shared.mla.traits import ModelType, ScaleFormat
 from ._tuning import SparseMlaConfig, SparseMlaQuery, TUNING
 
 
@@ -49,7 +57,15 @@ def _sparse_mla_pdl_key(caps, ordinal, prefill_mg_enabled=True, *_extra):
 
 
 @program_cache(scope="preparation", context_key=_sparse_mla_pdl_key)
-def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True, sm_count=None):
+def compile_sparse_mla(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    num_splits=None,
+    dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
+):
     """Extract real decode or prefill native programs from FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
     from b12x.attention._shared.mla.prefill import resolve_active_sm_count
@@ -110,6 +126,13 @@ def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True, sm_count=None):
                 or torch.cuda.get_device_properties(device).multi_processor_count
             )
         )
+        compile_query = _query_from_caps(
+            caps, FrozenMapping({"prefill_mg_enabled": prefill_mg_enabled})
+        )
+        if native_glm_h8_override is not None:
+            compile_query = replace(
+                compile_query, glm_h8_native_env=bool(native_glm_h8_override)
+            )
         state = _SparseMlaState(
             caps,
             type(
@@ -117,10 +140,12 @@ def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True, sm_count=None):
                 (),
                 {"bind": lambda *_a, **_k: binding, "scratch_specs": lambda _s: ()},
             )(),
-            _query_from_caps(
-                caps, FrozenMapping({"prefill_mg_enabled": prefill_mg_enabled})
-            ),
+            compile_query,
             resolved_sms,
+            config=SparseMlaConfig(
+                num_splits=num_splits,
+                dsv4_heads_per_block=dsv4_heads_per_block,
+            ),
         )
         state.prime(
             binding,
@@ -204,6 +229,29 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
     if type(raw_prefill_mg_enabled) is not bool:
         raise TypeError("prefill_mg_enabled must be bool")
     prefill_mg_enabled = raw_prefill_mg_enabled
+    operation = str(invocation.get("operation", "attention"))
+    forced_num_splits_env: int | None = None
+    dsv4_h16_native_env: bool | None = None
+    glm_h8_native_env: bool | None = None
+    if caps.mode == "decode" and operation == "attention":
+        raw_splits_env = env_num_splits_override()
+        forced_num_splits_env = raw_splits_env if raw_splits_env > 0 else None
+        num_chunks = max(
+            1, (int(caps.max_width) + MLA_CAND_WINDOW - 1) // MLA_CAND_WINDOW
+        )
+        if (
+            int(caps.model_type) == int(ModelType.DSV4)
+            and int(caps.num_q_heads) > 0
+            and int(caps.num_q_heads) % 16 == 0
+            and num_chunks <= DSV4_H8_MAX_CHUNKS
+        ):
+            dsv4_h16_native_env = env_dsv4_h16_native_mode()
+        if (
+            int(caps.model_type) == int(ModelType.GLM_NSA)
+            and int(caps.num_q_heads) == 8
+            and int(caps.scale_format) != int(ScaleFormat.NVFP4_E4M3)
+        ):
+            glm_h8_native_env = env_glm_h8_native_enabled()
     return SparseMlaQuery(
         mode=caps.mode,
         dtype=_dtype_name(caps.dtype),
@@ -222,7 +270,7 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
         latent_scale_per_token=bool(caps.latent_scale_per_token),
         has_attention_sink=bool(caps.has_attention_sink),
         cache_layout=str(invocation.get("cache_layout", "paged")),
-        operation=str(invocation.get("operation", "attention")),
+        operation=operation,
         slot_dtype=invocation.get("slot_dtype"),
         prefill_mg_enabled=prefill_mg_enabled,
         max_batch=caps.max_batch,
@@ -232,6 +280,9 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
         max_q_chunks=0 if caps.max_q_chunks is None else caps.max_q_chunks,
         physical_block_size=caps.page_size,
         physical_record_width=caps.cache_record_bytes,
+        forced_num_splits_env=forced_num_splits_env,
+        dsv4_h16_native_env=dsv4_h16_native_env,
+        glm_h8_native_env=glm_h8_native_env,
     )
 
 
@@ -241,6 +292,7 @@ class _SparseMlaState:
     layout: object
     query: SparseMlaQuery
     sm_count: int
+    config: SparseMlaConfig = SparseMlaConfig()
     prepared: object | None = None
     _compiled: object | None = None
     _split_arrive: torch.Tensor | None = None
@@ -282,12 +334,15 @@ class _SparseMlaState:
                 swa_page_size=self.caps.page_size,
                 sm_count=self.sm_count,
                 attn_sink=attention_sink,
+                forced_num_splits=self.config.num_splits,
                 scale_format_override=self.caps.scale_format,
                 model_type_override=self.caps.model_type,
                 fp8_rope_override=self.caps.fp8_rope,
                 latent_scale_per_token=self.caps.latent_scale_per_token,
+                dsv4_heads_per_block=self.config.dsv4_heads_per_block,
                 return_lse=self.caps.return_lse,
                 controls=FrozenMapping(),
+                native_glm_h8_override=self.query.glm_h8_native_env,
             )
             prepared = compile_unified_decode_launch(
                 prepared=prepared,
@@ -415,10 +470,16 @@ def plan(
     def materialize(selection, device):
         from b12x.attention._shared.mla.prefill import resolve_active_sm_count
 
-        del selection
+        config = selection.config
         sm_count = resolve_active_sm_count(device)
         compiled = compile_sparse_mla(
-            caps, device.ordinal, query.prefill_mg_enabled, sm_count
+            caps,
+            device.ordinal,
+            query.prefill_mg_enabled,
+            sm_count,
+            config.num_splits,
+            config.dsv4_heads_per_block,
+            query.glm_h8_native_env,
         )
         load_programs(compiled)
         split_arrive = None
@@ -436,6 +497,7 @@ def plan(
             layout,
             query,
             sm_count if sm_count is not None else device.identity.sm_count,
+            config=config,
             _compiled=compiled,
             _split_arrive=split_arrive,
         )
@@ -443,7 +505,6 @@ def plan(
     def compile_jobs(config, device):
         from b12x.attention._shared.mla.prefill import resolve_active_sm_count
 
-        del config
         return (
             CompileJob.create(
                 "b12x.attention.sparse_mla._preparation:compile_sparse_mla",
@@ -451,6 +512,9 @@ def plan(
                 CompileJob.DEVICE_ORDINAL,
                 query.prefill_mg_enabled,
                 resolve_active_sm_count(device),
+                config.num_splits,
+                config.dsv4_heads_per_block,
+                query.glm_h8_native_env,
             ),
         )
 

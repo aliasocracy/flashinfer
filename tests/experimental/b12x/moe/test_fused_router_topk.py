@@ -901,6 +901,7 @@ def test_fused_router_topk_dsmem_feasibility_validation_and_sm121_isolation(
         bias_dtype,
         use_pdl,
         eff_use_dsmem,
+        eff_warps,
     ):
         del (
             ordinal,
@@ -917,7 +918,9 @@ def test_fused_router_topk_dsmem_feasibility_validation_and_sm121_isolation(
             use_pdl,
         )
         calls.append((eff_split_k, eff_use_dsmem))
-        return SimpleNamespace(split_k=eff_split_k, use_dsmem=eff_use_dsmem)
+        return SimpleNamespace(
+            split_k=eff_split_k, use_dsmem=eff_use_dsmem, warps=eff_warps
+        )
 
     monkeypatch.setattr(mod, "_compile_fused_router_topk_cached", _fake_cached)
     monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 188)

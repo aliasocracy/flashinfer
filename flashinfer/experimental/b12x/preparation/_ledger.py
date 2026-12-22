@@ -24,6 +24,7 @@ from dataclasses import replace
 
 from ._efficiency import AutotuneEffort
 from ._measurement import (
+    COLD_ROUND_MAX_SAMPLES,
     ELIMINATION_MARGIN,
     ROUND_BUDGET_US,
     SURVIVOR_ROUNDS,
@@ -296,6 +297,7 @@ class RaceLedger:
                 "elimination_margin": ELIMINATION_MARGIN,
                 "survivor_rounds": SURVIVOR_ROUNDS,
                 "round_budget_us": ROUND_BUDGET_US,
+                "cold_round_max_samples": COLD_ROUND_MAX_SAMPLES,
             },
             "shard": {
                 "index": self.shard_index,

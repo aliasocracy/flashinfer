@@ -93,7 +93,7 @@ def _prefill_256_cfg(
 
 
 def test_dense_candidate_contract_version_bumped() -> None:
-    assert DENSE_TUNING.candidate_contract_version == 53
+    assert DENSE_TUNING.candidate_contract_version == 54
 
 
 @pytest.mark.parametrize(
@@ -256,14 +256,14 @@ def test_architecture_isolation_sm120_sm103_none_and_simplenamespace() -> None:
     assert DENSE_TUNING.default_config(q, GB10).tile_n == 256
 
     # Low-SM non-SM121 (e.g. SM120 green-context or SimpleNamespace without cc)
-    # retains the existing low-SM block on tile_n=256 and (128, 128, 64) default.
+    # retains the (128, 128, 64) default while admitting legal tile_n=256 candidates.
     for low_sm_other in (SM120_LOW, SimpleNamespace(sm_count=48)):
-        with pytest.raises(ValueError, match="128x256x64"):
-            DENSE_TUNING.validate_config(q, cfg_256, low_sm_other)
+        DENSE_TUNING.validate_config(q, cfg_256, low_sm_other)
         other_def = DENSE_TUNING.default_config(q, low_sm_other)
         assert other_def.tile_n == 128
         other_choices = [c for _, c in DENSE_TUNING.choices(q, low_sm_other)]
-        assert all(c.tile_n != 256 for c in other_choices)
+        assert other_def in other_choices
+        assert any(c.tile_n == 256 for c in other_choices)
 
     # High-SM SM120 and SM103 keep their existing non-256 defaults and valid choices.
     for dev in (SM120_170, SM120_188, SM103):

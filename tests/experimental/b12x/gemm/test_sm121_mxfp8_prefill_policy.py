@@ -755,7 +755,7 @@ def test_split_k_slices_override_clears_automatic_preserve_raster() -> None:
 def test_mxfp8_bk64_force_unroll_uses_effective_query_sm_count(
     dev: DeviceIdentity, effort: str
 ) -> None:
-    """Effective query.sm_count governs both bk64_force_unroll and high-SM tile_n=256 gates."""
+    """Effective query.sm_count governs bk64_force_unroll while keeping tile_n=256 reachable."""
     q = replace(
         _mxfp8_query(
             m=1024,
@@ -767,11 +767,11 @@ def test_mxfp8_bk64_force_unroll_uses_effective_query_sm_count(
         sm_count=48,
     )
     cfg = DENSE_TUNING.default_config(q, dev)
+    assert cfg.tile_n == 128
     DENSE_TUNING.validate_config(q, cfg, dev)
     choices = [c for _, c in DENSE_TUNING.choices(q, dev)]
     assert cfg in choices
-    assert all(c.tile_n != 256 for c in choices)
-    bad_256 = replace(
+    cand_256 = replace(
         cfg,
         tile_m=128,
         tile_n=256,
@@ -780,8 +780,11 @@ def test_mxfp8_bk64_force_unroll_uses_effective_query_sm_count(
         programmatic_serialization=False,
         evict_first=False,
     )
-    with pytest.raises(ValueError, match="high-SM or SM121 prefill"):
-        DENSE_TUNING.validate_config(q, bad_256, dev)
+    DENSE_TUNING.validate_config(q, cand_256, dev)
+    if effort == "off":
+        assert choices == [cfg]
+    else:
+        assert any(c.tile_n == 256 for c in choices)
 
 
 def test_expected_m_smaller_than_max_rows_preserves_physical_row_scheduling_flags() -> (

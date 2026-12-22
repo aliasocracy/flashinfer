@@ -85,7 +85,7 @@ def _lower_dense_with_hint(query, config, device, expected_m):
         if config.dense_config is not None
         else DENSE_TUNING.default_config(inner, device.identity)
     )
-    lowering = _configured_lowering(inner, dense_config, device.identity)
+    lowering = _configured_lowering(inner, dense_config, device)
     if config.prefill_variant is not None and lowering.mma_tiler_mn == (128, 256):
         atom_241, use_sk = prefill_variant_flags(config.prefill_variant)
         lowering = replace(
@@ -1199,7 +1199,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
     lowerings = {}
 
     def inner(config, device):
-        key = (config, device.identity)
+        key = (config, device.identity, getattr(device, "l2_cache_size", None))
         if key not in lowerings:
             lowerings[key] = (
                 (None, None)
@@ -1656,7 +1656,7 @@ def _fixed_lowering(query, device):
     )
     return (
         _configured_lowering(
-            inner, DENSE_TUNING.default_config(inner, device.identity), device.identity
+            inner, DENSE_TUNING.default_config(inner, device.identity), device
         ),
         use_block,
     )
@@ -2036,9 +2036,10 @@ def _plan_fixed(query, *, invocation=FrozenMapping(), override=None):
     cache = {}
 
     def lower(device):
-        if device.identity not in cache:
-            cache[device.identity] = _fixed_lowering(query, device)
-        return cache[device.identity]
+        key = (device.identity, getattr(device, "l2_cache_size", None))
+        if key not in cache:
+            cache[key] = _fixed_lowering(query, device)
+        return cache[key]
 
     def memory(config, device):
         from . import _linear

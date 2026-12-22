@@ -641,7 +641,37 @@ def _tail_scale_bias_mask_softmax(
 
 def _use_ragged_grid() -> bool:
     arch = BaseDSL._get_dsl().get_arch_enum()
-    return (arch.major, arch.minor) == (12, 0)
+    return (arch.major, arch.minor) in ((12, 0), (12, 1))
+
+
+def _use_localized_ragged_grid() -> bool:
+    arch = BaseDSL._get_dsl().get_arch_enum()
+    return (arch.major, arch.minor) == (12, 1)
+
+
+@cute.jit
+def _merge_path_slot(
+    cu: cute.Tensor,
+    num_reqs: Int32,
+    num_cuts: Int32,
+    slot: Int32,
+    q_tile_tokens: Int32,
+) -> Int32:
+    # Merge sorted request starts cu[0..num_reqs-1] with interior tile cuts
+    # (1..num_cuts) * q_tile_tokens so all Q tiles of a request stay adjacent.
+    lo = slot - num_cuts
+    if lo < Int32(0):
+        lo = Int32(0)
+    hi = slot
+    if hi > num_reqs:
+        hi = num_reqs
+    while lo < hi:
+        mid = lo + (hi - lo) // Int32(2)
+        if cu[mid] <= (slot - mid) * q_tile_tokens:
+            lo = mid + Int32(1)
+        else:
+            hi = mid
+    return lo
 
 
 @cute.jit
@@ -799,6 +829,39 @@ class RelativePrefillKernel:
         min_blocks = (
             2 if (self.num_warps <= 4 and self.shared_storage_bytes <= 49152) else 1
         )
+        if const_expr(_use_localized_ragged_grid()):
+            if const_expr(self.split_kv):
+                # Schedule head fastest, then split, then request-localized
+                # slot so sibling heads and splits share Q/KV in L2.
+                launch_grid = (
+                    num_q_tiles * grid_z * head_grid,
+                    Int32(1),
+                    Int32(1),
+                )
+            elif const_expr(isinstance(mLengths.shape[0], int)):
+                if const_expr(mLengths.shape[0] > 1):
+                    launch_grid = (
+                        num_q_tiles * head_grid,
+                        Int32(1),
+                        grid_z,
+                    )
+                else:
+                    launch_grid = (num_q_tiles, head_grid, grid_z)
+            else:
+                # For batched non-split prefill, schedule head fastest then
+                # request-localized slot so sibling GQA heads and multi-tile
+                # requests share KV pages in L2. For single-request non-split
+                # prefill, keep Q tiles contiguous per head for L2 KV reuse.
+                batched = num_reqs > Int32(1)
+                launch_grid = (
+                    Int32(
+                        cutlass.select_(batched, num_q_tiles * head_grid, num_q_tiles)
+                    ),
+                    Int32(cutlass.select_(batched, Int32(1), head_grid)),
+                    grid_z,
+                )
+        else:
+            launch_grid = (num_q_tiles, head_grid, grid_z)
         self.kernel(
             mQ,
             tma_tensor_K,
@@ -818,7 +881,7 @@ class RelativePrefillKernel:
             num_q_tiles,
             num_splits,
         ).launch(
-            grid=(num_q_tiles, head_grid, grid_z),
+            grid=launch_grid,
             block=[32, self.num_warps, 1],
             min_blocks_per_mp=min_blocks,
             stream=stream,
@@ -851,10 +914,29 @@ class RelativePrefillKernel:
         S = self.num_stages
         NCW = self.ncw
         lane, warp, _ = cute.arch.thread_idx()
-        bx, by, bz = cute.arch.block_idx()
-        tidx = lane + warp * Int32(32)
-
+        raw_bx, raw_by, raw_bz = cute.arch.block_idx()
         num_reqs = mLengths.shape[0]
+        if const_expr(_use_localized_ragged_grid()):
+            head_grid = (
+                Int32(self.num_kv_heads)
+                if const_expr(self.grouped)
+                else Int32(self.num_q_heads)
+            )
+            if const_expr(self.split_kv):
+                by = raw_bx % head_grid
+                slot_split = raw_bx // head_grid
+                bz = slot_split % num_splits
+                bx = slot_split // num_splits
+            else:
+                bx = raw_bx
+                by = raw_by
+                bz = raw_bz
+                if num_reqs > Int32(1):
+                    by = raw_bx % head_grid
+                    bx = raw_bx // head_grid
+        else:
+            bx, by, bz = raw_bx, raw_by, raw_bz
+        tidx = lane + warp * Int32(32)
         kv_head_idx = by if const_expr(self.grouped) else (by // Int32(self.group_size))
 
         # Zero padding before the owning block can exit on an unused cut.
@@ -902,21 +984,52 @@ class RelativePrefillKernel:
             request_idx = Int32(0)
             q_tile_idx = slot
             if num_reqs > Int32(1):
-                request_idx = slot
-                q_tile_idx = Int32(0)
-                if slot >= num_reqs:
-                    # Local tile i > 0 at start + i*M owns the global cut
-                    # (floor(start/M) + i)*M. It lies strictly inside this
-                    # request. Never shift the actual Q tile to the cut.
-                    cut = slot - num_reqs + Int32(1)
-                    request_idx = _request_for_row(
-                        mCuSeqlensQ, num_reqs, cut * Int32(self.q_tile_tokens)
+                if const_expr(_use_localized_ragged_grid()):
+                    num_cuts = num_q_tiles - num_reqs
+                    req_pos = _merge_path_slot(
+                        mCuSeqlensQ,
+                        num_reqs,
+                        num_cuts,
+                        slot,
+                        Int32(self.q_tile_tokens),
                     )
-                    q_tile_idx = cut - mCuSeqlensQ[request_idx] // Int32(
-                        self.q_tile_tokens
-                    )
-                    if q_tile_idx <= Int32(0):
-                        _exit_thread()  # Aligned start already has a first tile.
+                    cut_pos = slot - req_pos
+                    is_first = req_pos < num_reqs
+                    if is_first:
+                        if cut_pos < num_cuts:
+                            is_first = mCuSeqlensQ[req_pos] <= (
+                                cut_pos + Int32(1)
+                            ) * Int32(self.q_tile_tokens)
+                    if is_first:
+                        request_idx = req_pos
+                        q_tile_idx = Int32(0)
+                    else:
+                        # Local tile i > 0 at start + i*M owns the global cut
+                        # (floor(start/M) + i)*M. req_pos - 1 is the upper
+                        # bound on request starts <= that cut.
+                        request_idx = req_pos - Int32(1)
+                        cut = cut_pos + Int32(1)
+                        q_tile_idx = cut - mCuSeqlensQ[request_idx] // Int32(
+                            self.q_tile_tokens
+                        )
+                        if q_tile_idx <= Int32(0):
+                            _exit_thread()  # Aligned start already has a first tile.
+                else:
+                    request_idx = slot
+                    q_tile_idx = Int32(0)
+                    if slot >= num_reqs:
+                        # Local tile i > 0 at start + i*M owns the global cut
+                        # (floor(start/M) + i)*M. It lies strictly inside this
+                        # request. Never shift the actual Q tile to the cut.
+                        cut = slot - num_reqs + Int32(1)
+                        request_idx = _request_for_row(
+                            mCuSeqlensQ, num_reqs, cut * Int32(self.q_tile_tokens)
+                        )
+                        q_tile_idx = cut - mCuSeqlensQ[request_idx] // Int32(
+                            self.q_tile_tokens
+                        )
+                        if q_tile_idx <= Int32(0):
+                            _exit_thread()  # Aligned start already has a first tile.
         else:
             request_idx = bz // num_splits
             split_idx = bz - request_idx * num_splits

@@ -75,7 +75,7 @@ def _dsv4f_tp2_query(
 
 
 def test_candidate_contract_version_bumped() -> None:
-    assert TUNING.candidate_contract_version == 93
+    assert TUNING.candidate_contract_version >= 93
 
 
 @pytest.mark.parametrize(

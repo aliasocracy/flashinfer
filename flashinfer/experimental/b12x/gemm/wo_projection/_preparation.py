@@ -328,6 +328,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     def ordinary_states(config, device):
         key = (
             device.identity,
+            getattr(device, "l2_cache_size", None),
             config.wo_a_mma_tiler_mn,
             config.wo_b_mma_tiler_mn,
             config.wo_a_tile_k,
@@ -417,7 +418,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 a_241, a_sk = prefill_variant_flags(config.wo_a_prefill_variant)
                 a_options["_prefill_atom_241_override"] = a_241
                 a_options["_prefill_streamk_override"] = a_sk
-            a_lowering = _lower_query(a_query, device.identity, a_options)
+            a_lowering = _lower_query(a_query, device, a_options)
             if (
                 not use_fused_b
                 and caps.dtype == torch.bfloat16
@@ -454,7 +455,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                         device="meta",
                     ),
                 )
-                a_lowering = _lower_query(a_query, device.identity, a_quant_options)
+                a_lowering = _lower_query(a_query, device, a_quant_options)
             b_options = {}
             if config.wo_b_mma_tiler_mn is not None:
                 b_options["mma_tiler_mn"] = config.wo_b_mma_tiler_mn
@@ -477,9 +478,9 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 b_options["_prefill_atom_241_override"] = b_241
                 b_options["_prefill_streamk_override"] = b_sk
             b_lowering = (
-                _lower_query(b_query, device.identity, b_options)
+                _lower_query(b_query, device, b_options)
                 if b_options
-                else _default_lowering(b_query, device.identity)
+                else _default_lowering(b_query, device)
             )
             ordinary[key] = (a_lowering, b_lowering)
         return ordinary[key]

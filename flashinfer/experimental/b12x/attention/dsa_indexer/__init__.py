@@ -79,10 +79,13 @@ META = OpMeta(
     test_path="tests/experimental/b12x/attention/test_dsa_indexer.py",
     since="0.7.0",
     notes=(
-        "SM121 (48 SMs) FP8 host dispatch caps top-k-512 fused decode at 6 rows "
-        "and top-k-2048 fused decode at 12 rows, uses wave-aligned per-row CTA "
-        "counts in the streamed paged_tiled scorer, and enables prefill block_k=512 "
-        "from 384 query rows for 32-head and 64-head packed-contiguous prefill."
+        "With --autotune-effort off, SM121 (48 SMs) FP8 host dispatch caps "
+        "top-k-512 fused decode at 6 rows and top-k-2048 fused decode at 12 rows, "
+        "uses wave-aligned per-row CTA counts in the streamed paged_tiled scorer, "
+        "and enables prefill block_k=512 from 384 query rows for 32-head and "
+        "64-head packed-contiguous prefill. With --autotune-effort default/audit, "
+        "preparation races fp8_route (paged_fused/paged_tiled or "
+        "packed_contiguous/prefill_fused) and fp8_ctas_per_group on SM120/SM121."
     ),
 )
 

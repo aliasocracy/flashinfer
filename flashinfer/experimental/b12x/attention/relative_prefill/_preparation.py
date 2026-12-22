@@ -13,7 +13,7 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
 from .._shared._relative_prep import (
@@ -346,7 +346,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     device = torch.device(caps.device)
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    sm_count = int(get_active_sm_count(device))
     query = RelativePrefillQuery(
         num_q_heads=int(caps.num_q_heads),
         num_kv_heads=int(caps.num_kv_heads),

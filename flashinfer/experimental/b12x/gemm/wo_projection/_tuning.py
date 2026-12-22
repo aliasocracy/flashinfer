@@ -159,10 +159,12 @@ def _dense_autotune_geometry(query, device):
         _select_default_dense_gemm_plan,
         _select_mxfp8_tile_k,
     )
+    from b12x._lib.utils.l2 import resolve_l2_cache_bytes
 
     sm_count = _device_sm_count(device)
     if sm_count <= 0:
         return None
+    l2_cache_bytes = resolve_l2_cache_bytes(device)
     m = query.max_tokens
     plan_a = _select_default_dense_gemm_plan(
         m,
@@ -172,6 +174,7 @@ def _dense_autotune_geometry(query, device):
         is_mxfp8=True,
         expected_m=m,
         batch=query.groups,
+        l2_cache_bytes=l2_cache_bytes,
     )
     plan_b = _select_default_dense_gemm_plan(
         m,
@@ -181,6 +184,7 @@ def _dense_autotune_geometry(query, device):
         is_mxfp8=True,
         expected_m=m,
         batch=1,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if (
         plan_a.load_path != "tma"
@@ -190,12 +194,24 @@ def _dense_autotune_geometry(query, device):
     ):
         return None
     def_a_tk = _select_mxfp8_tile_k(
-        m, query.rank, query.group_width, m, sm_count, batch=query.groups
+        m,
+        query.rank,
+        query.group_width,
+        m,
+        sm_count,
+        batch=query.groups,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if plan_a.mma_tiler_mn[0] != 128 and query.group_width % 128 == 0:
         def_a_tk = 128
     def_b_tk = _select_mxfp8_tile_k(
-        m, query.hidden, query.groups * query.rank, m, sm_count, batch=1
+        m,
+        query.hidden,
+        query.groups * query.rank,
+        m,
+        sm_count,
+        batch=1,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if plan_b.mma_tiler_mn[0] != 128 and (query.groups * query.rank) % 128 == 0:
         def_b_tk = 128
@@ -212,6 +228,7 @@ def _dense_autotune_geometry(query, device):
         tile_k=def_a_tk,
         expected_m=m,
         generalize_mxfp8_split_k=True,
+        l2_cache_bytes=l2_cache_bytes,
     )
     policy_b = _dense_gemm_policy_for(
         m=m,
@@ -226,6 +243,7 @@ def _dense_autotune_geometry(query, device):
         tile_k=def_b_tk,
         expected_m=m,
         generalize_mxfp8_split_k=True,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if policy_a.split_k_slices != 1 or policy_b.split_k_slices != 1:
         return None
@@ -270,6 +288,7 @@ def _dense_autotune_geometry(query, device):
                 tile_k=64 if tile == (128, 256) else 128,
                 expected_m=m,
                 generalize_mxfp8_split_k=True,
+                l2_cache_bytes=l2_cache_bytes,
             )
             if p_check.split_k_slices != 1:
                 continue
@@ -298,10 +317,9 @@ def _dense_autotune_geometry(query, device):
                 swap_tiles.add(tile)
         return tuple(tiles), frozenset(swap_tiles)
 
-    # SM121 (GB10, 48 SMs, 99 KiB opt-in SMEM) fits the 94 KiB Prefill128x256
-    # kernel at 1 CTA/SM and halves activation DRAM traffic per output tile.
-    allow_128x256_device = not _use_low_sm_dense_tactics(sm_count) or _is_sm121(device)
-    a_allow_128x256 = m >= 512 and allow_128x256_device and _PREFILL_128X256_QUANTIZE_C
+    # Prefill128x256 fits in the 99 KiB SM120/SM121 opt-in SMEM budget at
+    # 1 CTA/SM across full-device and low-SM / Green Context partitions.
+    a_allow_128x256 = m >= 512 and _PREFILL_128X256_QUANTIZE_C
     a_tiles, a_swap_tiles = _legal_tiles(
         plan_a.mma_tiler_mn,
         query.rank,
@@ -309,7 +327,7 @@ def _dense_autotune_geometry(query, device):
         query.groups,
         allow_128x256=a_allow_128x256,
     )
-    b_allow_128x256 = m >= 512 and allow_128x256_device
+    b_allow_128x256 = m >= 512
     b_tiles, b_swap_tiles = _legal_tiles(
         plan_b.mma_tiler_mn,
         query.hidden,
@@ -727,11 +745,10 @@ def _validate(query, config, device):
                         )
 
 
-def _sm121_plain_a16_default_eligible(query, device) -> bool:
-    """Return True when SM121 plain WO decode benefits from A16 TC-GEMV default."""
+def _plain_a16_default_search_eligible(query, device) -> bool:
+    """Return True when plain WO decode races A16 TC-GEMV under default effort."""
     return (
-        _is_sm121(device)
-        and _a16_tc_gemv_eligible(query, device)
+        _a16_tc_gemv_eligible(query, device)
         and query.operation == "plain"
         and not query.dynamic_tokens
         and not query.codegen.get("wo_b_fused_tile", "")
@@ -739,6 +756,11 @@ def _sm121_plain_a16_default_eligible(query, device) -> bool:
         and query.hidden >= 2048
         and query.groups * (query.rank // 16) >= 64
     )
+
+
+def _sm121_plain_a16_default_eligible(query, device) -> bool:
+    """Return True when SM121 plain WO decode benefits from A16 TC-GEMV default."""
+    return _is_sm121(device) and _plain_a16_default_search_eligible(query, device)
 
 
 def _prefill_128x256_config(a_variant: str, b_variant: str) -> WoProjectionConfig:
@@ -971,14 +993,13 @@ def _parameters(query, device):
         and query.operation == "inv_rope"
         and query.cos_sin_dtype == "float32"
     )
-    sm121_plain_a16_ok = (
-        _is_sm121(device)
-        and _a16_tc_gemv_eligible(query, device)
+    plain_a16_ok = (
+        _a16_tc_gemv_eligible(query, device)
         and query.operation == "plain"
         and not override
     )
-    sm121_plain_a16_default_ok = _sm121_plain_a16_default_eligible(query, device)
-    a16_ok = inv_rope_a16_ok or sm121_plain_a16_ok
+    plain_a16_default_search_ok = _plain_a16_default_search_eligible(query, device)
+    a16_ok = inv_rope_a16_ok or plain_a16_ok
     dense_geo = _dense_autotune_geometry(query, device)
     a16_tiles = (16, 32) if query.max_tokens >= 17 else (16,)
     a16_splits = [1]
@@ -1177,10 +1198,10 @@ def _parameters(query, device):
         # Single-launch grouped A16 TC-GEMV streams WO-A and WO-B once from DRAM
         # without activation quantization, consistently beating MXFP8 DenseGemm
         # in cold DRAM for M <= 32 even when hot-L2 single-layer tuning prefers MXFP8.
-        # Keep MXFP8 candidates reachable for admitted SM121 plain WO while pruning
-        # unpromoted small/dynamic SM121 plain shapes from default-effort A16 search
+        # Keep MXFP8 candidates reachable for admitted plain WO while pruning
+        # unpromoted small/dynamic plain shapes from default-effort A16 search
         # (audit remains free to explore legal small/dynamic A16 candidates).
-        if sm121_plain_a16_ok and not sm121_plain_a16_default_ok:
+        if plain_a16_ok and not plain_a16_default_search_ok:
             return choice["backend"] != "a16_tc_gemv"
         return (
             not inv_rope_a16_ok
@@ -1206,7 +1227,7 @@ def _parameters(query, device):
             return True
         if (
             _is_sm121(device)
-            and query.max_tokens < 2048
+            and query.max_tokens < 1024
             and (
                 choice["wo_a_mma_tiler_mn"] == (128, 256)
                 or choice["wo_b_mma_tiler_mn"] == (128, 256)
@@ -1584,7 +1605,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=19,
+    candidate_contract_version=20,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
     candidate_score_us=_wo_candidate_score_us,

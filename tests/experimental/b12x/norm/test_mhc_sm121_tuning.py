@@ -94,7 +94,7 @@ def _require_sm121() -> torch.device:
 
 
 def test_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 47
+    assert TUNING.candidate_contract_version == 48
 
 
 @pytest.mark.parametrize(
@@ -356,16 +356,16 @@ def test_sm121_autotuner_reachability_and_cpu_fuzz_sweep():
                                     knobs = {k.name: set(k.values) for k in space.knobs}
                                     assert "tf32_fused" in knobs["backend"]
                                     assert knobs["fused_tile_m"] == {16, 32, 64}
-                                    if tokens < 1024:
-                                        assert (
-                                            expected_g4[hidden]
-                                            <= knobs["fused_k_splits"]
+                                    assert knobs["fused_res_cs_store"] == {-1, 0, 1}
+                                    assert knobs["fused_k_splits"] == set(
+                                        _tuning._fused_k_splits_legal_values(
+                                            total_steps
                                         )
-                                    else:
-                                        assert 8 in knobs["fused_k_splits"]
-                                        assert 4 not in knobs["fused_k_splits"]
-                                    if tokens < 1024:
-                                        assert total_steps in knobs["fused_k_splits"]
+                                    )
+                                    assert (
+                                        expected_g4[hidden] <= knobs["fused_k_splits"]
+                                    )
+                                    assert total_steps in knobs["fused_k_splits"]
                                 if (
                                     effort == "default"
                                     and operation == "post_pre"
