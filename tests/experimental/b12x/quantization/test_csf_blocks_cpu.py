@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -11,10 +13,13 @@ import pytest
 
 from b12x._lib.compiler import _PACKAGE_ROOT
 from b12x._lib.quant import csf_blocks
+from b12x._lib.quant.csf_inline import CsfInlineReader
 from b12x._lib.quant.nvfp4_csf import _Pair
 from b12x._lib.source_dependencies import callable_sources, source_dependencies
 
 _CSF_BLOCKS_PATH = Path(csf_blocks.__file__).resolve()
+_PTXAS_MIN_VERSION = (12, 9)
+_PTXAS_RELEASE_RE = re.compile(r"release\s+(\d+)\.(\d+)")
 
 
 def _parse_csf_blocks_ast() -> ast.Module:
@@ -44,6 +49,46 @@ def _kwarg_literal(call: ast.Call, name: str):
             assert isinstance(kw.value, ast.Constant)
             return kw.value.value
     raise AssertionError(f"Missing keyword argument {name!r}")
+
+
+def _ptxas_version(ptxas_path: str) -> tuple[int, int]:
+    res = subprocess.run(
+        [ptxas_path, "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    match = _PTXAS_RELEASE_RE.search(res.stdout + "\n" + res.stderr)
+    if match is None:
+        return (0, 0)
+    return (int(match.group(1)), int(match.group(2)))
+
+
+def _find_ptxas(min_version: tuple[int, int] = _PTXAS_MIN_VERSION) -> str | None:
+    candidates: list[str | None] = []
+    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    if cuda_home:
+        candidates.append(str(Path(cuda_home) / "bin" / "ptxas"))
+    candidates.extend(
+        [
+            shutil.which("ptxas"),
+            "/usr/local/cuda/bin/ptxas",
+            "/usr/local/cuda-13.0/bin/ptxas",
+            "/usr/local/cuda-13.2/bin/ptxas",
+        ]
+    )
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen or not os.access(candidate, os.X_OK):
+            continue
+        seen.add(candidate)
+        try:
+            version = _ptxas_version(candidate)
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        if version >= min_version:
+            return candidate
+    return None
 
 
 def test_l2_evict_first_ptx_helpers_preserve_l1_and_guard_side_effects() -> None:
@@ -120,7 +165,7 @@ def test_all_non_coherent_csf_loads_route_through_l2_evict_first_helpers() -> No
         assert hinted_ld in called_names
 
 
-def test_compile_spec_version_and_nvfp4_csf_source_closure() -> None:
+def test_compile_spec_version_and_consumer_source_closures() -> None:
     tree = _parse_csf_blocks_ast()
     prep_fn = _find_function(tree, "prepare_csf_block_metadata")
     versions = [
@@ -136,25 +181,58 @@ def test_compile_spec_version_and_nvfp4_csf_source_closure() -> None:
     ]
     assert versions == [5]
 
-    geom = (256, 16, 4, 9, 256, 16, 8, 16, 1, 0, 1)
-    mod, path = callable_sources(_Pair(geom, geom), _PACKAGE_ROOT)[0]
-    closure_modules = {
-        m for m, _ in source_dependencies(_PACKAGE_ROOT).closure(mod, path)
+    deps = source_dependencies(_PACKAGE_ROOT)
+    pair_geom = (256, 16, 4, 9, 256, 16, 8, 16, 1, 0, 1)
+    pair_mod, pair_path = callable_sources(_Pair(pair_geom, pair_geom), _PACKAGE_ROOT)[
+        0
+    ]
+    pair_closure = {m for m, _ in deps.closure(pair_mod, pair_path)}
+    assert "b12x._lib.quant.csf_blocks" in pair_closure
+
+    inline_geom = (256, 16, 4, 9, 256, 16, 8, 8, 1, 3, 1)
+    inline_reader = CsfInlineReader(inline_geom)
+    inline_mod, inline_path = callable_sources(
+        inline_reader.stage_compressed, _PACKAGE_ROOT
+    )[0]
+    inline_closure = {m for m, _ in deps.closure(inline_mod, inline_path)}
+    assert "b12x._lib.quant.csf_blocks" in inline_closure
+
+
+def test_find_ptxas_requires_cuda_12_9_or_newer(monkeypatch, tmp_path: Path) -> None:
+    old_bin = tmp_path / "cuda-12.8" / "bin" / "ptxas"
+    new_bin = tmp_path / "cuda-12.9" / "bin" / "ptxas"
+    for path in (old_bin, new_bin):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+
+    versions = {
+        str(old_bin): "Cuda compilation tools, release 12.8, V12.8.93\n",
+        str(new_bin): "Cuda compilation tools, release 12.9, V12.9.41\n",
     }
-    assert "b12x._lib.quant.csf_blocks" in closure_modules
+
+    def fake_run(cmd, **_kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=versions[cmd[0]], stderr="")
+
+    monkeypatch.setenv("CUDA_HOME", str(tmp_path / "cuda-12.8"))
+    monkeypatch.delenv("CUDA_PATH", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda _name: str(new_bin))
+    monkeypatch.setattr(os, "access", lambda p, _m: str(p) in versions)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert _find_ptxas() == str(new_bin)
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    assert _find_ptxas() is None
 
 
 @pytest.mark.parametrize("arch", ["sm_120a", "sm_121a"])
 def test_l2_evict_first_ptx_assembles_cleanly_for_sm12x(
     tmp_path: Path, arch: str
 ) -> None:
-    ptxas = shutil.which("ptxas") or (
-        "/usr/local/cuda/bin/ptxas"
-        if Path("/usr/local/cuda/bin/ptxas").is_file()
-        else None
-    )
+    ptxas = _find_ptxas()
     if ptxas is None:
-        pytest.skip("ptxas not available on host")
+        pytest.skip("ptxas >= 12.9 not available in CPU environment")
     ptx_file = tmp_path / f"csf_l2_evict_first_{arch}.ptx"
     ptx_file.write_text(
         f"""
