@@ -44,11 +44,6 @@ ALL_SCHEDULES = (
     "prefill_128x128",
     "prefill_128x256",
 )
-PREFILL_SCHEDULES = (
-    "prefill_64x128",
-    "prefill_128x128",
-    "prefill_128x256",
-)
 SCHEDULE_SPECS: dict[str, BmmScheduleSpec] = {
     "tiny": BmmScheduleSpec(
         name="tiny",
@@ -260,7 +255,6 @@ __all__ = [
     "BmmScheduleSpec",
     "MAX_M",
     "PREFILL_MIN_M",
-    "PREFILL_SCHEDULES",
     "QUALIFIED_BATCHES",
     "QUALIFIED_GEOMETRIES",
     "SCHEDULE_SPECS",

@@ -110,51 +110,93 @@ def plan(query: BmmQuery, *, invocation=FrozenMapping(), override=None) -> Plan:
             torch.device("cuda", device.ordinal),
         )
 
+    shared_fixtures: dict[torch.device, list[object]] = {}
+
     def benchmark_call(state: _BmmExecutionState) -> PreparedCall:
         device = state.device
-        gen = torch.Generator(device=device).manual_seed(0)
-        seed_lhs = torch.randn(
-            (query.batch, query.max_rows, query.in_features),
-            dtype=torch.bfloat16,
-            device=device,
-            generator=gen,
-        )
-        lhs = seed_lhs.clone()
-        if query.b_major == "n":
-            vals_shape = (query.batch, query.in_features, query.out_features)
-            scales_shape = (query.batch, query.in_features, query.out_features // 32)
-        else:
-            vals_shape = (query.batch, query.out_features, query.in_features)
-            scales_shape = (query.batch, query.out_features, query.in_features // 32)
-        b_values = (
-            torch.randn(vals_shape, dtype=torch.float32, device=device, generator=gen)
-            * 0.5
-        ).to(torch.float8_e4m3fn)
-        b_scales = torch.randint(
-            122,
-            130,
-            scales_shape,
-            dtype=torch.uint8,
-            device=device,
-            generator=gen,
-        ).view(torch.float8_e8m0fnu)
-        out = torch.empty(
-            (query.batch, query.max_rows, query.out_features),
-            dtype=torch.bfloat16,
-            device=device,
-        )
-        rhs = (b_values, b_scales)
-        return PreparedCall(
-            run=lambda: state.run(
-                lhs,
-                rhs,
-                out,
+        entry = shared_fixtures.get(device)
+        if entry is None:
+            gen = torch.Generator(device=device).manual_seed(0)
+            seed_lhs = torch.randn(
+                (query.batch, query.max_rows, query.in_features),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=gen,
+            )
+            lhs = seed_lhs.clone()
+            if query.b_major == "n":
+                vals_shape = (query.batch, query.in_features, query.out_features)
+                scales_shape = (
+                    query.batch,
+                    query.in_features,
+                    query.out_features // 32,
+                )
+            else:
+                vals_shape = (query.batch, query.out_features, query.in_features)
+                scales_shape = (
+                    query.batch,
+                    query.out_features,
+                    query.in_features // 32,
+                )
+            b_values = (
+                torch.randn(
+                    vals_shape, dtype=torch.float32, device=device, generator=gen
+                )
+                * 0.5
+            ).to(torch.float8_e4m3fn)
+            b_scales = torch.randint(
+                122,
+                130,
+                scales_shape,
+                dtype=torch.uint8,
+                device=device,
+                generator=gen,
+            ).view(torch.float8_e8m0fnu)
+            out = torch.empty(
+                (query.batch, query.max_rows, query.out_features),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            entry = [(seed_lhs, lhs, b_values, b_scales, out), 0]
+            shared_fixtures[device] = entry
+        entry[1] = int(entry[1]) + 1
+        out = entry[0][4]
+        closed = False
+
+        def _run():
+            tensors = entry[0]
+            assert tensors is not None
+            _, lhs_t, b_values_t, b_scales_t, out_t = tensors
+            return state.run(
+                lhs_t,
+                (b_values_t, b_scales_t),
+                out_t,
                 b_major=query.b_major,
                 sf_axis=query.sf_axis,
-            ),
+            )
+
+        def _produce():
+            tensors = entry[0]
+            assert tensors is not None
+            seed_lhs_t, lhs_t, _, _, _ = tensors
+            lhs_t.copy_(seed_lhs_t)
+
+        def _close() -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            entry[1] = int(entry[1]) - 1
+            if entry[1] == 0:
+                entry[0] = None
+                if shared_fixtures.get(device) is entry:
+                    shared_fixtures.pop(device, None)
+
+        return PreparedCall(
+            run=_run,
             output=out,
-            produce=lambda: lhs.copy_(seed_lhs),
-            owners=(lhs, seed_lhs, b_values, b_scales, out),
+            produce=_produce,
+            close=_close,
         )
 
     return Plan(

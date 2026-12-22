@@ -32,7 +32,7 @@ embed sign in the scale and compensate a 2^7 bias in the epilogue, so this
 specialization uses unbiased conversions to preserve the bitwise contract.
 
 The backend accepts BF16 A/C, ``1 <= M <= 4096``, and the geometries
-declared in ``_QUALIFIED_GEOMETRIES``.  The launch is deterministic, K-unsplit,
+declared in ``_mxfp8_bmm_policy.QUALIFIED_GEOMETRIES``.  The launch is deterministic, K-unsplit,
 workspace free, allocation free, and CUDA-graph safe after explicit
 prewarming.  A JIT miss during capture raises instead of recording a corrupt
 graph.
@@ -85,13 +85,14 @@ from ._mxfp8_bmm_policy import (
     MAX_M as _MAX_M,
     PREFILL_MIN_M as _PREFILL_MIN_M,
     QUALIFIED_BATCHES as _QUALIFIED_BATCHES,
-    QUALIFIED_GEOMETRIES as _POLICY_QUALIFIED_GEOMETRIES,
     SCHEDULE_SPECS as _SCHEDULE_SPECS,
     TILE_K as _TILE_K,
     TILE_N as _TILE_N,
     TINY_CTA_THREADS as _CTA_THREADS,
     TINY_STAGES as _STAGES,
+    can_implement_geometry as _can_implement_geometry,
     default_prefill_tile_config as _default_prefill_tile_config,
+    is_qualified_geometry as _is_qualified_geometry,
     supports_ptx92_e4m3_to_bf16 as _supports_ptx92_e4m3_to_bf16,
     tiny_tile_m_for_m as _tile_m_for_m,
 )
@@ -2227,10 +2228,6 @@ _LAUNCH_CACHE: dict[tuple[object, ...], _Mxfp8Launch] = {}
 _MLA_QUERY_LAUNCH_CACHE: dict[tuple[object, ...], _Mxfp8Launch] = {}
 register_program_cache(_LAUNCH_CACHE)
 register_program_cache(_MLA_QUERY_LAUNCH_CACHE)
-_QUALIFIED_GEOMETRIES = {
-    _BMajor.N: _POLICY_QUALIFIED_GEOMETRIES["n"],
-    _BMajor.K: _POLICY_QUALIFIED_GEOMETRIES["k"],
-}
 
 
 def _prefill_tile_config(
@@ -2611,10 +2608,12 @@ def _rhs_geometry(
 def _geometry_is_qualified(
     *, b_major: _BMajor, groups: int, m: int, n: int, k: int
 ) -> bool:
-    return (
-        1 <= int(m) <= _MAX_M
-        and int(groups) in _QUALIFIED_BATCHES
-        and (int(k), int(n)) in _QUALIFIED_GEOMETRIES[b_major]
+    return _is_qualified_geometry(
+        b_major=b_major.name.lower(),
+        groups=groups,
+        m=m,
+        n=n,
+        k=k,
     )
 
 
@@ -3229,18 +3228,13 @@ def can_implement(
     sf_axis: str,
 ) -> bool:
     """Return whether the qualified MXFP8 backend covers a geometry."""
-    try:
-        major = _coerce_b_major(b_major)
-    except ValueError:
-        return False
-    if not isinstance(sf_axis, str) or sf_axis.lower() != major.name.lower():
-        return False
-    return _geometry_is_qualified(
-        b_major=major,
-        groups=int(batch),
-        m=int(max_m),
-        n=int(n),
-        k=int(k),
+    return _can_implement_geometry(
+        batch=batch,
+        max_m=max_m,
+        n=n,
+        k=k,
+        b_major=b_major,
+        sf_axis=sf_axis,
     )
 
 

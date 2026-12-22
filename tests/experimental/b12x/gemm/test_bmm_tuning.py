@@ -522,6 +522,118 @@ def test_plan_materialize_forwards_selected_schedule_and_loads_programs(
         bmm_prep.compile_bmm.cache_clear()
 
 
+@pytest.mark.parametrize(
+    ("b_major", "sf_axis", "k", "n"),
+    [
+        (0, "k", 512, 256),
+        (1, "n", 192, 512),
+        ("K", "K", 512, 256),
+        ("N", "N", 192, 512),
+        ("K", "k", 512, 256),
+        ("n", "N", 192, 512),
+        ("k", "n", 512, 256),
+        ("n", "k", 192, 512),
+    ],
+)
+def test_validate_query_rejects_non_canonical_axes(
+    b_major: object, sf_axis: object, k: int, n: int
+) -> None:
+    """validate_query requires canonical lowercase b_major and matching sf_axis."""
+    bad_query = BmmQuery(
+        batch=16,
+        max_rows=64,
+        in_features=k,
+        out_features=n,
+        b_major=b_major,  # type: ignore[arg-type]
+        sf_axis=sf_axis,  # type: ignore[arg-type]
+        autotune_effort="default",
+    )
+    with pytest.raises(ValueError, match="canonical lowercase"):
+        TUNING.validate_query(bad_query, GB10_48)
+
+
+def test_plan_benchmark_call_shares_refcounted_fixture_and_releases_on_close() -> None:
+    """Concurrent trials share one refcounted fixture bundle and release all tensors on close."""
+    import gc
+    import weakref
+    from types import SimpleNamespace
+
+    q = _query(batch=8, max_rows=32, in_features=512, out_features=256, b_major="k")
+    bmm_plan = gemm.plan_bmm(q)
+    assert bmm_plan._benchmark_call is not None
+
+    seen_runs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    class _FakeState:
+        def __init__(self, device: torch.device) -> None:
+            self.device = device
+
+        def run(self, lhs, rhs, out, *, b_major, sf_axis):
+            assert b_major == "k" and sf_axis == "k"
+            seen_runs.append((lhs, rhs[0], rhs[1], out))
+            return out
+
+    fake_state = _FakeState(torch.device("cpu"))
+    calls = [bmm_plan._benchmark_call(fake_state) for _ in range(3)]
+    for call in calls:
+        assert call.owners == ()
+        assert call.produce is not None
+        assert call.close is not None
+        call.produce()
+        call.run()
+
+    # All 3 concurrent trials share the exact same underlying tensors.
+    lhs0, vals0, scales0, out0 = seen_runs[0]
+    for lhs_i, vals_i, scales_i, out_i in seen_runs[1:]:
+        assert lhs_i is lhs0
+        assert vals_i is vals0
+        assert scales_i is scales0
+        assert out_i is out0
+    assert (
+        calls[0].output is out0 and calls[1].output is out0 and calls[2].output is out0
+    )
+
+    # Capture weakrefs to the shared tensors plus seed_lhs via produce closure / entry.
+    refs = [weakref.ref(t) for t in (lhs0, vals0, scales0, out0)]
+    seen_runs.clear()
+    del lhs0, vals0, scales0, out0, lhs_i, vals_i, scales_i, out_i
+
+    # Closing trial 0 twice must be idempotent and keep the shared bundle alive for trials 1 and 2.
+    calls[0].close()
+    calls[0].close()
+    gc.collect()
+    assert all(ref() is not None for ref in refs)
+    calls[1].produce()
+    calls[1].run()
+    seen_runs.clear()
+
+    # Closing trial 1 keeps the bundle alive for trial 2.
+    calls[1].close()
+    gc.collect()
+    assert all(ref() is not None for ref in refs)
+    calls[2].produce()
+    calls[2].run()
+    seen_runs.clear()
+
+    # Closing the final trial drops the refcounted holder; once PreparedCalls are released,
+    # zero fixture tensors remain attached to bmm_plan._benchmark_call.
+    calls[2].close()
+    calls[2].close()
+    del call, calls
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+    # A subsequent benchmark_call allocates a fresh fixture cleanly and releases it on close.
+    fresh_call = bmm_plan._benchmark_call(
+        SimpleNamespace(device=torch.device("cpu"), run=fake_state.run)
+    )
+    fresh_ref = weakref.ref(fresh_call.output)
+    fresh_call.close()
+    del fresh_call
+    gc.collect()
+    assert fresh_ref() is None
+
+
 def _require_bmm_cuda() -> torch.device:
     if not torch.cuda.is_available() or not gemm.is_bmm_supported():
         pytest.skip("requires a supported b12x CUDA device")
@@ -721,7 +833,7 @@ def test_bmm_preparation_session_autotune_cuda_parity_and_no_owner_leak(
         )
         selected = bmm_plan.prepared.selection.config
         assert selected.schedule in ALL_SCHEDULES
-        # Plan._benchmark_call owners must never leak into published serving owners.
+        # Published serving plan retains only prepare_call owners (none here).
         assert bmm_plan.prepared.owners == ()
         out.fill_(float("nan"))
         graph = torch.cuda.CUDAGraph()

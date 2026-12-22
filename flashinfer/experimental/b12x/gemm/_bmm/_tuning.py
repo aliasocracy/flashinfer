@@ -79,6 +79,14 @@ def _device_sm_count(device: DeviceIdentity | None) -> int | None:
 def validate_query(query: BmmQuery) -> None:
     if not isinstance(query, BmmQuery):
         raise TypeError("query must be BmmQuery")
+    if (
+        not isinstance(query.b_major, str)
+        or query.b_major not in ("k", "n")
+        or query.sf_axis != query.b_major
+    ):
+        raise ValueError(
+            "BMM plan requires canonical lowercase b_major and matching sf_axis ('k' or 'n')"
+        )
     if not can_implement_geometry(
         batch=query.batch,
         max_m=query.max_rows,
@@ -129,7 +137,7 @@ def _default_config(
     return BmmConfig(
         backend="cutedsl",
         schedule=default_schedule(
-            b_major=query.b_major.lower(),
+            b_major=query.b_major,
             groups=query.batch,
             m=query.max_rows,
             n=query.out_features,
@@ -146,7 +154,7 @@ def _tuning_parameters(
     ptx92 = _supports_ptx92_e4m3_to_bf16()
     legal_schedules = ALL_SCHEDULES if ptx92 else ("tiny",)
     default_sched = default_schedule(
-        b_major=query.b_major.lower(),
+        b_major=query.b_major,
         groups=query.batch,
         m=query.max_rows,
         n=query.out_features,
