@@ -2,6 +2,11 @@
 
 Kept free of CuTe-DSL and CUDA imports so host/offline preparation and tuning
 contracts can share one source of truth with ``kernel.py``.
+
+Prepared ``attention.sparse_mla`` decode captures ``B12X_MLA_SM120_NUM_SPLITS``,
+``B12X_MLA_SM120_DSV4_H16_NATIVE``, and ``B12X_MLA_SM120_GLM_H8_NATIVE`` at
+``plan()`` time so cache keys and compile jobs stay deterministic; direct
+``prepare_unified_decode_launch`` callers continue reading them per call.
 """
 
 from __future__ import annotations
@@ -30,6 +35,9 @@ MLA_SM120_NUM_SPLITS_ENV = "B12X_MLA_SM120_NUM_SPLITS"
 # 1/true/on/yes -> H16.
 MLA_SM120_DSV4_H16_NATIVE_ENV = "B12X_MLA_SM120_DSV4_H16_NATIVE"
 
+# Exact GLM TP8 decode specialization: default-on unless explicitly disabled.
+MLA_SM120_GLM_H8_NATIVE_ENV = "B12X_MLA_SM120_GLM_H8_NATIVE"
+
 
 def env_num_splits_override() -> int:
     """Read ``B12X_MLA_SM120_NUM_SPLITS`` per call (<= 0 / unset / invalid -> 0)."""
@@ -54,6 +62,12 @@ def env_dsv4_h16_native_mode() -> bool | None:
     if text in {"0", "false", "off", "no"}:
         return False
     return None
+
+
+def env_glm_h8_native_enabled() -> bool:
+    """Read ``B12X_MLA_SM120_GLM_H8_NATIVE`` (default-on unless explicitly disabled)."""
+    raw = os.environ.get(MLA_SM120_GLM_H8_NATIVE_ENV)
+    return raw is None or raw.strip().lower() not in {"0", "false", "off", "no"}
 
 
 def dsv4_h16_auto(
@@ -107,7 +121,11 @@ def dsv4_spark_short_gather_num_splits(
 def wave_balanced_num_splits(
     *, num_chunks: int, per_token_head: int, sm_count: int
 ) -> int:
-    """Return the wave-balanced active split count within the 3-wave ceiling."""
+    """Return the wave-balanced active split count within the 3-wave ceiling.
+
+    Matches FlashInfer's wave-balanced split search in
+    ``csrc/sparse_mla_sm120_decode_dsv4.cu:69-102``.
+    """
     num_chunks = max(int(num_chunks), 1)
     per_token_head = max(int(per_token_head), 1)
     sm_count = max(int(sm_count), 1)
@@ -139,10 +157,12 @@ __all__ = [
     "MLA_CAND_WINDOW",
     "MLA_CEIL_WAVES_MAX",
     "MLA_SM120_DSV4_H16_NATIVE_ENV",
+    "MLA_SM120_GLM_H8_NATIVE_ENV",
     "MLA_SM120_NUM_SPLITS_ENV",
     "dsv4_h16_auto",
     "dsv4_spark_short_gather_num_splits",
     "env_dsv4_h16_native_mode",
+    "env_glm_h8_native_enabled",
     "env_num_splits_override",
     "wave_balanced_num_splits",
 ]

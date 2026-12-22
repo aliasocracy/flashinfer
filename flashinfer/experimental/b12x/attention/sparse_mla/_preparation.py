@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 
 import torch
@@ -29,9 +29,13 @@ from ._scratch import (
     plan_sparse_mla_scratch,
 )
 from .._shared.mla.decode_policy import (
+    DSV4_H8_MAX_CHUNKS,
+    MLA_CAND_WINDOW,
     env_dsv4_h16_native_mode,
+    env_glm_h8_native_enabled,
     env_num_splits_override,
 )
+from .._shared.mla.traits import ModelType, ScaleFormat
 from ._tuning import SparseMlaConfig, SparseMlaQuery, TUNING
 
 
@@ -60,6 +64,7 @@ def compile_sparse_mla(
     sm_count=None,
     num_splits=None,
     dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
 ):
     """Extract real decode or prefill native programs from FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -121,6 +126,13 @@ def compile_sparse_mla(
                 or torch.cuda.get_device_properties(device).multi_processor_count
             )
         )
+        compile_query = _query_from_caps(
+            caps, FrozenMapping({"prefill_mg_enabled": prefill_mg_enabled})
+        )
+        if native_glm_h8_override is not None:
+            compile_query = replace(
+                compile_query, glm_h8_native_env=bool(native_glm_h8_override)
+            )
         state = _SparseMlaState(
             caps,
             type(
@@ -128,9 +140,7 @@ def compile_sparse_mla(
                 (),
                 {"bind": lambda *_a, **_k: binding, "scratch_specs": lambda _s: ()},
             )(),
-            _query_from_caps(
-                caps, FrozenMapping({"prefill_mg_enabled": prefill_mg_enabled})
-            ),
+            compile_query,
             resolved_sms,
             config=SparseMlaConfig(
                 num_splits=num_splits,
@@ -222,10 +232,26 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
     operation = str(invocation.get("operation", "attention"))
     forced_num_splits_env: int | None = None
     dsv4_h16_native_env: bool | None = None
+    glm_h8_native_env: bool | None = None
     if caps.mode == "decode" and operation == "attention":
         raw_splits_env = env_num_splits_override()
         forced_num_splits_env = raw_splits_env if raw_splits_env > 0 else None
-        dsv4_h16_native_env = env_dsv4_h16_native_mode()
+        num_chunks = max(
+            1, (int(caps.max_width) + MLA_CAND_WINDOW - 1) // MLA_CAND_WINDOW
+        )
+        if (
+            int(caps.model_type) == int(ModelType.DSV4)
+            and int(caps.num_q_heads) > 0
+            and int(caps.num_q_heads) % 16 == 0
+            and num_chunks <= DSV4_H8_MAX_CHUNKS
+        ):
+            dsv4_h16_native_env = env_dsv4_h16_native_mode()
+        if (
+            int(caps.model_type) == int(ModelType.GLM_NSA)
+            and int(caps.num_q_heads) == 8
+            and int(caps.scale_format) != int(ScaleFormat.NVFP4_E4M3)
+        ):
+            glm_h8_native_env = env_glm_h8_native_enabled()
     return SparseMlaQuery(
         mode=caps.mode,
         dtype=_dtype_name(caps.dtype),
@@ -256,6 +282,7 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
         physical_record_width=caps.cache_record_bytes,
         forced_num_splits_env=forced_num_splits_env,
         dsv4_h16_native_env=dsv4_h16_native_env,
+        glm_h8_native_env=glm_h8_native_env,
     )
 
 
@@ -315,6 +342,7 @@ class _SparseMlaState:
                 dsv4_heads_per_block=self.config.dsv4_heads_per_block,
                 return_lse=self.caps.return_lse,
                 controls=FrozenMapping(),
+                native_glm_h8_override=self.query.glm_h8_native_env,
             )
             prepared = compile_unified_decode_launch(
                 prepared=prepared,
@@ -451,6 +479,7 @@ def plan(
             sm_count,
             config.num_splits,
             config.dsv4_heads_per_block,
+            query.glm_h8_native_env,
         )
         load_programs(compiled)
         split_arrive = None
@@ -485,6 +514,7 @@ def plan(
                 resolve_active_sm_count(device),
                 config.num_splits,
                 config.dsv4_heads_per_block,
+                query.glm_h8_native_env,
             ),
         )
 

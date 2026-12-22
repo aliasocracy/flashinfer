@@ -71,6 +71,7 @@ class SparseMlaQuery:
     pool_topk: int = 0
     forced_num_splits_env: int | None = None
     dsv4_h16_native_env: bool | None = None
+    glm_h8_native_env: bool | None = None
     autotune_effort: AutotuneEffort = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self) -> None:
@@ -271,6 +272,10 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
         type(query.dsv4_h16_native_env) is not bool
     ):
         raise ValueError("sparse MLA dsv4_h16_native_env must be a bool or None")
+    if query.glm_h8_native_env is not None and (
+        type(query.glm_h8_native_env) is not bool
+    ):
+        raise ValueError("sparse MLA glm_h8_native_env must be a bool or None")
     if _is_decode_attention(query):
         if (
             int(query.num_q_heads) <= 0

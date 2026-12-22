@@ -94,10 +94,12 @@ from .decode_policy import (
     MLA_CAND_WINDOW as _CAND_WINDOW,
     MLA_CEIL_WAVES_MAX as _CEIL_WAVES_MAX,
     MLA_SM120_DSV4_H16_NATIVE_ENV as _MLA_SM120_DSV4_H16_NATIVE_ENV,
+    MLA_SM120_GLM_H8_NATIVE_ENV as _MLA_SM120_GLM_H8_NATIVE_ENV,
     MLA_SM120_NUM_SPLITS_ENV as _MLA_SM120_NUM_SPLITS_ENV,
     dsv4_h16_auto as _dsv4_h16_auto,
     dsv4_spark_short_gather_num_splits as _dsv4_spark_short_gather_num_splits,
     env_dsv4_h16_native_mode as _env_dsv4_h16_native_mode,
+    env_glm_h8_native_enabled as _env_glm_h8_native_enabled,
     env_num_splits_override as _env_num_splits_override,
     wave_balanced_num_splits as _wave_balanced_num_splits,
 )
@@ -536,20 +538,10 @@ def _unified_fused_register_direct_sink_merge(
                         )[Int32(0)] = acc[i].to(output.element_type)
 
 
-# Exact GLM TP8 decode specialization: four math warps, swapped QK A/B, and
-# packed HIGH/LOW PV.  Default-on; the per-call escape hatch exists for numeric
-# and performance A/B diagnostics without changing serving code.
-_MLA_SM120_GLM_H8_NATIVE_ENV = "B12X_MLA_SM120_GLM_H8_NATIVE"
-
 # Observability: the most recent decode split plan (read by benchmarks / the
 # P9c AutoTuner sweep to report num_splits_used). Pure side-channel -- does NOT
 # affect numerics or the launch. Keys are informational.
 LAST_DECODE_PLAN: dict = {}
-
-
-def _env_glm_h8_native_enabled() -> bool:
-    raw = os.environ.get(_MLA_SM120_GLM_H8_NATIVE_ENV)
-    return raw is None or raw.strip().lower() not in {"0", "false", "off", "no"}
 
 
 # ---------------------------------------------------------------------------
@@ -4062,6 +4054,7 @@ def prepare_unified_decode_launch(
     fused_merge: bool | None = None,
     cand_window: int | None = None,
     kv_bufs: int | None = None,
+    native_glm_h8_override: bool | None = None,
 ) -> UnifiedDecodeLaunch:
     has_extra = indexed_k_cache is not None or indexed_indices is not None
     if has_extra != (
@@ -4162,13 +4155,23 @@ def prepare_unified_decode_launch(
             and h8_chunks <= _DSV4_H8_MAX_CHUNKS
             and not native_dsv4_h16
         )
-    native_glm_h8 = bool(
+    glm_h8_allowed = (
         int(traits.model_type) == int(ModelType.GLM_NSA)
         and heads == 8
         and not has_extra
         and int(traits.scale_format) != int(ScaleFormat.NVFP4_E4M3)
-        and _env_glm_h8_native_enabled()
     )
+    if native_glm_h8_override is not None:
+        if type(native_glm_h8_override) is not bool:
+            raise TypeError("native_glm_h8_override must be a bool or None")
+        if native_glm_h8_override and not glm_h8_allowed:
+            raise ValueError(
+                "native_glm_h8_override=True requires ModelType.GLM_NSA, "
+                "heads == 8, no indexed extra cache, and non-NVFP4 scale_format"
+            )
+        native_glm_h8 = bool(native_glm_h8_override)
+    else:
+        native_glm_h8 = bool(glm_h8_allowed and _env_glm_h8_native_enabled())
     native_dsv41_fp8 = bool(
         int(traits.model_type) == int(ModelType.DSV41) and traits.fp8_internal
     )

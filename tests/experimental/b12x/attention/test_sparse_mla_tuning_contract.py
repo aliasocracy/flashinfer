@@ -565,6 +565,7 @@ def test_invalid_configs_and_queries_are_rejected() -> None:
         replace(_decode_query(), forced_num_splits_env=-2),
         replace(_decode_query(), forced_num_splits_env=True),
         replace(_decode_query(), dsv4_h16_native_env=1),  # type: ignore[arg-type]
+        replace(_decode_query(), glm_h8_native_env=1),  # type: ignore[arg-type]
         _decode_query(max_width=0),
     ):
         with pytest.raises(ValueError):
@@ -741,6 +742,350 @@ def test_env_num_splits_and_dsv4_h16_overrides_take_effect_on_prepared_decode(
     )
 
 
+def test_dsv4_h16_native_env_gated_on_h16_eligibility(monkeypatch) -> None:
+    ineligible_caps = [
+        sparse_mla.Caps(
+            device="cpu",
+            num_q_heads=32,
+            max_q_rows=4,
+            max_width=2048,
+            softmax_scale=256**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=512,
+            v_head_dim=512,
+            model_type=ModelType.GLM_NEXT,
+            scale_format=ScaleFormat.ARBITRARY_FP32,
+            cache_record_bytes=528,
+            mode="decode",
+        ),
+        sparse_mla.Caps(
+            device="cpu",
+            num_q_heads=16,
+            max_q_rows=4,
+            max_width=2048,
+            softmax_scale=576**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=576,
+            v_head_dim=512,
+            model_type=ModelType.GLM_NSA,
+            scale_format=ScaleFormat.ARBITRARY_FP32,
+            mode="decode",
+        ),
+        sparse_mla.Caps(
+            device="cpu",
+            num_q_heads=8,
+            max_q_rows=4,
+            max_width=2048,
+            softmax_scale=512**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=512,
+            v_head_dim=512,
+            model_type=ModelType.DSV4,
+            mode="decode",
+        ),
+        sparse_mla.Caps(
+            device="cpu",
+            num_q_heads=32,
+            max_q_rows=4,
+            max_width=8384,  # 131 chunks > DSV4_H8_MAX_CHUNKS (130)
+            softmax_scale=512**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=512,
+            v_head_dim=512,
+            model_type=ModelType.DSV4,
+            mode="decode",
+        ),
+    ]
+    monkeypatch.delenv("B12X_MLA_SM120_NUM_SPLITS", raising=False)
+    for caps in ineligible_caps:
+        monkeypatch.delenv("B12X_MLA_SM120_DSV4_H16_NATIVE", raising=False)
+        q_unset = sparse_mla.plan(caps).query
+        monkeypatch.setenv("B12X_MLA_SM120_DSV4_H16_NATIVE", "0")
+        q_off = sparse_mla.plan(caps).query
+        monkeypatch.setenv("B12X_MLA_SM120_DSV4_H16_NATIVE", "1")
+        q_on = sparse_mla.plan(caps).query
+        assert q_unset.dsv4_h16_native_env is None
+        assert q_off.dsv4_h16_native_env is None
+        assert q_on.dsv4_h16_native_env is None
+        assert TUNING.encode_query(q_unset) == TUNING.encode_query(q_off)
+        assert TUNING.encode_query(q_unset) == TUNING.encode_query(q_on)
+
+
+def test_glm_h8_native_env_keying_and_compile_job_isolation(monkeypatch) -> None:
+    from b12x.attention._shared.mla.kernel import prepare_unified_decode_launch
+
+    glm_h8_caps = sparse_mla.Caps(
+        device="cuda:0",
+        num_q_heads=8,
+        max_q_rows=4,
+        max_width=2048,
+        softmax_scale=576**-0.5,
+        kv_dtype=torch.uint8,
+        head_dim=576,
+        v_head_dim=512,
+        model_type=ModelType.GLM_NSA,
+        scale_format=ScaleFormat.ARBITRARY_FP32,
+        mode="decode",
+    )
+    detected = DetectedDevice(0, SM121_48)
+    cfg = SparseMlaConfig(num_splits=4, dsv4_heads_per_block=None)
+
+    monkeypatch.delenv("B12X_MLA_SM120_NUM_SPLITS", raising=False)
+    monkeypatch.delenv("B12X_MLA_SM120_GLM_H8_NATIVE", raising=False)
+    decl_default = sparse_mla.plan(glm_h8_caps)
+    monkeypatch.setenv("B12X_MLA_SM120_GLM_H8_NATIVE", "1")
+    decl_on = sparse_mla.plan(glm_h8_caps)
+    monkeypatch.setenv("B12X_MLA_SM120_GLM_H8_NATIVE", "0")
+    decl_off = sparse_mla.plan(glm_h8_caps)
+
+    assert decl_default.query.glm_h8_native_env is True
+    assert decl_on.query.glm_h8_native_env is True
+    assert decl_off.query.glm_h8_native_env is False
+    assert TUNING.encode_query(decl_default.query) == TUNING.encode_query(decl_on.query)
+    assert TUNING.encode_query(decl_on.query) != TUNING.encode_query(decl_off.query)
+
+    (job_on,) = decl_on._compile_jobs(cfg, detected)
+    (job_off,) = decl_off._compile_jobs(cfg, detected)
+    assert job_on != job_off
+    assert pickle.dumps(job_on) != pickle.dumps(job_off)
+    assert job_on.args[-3:] == (4, None, True)
+    assert job_off.args[-3:] == (4, None, False)
+
+    # prepare_unified_decode_launch respects explicit native_glm_h8_override
+    # regardless of current environment variable state.
+    q = torch.empty((4, 8, 576), dtype=torch.bfloat16)
+    kv = torch.empty((1, 64, glm_h8_caps.cache_record_bytes), dtype=torch.uint8)
+    idx = torch.empty((4, 2048), dtype=torch.int32)
+    ws = SimpleNamespace(max_chunks_per_row=64)
+
+    monkeypatch.setenv("B12X_MLA_SM120_GLM_H8_NATIVE", "1")
+    launch_forced_off = prepare_unified_decode_launch(
+        q_all=q,
+        swa_k_cache=kv,
+        swa_indices=idx,
+        workspace=ws,
+        swa_page_size=64,
+        sm_count=48,
+        forced_num_splits=4,
+        scale_format_override=int(ScaleFormat.ARBITRARY_FP32),
+        model_type_override=int(ModelType.GLM_NSA),
+        fp8_rope_override=False,
+        latent_scale_per_token=False,
+        controls=FrozenMapping(),
+        native_glm_h8_override=False,
+    )
+    assert launch_forced_off.native_glm_h8 is False
+
+    monkeypatch.setenv("B12X_MLA_SM120_GLM_H8_NATIVE", "0")
+    launch_forced_on = prepare_unified_decode_launch(
+        q_all=q,
+        swa_k_cache=kv,
+        swa_indices=idx,
+        workspace=ws,
+        swa_page_size=64,
+        sm_count=48,
+        forced_num_splits=4,
+        scale_format_override=int(ScaleFormat.ARBITRARY_FP32),
+        model_type_override=int(ModelType.GLM_NSA),
+        fp8_rope_override=False,
+        latent_scale_per_token=False,
+        controls=FrozenMapping(),
+        native_glm_h8_override=True,
+    )
+    assert launch_forced_on.native_glm_h8 is True
+
+    # Invalid native_glm_h8_override=True on non-H8 / non-GLM shapes raises.
+    q_h16 = torch.empty((4, 16, 576), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="native_glm_h8_override=True"):
+        prepare_unified_decode_launch(
+            q_all=q_h16,
+            swa_k_cache=kv,
+            swa_indices=idx,
+            workspace=ws,
+            swa_page_size=64,
+            sm_count=48,
+            forced_num_splits=4,
+            scale_format_override=int(ScaleFormat.ARBITRARY_FP32),
+            model_type_override=int(ModelType.GLM_NSA),
+            fp8_rope_override=False,
+            latent_scale_per_token=False,
+            controls=FrozenMapping(),
+            native_glm_h8_override=True,
+        )
+
+    # Ineligible shapes ignore B12X_MLA_SM120_GLM_H8_NATIVE (query field is None
+    # and selection keys / CompileJobs remain invariant).
+    ineligible = [
+        sparse_mla.Caps(
+            device="cuda:0",
+            num_q_heads=32,
+            max_q_rows=4,
+            max_width=2048,
+            softmax_scale=512**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=512,
+            v_head_dim=512,
+            model_type=ModelType.DSV4,
+            mode="decode",
+        ),
+        sparse_mla.Caps(
+            device="cuda:0",
+            num_q_heads=16,
+            max_q_rows=4,
+            max_width=2048,
+            softmax_scale=576**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=576,
+            v_head_dim=512,
+            model_type=ModelType.GLM_NSA,
+            scale_format=ScaleFormat.ARBITRARY_FP32,
+            mode="decode",
+        ),
+        sparse_mla.Caps(
+            device="cuda:0",
+            num_q_heads=8,
+            max_q_rows=4,
+            max_width=2048,
+            softmax_scale=576**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=576,
+            v_head_dim=512,
+            model_type=ModelType.GLM_NSA,
+            scale_format=ScaleFormat.NVFP4_E4M3,
+            mode="decode",
+        ),
+        replace(glm_h8_caps, mode="extend"),
+    ]
+    for caps in ineligible:
+        monkeypatch.setenv("B12X_MLA_SM120_GLM_H8_NATIVE", "1")
+        d1 = sparse_mla.plan(caps)
+        monkeypatch.setenv("B12X_MLA_SM120_GLM_H8_NATIVE", "0")
+        d0 = sparse_mla.plan(caps)
+        assert d1.query.glm_h8_native_env is None
+        assert d0.query.glm_h8_native_env is None
+        assert TUNING.encode_query(d1.query) == TUNING.encode_query(d0.query)
+        cfg_i = TUNING.configure(d1.query, device=SM121_48).default
+        assert d1._compile_jobs(cfg_i, detected) == d0._compile_jobs(cfg_i, detected)
+
+
+def test_tuning_import_is_host_only_without_cutlass_and_clean_fingerprint() -> None:
+    import ast
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import b12x.attention._shared.mla.decode_policy as decode_policy
+    import b12x.attention.sparse_mla._tuning as sparse_tuning
+
+    # Static AST guard: _tuning.py and decode_policy.py must not import CuTe/CUDA/torch.
+    forbidden_roots = {
+        "cutlass",
+        "cuda",
+        "torch",
+        "kernel",
+        "api",
+        "compressed_api",
+        "merge",
+        "prefill",
+    }
+    for mod_obj in (sparse_tuning, decode_policy):
+        tree = ast.parse(Path(mod_obj.__file__).read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden_roots
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert mod.split(".")[0] not in forbidden_roots
+                for alias in node.names:
+                    assert alias.name not in forbidden_roots
+
+    # Fresh-subprocess guard: block cutlass and cuda entirely and assert
+    # importing b12x.attention.sparse_mla._tuning pulls in none of torch/cutlass/cuda
+    # or _shared.mla runtime/kernel modules, and SourceDependencies closure stays clean.
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "class _BlockGpu:\n"
+        "    def find_spec(self, fullname, path=None, target=None):\n"
+        "        root = fullname.split('.')[0]\n"
+        "        if root in ('cutlass', 'cuda'):\n"
+        "            raise ModuleNotFoundError(f'blocked {fullname}')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockGpu())\n"
+        "import b12x.preparation\n"
+        "before = set(sys.modules)\n"
+        "import b12x.attention.sparse_mla._tuning as t\n"
+        "added = sorted(set(sys.modules) - before)\n"
+        "from b12x._lib.source_dependencies import SourceDependencies\n"
+        "from b12x.preparation import DeviceIdentity\n"
+        "bad_prefixes = (\n"
+        "    'cutlass', 'cuda', 'torch',\n"
+        "    'b12x.attention._shared.mla.api',\n"
+        "    'b12x.attention._shared.mla.compressed_api',\n"
+        "    'b12x.attention._shared.mla.compressed_config',\n"
+        "    'b12x.attention._shared.mla.merge',\n"
+        "    'b12x.attention._shared.mla.prefill',\n"
+        "    'b12x.attention._shared.mla.kernel',\n"
+        ")\n"
+        "loaded_bad = [\n"
+        "    m for m in added\n"
+        "    if m in bad_prefixes or any(m.startswith(p + '.') for p in bad_prefixes)\n"
+        "]\n"
+        "assert not loaded_bad, f'unexpected runtime imports: {loaded_bad}'\n"
+        "sm121 = DeviceIdentity('nvidia', (12, 1), 48, 'GB10-48SM')\n"
+        "q = t.SparseMlaQuery(\n"
+        "    mode='decode', dtype='bfloat16', kv_dtype='uint8', num_q_heads=32,\n"
+        "    qk_head_dim=512, v_head_dim=512, max_q_rows=4, max_width=2048,\n"
+        "    page_size=64, model_type=0, head_major_output=False, scale_format=0,\n"
+        "    cache_record_bytes=584, fp8_rope=False, latent_scale_per_token=False,\n"
+        "    has_attention_sink=False, cache_layout='paged', operation='attention',\n"
+        "    slot_dtype=None, prefill_mg_enabled=True, max_chunks_per_row=64,\n"
+        ")\n"
+        "assert t.TUNING.default_config(q, sm121) == t.SparseMlaConfig(\n"
+        "    num_splits=6, dsv4_heads_per_block=16\n"
+        ")\n"
+        "assert t.TUNING.source_fingerprint\n"
+        "b12x_root = Path(t.__file__).resolve().parents[2]\n"
+        "closure = SourceDependencies(b12x_root).closure(\n"
+        "    'b12x.attention.sparse_mla._tuning', Path(t.__file__)\n"
+        ")\n"
+        "forbidden_closure = {\n"
+        "    'b12x.attention._shared.mla.api',\n"
+        "    'b12x.attention._shared.mla.compressed_api',\n"
+        "    'b12x.attention._shared.mla.compressed_config',\n"
+        "    'b12x.attention._shared.mla.merge',\n"
+        "    'b12x.attention._shared.mla.prefill',\n"
+        "    'b12x.attention._shared.mla.kernel',\n"
+        "    'b12x.attention._shared.mla.decode_math',\n"
+        "    'b12x.attention._shared.mla.reference',\n"
+        "}\n"
+        "leaked = sorted(forbidden_closure.intersection(closure))\n"
+        "assert not leaked, f'closure leaked runtime modules: {leaked}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"host-only import failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+    # Lazy __getattr__ / __dir__ on _shared.mla still preserves public exports.
+    import b12x.attention._shared.mla as shared_mla
+
+    assert "sparse_mla_decode_forward" in dir(shared_mla)
+    assert callable(shared_mla.clear_mla_caches)
+    with pytest.raises(AttributeError):
+        _ = shared_mla.nonexistent_mla_export
+
+
 def test_compile_jobs_pdl_key_and_offline_pickle_safety(monkeypatch) -> None:
     import b12x._lib.utils.pdl as pdl_utils
 
@@ -764,8 +1109,8 @@ def test_compile_jobs_pdl_key_and_offline_pickle_safety(monkeypatch) -> None:
     (job_a,) = decl._compile_jobs(cfg_a, detected)
     (job_b,) = decl._compile_jobs(cfg_b, detected)
     assert job_a != job_b
-    assert job_a.args[-2:] == (2, 8)
-    assert job_b.args[-2:] == (4, 16)
+    assert job_a.args[-3:] == (2, 8, None)
+    assert job_b.args[-3:] == (4, 16, None)
     assert pickle.loads(pickle.dumps(job_a)) == job_a
     assert decl._memory_requirements(cfg_a, detected) == decl._memory_requirements(
         cfg_b, detected
