@@ -1272,6 +1272,7 @@ def test_sm121_mxfp8_tc_gemv_k_mult_3072_boundary_and_parameter_space_rejections
                     "split_k": 1,
                     "mma_warps": bad_w,
                     "tc_gemv_dsmem": None,
+                    "tc_gemv_evict_ck128": None,
                     "dense_config": None,
                     "fuse_swiglu": False,
                     "prefill_variant": None,

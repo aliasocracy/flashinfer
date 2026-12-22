@@ -61,6 +61,81 @@ def _mxfp8_tc_gemv_large_k_excluded(query) -> bool:
     )
 
 
+def _device_sm_count(device) -> int | None:
+    if device is None:
+        return None
+    sm_count = getattr(device, "sm_count", None)
+    if sm_count is None:
+        identity = getattr(device, "identity", None)
+        sm_count = getattr(identity, "sm_count", None)
+    if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
+        return None
+    return sm_count
+
+
+def _tc_dsmem_env_disabled() -> bool:
+    """Return True when DSMEM cluster split-K is explicitly disabled via env kill switch."""
+    import os
+    from b12x._lib.utils.pdl import parse_pdl_env
+
+    specific = parse_pdl_env(os.environ.get("B12X_TC_GEMV_DSMEM_SPLIT"))
+    if specific is not None:
+        return not specific
+    global_override = parse_pdl_env(os.environ.get("B12X_SM120_DSMEM_SPLIT"))
+    if global_override is not None:
+        return not global_override
+    return False
+
+
+def _sm_relative_split_bounds(
+    device,
+    *,
+    base_min_wave: int = 48,
+    base_min_ctas: int = 64,
+    base_max_ctas: int,
+    min_max_ctas: int = 64,
+) -> tuple[int, int, int]:
+    """Scale split-K wave and CTA bounds monotonically for <48-SM variants and green contexts.
+
+    Devices with >=48 SMs and unspecified devices return the exact baseline tuple
+    ``(base_min_wave, base_min_ctas, base_max_ctas)``.
+    """
+    sms = _device_sm_count(device)
+    if sms is None or sms >= 48:
+        return (base_min_wave, base_min_ctas, base_max_ctas)
+    min_wave = min(base_min_wave, sms)
+    min_ctas = min(base_min_ctas, max(2, (sms * base_min_ctas) // 48))
+    max_ctas = max(min(base_max_ctas, min_max_ctas), (sms * base_max_ctas) // 48)
+    return (min_wave, min_ctas, max_ctas)
+
+
+def _nvfp4_tc_gemv_evict_ck128_applicable(
+    query,
+    tile_n: int,
+    split_k: int,
+    mma_warps: int,
+) -> bool:
+    """Return True when ``evict_ck128`` changes NVFP4/MXFP4 TC-GEMV codegen."""
+    if (
+        query.recipe not in ("nvfp4", "mxfp4")
+        or tile_n not in (64, 128)
+        or (query.out_features * query.padded_in_features // 2) < (16 << 20)
+    ):
+        return False
+    from ._nvfp4_tc_gemv import effective_nvfp4_tc_gemv_chunk_k
+
+    return (
+        effective_nvfp4_tc_gemv_chunk_k(
+            query.padded_in_features,
+            split_k,
+            mma_warps,
+            tile_n,
+            max_rows=query.num_tokens,
+        )
+        == 128
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class BlockscaledQuery:
     recipe: str
@@ -135,6 +210,7 @@ class BlockscaledConfig:
     fuse_swiglu: bool = False
     prefill_variant: str | None = None
     tc_gemv_dsmem: bool | None = None
+    tc_gemv_evict_ck128: bool | None = None
 
     def __post_init__(self):
         if self.dense_config is not None:
@@ -154,7 +230,7 @@ class BlockscaledConfig:
             "a16_backend",
             "fuse_swiglu",
         }
-        optional_keys = {"prefill_variant", "tc_gemv_dsmem"}
+        optional_keys = {"prefill_variant", "tc_gemv_dsmem", "tc_gemv_evict_ck128"}
         if not (base_keys <= keys <= (base_keys | optional_keys)):
             raise ValueError(
                 "packed precision config requires mode, A16 backend/knobs, and dense_config"
@@ -694,9 +770,9 @@ def _mxfp4_quantized_ok(query, device) -> bool:
 
 
 def _q8_0_tc_gemv_default_config(query, device):
-    splits = q8_0_a16_tc_gemv_splits(query)
+    splits = q8_0_a16_tc_gemv_splits(query, device=device)
     n_blocks = (query.out_features + 15) // 16
-    sms = 48 if device is None else device.sm_count
+    sms = _device_sm_count(device) or 48
     if n_blocks >= sms or splits[-1] == 1:
         sk = 1
     else:
@@ -721,17 +797,17 @@ def _q8_0_tc_gemv_default_config(query, device):
     )
 
 
-def _nrv2_tc_gemv_default_config(query):
+def _nrv2_tc_gemv_default_config(query, device=None):
     from ._nrv2_tc_gemv import effective_nrv2_tc_gemv_warps
 
     kb_total = query.padded_in_features // 256
     if query.num_tokens <= 8:
         tile_n = 16
-        sk = nrv2_a16_tc_gemv_splits(query, tile_n)[0]
+        sk = nrv2_a16_tc_gemv_splits(query, tile_n, device=device)[0]
         warps = effective_nrv2_tc_gemv_warps(query.padded_in_features, sk, 8)
     else:
         tile_n = 32 if query.out_features % 32 == 0 else 16
-        sk = nrv2_a16_tc_gemv_splits(query, tile_n)[0]
+        sk = nrv2_a16_tc_gemv_splits(query, tile_n, device=device)[0]
         target_w = (
             3 if (tile_n == 32 and kb_total % 3 == 0 and kb_total % 4 != 0) else 4
         )
@@ -747,17 +823,17 @@ def _nrv2_tc_gemv_default_config(query):
     )
 
 
-def _nrv3_tc_gemv_default_config(query):
+def _nrv3_tc_gemv_default_config(query, device=None):
     from ._nrv3_tc_gemv import effective_nrv3_tc_gemv_warps
 
     kb_total = query.padded_in_features // 256
     if query.num_tokens <= 8:
         tile_n = 16
-        sk = nrv3_a16_tc_gemv_splits(query, tile_n)[0]
+        sk = nrv3_a16_tc_gemv_splits(query, tile_n, device=device)[0]
         warps = effective_nrv3_tc_gemv_warps(query.padded_in_features, sk, 8)
     else:
         tile_n = 32 if query.out_features % 32 == 0 else 16
-        sk = nrv3_a16_tc_gemv_splits(query, tile_n)[0]
+        sk = nrv3_a16_tc_gemv_splits(query, tile_n, device=device)[0]
         target_w = (
             3 if (tile_n == 32 and kb_total % 3 == 0 and kb_total % 4 != 0) else 4
         )
@@ -824,9 +900,9 @@ def _default_config(query, device):
             and not (query.num_tokens == 1 and query.out_features >= query.in_features)
         )
     ):
-        return _nrv2_tc_gemv_default_config(query)
+        return _nrv2_tc_gemv_default_config(query, device=device)
     if nrv3_a16_tc_gemv_eligible(query, device):
-        return _nrv3_tc_gemv_default_config(query)
+        return _nrv3_tc_gemv_default_config(query, device=device)
     if _automatic_a16(query, device) or (
         query.recipe == "nvfp4" and not query.activation_scale_available
     ):
@@ -1108,8 +1184,16 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
     sm121_subwave_n32 = n_per_cta == 32 and _is_sm121_subwave_n32(
         query, active_k, device
     )
+    sms = _device_sm_count(device)
+    min_wave, min_ctas, max_ctas = _sm_relative_split_bounds(
+        device, base_min_wave=48, base_min_ctas=64, base_max_ctas=448
+    )
+    max_sk2_blocks = max_ctas // 2
+    max_sm121_odd_ctas = (
+        576 if (sms is None or sms >= 48) else max(64, (sms * 576) // 48)
+    )
     cands = []
-    if n_blocks >= 48 or chunks <= 2 or sm121_subwave_n32:
+    if n_blocks >= min_wave or chunks <= 2 or sm121_subwave_n32:
         cands.append(1)
     for sk in (2, 3, 4, 5, 7, 8, 10, 16):
         if chunks % sk != 0:
@@ -1121,16 +1205,20 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
             if query.workspace_nbytes < needed:
                 continue
         if (
-            64 <= n_blocks * sk <= 448
-            or (sk == 2 and n_blocks <= 224)
-            or (sk == 7 and query.num_tokens >= 17 and n_blocks <= 224)
+            min_ctas <= n_blocks * sk <= max_ctas
+            or (sk == 2 and n_blocks <= max_sk2_blocks)
+            or (sk == 7 and query.num_tokens >= 17 and n_blocks <= max_sk2_blocks)
             or (
                 sm121_dsmem
                 and sk in (2, 4)
                 and n_blocks <= 1536
-                and n_blocks * sk >= 64
+                and n_blocks * sk >= min_ctas
             )
-            or (sm121_dsmem and sk in (3, 5) and 64 <= n_blocks * sk <= 576)
+            or (
+                sm121_dsmem
+                and sk in (3, 5)
+                and min_ctas <= n_blocks * sk <= max_sm121_odd_ctas
+            )
         ):
             cands.append(sk)
     if not cands:
@@ -1169,8 +1257,14 @@ def nvfp4_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
         and query.num_tokens <= 16
         and query.out_features >= 32768
     )
+    sms = _device_sm_count(device)
+    min_wave, min_ctas, max_ctas = _sm_relative_split_bounds(
+        device, base_min_wave=48, base_min_ctas=64, base_max_ctas=512
+    )
+    max_sk2_blocks = 384 if (sms is None or sms >= 48) else max(48, (sms * 384) // 48)
+    max_sk7_blocks = 224 if (sms is None or sms >= 48) else max(32, (sms * 224) // 48)
     cands = []
-    if n_blocks >= 48 or chunks <= 2:
+    if n_blocks >= min_wave or chunks <= 2:
         cands.append(1)
     for sk in (2, 4, 7, 8, 16):
         if chunks % sk != 0:
@@ -1182,9 +1276,9 @@ def nvfp4_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
             if query.workspace_nbytes < needed:
                 continue
         if (
-            64 <= n_blocks * sk <= 512
-            or (sk == 2 and n_blocks <= 384)
-            or (sk == 7 and query.num_tokens >= 17 and n_blocks <= 224)
+            min_ctas <= n_blocks * sk <= max_ctas
+            or (sk == 2 and n_blocks <= max_sk2_blocks)
+            or (sk == 7 and query.num_tokens >= 17 and n_blocks <= max_sk7_blocks)
             # Unpartitioned SM121 allows multi-wave DSMEM clusters (see
             # sm120_dsmem_auto_requires_single_wave), so vocab-scale projections
             # intentionally bypass the 512-CTA cap for split_k in (2, 4).
@@ -1211,9 +1305,12 @@ def q8_0_a16_tc_gemv_eligible(query, device):
     )
 
 
-def q8_0_a16_tc_gemv_splits(query):
+def q8_0_a16_tc_gemv_splits(query, device=None):
     from ._q8_0_tc_gemv import q8_0_tc_gemv_workspace_bytes
 
+    sms = _device_sm_count(device)
+    max_blocks = 256 if (sms is None or sms >= 48) else max(32, (sms * 256) // 48)
+    max_ctas = 512 if (sms is None or sms >= 48) else max(64, (sms * 512) // 48)
     n_blocks = (query.out_features + 15) // 16
     chunks = query.padded_in_features // 32
     activation_bytes = (
@@ -1231,7 +1328,7 @@ def q8_0_a16_tc_gemv_splits(query):
             )
             if query.workspace_nbytes < needed:
                 continue
-        if n_blocks < 256 and n_blocks * sk <= 512:
+        if n_blocks < max_blocks and n_blocks * sk <= max_ctas:
             cands.append(sk)
     return tuple(cands)
 
@@ -1251,9 +1348,16 @@ def nrv2_a16_tc_gemv_eligible(query, device):
     )
 
 
-def nrv2_a16_tc_gemv_splits(query, tile_n=16):
+def nrv2_a16_tc_gemv_splits(query, tile_n=16, device=None):
     from ._nrv2_tc_gemv import nrv2_tc_gemv_workspace_bytes
 
+    min_wave, min_ctas, max_ctas = _sm_relative_split_bounds(
+        device,
+        base_min_wave=48,
+        base_min_ctas=48,
+        base_max_ctas=256,
+        min_max_ctas=32,
+    )
     n_tiles = (query.out_features + tile_n - 1) // tile_n
     kb_total = query.padded_in_features // 256
     activation_bytes = (
@@ -1262,7 +1366,7 @@ def nrv2_a16_tc_gemv_splits(query, tile_n=16):
         else 0
     )
     cands = []
-    if n_tiles >= 48 or kb_total <= 2:
+    if n_tiles >= min_wave or kb_total <= 2:
         cands.append(1)
     for sk in (2, 4, 8):
         if sk > kb_total:
@@ -1273,7 +1377,7 @@ def nrv2_a16_tc_gemv_splits(query, tile_n=16):
             )
             if query.workspace_nbytes < needed:
                 continue
-        if 48 <= n_tiles * sk <= 256 or (sk == 2 and n_tiles < 48):
+        if min_ctas <= n_tiles * sk <= max_ctas or (sk == 2 and n_tiles < min_wave):
             cands.append(sk)
     if not cands:
         cands.append(1)
@@ -1295,9 +1399,16 @@ def nrv3_a16_tc_gemv_eligible(query, device):
     )
 
 
-def nrv3_a16_tc_gemv_splits(query, tile_n=16):
+def nrv3_a16_tc_gemv_splits(query, tile_n=16, device=None):
     from ._nrv3_tc_gemv import nrv3_tc_gemv_workspace_bytes
 
+    min_wave, min_ctas, max_ctas = _sm_relative_split_bounds(
+        device,
+        base_min_wave=48,
+        base_min_ctas=48,
+        base_max_ctas=256,
+        min_max_ctas=32,
+    )
     n_tiles = (query.out_features + tile_n - 1) // tile_n
     kb_total = query.padded_in_features // 256
     activation_bytes = (
@@ -1306,7 +1417,7 @@ def nrv3_a16_tc_gemv_splits(query, tile_n=16):
         else 0
     )
     cands = []
-    if n_tiles >= 48 or kb_total <= 2:
+    if n_tiles >= min_wave or kb_total <= 2:
         cands.append(1)
     for sk in (2, 4, 8):
         if sk > kb_total:
@@ -1317,7 +1428,7 @@ def nrv3_a16_tc_gemv_splits(query, tile_n=16):
             )
             if query.workspace_nbytes < needed:
                 continue
-        if 48 <= n_tiles * sk <= 256 or (sk == 2 and n_tiles < 48):
+        if min_ctas <= n_tiles * sk <= max_ctas or (sk == 2 and n_tiles < min_wave):
             cands.append(sk)
     if not cands:
         cands.append(1)
@@ -1380,6 +1491,7 @@ def _validate_config(query, config, device):
                 or config.mma_warps not in (2, 4, 8, 16)
                 or config.dense_config is not None
                 or config.tc_gemv_dsmem is not None
+                or config.tc_gemv_evict_ck128 is not None
             ):
                 raise ValueError("invalid Q8_0 TC-GEMV A16 configuration")
             if query.workspace_nbytes is not None:
@@ -1432,6 +1544,7 @@ def _validate_config(query, config, device):
                 > 16
                 or config.dense_config is not None
                 or config.tc_gemv_dsmem is not None
+                or config.tc_gemv_evict_ck128 is not None
             ):
                 raise ValueError(f"invalid {prq_label} TC-GEMV A16 configuration")
             if query.workspace_nbytes is not None:
@@ -1472,14 +1585,17 @@ def _validate_config(query, config, device):
                 query.in_features, query.padded_in_features
             )
             valid_splits = (1, 2, 3, 4, 5, 7, 8, 10, 16)
+        from b12x._lib.utils.dsmem import SM120_DSMEM_CLUSTER_SIZES
+
         valid_tile_n = (
-            (64,)
+            (64, 128)
             if query.recipe in ("nvfp4", "mxfp4") and query.num_tokens > 32
-            else (16, 32, 64)
+            else (16, 32, 64, 128)
             if query.recipe in ("nvfp4", "mxfp4")
             else (16, 32)
         )
         valid_n64_warps = (4, 8) if query.num_tokens > 8 else (4,)
+        valid_n128_warps = (8,)
         nvfp4_uneven_ok = (
             query.recipe in ("nvfp4", "mxfp4")
             and config.tile_n in (16, 32)
@@ -1504,19 +1620,27 @@ def _validate_config(query, config, device):
             or ((active_k // 64) % config.split_k != 0 and not nvfp4_uneven_ok)
             or type(config.mma_warps) is not int
             or (
-                config.mma_warps not in valid_n64_warps
+                config.mma_warps not in valid_n128_warps
+                if config.tile_n == 128
+                else config.mma_warps not in valid_n64_warps
                 if config.tile_n == 64
                 else config.mma_warps not in valid_kwarp_warps
             )
             or config.dense_config is not None
-            # Explicit overrides allow tc_gemv_dsmem across MXFP8 split_k in (2, 4)
-            # (including tile_n=32 or non-SM121), broader than SM121 candidate search.
             or (
                 config.tc_gemv_dsmem is not None
                 and (
                     type(config.tc_gemv_dsmem) is not bool
-                    or query.recipe != "mxfp8"
-                    or config.split_k not in (2, 4)
+                    or query.recipe not in _DSMEM_TC_GEMV_RECIPES
+                    or config.split_k not in SM120_DSMEM_CLUSTER_SIZES
+                )
+            )
+            or (
+                config.tc_gemv_evict_ck128 is not None
+                and (
+                    type(config.tc_gemv_evict_ck128) is not bool
+                    or query.recipe not in ("nvfp4", "mxfp4")
+                    or config.tile_n not in (64, 128)
                 )
             )
         ):
@@ -1554,7 +1678,13 @@ def _validate_config(query, config, device):
                 )
         return
     if config.tc_gemv_dsmem is not None:
-        raise ValueError("tc_gemv_dsmem requires MXFP8 TC-GEMV split-K execution")
+        raise ValueError(
+            "tc_gemv_dsmem requires MXFP8, NVFP4, or MXFP4 TC-GEMV split-K execution"
+        )
+    if config.tc_gemv_evict_ck128 is not None:
+        raise ValueError(
+            "tc_gemv_evict_ck128 requires NVFP4 or MXFP4 TC-GEMV tile_n in (64, 128)"
+        )
     if config.dense_config is not None:
         if config.mode != "quantized" or query.recipe not in (
             "nvfp4",
@@ -1749,10 +1879,17 @@ def _tuning_parameters(query, device):
                 if config.prefill_variant is None
             )
 
+    from b12x._lib.utils.dsmem import (
+        SM120_DSMEM_AUTO_CLUSTER_SIZES,
+        SM120_DSMEM_CLUSTER_SIZES,
+    )
     from ._mxfp8_tc_gemv import (
         effective_mxfp8_tc_gemv_warps,
         mxfp8_tc_gemv_active_k,
+        mxfp8_tc_gemv_dynamic_smem_bytes,
+        mxfp8_tc_gemv_workspace_bytes,
     )
+    from ._nvfp4_tc_gemv import nvfp4_tc_gemv_workspace_bytes
 
     expanded = mxfp8_a16_dequant(query, BlockscaledConfig(mode="a16"))
     mxfp8_tc_gemv = mxfp8_a16_tc_gemv_eligible(query, device)
@@ -1762,11 +1899,55 @@ def _tuning_parameters(query, device):
     nrv3_tc_gemv = nrv3_a16_tc_gemv_eligible(query, device)
     prq_tc_gemv = nrv2_tc_gemv or nrv3_tc_gemv
     tc_gemv = mxfp8_tc_gemv or nvfp4_tc_gemv or q8_tc_gemv or prq_tc_gemv
+    sm120_plus = device is not None and device.compute_capability in ((12, 0), (12, 1))
+    dev_sm_count = _device_sm_count(device)
+    dsmem_env_disabled = _tc_dsmem_env_disabled()
+    tc_act_bytes = _tc_gemv_activation_staging_bytes(query)
+
+    def _legal_mxfp8_splits(tile_n: int, active_k: int) -> tuple[int, ...]:
+        chunks = active_k // 64
+        out = []
+        for sk in (1, 2, 3, 4, 5, 7, 8, 10, 16):
+            if chunks % sk != 0:
+                continue
+            if query.workspace_nbytes is not None:
+                needed = tc_act_bytes + mxfp8_tc_gemv_workspace_bytes(
+                    query.num_tokens, query.out_features, sk, tile_n
+                )
+                if query.workspace_nbytes < needed:
+                    continue
+            out.append(sk)
+        return tuple(out)
+
+    def _legal_nvfp4_splits(tile_n: int, active_k: int) -> tuple[int, ...]:
+        chunks = active_k // 64
+        out = []
+        for sk in (1, 2, 4, 7, 8, 16):
+            uneven_ok = (
+                tile_n in (16, 32) and active_k % 256 == 0 and (active_k // 256) >= sk
+            )
+            if chunks % sk != 0 and not uneven_ok:
+                continue
+            if query.workspace_nbytes is not None:
+                needed = tc_act_bytes + nvfp4_tc_gemv_workspace_bytes(
+                    query.num_tokens, query.out_features, sk, tile_n
+                )
+                if query.workspace_nbytes < needed:
+                    continue
+            out.append(sk)
+        return tuple(out)
+
     if mxfp8_tc_gemv:
-        tc_splits_16 = mxfp8_a16_tc_gemv_splits(query, 16, device=device)
         tc_active_k = mxfp8_tc_gemv_active_k(
             query.in_features, query.padded_in_features
         )
+        tc_legal_16 = _legal_mxfp8_splits(16, tc_active_k)
+        tc_legal_32 = (
+            _legal_mxfp8_splits(32, tc_active_k) if query.out_features >= 32 else ()
+        )
+        tc_legal_64 = ()
+        tc_legal_128 = ()
+        tc_splits_16 = mxfp8_a16_tc_gemv_splits(query, 16, device=device)
         tc_n32_ok = (
             query.num_tokens
             >= (
@@ -1784,30 +1965,54 @@ def _tuning_parameters(query, device):
         )
         tc_n64_ok = False
         tc_splits_64 = ()
+        tc_n128_ok = False
+        tc_splits_128 = ()
     elif nvfp4_tc_gemv:
+        tc_active_k = query.padded_in_features
         if query.num_tokens > 32:
+            tc_legal_16 = ()
+            tc_legal_32 = ()
             tc_splits_16 = ()
             tc_n32_ok = False
             tc_splits_32 = ()
         else:
+            tc_legal_16 = _legal_nvfp4_splits(16, tc_active_k)
+            tc_legal_32 = (
+                _legal_nvfp4_splits(32, tc_active_k) if query.out_features >= 32 else ()
+            )
             tc_splits_16 = nvfp4_a16_tc_gemv_splits(query, 16, device=device)
             tc_n32_ok = query.out_features >= 512
             tc_splits_32 = (
                 nvfp4_a16_tc_gemv_splits(query, 32, device=device) if tc_n32_ok else ()
             )
+        tc_legal_64 = (
+            _legal_nvfp4_splits(64, tc_active_k) if query.out_features >= 64 else ()
+        )
+        tc_legal_128 = (
+            _legal_nvfp4_splits(128, tc_active_k) if query.out_features >= 128 else ()
+        )
         tc_n64_ok = query.out_features >= 1024
         tc_splits_64 = (
             nvfp4_a16_tc_gemv_splits(query, 64, device=device) if tc_n64_ok else ()
         )
-        tc_active_k = query.padded_in_features
+        tc_n128_ok = query.out_features >= 1024 and query.num_tokens >= 9
+        tc_splits_128 = (
+            nvfp4_a16_tc_gemv_splits(query, 128, device=device) if tc_n128_ok else ()
+        )
     else:
+        tc_legal_16 = ()
+        tc_legal_32 = ()
+        tc_legal_64 = ()
+        tc_legal_128 = ()
         tc_splits_16 = ()
         tc_n32_ok = False
         tc_splits_32 = ()
         tc_n64_ok = False
         tc_splits_64 = ()
+        tc_n128_ok = False
+        tc_splits_128 = ()
         tc_active_k = query.padded_in_features
-    q8_tc_splits = q8_0_a16_tc_gemv_splits(query) if q8_tc_gemv else ()
+    q8_tc_splits = q8_0_a16_tc_gemv_splits(query, device=device) if q8_tc_gemv else ()
     prq_tc_choices = set()
     prq_warp_values = [None]
     if prq_tc_gemv:
@@ -1826,7 +2031,7 @@ def _tuning_parameters(query, device):
 
         kb_total = query.padded_in_features // 256
         if query.num_tokens <= 8:
-            for sk in prq_splits_fn(query, 16):
+            for sk in prq_splits_fn(query, 16, device=device):
                 warps_cands = [4, 8]
                 if (
                     query.num_tokens == 1
@@ -1840,17 +2045,17 @@ def _tuning_parameters(query, device):
                     prq_tc_choices.add((16, sk, ew))
         else:
             if query.out_features % 32 == 0:
-                for sk in prq_splits_fn(query, 32):
+                for sk in prq_splits_fn(query, 32, device=device):
                     w_list = (3,) if (kb_total % 3 == 0 and kb_total % 4 != 0) else (4,)
                     for w in w_list:
                         ew = effective_prq_warps(query.padded_in_features, sk, w)
                         prq_tc_choices.add((32, sk, ew))
                 if query.out_features % 64 == 0:
-                    for sk in prq_splits_fn(query, 64):
+                    for sk in prq_splits_fn(query, 64, device=device):
                         ew = effective_prq_warps(query.padded_in_features, sk, 2)
                         prq_tc_choices.add((64, sk, ew))
             else:
-                for sk in prq_splits_fn(query, 16):
+                for sk in prq_splits_fn(query, 16, device=device):
                     for w in (2, 4):
                         ew = effective_prq_warps(query.padded_in_features, sk, w)
                         prq_tc_choices.add((16, sk, ew))
@@ -1914,7 +2119,8 @@ def _tuning_parameters(query, device):
                 parameters["split_k"],
                 parameters["mma_warps"],
                 parameters["tc_gemv_dsmem"],
-            ) == (16, 64, 64, 1, 4, None)
+                parameters["tc_gemv_evict_ck128"],
+            ) == (16, 64, 64, 1, 4, None, None)
         if parameters["mode"] != "a16":
             pv = parameters["prefill_variant"]
             if race_prefill_variants and _is_128x256_dense(parameters["dense_config"]):
@@ -1924,102 +2130,102 @@ def _tuning_parameters(query, device):
             if mxfp8_tc_gemv or nvfp4_tc_gemv:
                 if not (parameters["tile_m"] == 16 and parameters["tile_k"] == 64):
                     return False
-                if parameters["tile_n"] == 16:
-                    if parameters["split_k"] not in tc_splits_16:
+                tile_n = parameters["tile_n"]
+                sk = parameters["split_k"]
+                warps = parameters["mma_warps"]
+                if tile_n == 16:
+                    if sk not in tc_legal_16:
                         return False
-                elif parameters["tile_n"] == 32 and tc_n32_ok:
-                    if parameters["split_k"] not in tc_splits_32:
+                elif tile_n == 32:
+                    if sk not in tc_legal_32:
                         return False
-                elif parameters["tile_n"] == 64 and tc_n64_ok:
-                    if parameters["split_k"] not in tc_splits_64:
+                elif tile_n == 64:
+                    if sk not in tc_legal_64:
                         return False
-                    if parameters["tc_gemv_dsmem"] is not None:
+                elif tile_n == 128:
+                    if sk not in tc_legal_128:
                         return False
-                    if query.num_tokens > 16:
-                        return parameters["mma_warps"] in (4, 8)
-                    return parameters["mma_warps"] == 4
                 else:
                     return False
-                chunks_per_split = (tc_active_k // 64) // parameters["split_k"]
-                if nvfp4_tc_gemv:
-                    if parameters["tc_gemv_dsmem"] is not None:
-                        return False
-                    if (
-                        _is_sm121_device(device)
-                        and query.recipe == "nvfp4"
-                        and parameters["tile_n"] == 16
-                        and parameters["split_k"] == 1
-                        and tc_active_k >= 1024
-                        and tc_active_k % 256 == 0
-                        and query.num_tokens <= 16
-                    ):
-                        return parameters["mma_warps"] in (4, 8, 16)
-                    if chunks_per_split <= 8:
-                        return parameters["mma_warps"] in (2, 4)
-                    return parameters["mma_warps"] in (4, 8)
-                sm121_n16 = _is_sm121_device(device) and parameters["tile_n"] == 16
-                if sm121_n16 and parameters["split_k"] in (2, 4):
-                    dev_sm_count = (
-                        int(device.sm_count)
-                        if device is not None and device.sm_count
-                        else 0
-                    )
-                    if (
-                        parameters["tc_gemv_dsmem"] is True
-                        and dev_sm_count > 0
-                        and dev_sm_count < parameters["split_k"]
-                    ):
-                        return False
-                elif parameters["tc_gemv_dsmem"] is not None:
-                    return False
-                if chunks_per_split <= 4:
-                    return parameters["mma_warps"] in (2, 4)
-                if sm121_n16:
-                    eff_w2 = effective_mxfp8_tc_gemv_warps(
-                        tc_active_k, parameters["split_k"], 2
-                    )
-                    eff_w4 = effective_mxfp8_tc_gemv_warps(
-                        tc_active_k, parameters["split_k"], 4
-                    )
-                    eff_w8 = effective_mxfp8_tc_gemv_warps(
-                        tc_active_k, parameters["split_k"], 8
-                    )
-                    allowed_warps = [4]
-                    if (
-                        chunks_per_split % 8 == 0
-                        and (
-                            query.num_tokens <= 16
-                            or (device is not None and device.sm_count <= 64)
-                        )
-                    ) or (
-                        eff_w8 > 4
-                        and (chunks_per_split // eff_w8) >= 2
-                        and (chunks_per_split // eff_w8) % 2 == 0
-                    ):
-                        allowed_warps.append(8)
-                    if (chunks_per_split % 4 == 0 and chunks_per_split % 8 != 0) or (
-                        eff_w2 >= 2
-                        and eff_w2 != eff_w4
-                        and (chunks_per_split // eff_w2) >= 2
-                        and (
-                            (chunks_per_split // eff_w4) % 2 != 0
-                            or (query.out_features // 16) >= 1024
-                        )
-                    ):
-                        allowed_warps.append(2)
-                    if chunks_per_split % 12 == 0:
-                        allowed_warps.append(12)
-                    if query.num_tokens <= 16 and chunks_per_split % 24 == 0:
-                        allowed_warps.append(24)
-                    return parameters["mma_warps"] in allowed_warps
-                if chunks_per_split % 8 == 0 and (
-                    query.num_tokens <= 16
-                    or (device is not None and device.sm_count <= 64)
-                ):
-                    return parameters["mma_warps"] in (4, 8)
-                return parameters["mma_warps"] == 4
-            if q8_tc_gemv:
                 if parameters["tc_gemv_dsmem"] is not None:
+                    if (
+                        not sm120_plus
+                        or dev_sm_count is None
+                        or sk not in SM120_DSMEM_CLUSTER_SIZES
+                    ):
+                        return False
+                    if parameters["tc_gemv_dsmem"] is True and (
+                        dsmem_env_disabled or dev_sm_count < sk
+                    ):
+                        return False
+                if nvfp4_tc_gemv:
+                    if tile_n == 128:
+                        if warps != 8:
+                            return False
+                    elif tile_n == 64:
+                        valid_w = (4, 8) if query.num_tokens > 8 else (4,)
+                        if warps not in valid_w:
+                            return False
+                    elif tile_n == 16:
+                        if warps not in (2, 4, 8, 16):
+                            return False
+                    else:
+                        if warps not in (2, 4, 8):
+                            return False
+                    if (
+                        tile_n in (16, 32)
+                        and warps == 2
+                        and ((tc_active_k // 64) // sk) > 8
+                    ):
+                        from ._nvfp4_tc_gemv import (
+                            effective_nvfp4_tc_gemv_chunk_k,
+                            effective_nvfp4_tc_gemv_warps,
+                        )
+
+                        if effective_nvfp4_tc_gemv_warps(
+                            tc_active_k, sk, 2, tile_n, max_rows=query.num_tokens
+                        ) == effective_nvfp4_tc_gemv_warps(
+                            tc_active_k, sk, 4, tile_n, max_rows=query.num_tokens
+                        ) and effective_nvfp4_tc_gemv_chunk_k(
+                            tc_active_k, sk, 2, tile_n, max_rows=query.num_tokens
+                        ) == effective_nvfp4_tc_gemv_chunk_k(
+                            tc_active_k, sk, 4, tile_n, max_rows=query.num_tokens
+                        ):
+                            return False
+                    if parameters["tc_gemv_evict_ck128"] is not None:
+                        if not _nvfp4_tc_gemv_evict_ck128_applicable(
+                            query, tile_n, sk, warps
+                        ):
+                            return False
+                    return True
+                if parameters["tc_gemv_evict_ck128"] is not None:
+                    return False
+                valid_mx_w = (2, 4, 8, 12, 24) if tile_n == 16 else (2, 4, 8)
+                if warps not in valid_mx_w:
+                    return False
+                chunks_per_split = (tc_active_k // 64) // sk
+                if (
+                    warps == 2
+                    and chunks_per_split > 4
+                    and effective_mxfp8_tc_gemv_warps(tc_active_k, sk, 2)
+                    == effective_mxfp8_tc_gemv_warps(tc_active_k, sk, 4)
+                ):
+                    return False
+                if warps in (12, 24):
+                    eff_w = effective_mxfp8_tc_gemv_warps(tc_active_k, sk, warps)
+                    if (
+                        mxfp8_tc_gemv_dynamic_smem_bytes(
+                            eff_w, query.num_tokens, tile_n // 16
+                        )
+                        > _MXFP8_TC_GEMV_MAX_SMEM_BYTES
+                    ):
+                        return False
+                return True
+            if q8_tc_gemv:
+                if (
+                    parameters["tc_gemv_dsmem"] is not None
+                    or parameters["tc_gemv_evict_ck128"] is not None
+                ):
                     return False
                 if not (
                     parameters["tile_m"] == 16
@@ -2039,6 +2245,7 @@ def _tuning_parameters(query, device):
             if prq_tc_gemv:
                 return (
                     parameters["tc_gemv_dsmem"] is None
+                    and parameters["tc_gemv_evict_ck128"] is None
                     and parameters["tile_m"] == 16
                     and parameters["tile_k"] == 256
                     and (
@@ -2049,7 +2256,10 @@ def _tuning_parameters(query, device):
                     in prq_tc_choices
                 )
             return False
-        if parameters["tc_gemv_dsmem"] is not None:
+        if (
+            parameters["tc_gemv_dsmem"] is not None
+            or parameters["tc_gemv_evict_ck128"] is not None
+        ):
             return False
         if query.recipe == "mxfp4":
             return False
@@ -2217,7 +2427,7 @@ def _tuning_parameters(query, device):
             ):
                 return False
             n_blocks = (query.out_features + 15) // 16
-            sms = 48 if device is None else device.sm_count
+            sms = dev_sm_count or 48
             if n_blocks >= sms and parameters["split_k"] != 1:
                 return False
             chunks_per_split = (query.padded_in_features // 32) // parameters["split_k"]
@@ -2281,14 +2491,127 @@ def _tuning_parameters(query, device):
     else:
         mxfp4_modes = ()
 
-    def compact_tc_gemv_dsmem(parameters):
-        return parameters["tc_gemv_dsmem"] is not True
+    def compact_tc_gemv_schedule(parameters):
+        if not (parameters["mode"] == "a16" and parameters["a16_backend"] == "tc_gemv"):
+            return True
+        if not (mxfp8_tc_gemv or nvfp4_tc_gemv):
+            return True
+        tile_n = parameters["tile_n"]
+        sk = parameters["split_k"]
+        warps = parameters["mma_warps"]
+        if tile_n == 16:
+            if sk not in tc_splits_16:
+                return False
+        elif tile_n == 32:
+            if not tc_n32_ok or sk not in tc_splits_32:
+                return False
+        elif tile_n == 64:
+            if not tc_n64_ok or sk not in tc_splits_64:
+                return False
+            if query.num_tokens > 16:
+                return warps in (4, 8)
+            return warps == 4
+        elif tile_n == 128:
+            if not tc_n128_ok or sk not in tc_splits_128:
+                return False
+            return warps == 8
+        else:
+            return False
+        chunks_per_split = (tc_active_k // 64) // sk
+        if nvfp4_tc_gemv:
+            if (
+                _is_sm121_device(device)
+                and query.recipe == "nvfp4"
+                and tile_n == 16
+                and sk == 1
+                and tc_active_k >= 1024
+                and tc_active_k % 256 == 0
+                and query.num_tokens <= 16
+            ):
+                return warps in (4, 8, 16)
+            if chunks_per_split <= 8:
+                return warps in (2, 4)
+            return warps in (4, 8)
+        if chunks_per_split <= 4:
+            return warps in (2, 4)
+        sm121_n16 = _is_sm121_device(device) and tile_n == 16
+        small_sm = dev_sm_count is not None and dev_sm_count <= 64
+        if sm121_n16:
+            eff_w2 = effective_mxfp8_tc_gemv_warps(tc_active_k, sk, 2)
+            eff_w4 = effective_mxfp8_tc_gemv_warps(tc_active_k, sk, 4)
+            eff_w8 = effective_mxfp8_tc_gemv_warps(tc_active_k, sk, 8)
+            allowed_warps = [4]
+            if (chunks_per_split % 8 == 0 and (query.num_tokens <= 16 or small_sm)) or (
+                eff_w8 > 4
+                and (chunks_per_split // eff_w8) >= 2
+                and (chunks_per_split // eff_w8) % 2 == 0
+            ):
+                allowed_warps.append(8)
+            if (chunks_per_split % 4 == 0 and chunks_per_split % 8 != 0) or (
+                eff_w2 >= 2
+                and eff_w2 != eff_w4
+                and (chunks_per_split // eff_w2) >= 2
+                and (
+                    (chunks_per_split // eff_w4) % 2 != 0
+                    or (query.out_features // 16) >= 1024
+                )
+            ):
+                allowed_warps.append(2)
+            if chunks_per_split % 12 == 0:
+                allowed_warps.append(12)
+            if query.num_tokens <= 16 and chunks_per_split % 24 == 0:
+                allowed_warps.append(24)
+            return warps in allowed_warps
+        if chunks_per_split % 8 == 0 and (query.num_tokens <= 16 or small_sm):
+            return warps in (4, 8)
+        return warps == 4
 
-    sm121_mxfp8_dsmem_race = (
-        mxfp8_tc_gemv
-        and _is_sm121_device(device)
-        and any(sk in (2, 4) for sk in tc_splits_16)
+    def compact_tc_gemv_dsmem(parameters):
+        dsmem_val = parameters["tc_gemv_dsmem"]
+        if dsmem_val is None:
+            return True
+        if dsmem_val is True:
+            return False
+        if not (
+            _is_sm121_device(device)
+            and dev_sm_count is not None
+            and parameters["split_k"] in SM120_DSMEM_AUTO_CLUSTER_SIZES
+            and dev_sm_count >= parameters["split_k"]
+        ):
+            return False
+        if query.recipe == "mxfp8":
+            return parameters["tile_n"] == 16
+        return query.recipe in ("nvfp4", "mxfp4")
+
+    def compact_tc_gemv_evict_ck128(parameters):
+        return parameters["tc_gemv_evict_ck128"] is not True
+
+    dsmem_knob_eligible = (
+        (mxfp8_tc_gemv or nvfp4_tc_gemv)
+        and sm120_plus
+        and dev_sm_count is not None
+        and dev_sm_count >= 2
     )
+    dsmem_values = (
+        (None,)
+        if not dsmem_knob_eligible
+        else ((None, False) if dsmem_env_disabled else (None, False, True))
+    )
+    evict_ck128_possible = (
+        nvfp4_tc_gemv
+        and (query.out_features * query.padded_in_features // 2) >= (16 << 20)
+        and (
+            any(
+                _nvfp4_tc_gemv_evict_ck128_applicable(query, 64, sk, 4)
+                for sk in tc_legal_64
+            )
+            or any(
+                _nvfp4_tc_gemv_evict_ck128_applicable(query, 128, sk, 8)
+                for sk in tc_legal_128
+            )
+        )
+    )
+    evict_ck128_values = (None, False, True) if evict_ck128_possible else (None,)
     values = {
         "mode": mxfp4_modes
         if query.recipe == "mxfp4"
@@ -2297,17 +2620,9 @@ def _tuning_parameters(query, device):
         else ("a16", "quantized")
         if query.activation_mode == "auto"
         else (query.activation_mode,),
-        "mma_warps": (
-            (2, 4, 8, 12, 24)
-            if (mxfp8_tc_gemv and _is_sm121_device(device))
-            else ((2, 4, 8) if mxfp8_tc_gemv else (2, 4))
-        )
+        "mma_warps": ((2, 4, 8, 12, 24) if mxfp8_tc_gemv else (2, 4))
         if query.recipe == "mxfp8"
-        else (
-            (None, 2, 4, 8, 16)
-            if _is_sm121_device(device) and query.recipe == "nvfp4"
-            else (None, 2, 4, 8)
-        )
+        else (None, 2, 4, 8, 16)
         if nvfp4_tc_gemv
         else (None, 2, 4, 8, 16)
         if q8_tc_gemv
@@ -2322,7 +2637,8 @@ def _tuning_parameters(query, device):
         if race_prefill_variants
         else (None,),
         "a16_backend": a16_backends,
-        "tc_gemv_dsmem": (None, False, True) if sm121_mxfp8_dsmem_race else (None,),
+        "tc_gemv_dsmem": dsmem_values,
+        "tc_gemv_evict_ck128": evict_ck128_values,
     }
     preds = (
         eligible,
@@ -2338,7 +2654,9 @@ def _tuning_parameters(query, device):
         expanded_a16,
         dense_tile_n,
         prefer_tc_gemv,
+        compact_tc_gemv_schedule,
         compact_tc_gemv_dsmem,
+        compact_tc_gemv_evict_ck128,
     )
     from b12x._lib.dense_gemm.config import _is_high_sm_sm120_device
 
@@ -2493,6 +2811,8 @@ def _equivalence(query, device, config):
                     config.tile_n or 16,
                     max_rows=query.num_tokens,
                 ),
+                "dsmem": config.tc_gemv_dsmem,
+                "evict_ck128": config.tc_gemv_evict_ck128,
             }
         if query.recipe == "q8_0":
             from ._q8_0_tc_gemv import effective_q8_0_tc_gemv_warps
@@ -2617,9 +2937,7 @@ def _blockscaled_candidate_score_us(
                 physical_sm = scoring_physical_sm_count()
             needs_memset = split_k_needs_memset(
                 split_k=sk,
-                explicit_dsmem=(
-                    config.tc_gemv_dsmem if query.recipe == "mxfp8" else None
-                ),
+                explicit_dsmem=config.tc_gemv_dsmem,
                 n_blocks=n_blocks,
                 n_tiles=n_tiles,
                 device=device,
@@ -2668,7 +2986,7 @@ def _blockscaled_candidate_score_us(
 TUNING = TuningContract(
     component_id="gemm.blockscaled_precision",
     query_schema_version=27,
-    config_schema_version=29,
+    config_schema_version=30,
     query_fields=frozenset(BlockscaledQuery.__dataclass_fields__),
     config_fields=frozenset(BlockscaledConfig.__dataclass_fields__),
     encode_query=lambda query: {
@@ -2679,7 +2997,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=86,
+    candidate_contract_version=87,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
@@ -2720,7 +3038,14 @@ TUNING = TuningContract(
             name="tc_gemv_dsmem",
             values=(None, False, True),
             binding=ParameterBinding.COMPILE,
-            when=FrozenMapping({"mode": "a16"}),
+            when=FrozenMapping({"mode": "a16", "a16_backend": "tc_gemv"}),
+            otherwise=None,
+        ),
+        Knob(
+            name="tc_gemv_evict_ck128",
+            values=(None, False, True),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"mode": "a16", "a16_backend": "tc_gemv"}),
             otherwise=None,
         ),
         Knob(

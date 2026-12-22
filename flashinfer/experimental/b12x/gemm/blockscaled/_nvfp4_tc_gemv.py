@@ -3688,9 +3688,11 @@ def compile_nvfp4_tc_gemv(
         and int(n) % 128 == 0
     ):
         n128_ctas = (int(n) // 128) * int(split_k)
-        if n128_ctas >= 128 or (
-            n128_ctas >= 72 and 0 < _dsmem.get_active_sm_count(ordinal) <= 64
-        ):
+        active_sms = int(_dsmem.get_active_sm_count(ordinal))
+        min_n128_ctas = (
+            min(128, max(2, (active_sms * 3) // 2)) if active_sms > 0 else 128
+        )
+        if n128_ctas >= min_n128_ctas:
             eff_n_per_cta = 128
     resolved_evict_ck128 = (
         (use_n128 and eff_n_per_cta in (64, 128) and int(max_rows) <= 96)
@@ -3711,12 +3713,22 @@ def compile_nvfp4_tc_gemv(
         )
     else:
         resolved_dsmem = bool(use_dsmem)
-        if resolved_dsmem and not sm120_dsmem_cluster_feasible(
-            ordinal, num_splits=split_k
-        ):
-            raise ValueError(
-                f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
-            )
+        if resolved_dsmem:
+            from b12x._lib.compile_plan import planning
+            from b12x._lib.utils.dsmem import sm120_dsmem_split_eligible
+
+            if not sm120_dsmem_split_eligible(split_k):
+                raise ValueError(
+                    f"DSMEM cluster split-K requires split_k in (2, 4, 8), got {split_k}"
+                )
+            if not planning() and not sm120_dsmem_cluster_feasible(
+                ordinal, num_splits=split_k
+            ):
+                from b12x.preparation.types import CandidateResourceIneligibleError
+
+                raise CandidateResourceIneligibleError(
+                    f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
+                )
     launcher = _compile_nvfp4_tc_gemv_cached(
         ordinal,
         n,
@@ -3773,7 +3785,9 @@ def compile_nvfp4_tc_gemv(
                     False,
                     recipe,
                 )
-            raise RuntimeError(
+            from b12x.preparation.types import CandidateResourceIneligibleError
+
+            raise CandidateResourceIneligibleError(
                 f"Compiled NVFP4MultiRowTCGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"
             )
     return launcher
