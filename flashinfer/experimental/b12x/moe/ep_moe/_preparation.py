@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from types import MappingProxyType
 
 import torch
@@ -18,7 +19,7 @@ from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory
 from b12x.preparation.types import _CompositePlan
 from b12x.moe._shared.kernels.w4a16.host import (
     route_pack_capacity,
-    select_route_block_size_m,
+    trellis_decode_table,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.buffers import _rot_scales_dummy
 from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import compile_w4a16_fused_moe
@@ -30,7 +31,7 @@ from b12x.moe._shared.kernels.w4a16.route_pack import (
 from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 from ..fused_moe._impl import B12XFP4ExpertWeights, plan_b12x_fp4_moe_weights
 from ._impl import EPExpertMap, EPMoEFP4Binding, EPMoEScratchCaps, _materialize_layout
-from ._tuning import EpMoeConfig, EpMoeQuery, TUNING
+from ._tuning import EpMoeConfig, EpMoeQuery, TUNING, _resolve_block_size_m
 
 
 def _alignment(tensor: torch.Tensor) -> int:
@@ -121,15 +122,19 @@ def _direct_topk_routes(
 
 
 def _compile_arguments(
-    query: EpMoeQuery, invocation: FrozenMapping, weight_payload, ordinal: int
+    query: EpMoeQuery,
+    config: EpMoeConfig,
+    invocation: FrozenMapping,
+    weight_payload,
+    ordinal: int,
+    sm_count: int | None = None,
 ):
+    del invocation
     prepared = _prepared_metadata(weight_payload)
     weight_layout = prepared.w4a16_weight_layout or "packed"
     route_ids_dtype = getattr(torch, query.route_ids_dtype)
-    direct = _direct_topk_routes(query.num_tokens, route_ids_dtype, weight_layout)
-    block_size = select_route_block_size_m(
-        query.num_tokens, query.top_k, query.num_experts
-    )
+    direct = config.route_mode == "direct"
+    block_size = _resolve_block_size_m(query, config.block_size_m)
     _, _, packed_blocks = route_pack_capacity(
         query.num_tokens * query.top_k,
         int(block_size),
@@ -137,10 +142,15 @@ def _compile_arguments(
         topk=query.top_k,
     )
     max_m_blocks = query.num_tokens * query.top_k if direct else packed_blocks
+    force_tile_config = (
+        config.tile_config
+        if config.tile_config is not None
+        else prepared.trellis_tile_config
+    )
     with torch.cuda.device(torch.device("cuda", ordinal)):
         device = torch.device("cuda", ordinal)
         props = torch.cuda.get_device_properties(ordinal)
-        sms = get_active_sm_count(device)
+        sms = get_active_sm_count(device) if sm_count is None else int(sm_count)
         effective_cooperative_sms(device, query.reserve_sms, available_sms=sms)
         fused = compile_w4a16_fused_moe(
             size_m=query.num_tokens,
@@ -177,8 +187,11 @@ def _compile_arguments(
             fc2_trellis_pair_kind=getattr(prepared, "fc2_trellis_pair_kind", None),
             direct_topk_routes=direct,
             use_expert_map=direct,
-            force_tile_config=prepared.trellis_tile_config,
-            small_m_occupancy=1 if weight_layout == "trellis_t256" else None,
+            force_tile_config=force_tile_config,
+            pipeline_stages=config.pipeline_stages,
+            trellis_decode_table=query.trellis_decode_table,
+            small_m_occupancy=int(config.small_m_occupancy),
+            split_projections=config.packed_schedule == "split",
             reserve_sms=query.reserve_sms,
         )
         sum_route_ids_dtype = (
@@ -221,13 +234,22 @@ def _compile_arguments(
 
 
 @program_cache(scope="preparation")
-def compile_ep_moe(query_payload, invocation_payload, weight_payload, ordinal):
+def compile_ep_moe(
+    query_payload,
+    config_payload,
+    invocation_payload,
+    weight_payload,
+    ordinal,
+    sm_count=None,
+):
     """Compile the real W4A16 EP route/GEMM/reduction launch from metadata only."""
     return _compile_arguments(
         EpMoeQuery(**dict(query_payload)),
+        EpMoeConfig.from_config(FrozenMapping(config_payload)),
         FrozenMapping(invocation_payload),
         weight_payload,
         ordinal,
+        sm_count=sm_count,
     )
 
 
@@ -242,6 +264,7 @@ class _EPState:
     query: EpMoeQuery
     route_ids_workspace: bool
     route_id_sanitize_launch: object | None = None
+    route_mode: str = "auto"
 
     @property
     def __b12x_dependencies__(self):
@@ -274,6 +297,7 @@ class _EPState:
             _route_pack_launch=self.route_pack_launch,
             _route_ids_workspace=self.route_ids_workspace,
             _route_id_sanitize_launch=self.route_id_sanitize_launch,
+            _route_mode=self.route_mode,
             _plan=plan,
             **kwargs,
         )
@@ -341,15 +365,23 @@ def _query(
         raise ValueError(
             "EP invocation expert_map identity differs from declared owner"
         )
+    occ_env_raw = os.environ.get("B12X_W4A16_SMALL_M_OCCUPANCY")
+    if occ_env_raw is not None:
+        if occ_env_raw not in ("1", "2"):
+            raise ValueError("B12X_W4A16_SMALL_M_OCCUPANCY must be 1 or 2")
+        small_m_occupancy_env = int(occ_env_raw)
+    else:
+        small_m_occupancy_env = None
+    weight_plan = caps.weight_plan
     return EpMoeQuery(
         max_tokens=caps.max_tokens,
         num_tokens=tokens,
         top_k=caps.num_topk,
         num_experts=caps.global_num_experts,
         local_num_experts=caps.local_num_experts,
-        hidden_size=caps.weight_plan.hidden_size,
-        intermediate_size=caps.weight_plan.intermediate_size,
-        activation=caps.weight_plan.activation,
+        hidden_size=weight_plan.hidden_size,
+        intermediate_size=weight_plan.intermediate_size,
+        activation=weight_plan.activation,
         apply_router_weight_on_input=caps.apply_router_weight_on_input,
         swiglu_limit=caps.swiglu_limit,
         swiglu_alpha=float(caps.swiglu_alpha),
@@ -357,6 +389,19 @@ def _query(
         route_ids_dtype=route_dtype,
         fast_math=bool(invocation.get("fast_math", True)),
         reserve_sms=caps.reserve_sms,
+        weight_layout=weight_plan.w4a16_weight_layout or "packed",
+        scale_format=weight_plan.w4a16_scale_format or "e4m3_k16",
+        w13_layout=weight_plan.w13_layout or "w13",
+        trellis_bits=weight_plan.trellis_bits,
+        trellis_tile_config=weight_plan.trellis_tile_config,
+        trellis_pair_kinds=(
+            None
+            if weight_plan.trellis_pair_kinds is None
+            else tuple(weight_plan.trellis_pair_kinds)
+        ),
+        intermediate_hadamard=bool(weight_plan.intermediate_hadamard),
+        trellis_decode_table=trellis_decode_table(),
+        small_m_occupancy_env=small_m_occupancy_env,
     )
 
 
@@ -387,30 +432,37 @@ def plan(
     if any(count <= 0 or count > caps.max_tokens for count in counts):
         raise ValueError("EP token_counts must be positive and within capacity")
     weights = _weight_payload_placeholder(caps)
-    weight_layout = caps.weight_plan.w4a16_weight_layout or "packed"
 
     def child(tokens):
         query = _query(caps, expert_map, tokens, invocation)
 
         def compile_jobs(config, device):
+            sm_count = (
+                None
+                if device is None or getattr(device, "identity", None) is None
+                else int(device.identity.sm_count)
+            )
             return (
                 CompileJob.create(
                     "b12x.moe.ep_moe._preparation:compile_ep_moe",
                     TUNING.encode_query(query),
+                    TUNING.encode_config(config),
                     invocation.to_dict(),
                     weights,
                     CompileJob.DEVICE_ORDINAL,
+                    sm_count,
                 ),
             )
 
-        route_ids_workspace = query.route_ids_dtype == "int64" and _direct_topk_routes(
-            query.num_tokens, query.route_ids_dtype, weight_layout
-        )
-
         def memory(config, device):
+            del device
+            route_ids_workspace = (
+                query.route_ids_dtype == "int64" and config.route_mode == "direct"
+            )
             layout = _materialize_layout(
                 EPMoEScratchCaps(**{**caps.__dict__, "max_tokens": tokens}),
                 route_ids_workspace=route_ids_workspace,
+                block_size_m=config.block_size_m,
             )
             return MemoryRequirements(
                 scratch=layout.scratch_specs(),
@@ -426,16 +478,28 @@ def plan(
             )
 
         def materialize(selection, device):
+            config = selection.config
+            route_ids_workspace = (
+                query.route_ids_dtype == "int64" and config.route_mode == "direct"
+            )
             child_caps = EPMoEScratchCaps(**{**caps.__dict__, "max_tokens": tokens})
             layout = _materialize_layout(
                 child_caps,
                 route_ids_workspace=route_ids_workspace,
+                block_size_m=config.block_size_m,
+            )
+            sm_count = (
+                None
+                if device is None or getattr(device, "identity", None) is None
+                else int(device.identity.sm_count)
             )
             programs = compile_ep_moe(
                 TUNING.encode_query(query),
+                TUNING.encode_config(config),
                 invocation.to_dict(),
                 weights,
                 device.ordinal,
+                sm_count,
             )
             load_programs(programs)
             _rot_scales_dummy(torch.device("cuda", device.ordinal))
@@ -449,6 +513,7 @@ def plan(
                 query,
                 route_ids_workspace,
                 programs["route_id_sanitize"],
+                config.route_mode,
             )
 
         return Plan(
