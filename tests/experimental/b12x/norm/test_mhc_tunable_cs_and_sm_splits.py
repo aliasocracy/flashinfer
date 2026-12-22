@@ -280,6 +280,70 @@ def test_sm121_cs_race_band_and_no_duplicate_default_trials_cpu() -> None:
             assert {c.fused_res_cs_store for c in fused_nonlag} == {-1}
 
 
+def test_audit_equivalence_key_deduplicates_fused_res_cs_store_cpu() -> None:
+    """TUNING.equivalence_key removes duplicate .cs/.wb trials under audit while preserving default_cfgs < audit_cfgs."""
+    for dev in (_SM121_48, _SM121_40, _SM120, _SM103, None):
+        fake_dev = SimpleNamespace(identity=dev)
+        for hidden in (4096, 5120):
+            total_steps = hidden // 32
+            for tokens in (512, 1024, 3072):
+                # 1. Lagged: audit keeps one .wb and one .cs per prefill geometry,
+                #    one decode (k_splits == total_steps) per tile_m, and strictly
+                #    contains default_cfgs.
+                q_def = _query(
+                    tokens=tokens, hidden=hidden, lagged_mix=True, effort="default"
+                )
+                q_aud = _query(
+                    tokens=tokens, hidden=hidden, lagged_mix=True, effort="audit"
+                )
+                def_cfgs = {c for _, c in TUNING.choices(q_def, dev)}
+                aud_cfgs = {c for _, c in TUNING.choices(q_aud, dev)}
+                assert TUNING.default_config(q_def, dev) in def_cfgs
+                assert def_cfgs < aud_cfgs
+
+                fused_aud = [c for c in aud_cfgs if c.backend == "tf32_fused"]
+                by_geom: dict[tuple[int, int], list[MhcConfig]] = {}
+                for cfg in fused_aud:
+                    by_geom.setdefault(
+                        (cfg.projection_tile_m, cfg.projection_k_splits), []
+                    ).append(cfg)
+                for (tm, ks), group in by_geom.items():
+                    if ks == total_steps:
+                        assert len(group) == 1, (
+                            f"duplicate decode trial for {dev} tm={tm}"
+                        )
+                    else:
+                        resolved = [
+                            _preparation._lower_native(
+                                q_aud, c, fake_dev
+                            ).fused_res_cs_store
+                            for c in group
+                        ]
+                        assert len(resolved) == 2
+                        assert set(resolved) == {False, True}
+
+                # 2. Non-lagged: _FusedPartial ignores res_cs_store, so audit emits
+                #    exactly 1 config per (tile_m, k_splits) geometry.
+                q_nonlag_def = _query(
+                    tokens=tokens, hidden=hidden, lagged_mix=False, effort="default"
+                )
+                q_nonlag_aud = _query(
+                    tokens=tokens, hidden=hidden, lagged_mix=False, effort="audit"
+                )
+                nonlag_def = {c for _, c in TUNING.choices(q_nonlag_def, dev)}
+                nonlag_aud = {c for _, c in TUNING.choices(q_nonlag_aud, dev)}
+                assert TUNING.default_config(q_nonlag_def, dev) in nonlag_def
+                assert nonlag_def <= nonlag_aud
+                by_nonlag_geom: dict[tuple[int, int], list[MhcConfig]] = {}
+                for cfg in nonlag_aud:
+                    if cfg.backend == "tf32_fused":
+                        by_nonlag_geom.setdefault(
+                            (cfg.projection_tile_m, cfg.projection_k_splits), []
+                        ).append(cfg)
+                for group in by_nonlag_geom.values():
+                    assert len(group) == 1
+
+
 def test_sm121_wave_aligned_k_splits_portable_and_monotonic_cpu() -> None:
     """SM-relative wave-aligned k_splits scale cleanly across 40/44/48 SMs and Green Context partitions."""
     sm_counts = (8, 16, 24, 33, 37, 40, 44, 48, 64)
@@ -292,7 +356,9 @@ def test_sm121_wave_aligned_k_splits_portable_and_monotonic_cpu() -> None:
             m_tiles = (tokens + 63) // 64
             for sms in sm_counts:
                 dev = DeviceIdentity("nvidia", (12, 1), sms, f"synthetic SM121-{sms}")
-                wave = _tuning._sm121_wave_aligned_k_splits(q, sms, max_ks=limit)
+                wave = _tuning._wave_aligned_k_splits(
+                    q, sms, min_ks=1, max_ks=limit, min_tokens=1
+                )
                 for w in (1, 2, 3, 4):
                     ks_w = (w * sms) // m_tiles
                     if 1 <= ks_w <= limit:

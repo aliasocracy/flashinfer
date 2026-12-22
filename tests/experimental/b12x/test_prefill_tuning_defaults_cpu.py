@@ -176,9 +176,9 @@ def test_mhc_wave_ksplits_cs_threshold_and_t1024_knob() -> None:
     assert _fused_tf32.mhc_default_res_cs_store(t2048_bytes, is_decode=False) is False
     assert _fused_tf32.mhc_default_res_cs_store(t3072_bytes, is_decode=False) is True
     assert _fused_tf32.mhc_default_res_cs_store(t1024_bytes, is_decode=True) is True
-    # SM121 preserves prior non-uniform k_splits legality (only ks=15 at total_steps=160).
+    # Non-uniform k_splits (g_steps=4) legality is uniform across SM120 and SM121.
     assert _tuning._fused_k_splits_legal(160, 11, 64, device=SM120) is True
-    assert _tuning._fused_k_splits_legal(160, 11, 64, device=SM121) is False
+    assert _tuning._fused_k_splits_legal(160, 11, 64, device=SM121) is True
     assert _tuning._fused_k_splits_legal(160, 15, 64, device=SM121) is True
     # Unknown SM count does not synthesize 188-SM-specific wave splits.
     assert (
@@ -253,9 +253,11 @@ def test_mhc_wave_ksplits_cs_threshold_and_t1024_knob() -> None:
     assert _tuning._fused_res_cs_store_candidates(q1024, SM120) == (0, 1)
     assert _tuning._fused_res_cs_store_candidates(q1536, SM120) == (0, 1)
     assert _tuning._fused_res_cs_store_candidates(q3072, SM120) == (-1,)
-    # SM121 preserves auto (-1) fused_res_cs_store.
-    assert _tuning._fused_res_cs_store_candidates(q1024, SM121) == (-1,)
-    assert _tuning._fused_res_cs_store_candidates(q1536, SM121) == (-1,)
+    # SM121 races (-1, 0) inside the [12 MiB, 96 MiB] L2 crossover band
+    # (T=1024 -> 40 MiB, T=1536 -> 60 MiB) and stays auto (-1) outside (T=3072 -> 120 MiB).
+    assert _tuning._fused_res_cs_store_candidates(q1024, SM121) == (-1, 0)
+    assert _tuning._fused_res_cs_store_candidates(q1536, SM121) == (-1, 0)
+    assert _tuning._fused_res_cs_store_candidates(q3072, SM121) == (-1,)
 
     # Efficiency predicate locks fused_tile_m=64 in default effort and lifts in audit.
     default_cfgs = {c for _, c in _tuning.TUNING.choices(q1024, SM120)}
