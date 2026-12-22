@@ -11,7 +11,8 @@ Key design properties:
     (4x vectorized ``u32`` decode, zero HBM scratch, zero extra kernel launches).
   - Weights are streamed ONCE from HBM per active expert and reused across all
     tokens routed to that expert (1..M) in registers, using coalesced 128B/64B
-    ``ld.global.nc.v2.u32`` loads, 16-byte ``ld.shared.v4.u32`` / ``st.shared.v4.u32``
+    ``ld.global.nc.L2::cache_hint.v2.u32`` loads (with CTA-hoisted
+    ``L2::evict_first`` policy), 16-byte ``ld.shared.v4.u32`` / ``st.shared.v4.u32``
     activation SMEM transfers (4x fewer SMEM ops), pre-converted FP32 activation
     scales, and SM120 ``cvt.rn.f16x2.e2m1x2`` + ``fma.rn.f16x2`` dot products.
   - FC1 fuses interleaved ``(gate, up)`` SiTU activation + route-weight multiply
@@ -32,7 +33,6 @@ from b12x._lib.intrinsics.conversion import fp4_decode_4bytes
 from b12x._lib.intrinsics.dot import fp4_dot8_sum
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
-    ld_global_nc_v2_u32,
     ld_global_u8,
     ld_global_v2_u32,
     ld_shared_v4_u32,
@@ -42,9 +42,11 @@ from b12x._lib.intrinsics.memory import (
 )
 
 from ._math import (
+    create_l2_evict_first_policy,
     e4m3_byte_to_f32,
     expand_csf_slab_to_smem,
     f32_as_u32,
+    ld_global_nc_l2evict_v2_u32,
     ld_shared_u8,
     load_dense_slab_to_smem,
     nvfp4_gain_ratio,
@@ -209,6 +211,7 @@ class SituDecodeFC1NVFP4Kernel:
         slab = Int32(cute.arch.block_idx()[0])
         slot = Int32(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
+        l2_policy = create_l2_evict_first_policy()
 
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
@@ -235,6 +238,7 @@ class SituDecodeFC1NVFP4Kernel:
                     self.threads,
                     self.num_slabs,
                     self.k_blocks,
+                    l2_policy,
                 )
             else:
                 load_dense_slab_to_smem(
@@ -246,6 +250,7 @@ class SituDecodeFC1NVFP4Kernel:
                     self.threads,
                     self.n_rows,
                     self.k_blocks,
+                    l2_policy,
                 )
 
             hw = tid // Int32(16)
@@ -292,7 +297,9 @@ class SituDecodeFC1NVFP4Kernel:
 
                 for ki in cutlass.range_constexpr(self.k_iters):
                     g = Int32(ki * 16) + lane16
-                    w_lo, w_hi = ld_global_nc_v2_u32(w_row_ptr + Int64(g) * Int64(8))
+                    w_lo, w_hi = ld_global_nc_l2evict_v2_u32(
+                        w_row_ptr + Int64(g) * Int64(8), l2_policy
+                    )
                     sw_f = e4m3_byte_to_f32(ld_shared_u8(row_scales_base + g))
 
                     for ci in cutlass.range_constexpr(self.token_chunk):
@@ -460,6 +467,7 @@ class SituDecodeFC2NVFP4Kernel:
         slab = Int32(cute.arch.block_idx()[0])
         slot = Int32(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
+        l2_policy = create_l2_evict_first_policy()
 
         # Route metadata, weights, scales, and gains were ready prior to quant_fc2;
         # overlap their setup and CSF slab expansion before waiting on quant_fc2.
@@ -485,6 +493,7 @@ class SituDecodeFC2NVFP4Kernel:
                     self.threads,
                     self.num_slabs,
                     self.k_blocks,
+                    l2_policy,
                 )
             else:
                 load_dense_slab_to_smem(
@@ -496,6 +505,7 @@ class SituDecodeFC2NVFP4Kernel:
                     self.threads,
                     self.hidden,
                     self.k_blocks,
+                    l2_policy,
                 )
 
             qw = tid // Int32(8)
@@ -542,7 +552,9 @@ class SituDecodeFC2NVFP4Kernel:
 
                 for ki in cutlass.range_constexpr(self.k_iters):
                     g = Int32(ki * 8) + lane8
-                    w_lo, w_hi = ld_global_nc_v2_u32(w_row_ptr + Int64(g) * Int64(8))
+                    w_lo, w_hi = ld_global_nc_l2evict_v2_u32(
+                        w_row_ptr + Int64(g) * Int64(8), l2_policy
+                    )
                     sw_f = e4m3_byte_to_f32(ld_shared_u8(row_scales_base + g))
 
                     for ci in cutlass.range_constexpr(self.token_chunk):
