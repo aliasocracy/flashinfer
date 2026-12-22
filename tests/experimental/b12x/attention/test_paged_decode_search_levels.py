@@ -11,6 +11,7 @@ from b12x.preparation import (
     FrozenMapping,
     autotune_effort,
 )
+from b12x.preparation._ledger import LEGAL_COUNT_CARTESIAN_LIMIT
 
 
 DEVICE = DeviceIdentity("nvidia", (12, 0), 188, "Synthetic SM120")
@@ -59,40 +60,24 @@ def test_nested_search_and_natural_default_membership(heads, max_q, window, caus
             }
         )
         space.validate(assignment)
-        if effort == "audit":
-            # Full audit membership and legal head-split coverage without
-            # materializing the multi-thousand cartesian product 32 times.
-            for cfg in previous:
-                cfg_assign = FrozenMapping(
-                    {
-                        "head_splits": cfg.head_splits,
-                        "split_kv": cfg.split_kv,
-                        "max_splits": cfg.max_splits,
-                        "stage_rows": cfg.stage_rows,
-                        "num_stages": cfg.num_stages,
-                    }
-                )
-                space.validate(cfg_assign)
-                assert _tuning.TUNING.lower(active, DEVICE, cfg_assign) == cfg
-            assert {
-                hs
-                for hs in {k.name: k for k in space.knobs}["head_splits"].values
-                if _tuning._rows_fit(q, hs)
-            } == {
-                hs for hs in _tuning._head_split_choices(q) if _tuning._rows_fit(q, hs)
-            }
-            assert {k.name: k for k in space.knobs}["stage_rows"].values == (16, 32)
-            continue
         assert assignment in tuple(space.configurations())
         selected = {cfg for _, cfg in _tuning.TUNING.choices(active, DEVICE)}
         assert default in selected
         assert previous <= selected
         if effort == "off":
             assert selected == {default}
-        else:
+        elif effort == "default":
             compile_keys = {_preparation._compile_key(active, cfg) for cfg in selected}
             assert len(compile_keys) <= 10
             assert len(selected) <= 24
+        else:
+            plan = _tuning.TUNING.eligible_plan(active, DEVICE)
+            assert plan.cartesian_count <= LEGAL_COUNT_CARTESIAN_LIMIT
+            assert plan.legal_count == len(selected)
+            assert {cfg.head_splits for cfg in selected} == {
+                hs for hs in _tuning._head_split_choices(q) if _tuning._rows_fit(q, hs)
+            }
+            assert {cfg.stage_rows for cfg in selected} == {16, 32}
         for cfg in selected:
             _tuning.validate_config(active, cfg)
         previous = selected

@@ -18,6 +18,7 @@ from .._shared._relative_constants import SMEM_LIMIT, default_max_splits
 MAX_Q_PER_REQ = 16
 MAX_SPLITS = 32
 _SPLIT_SCRATCH_BUDGET_BYTES = 256 << 20
+_AUDIT_SPLIT_GRID = (2, 3, 4, 6, 8, 12, 16, 24, 32)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -210,6 +211,22 @@ def _default_split_ladder(
     return frozenset(s for s in rungs if 2 <= s <= split_cap)
 
 
+def _audit_split_values(
+    base: RelativeDecodeConfig,
+    default_splits: frozenset[int],
+    split_cap: int,
+) -> tuple[int, ...]:
+    """Structured split-KV rungs keeping audit Cartesian size <= 20,000."""
+    if split_cap < 2:
+        return (2,)
+    splits: set[int] = {s for s in _AUDIT_SPLIT_GRID if 2 <= s <= split_cap}
+    splits.add(split_cap)
+    splits.update(s for s in default_splits if 2 <= s <= split_cap)
+    if base.split_kv and 2 <= base.max_splits <= split_cap:
+        splits.add(base.max_splits)
+    return tuple(sorted(splits))
+
+
 def _equivalence_key(
     query: RelativeDecodeQuery,
     device,
@@ -276,13 +293,14 @@ def _parameters(query: RelativeDecodeQuery, device=None) -> ParameterSpace:
         )
         return vary_warp_and_split or vary_stages
 
+    audit_splits = _audit_split_values(base, default_splits, split_cap)
     return ParameterSpace.create(
         TUNING.knobs,
         values={
             "num_consumer_warps": legal_warps,
             "num_stages": legal_stages,
             "split_kv": (False, True) if can_split else (False,),
-            "max_splits": tuple(range(2, split_cap + 1)) if can_split else (2,),
+            "max_splits": audit_splits,
             "min_tiles_per_split": (1, 2),
         },
         predicates=(_is_legal,),

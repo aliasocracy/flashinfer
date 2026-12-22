@@ -233,12 +233,19 @@ def test_paged_decode_single_split_dominance_and_1d_stage_variation() -> None:
     }
 
     # On SM120 with sm_count=48, default_config keeps split_kv=True (max_splits=1);
-    # default effort retains base while still exposing unsplit split_kv=False.
+    # default effort retains base, exposes unsplit split_kv=False, and anchors
+    # 1D stage_rows=16 num_stages perturbations on the non-dominated unsplit config.
     base_sm120 = _tuning.default_config(q_sm121, SM120_84)
     assert (base_sm120.split_kv, base_sm120.max_splits) == (True, 1)
     def_sm120 = {cfg for _, cfg in _tuning.TUNING.choices(q_sm121, SM120_84)}
     assert base_sm120 in def_sm120
     assert any(not cfg.split_kv and cfg.head_splits == 1 for cfg in def_sm120)
+    assert {cfg.num_stages for cfg in def_sm120 if cfg.stage_rows == 16} == {8, 16, 24}
+    assert {
+        cfg.num_stages
+        for cfg in def_sm120
+        if cfg.stage_rows == 16 and not cfg.split_kv and cfg.head_splits == 1
+    } == {8, 16, 24}
 
     # 1D stage variation invariant: any candidate with num_stages != base.num_stages
     # at default effort keeps (head_splits, split_kv) == (base.head_splits, base.split_kv).

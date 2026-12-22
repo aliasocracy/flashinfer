@@ -34,6 +34,7 @@ MAX_SPLITS = 128
 DESCALE_LAYOUTS = ("tensor", "request", "head")
 SINK_LAYOUTS = ("head", "row")
 _SPLIT_SCRATCH_BUDGET_BYTES = 256 << 20
+_AUDIT_SPLIT_GRID = (2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128)
 
 
 def _consumer_warps(query):
@@ -239,30 +240,12 @@ def _target_and_work_ctas(query: PagedDecodeQuery, head_splits: int) -> tuple[in
 
 
 def _split_budget(query: PagedDecodeQuery, head_splits: int) -> int:
-    if is_nvfp4_kv_format(query.kv_dtype):
-        vo = vo_tile_width(query.head_dim_qk, query.head_dim_vo)
-        ncw = _consumer_warps(query)
-        per_cta = _stage_bytes(query, 16, 12 if ncw == 4 else 16)
-        ctas_per_sm = 2 if (ncw == 4 and 2 * (per_cta + 2048) <= SMEM_LIMIT) else 1
-        target_ctas = query.sm_count * ctas_per_sm
-        budget = default_max_splits(
-            query.max_batch,
-            query.num_kv_heads,
-            target_ctas,
-            MAX_SPLITS,
-            head_splits=head_splits * (query.head_dim_vo // vo),
-        )
-        if query.msa_block_sparse:
-            max_useful = query.max_q_per_req * (MSA_TOPK * MSA_BLOCK_TOKENS // 64)
-            return max(1, min(budget, max_useful))
-        return budget
-    return default_max_splits(
-        query.max_batch,
-        query.num_kv_heads,
-        query.sm_count,
-        MAX_SPLITS,
-        head_splits=head_splits,
-    )
+    target_ctas, work_ctas = _target_and_work_ctas(query, head_splits)
+    budget = default_max_splits(1, 1, target_ctas, MAX_SPLITS, head_splits=work_ctas)
+    if is_nvfp4_kv_format(query.kv_dtype) and query.msa_block_sparse:
+        max_useful = query.max_q_per_req * (MSA_TOPK * MSA_BLOCK_TOKENS // 64)
+        return max(1, min(budget, max_useful))
+    return budget
 
 
 def _is_sm121(device) -> bool:
@@ -510,6 +493,30 @@ def _default_split_ladder(
     )
 
 
+def _audit_split_values(
+    query: PagedDecodeQuery,
+    base: PagedDecodeConfig,
+    legal_hs: tuple[int, ...],
+    default_splits_by_hs: dict[int, frozenset[int]],
+    split_cap: int,
+) -> tuple[int, ...]:
+    """Structured split-KV rungs keeping audit Cartesian size <= 20,000."""
+    base_single_split = base.split_kv and base.max_splits == 1
+    if split_cap < 2:
+        return (1,) if base_single_split else (2,)
+    splits: set[int] = {s for s in _AUDIT_SPLIT_GRID if 2 <= s <= split_cap}
+    splits.add(split_cap)
+    for hs in legal_hs:
+        budget = _split_budget(query, hs)
+        if 2 <= budget <= split_cap:
+            splits.add(budget)
+    for rungs in default_splits_by_hs.values():
+        splits.update(s for s in rungs if 2 <= s <= split_cap)
+    if base.split_kv and (base.max_splits == 1 or 2 <= base.max_splits <= split_cap):
+        splits.add(base.max_splits)
+    return tuple(sorted(splits))
+
+
 def _equivalence_key(
     query: PagedDecodeQuery,
     device,
@@ -551,19 +558,17 @@ def _parameters(query, device):
     split_cap = _split_kv_max_splits(query, base)
     base_single_split = base.split_kv and base.max_splits == 1
     can_split = split_cap >= 2 or base_single_split
-    if split_cap >= 2:
-        split_values = (
-            (1, *range(2, split_cap + 1))
-            if base_single_split
-            else tuple(range(2, split_cap + 1))
-        )
-    elif base_single_split:
-        split_values = (1,)
-    else:
-        split_values = (2,)
     default_splits_by_hs = {
         hs: _default_split_ladder(query, base, hs, split_cap) for hs in default_hs
     }
+    split_values = _audit_split_values(
+        query, base, legal_hs, default_splits_by_hs, split_cap
+    )
+    # When base is a legacy single-split plan (split_kv=True, max_splits=1),
+    # anchor 1D stage_rows=16 num_stages perturbations on the non-dominated
+    # unsplit config so SM120/SM103 single-split queries keep stage tuning.
+    stage_anchor_split_kv = base.split_kv and not base_single_split
+    stage_anchor_max_splits = base.max_splits if stage_anchor_split_kv else 1
 
     def _is_legal(p) -> bool:
         if not _rows_fit(query, p["head_splits"]):
@@ -598,8 +603,8 @@ def _parameters(query, device):
                 return True
             return (
                 hs == base.head_splits
-                and split_kv == base.split_kv
-                and max_splits == base.max_splits
+                and split_kv == stage_anchor_split_kv
+                and max_splits == stage_anchor_max_splits
                 and num_stages in default_stages_16
             )
         if stage32_base is None or stage_rows != 32:
@@ -635,9 +640,12 @@ def _parameters(query, device):
 
 def _materialize(query, device, choice):
     base = default_config(query, device)
-    config = {**base.to_dict(), **dict(choice)}
+    choice_map = dict(choice)
+    config = {**base.to_dict(), **choice_map}
     if not config["split_kv"]:
         config["max_splits"] = 1
+    elif "max_splits" not in choice_map or choice_map["max_splits"] is None:
+        config["max_splits"] = _split_budget(query, config["head_splits"])
     return PagedDecodeConfig(**config)
 
 

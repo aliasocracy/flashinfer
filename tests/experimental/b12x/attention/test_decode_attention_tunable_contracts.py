@@ -24,6 +24,7 @@ from b12x.preparation import (
     MemoryRequirements,
     ParameterBinding,
 )
+from b12x.preparation._ledger import LEGAL_COUNT_CARTESIAN_LIMIT
 
 SM_DEVICES: tuple[tuple[DeviceIdentity, int], ...] = (
     (DeviceIdentity("nvidia", (12, 1), 40, "NVIDIA GB10 40SM"), 40),
@@ -439,9 +440,12 @@ def test_relative_decode_audit_full_domain_and_runtime_compile_key_invariance() 
         c_key = relative_compile_key(rd_tuning.TUNING, q, cfg)
         by_compile_assign.setdefault(c_assign, set()).add(c_key)
 
+    plan = rd_tuning.TUNING.eligible_plan(q, dev)
+    assert plan.cartesian_count <= LEGAL_COUNT_CARTESIAN_LIMIT
+    assert plan.legal_count == len(seen_equiv)
     assert warps_seen == set(range(1, 9))
     assert stages_seen == set(range(2, 25))
-    assert splits_seen == set(range(1, rd_tuning.MAX_SPLITS + 1))
+    assert splits_seen == {1, *rd_tuning._AUDIT_SPLIT_GRID}
     assert unsplit_min_tiles == {2}
     assert split_min_tiles == {1, 2}
 
@@ -454,6 +458,205 @@ def test_relative_decode_audit_full_domain_and_runtime_compile_key_invariance() 
     # Distinct compile_assignments map to distinct compile_keys (no silent cubin aliasing).
     all_keys = [next(iter(keys)) for keys in by_compile_assign.values()]
     assert len(all_keys) == len(set(all_keys))
+
+
+@pytest.mark.parametrize(
+    "device,sm_count",
+    [
+        (SM_DEVICES[3][0], 48),  # SM120 84-SM with sm_count=48 -> work=32, floor=1
+        (SM_DEVICES[5][0], 48),  # SM120 188-SM with sm_count=48 -> work=32, floor=1
+        (SM103_148, 48),  # SM103 with sm_count=48 -> work=32, floor=1
+        (None, 48),  # device=None fallback -> work=32, floor=1
+    ],
+)
+def test_paged_decode_base_single_split_preserves_1d_stage_search_on_unsplit_anchor(
+    device: DeviceIdentity | None, sm_count: int
+) -> None:
+    q = _pd_query(
+        kv_dtype="float8_e4m3fn",
+        num_q_heads=32,
+        num_kv_heads=4,
+        max_batch=8,
+        max_q_per_req=1,
+        sm_count=sm_count,
+    )
+    base = pd_tuning.default_config(q, device)
+    assert (base.split_kv, base.max_splits, base.stage_rows, base.num_stages) == (
+        True,
+        1,
+        16,
+        16,
+    )
+
+    off_cfgs = [
+        cfg
+        for _, cfg in pd_tuning.TUNING.choices(
+            replace(q, autotune_effort="off"), device
+        )
+    ]
+    assert off_cfgs == [base]
+
+    def_cfgs = [cfg for _, cfg in pd_tuning.TUNING.choices(q, device)]
+    assert base in def_cfgs
+    assert {cfg.num_stages for cfg in def_cfgs if cfg.stage_rows == 16} == {8, 16, 24}
+    assert {
+        cfg.num_stages
+        for cfg in def_cfgs
+        if cfg.stage_rows == 16
+        and cfg.head_splits == base.head_splits
+        and not cfg.split_kv
+    } == {8, 16, 24}
+
+
+def test_paged_decode_materialize_recomputes_omitted_max_splits_and_honors_explicit() -> (
+    None
+):
+    dev = SM_DEVICES[5][0]
+    q = _pd_query(
+        kv_dtype="nvfp4_4o6k",
+        num_q_heads=64,
+        num_kv_heads=1,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_batch=1,
+        max_q_per_req=1,
+        sm_count=188,
+    )
+    base = pd_tuning.default_config(q, dev)
+    assert base.split_kv is True
+    assert base.head_splits == 1
+
+    # Partial choice overriding head_splits without max_splits recomputes _split_budget.
+    recomputed = pd_tuning.TUNING.materialize(q, dev, {"head_splits": 4})
+    assert recomputed.head_splits == 4
+    assert recomputed.split_kv is True
+    assert recomputed.max_splits == pd_tuning._split_budget(q, 4)
+    assert recomputed.max_splits != base.max_splits
+
+    # Explicit max_splits in the choice dict is preserved verbatim.
+    explicit = pd_tuning.TUNING.materialize(q, dev, {"head_splits": 4, "max_splits": 6})
+    assert explicit.head_splits == 4
+    assert explicit.split_kv is True
+    assert explicit.max_splits == 6
+
+    # Unsplit choice always canonicalizes max_splits to 1.
+    unsplit = pd_tuning.TUNING.materialize(
+        q, dev, {"head_splits": 4, "split_kv": False}
+    )
+    assert unsplit.split_kv is False
+    assert unsplit.max_splits == 1
+
+
+def test_audit_cartesian_count_stays_within_ledger_limit() -> None:
+    pd_cases = [
+        # FP8 group_size=64 (5 head_splits), SM120 188-SM
+        (
+            SM_DEVICES[5][0],
+            _pd_query(
+                kv_dtype="float8_e4m3fn",
+                num_q_heads=64,
+                num_kv_heads=1,
+                head_dim_qk=128,
+                head_dim_vo=128,
+                page_size=64,
+                max_batch=1,
+                sm_count=188,
+                autotune_effort="audit",
+            ),
+        ),
+        # NVFP4 D=128 group_size=64 (5 head_splits), 40-SM & 188-SM
+        (
+            SM_DEVICES[0][0],
+            _pd_query(
+                kv_dtype="nvfp4_4o6k",
+                num_q_heads=64,
+                num_kv_heads=1,
+                head_dim_qk=128,
+                head_dim_vo=128,
+                page_size=128,
+                max_batch=1,
+                sm_count=40,
+                autotune_effort="audit",
+            ),
+        ),
+        (
+            SM_DEVICES[5][0],
+            _pd_query(
+                kv_dtype="nvfp4_4o6k",
+                num_q_heads=64,
+                num_kv_heads=1,
+                head_dim_qk=128,
+                head_dim_vo=128,
+                page_size=128,
+                max_batch=1,
+                sm_count=188,
+                autotune_effort="audit",
+            ),
+        ),
+        # BF16 D=64 group_size=64 (maximum SMEM-legal stages)
+        (
+            SM_DEVICES[4][0],
+            _pd_query(
+                kv_dtype="bfloat16",
+                num_q_heads=64,
+                num_kv_heads=1,
+                head_dim_qk=64,
+                head_dim_vo=64,
+                page_size=64,
+                max_batch=1,
+                sm_count=170,
+                autotune_effort="audit",
+            ),
+        ),
+        # MSA block-sparse NVFP4
+        (
+            SM_DEVICES[5][0],
+            _pd_query(
+                kv_dtype="nvfp4_4o6k",
+                num_q_heads=16,
+                num_kv_heads=2,
+                head_dim_qk=128,
+                head_dim_vo=128,
+                page_size=128,
+                max_batch=1,
+                sm_count=188,
+                msa_block_sparse=True,
+                autotune_effort="audit",
+            ),
+        ),
+    ]
+    for dev, q_audit in pd_cases:
+        plan = pd_tuning.TUNING.eligible_plan(q_audit, dev)
+        assert plan.cartesian_count <= LEGAL_COUNT_CARTESIAN_LIMIT
+        assert plan.legal_count is not None and plan.legal_count > 0
+        q_default = replace(q_audit, autotune_effort="default")
+        default_cfgs = {cfg for _, cfg in pd_tuning.TUNING.choices(q_default, dev)}
+        audit_space = pd_tuning.TUNING.parameter_space(q_audit, dev)
+        for assign, cfg in pd_tuning.TUNING.choices(q_default, dev):
+            audit_space.validate(assign)
+            assert pd_tuning.TUNING.lower(q_audit, dev, assign) == cfg
+        assert pd_tuning.default_config(q_default, dev) in default_cfgs
+
+    for dev, sm_count in SM_DEVICES:
+        for is_window in (True, False):
+            q_audit = _rd_query(
+                is_window=is_window,
+                num_q_heads=32,
+                num_kv_heads=4,
+                max_batch=1,
+                max_q_per_req=1,
+                sm_count=sm_count,
+                autotune_effort="audit",
+            )
+            plan = rd_tuning.TUNING.eligible_plan(q_audit, dev)
+            assert plan.cartesian_count <= LEGAL_COUNT_CARTESIAN_LIMIT
+            assert plan.legal_count is not None and plan.legal_count > 0
+            q_default = replace(q_audit, autotune_effort="default")
+            audit_space = rd_tuning.TUNING.parameter_space(q_audit, dev)
+            for assign, cfg in rd_tuning.TUNING.choices(q_default, dev):
+                audit_space.validate(assign)
+                assert rd_tuning.TUNING.lower(q_audit, dev, assign) == cfg
 
 
 def test_source_fingerprints_are_stable_and_distinct() -> None:
