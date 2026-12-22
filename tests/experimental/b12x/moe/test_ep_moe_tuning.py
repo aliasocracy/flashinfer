@@ -1282,27 +1282,112 @@ def test_trellis_decode_table_full_env_does_not_break_non_trellis_or_ineligible_
     )
     assert kernel.trellis_direct_lut is False
 
-    # Ineligible 3-bpw trellis_t256 resolves "auto"; eligible 2-bpw lut_e4m3 + hadamard resolves "full".
+    # All trellis_t256 plans clamp B12X_TRELLIS_DECODE_TABLE=full to "auto" in EP MoE
+    # because EP MoE never forwards intermediate_hadamard / full_rotation to W4A16FusedMoeKernel.
+    assert (
+        ep_prep._effective_trellis_decode_table(weight_layout="trellis_t256") == "auto"
+    )
     assert (
         ep_prep._effective_trellis_decode_table(
-            weight_layout="trellis_t256",
-            trellis_codebook="lut_e4m3",
-            intermediate_hadamard=False,
-            trellis_bits=3,
-            trellis_pair_kinds=None,
+            weight_layout="trellis_t256", requested="full"
         )
         == "auto"
     )
     assert (
         ep_prep._effective_trellis_decode_table(
-            weight_layout="trellis_t256",
-            trellis_codebook="lut_e4m3",
-            intermediate_hadamard=True,
-            trellis_bits=2,
-            trellis_pair_kinds=None,
+            weight_layout="trellis_t256", requested="compact"
         )
-        == "full"
+        == "compact"
     )
+
+    # Verify a real 2-bpw lut_e4m3 + intermediate_hadamard trellis_t256 EP MoE plan clamps "full"
+    # to "auto" through plan() and _compile_arguments(), and constructs W4A16FusedMoeKernel cleanly.
+    wp_trellis = plan_b12x_fp4_moe_weights(
+        quant_modes="w4a16",
+        source_format="b12x_trellis",
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        num_experts=4,
+        hidden_size=256,
+        intermediate_size=256,
+        w13_layout="gate_up",
+        trellis_bits=2,
+        trellis_codebook="lut_e4m3",
+        intermediate_hadamard=True,
+    )
+    caps_trellis = ep_moe.Caps(
+        max_tokens=4,
+        num_topk=2,
+        global_num_experts=8,
+        device="cpu",
+        weight_plan=wp_trellis,
+    )
+    p_trellis = ep_moe.plan(caps_trellis, expert_map=emap)
+    assert p_trellis.query.trellis_decode_table == "auto"
+    weights_trellis = ep_prep._weight_payload_placeholder(caps_trellis)
+    ep_prep._compile_arguments(
+        replace(p_trellis.query, trellis_decode_table="full"),
+        TUNING.default_config(p_trellis.query, DEVICES[2]),
+        FrozenMapping(),
+        weights_trellis,
+        0,
+    )
+    trellis_kw = captured[-1]
+    assert trellis_kw["trellis_decode_table"] == "auto"
+    trellis_kernel = W4A16FusedMoeKernel(
+        size_m=4,
+        hidden_size=256,
+        intermediate_size=256,
+        num_experts=4,
+        top_k=2,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        fc1_tile_n=128,
+        fc1_tile_k=64,
+        fc2_tile_n=128,
+        fc2_tile_k=64,
+        moe_block_size=8,
+        max_m_blocks=8,
+        element_dtype="bf16",
+        fast_math=True,
+        weight_layout="trellis_t256",
+        scale_format=str(trellis_kw["scale_format"]),
+        w13_layout="packed",
+        trellis_bits=int(trellis_kw["trellis_bits"]),
+        trellis_codebook=str(trellis_kw["trellis_codebook"]),
+        direct_topk_routes=bool(trellis_kw["direct_topk_routes"]),
+        use_expert_map=bool(trellis_kw["use_expert_map"]),
+        trellis_decode_table=str(trellis_kw["trellis_decode_table"]),
+    )
+    assert trellis_kernel.trellis_direct_lut is False
+    with pytest.raises(ValueError, match="full trellis decode table"):
+        W4A16FusedMoeKernel(
+            size_m=4,
+            hidden_size=256,
+            intermediate_size=256,
+            num_experts=4,
+            top_k=2,
+            activation="silu",
+            apply_router_weight_on_input=False,
+            zero_fc2_output=False,
+            fc1_tile_n=128,
+            fc1_tile_k=64,
+            fc2_tile_n=128,
+            fc2_tile_k=64,
+            moe_block_size=8,
+            max_m_blocks=8,
+            element_dtype="bf16",
+            fast_math=True,
+            weight_layout="trellis_t256",
+            scale_format=str(trellis_kw["scale_format"]),
+            w13_layout="packed",
+            trellis_bits=int(trellis_kw["trellis_bits"]),
+            trellis_codebook=str(trellis_kw["trellis_codebook"]),
+            direct_topk_routes=bool(trellis_kw["direct_topk_routes"]),
+            use_expert_map=bool(trellis_kw["use_expert_map"]),
+            trellis_decode_table="full",
+        )
 
 
 def test_trellis_proj_fc1_problem_n_and_uniform_trellis_tile_tuning() -> None:

@@ -28,7 +28,7 @@ from b12x.moe._shared.kernels.w4a16.route_pack import (
     compile_w4a16_route_id_sanitize_launch,
     compile_w4a16_route_pack_launches,
 )
-from b12x.moe._shared.trellis_codebooks import LUT_E4M3, normalize_trellis_bits
+from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 from ..fused_moe._impl import B12XFP4ExpertWeights, plan_b12x_fp4_moe_weights
 from ._impl import EPExpertMap, EPMoEFP4Binding, EPMoEScratchCaps, _materialize_layout
 from ._tuning import (
@@ -124,27 +124,19 @@ def _direct_topk_routes(
 def _effective_trellis_decode_table(
     *,
     weight_layout: str,
-    trellis_codebook: str | None,
-    intermediate_hadamard: bool,
-    trellis_bits: int | float | None,
-    trellis_pair_kinds: object | None,
     requested: str | None = None,
 ) -> str:
-    """Resolve trellis_decode_table without forwarding "full" to ineligible kernels."""
+    """Resolve trellis_decode_table for EP MoE without forwarding "full".
+
+    EP MoE does not forward ``intermediate_hadamard`` or ``full_rotation`` to
+    ``compile_w4a16_fused_moe``, so ``W4A16FusedMoeKernel`` never enables
+    direct-LUT mode and rejects ``trellis_decode_table="full"``. Clamp
+    ``"full"`` to ``"auto"`` unconditionally across all EP MoE plans.
+    """
     if weight_layout != "trellis_t256":
         return "auto"
     raw = trellis_decode_table() if requested is None else str(requested)
-    if raw != "full":
-        return raw
-    codebook = LUT_E4M3 if trellis_codebook is None else str(trellis_codebook).lower()
-    bits = 3 if trellis_bits is None else normalize_trellis_bits(trellis_bits)
-    full_eligible = (
-        codebook == LUT_E4M3
-        and bool(intermediate_hadamard)
-        and bits == 2
-        and not trellis_pair_kinds
-    )
-    return "full" if full_eligible else "auto"
+    return "auto" if raw == "full" else raw
 
 
 def _compile_arguments(
@@ -217,10 +209,6 @@ def _compile_arguments(
             pipeline_stages=config.pipeline_stages,
             trellis_decode_table=_effective_trellis_decode_table(
                 weight_layout=weight_layout,
-                trellis_codebook=prepared.trellis_codebook,
-                intermediate_hadamard=bool(prepared.intermediate_hadamard),
-                trellis_bits=prepared.trellis_bits,
-                trellis_pair_kinds=prepared.trellis_pair_kinds,
                 requested=query.trellis_decode_table,
             ),
             small_m_occupancy=int(config.small_m_occupancy),
@@ -435,10 +423,6 @@ def _query(
         intermediate_hadamard=bool(weight_plan.intermediate_hadamard),
         trellis_decode_table=_effective_trellis_decode_table(
             weight_layout=weight_plan.w4a16_weight_layout or "packed",
-            trellis_codebook=weight_plan.trellis_codebook,
-            intermediate_hadamard=bool(weight_plan.intermediate_hadamard),
-            trellis_bits=weight_plan.trellis_bits,
-            trellis_pair_kinds=weight_plan.trellis_pair_kinds,
         ),
         small_m_occupancy_env=small_m_occupancy_env,
     )
