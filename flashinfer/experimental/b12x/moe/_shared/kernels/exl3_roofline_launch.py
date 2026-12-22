@@ -610,7 +610,7 @@ def compile_exl3_roofline_launches(
                     st,
                     compile_spec=KernelCompileSpec.from_fields(
                         "exl3.mx_fc1_16w_v5",
-                        7,
+                        8,
                         ("H", H),
                         ("I", I),
                         ("E", E),
@@ -636,7 +636,7 @@ def compile_exl3_roofline_launches(
                     st,
                     compile_spec=KernelCompileSpec.from_fields(
                         "exl3.mx_fc2_16w_v5",
-                        5,
+                        6,
                         ("H", H),
                         ("I", I),
                         ("E", E),
