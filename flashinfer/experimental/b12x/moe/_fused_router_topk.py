@@ -31,6 +31,9 @@ For decode, verify, and draft batches (``M <= 32``, ``H % 64 == 0``,
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
+import weakref
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -39,7 +42,8 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from b12x._lib.compile_plan import attach_programs
+from b12x._lib.compile_plan import attach_programs, load_programs, planning
+from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
@@ -56,6 +60,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.program_cache import program_cache
+from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
@@ -65,21 +70,40 @@ from b12x._lib.utils.device import (
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_AUTO_CLUSTER_SIZES,
     SM120_DSMEM_CLUSTER_SIZES,
-    dsmem_partials_smem_bytes,
+    _is_no_compile_phase,
     sm120_dsmem_auto_enabled,
     sm120_dsmem_auto_requires_single_wave,
     sm120_dsmem_cluster_feasible,
     validate_launcher_dsmem_cluster,
 )
 from b12x._lib.utils.pointers import make_ptr
+from b12x.preparation import (
+    CandidateResourceIneligibleError,
+    FrozenMapping,
+    MemoryRequirements,
+    Plan,
+    PreparedCall,
+)
 
-FUSED_ROUTER_TOPK_MAX_ROWS = 32
-FUSED_ROUTER_TOPK_MAX_EXPERTS = 1024
-FUSED_ROUTER_TOPK_MAX_K = 32
-_CHUNK_K = 64
-_LANES = 32
-_MAX_WARPS = 8
-_DSMEM_MAX_WARPS = 10
+from ._fused_router_topk_tuning import (
+    CHUNK_K as _CHUNK_K,
+    DSMEM_MAX_WARPS as _DSMEM_MAX_WARPS,
+    FUSED_ROUTER_TOPK_MAX_EXPERTS,
+    FUSED_ROUTER_TOPK_MAX_K,
+    FUSED_ROUTER_TOPK_MAX_ROWS,
+    FusedRouterTopKConfig,
+    FusedRouterTopKQuery,
+    LANES as _LANES,
+    MAX_TUNABLE_WARPS as _MAX_TUNABLE_WARPS,
+    MAX_WARPS as _MAX_WARPS,
+    TUNING,
+    _dsmem_env_disabled,
+    _fused_router_dsmem_smem_bytes,
+    _fused_router_topk_compile_key,
+    _select_warps,
+    fused_router_topk_sm_budget,
+    fused_router_topk_split_k,
+)
 
 
 @dsl_user_op
@@ -382,26 +406,14 @@ def _flat(pointer: cute.Pointer):
     return cute.make_tensor(pointer, cute.make_layout((Int64(1) << Int64(40),)))
 
 
-def _select_warps(chunks_per_split: int, *, use_dsmem: bool = False) -> int:
-    """Pick the largest warp count dividing ``chunks_per_split`` within the path limit."""
-    max_warps = _DSMEM_MAX_WARPS if use_dsmem else _MAX_WARPS
-    warps = min(max_warps, int(chunks_per_split))
-    while warps > 1 and int(chunks_per_split) % warps != 0:
-        warps -= 1
-    return warps
-
-
-def _fused_router_dsmem_smem_bytes(warps: int, max_rows: int) -> int:
-    """Return dynamic shared-memory bytes for ``FusedRouterTopKKernel`` with ``use_dsmem=True``."""
-    return dsmem_partials_smem_bytes(warps, max_rows, 1) + int(max_rows) * 16 * 4
-
-
 def _fused_router_auto_dsmem(
     ordinal: int,
     hidden: int,
     experts: int,
     max_rows: int,
     split_k: int,
+    *,
+    warps: int | None = None,
 ) -> bool:
     """Return True when automatic SM120 DSMEM cluster split-K is eligible and single-wave."""
     if get_sm_version(ordinal) != 120:
@@ -421,7 +433,15 @@ def _fused_router_auto_dsmem(
     total_chunks = hidden // _CHUNK_K
     if total_chunks % split_k != 0:
         return False
-    warps = _select_warps(total_chunks // split_k, use_dsmem=True)
+    chunks_per_split = total_chunks // split_k
+    if warps is None:
+        eff_warps = _select_warps(chunks_per_split, use_dsmem=True)
+    else:
+        if isinstance(warps, bool) or not isinstance(warps, int):
+            return False
+        if not 1 <= warps <= _MAX_TUNABLE_WARPS or chunks_per_split % warps != 0:
+            return False
+        eff_warps = warps
     n_blocks = (experts + 15) // 16
     max_m_tiles = (max_rows + 7) // 8
     experts_per_lane = (experts + 31) // 32
@@ -430,64 +450,13 @@ def _fused_router_auto_dsmem(
         ordinal,
         n_blocks=n_blocks,
         split_k=split_k,
-        warps=warps,
+        warps=eff_warps,
         max_rows=max_rows,
         n_tiles=1,
         estimated_regs_per_thread=est_regs,
         max_rows_for_split4=None,
         env_var=None,
     )
-
-
-def fused_router_topk_split_k(
-    hidden: int, experts: int, sm_count: int, *, allow_dsmem: bool = False
-) -> int:
-    """Select split-K maximizing SM occupancy while keeping single-wave co-residency.
-
-    Reserves 16 SMs on >=128-SM GPUs so ``FusedRouterTopKKernel`` co-resides 100%
-    simultaneously with ``ClusterMhcAllReducePostYNorm`` (4..16 CTAs) during PDL
-    weight prefetch. When ``allow_dsmem=True``, prefers SM120 hardware DSMEM
-    cluster sizes ``(4, 2)`` that allow 100% register weight prefetch
-    (``chunks_per_warp <= 2``) with zero global split-K partials. For
-    ``H=5120, E=384`` on 170/188-SM SM120, ``allow_dsmem=True`` selects
-    ``split_k=4`` (``24 * 4 = 96`` CTAs, ``cluster=(1, 4, 1)``, 10 warps,
-    ``chunks_per_warp=2`` -> 100% of the 3.93 MB router weight matrix prefetched
-    into registers before ``griddepcontrol_wait()``); when ``allow_dsmem=False``,
-    selects ``split_k=5`` (120 CTAs, 8 warps) for global-scratch fallback.
-    """
-    hidden = int(hidden)
-    experts = int(experts)
-    sm_count = int(sm_count)
-    total_chunks = hidden // _CHUNK_K
-    n_blocks = (experts + 15) // 16
-    if total_chunks <= 0 or n_blocks <= 0:
-        return 1
-    sm_budget = (
-        max(n_blocks, sm_count - 16) if sm_count >= 128 else max(n_blocks, sm_count - 8)
-    )
-    max_split = max(1, sm_budget // n_blocks)
-    if allow_dsmem:
-        # Prefer DSMEM cluster sizes (4, 2) with full register weight prefetch (chunks_per_warp <= 2).
-        for sk in sorted(SM120_DSMEM_AUTO_CLUSTER_SIZES, reverse=True):
-            if sk <= max_split and total_chunks % sk == 0:
-                chunks_per_split = total_chunks // sk
-                warps = _select_warps(chunks_per_split, use_dsmem=True)
-                if chunks_per_split // warps <= 2:
-                    return sk
-        # Next prefer any DSMEM cluster size (4, 2) that divides total_chunks.
-        for sk in sorted(SM120_DSMEM_AUTO_CLUSTER_SIZES, reverse=True):
-            if sk <= max_split and total_chunks % sk == 0:
-                return sk
-    best = 1
-    for sk in range(min(max_split, total_chunks), 0, -1):
-        if total_chunks % sk == 0:
-            chunks_per_split = total_chunks // sk
-            # Prefer warps=8 (chunks_per_split divisible by 8) for full CTA width
-            # and parallel 8-warp Top-K finalization on the global-partials path.
-            if chunks_per_split >= _MAX_WARPS and chunks_per_split % _MAX_WARPS == 0:
-                best = sk
-                break
-    return best
 
 
 def fused_router_topk_partials_shape(
@@ -510,9 +479,12 @@ def supports_fused_router_topk(
     top_k: int,
 ) -> bool:
     """Return True when SM120 single-launch fused Router GEMV + Top-K is supported."""
-    if device.type != "cuda":
+    if device.type != "cuda" or not torch.cuda.is_available():
         return False
-    major, _ = torch.cuda.get_device_capability(device)
+    try:
+        major, _ = torch.cuda.get_device_capability(device)
+    except (AssertionError, RuntimeError):
+        return False
     if major < 12:
         return False
     return (
@@ -535,6 +507,7 @@ class FusedRouterTopKKernel:
         max_rows: int = 16,
         split_k: int = 5,
         *,
+        warps: int | None = None,
         score_func: str = "sigmoid",
         renormalize: bool = True,
         has_correction_bias: bool = True,
@@ -578,7 +551,19 @@ class FusedRouterTopKKernel:
                 f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
             )
         self.chunks_per_split = total_chunks // self.split_k
-        self.warps = _select_warps(self.chunks_per_split, use_dsmem=self.use_dsmem)
+        if warps is None:
+            self.warps = _select_warps(self.chunks_per_split, use_dsmem=self.use_dsmem)
+        else:
+            if isinstance(warps, bool) or not isinstance(warps, int):
+                raise TypeError(f"warps must be an int or None, got {warps!r}")
+            if (
+                not 1 <= warps <= _MAX_TUNABLE_WARPS
+                or self.chunks_per_split % warps != 0
+            ):
+                raise ValueError(
+                    f"warps={warps} must lie in [1, {_MAX_TUNABLE_WARPS}] and divide chunks_per_split={self.chunks_per_split}"
+                )
+            self.warps = warps
         self.chunks_per_warp = self.chunks_per_split // self.warps
         self.prefetch_chunks = min(2, self.chunks_per_warp)
         self.n_blocks = (self.experts + 15) // 16
@@ -1361,6 +1346,7 @@ def _compile_fused_router_topk_cached(
     bias_dtype: torch.dtype,
     use_pdl: bool,
     eff_use_dsmem: bool,
+    eff_warps: int,
 ):
     bias_is_bf16 = bias_dtype == torch.bfloat16
     bias_cute_dt = BFloat16 if bias_is_bf16 else Float32
@@ -1370,6 +1356,7 @@ def _compile_fused_router_topk_cached(
         top_k,
         max_rows=max_rows,
         split_k=eff_split_k,
+        warps=eff_warps,
         score_func=score_func,
         renormalize=renormalize,
         has_correction_bias=has_correction_bias,
@@ -1396,20 +1383,21 @@ def _compile_fused_router_topk_cached(
         Float32(1.0),
         Int32(1),
     )
-    key = (
-        hidden,
-        experts,
-        top_k,
-        max_rows,
-        eff_split_k,
-        score_func,
-        bool(renormalize),
-        bool(has_correction_bias),
-        bool(has_image_bias),
-        bool(has_valid_tokens),
-        "bf16" if bias_is_bf16 else "fp32",
-        bool(use_pdl),
-        bool(eff_use_dsmem),
+    key = _fused_router_topk_compile_key(
+        hidden=hidden,
+        experts=experts,
+        top_k=top_k,
+        max_rows=max_rows,
+        split_k=eff_split_k,
+        warps=kernel.warps,
+        score_func=score_func,
+        renormalize=renormalize,
+        has_correction_bias=has_correction_bias,
+        has_image_bias=has_image_bias,
+        has_valid_tokens=has_valid_tokens,
+        bias_is_bf16=bias_is_bf16,
+        use_pdl=use_pdl,
+        use_dsmem=eff_use_dsmem,
     )
     with torch.cuda.device(ordinal):
         raw = b12x_compile(
@@ -1650,10 +1638,35 @@ def _compile_fused_router_topk_cached(
         )
 
     run.split_k = eff_split_k
+    run.warps = kernel.warps
     run.n_blocks = kernel.n_blocks
     run.total_ctas = kernel.total_ctas
     run.use_dsmem = eff_use_dsmem
     return attach_programs(run, raw)
+
+
+def _resolve_eff_warps(
+    hidden: int, split_k: int, *, use_dsmem: bool, warps: int | None
+) -> int:
+    total_chunks = hidden // _CHUNK_K
+    if hidden <= 0 or hidden % _CHUNK_K != 0:
+        raise ValueError(
+            f"hidden must be a positive multiple of {_CHUNK_K}, got {hidden}"
+        )
+    if split_k < 1 or total_chunks % split_k != 0:
+        raise ValueError(
+            f"split_k={split_k} must divide hidden//{_CHUNK_K}={total_chunks}"
+        )
+    chunks_per_split = total_chunks // split_k
+    if warps is None:
+        return _select_warps(chunks_per_split, use_dsmem=use_dsmem)
+    if isinstance(warps, bool) or not isinstance(warps, int):
+        raise TypeError(f"warps must be an int or None, got {warps!r}")
+    if not 1 <= warps <= _MAX_TUNABLE_WARPS or chunks_per_split % warps != 0:
+        raise ValueError(
+            f"warps={warps} must lie in [1, {_MAX_TUNABLE_WARPS}] and divide chunks_per_split={chunks_per_split}"
+        )
+    return warps
 
 
 def compile_fused_router_topk(
@@ -1664,6 +1677,7 @@ def compile_fused_router_topk(
     *,
     max_rows: int = 16,
     split_k: int | None = None,
+    warps: int | None = None,
     score_func: str = "sigmoid",
     renormalize: bool = True,
     has_correction_bias: bool = True,
@@ -1688,6 +1702,8 @@ def compile_fused_router_topk(
         raise ValueError(
             f"correction bias dtype must be float32 or bfloat16, got {bias_dtype}"
         )
+    if warps is not None and (isinstance(warps, bool) or not isinstance(warps, int)):
+        raise TypeError(f"warps must be an int or None, got {warps!r}")
     sm_count = int(get_active_sm_count(ordinal)) if split_k is None else 0
     auto_dsmem = use_dsmem is None
     if split_k is None:
@@ -1705,7 +1721,9 @@ def compile_fused_router_topk(
             cand_sk = fused_router_topk_split_k(
                 hidden, experts, sm_count, allow_dsmem=True
             )
-            if _fused_router_auto_dsmem(ordinal, hidden, experts, max_rows, cand_sk):
+            if _fused_router_auto_dsmem(
+                ordinal, hidden, experts, max_rows, cand_sk, warps=warps
+            ):
                 eff_split_k = cand_sk
                 eff_use_dsmem = True
             else:
@@ -1717,20 +1735,30 @@ def compile_fused_router_topk(
         eff_split_k = int(split_k)
         if auto_dsmem:
             eff_use_dsmem = _fused_router_auto_dsmem(
-                ordinal, hidden, experts, max_rows, eff_split_k
+                ordinal, hidden, experts, max_rows, eff_split_k, warps=warps
             )
         else:
             eff_use_dsmem = bool(use_dsmem)
 
-    if (
-        eff_use_dsmem
-        and not auto_dsmem
-        and not sm120_dsmem_cluster_feasible(ordinal, num_splits=eff_split_k)
-    ):
-        raise ValueError(
-            f"DSMEM cluster split-K (split_k={eff_split_k}) is not supported on device {ordinal} / active stream context"
-        )
+    if eff_use_dsmem and not auto_dsmem:
+        if _dsmem_env_disabled():
+            raise ValueError(
+                "DSMEM cluster split-K is disabled by B12X_SM120_DSMEM_SPLIT=0"
+            )
+        if eff_split_k not in SM120_DSMEM_CLUSTER_SIZES:
+            raise ValueError(
+                f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {eff_split_k}"
+            )
+        if not planning() and not sm120_dsmem_cluster_feasible(
+            ordinal, num_splits=eff_split_k
+        ):
+            raise ValueError(
+                f"DSMEM cluster split-K (split_k={eff_split_k}) is not supported on device {ordinal} / active stream context"
+            )
 
+    eff_warps = _resolve_eff_warps(
+        hidden, eff_split_k, use_dsmem=eff_use_dsmem, warps=warps
+    )
     launcher = _compile_fused_router_topk_cached(
         ordinal,
         hidden,
@@ -1746,16 +1774,16 @@ def compile_fused_router_topk(
         bias_dtype,
         use_pdl,
         eff_use_dsmem,
+        eff_warps,
     )
     if eff_use_dsmem:
         n_blocks = (experts + 15) // 16
-        warps = _select_warps((hidden // _CHUNK_K) // eff_split_k, use_dsmem=True)
         if not validate_launcher_dsmem_cluster(
             launcher,
             grid_x=n_blocks,
             cluster_size=eff_split_k,
-            threads_per_block=warps * _LANES,
-            dynamic_smem_bytes=_fused_router_dsmem_smem_bytes(warps, max_rows),
+            threads_per_block=eff_warps * _LANES,
+            dynamic_smem_bytes=_fused_router_dsmem_smem_bytes(eff_warps, max_rows),
             require_single_wave=auto_dsmem
             and sm120_dsmem_auto_requires_single_wave(ordinal),
             ordinal=ordinal,
@@ -1767,6 +1795,12 @@ def compile_fused_router_topk(
                     )
                     if split_k is None
                     else eff_split_k
+                )
+                fallback_chunks = (hidden // _CHUNK_K) // fallback_split_k
+                fallback_warps = (
+                    warps
+                    if (warps is not None and fallback_chunks % warps == 0)
+                    else _select_warps(fallback_chunks, use_dsmem=False)
                 )
                 return _compile_fused_router_topk_cached(
                     ordinal,
@@ -1783,8 +1817,9 @@ def compile_fused_router_topk(
                     bias_dtype,
                     use_pdl,
                     False,
+                    fallback_warps,
                 )
-            raise RuntimeError(
+            raise CandidateResourceIneligibleError(
                 f"Compiled FusedRouterTopKKernel cannot launch cluster_size={eff_split_k} on device {ordinal}"
             )
     return launcher
@@ -1794,14 +1829,421 @@ compile_fused_router_topk.cache_clear = _compile_fused_router_topk_cached.cache_
 compile_fused_router_topk.cache_info = _compile_fused_router_topk_cached.cache_info
 
 
+def _prepared_dsmem_context_key(
+    _query_payload,
+    config_payload,
+    ordinal: int,
+):
+    if not config_payload.get("use_dsmem", False):
+        return ()
+    disabled = _dsmem_env_disabled()
+    if planning():
+        return (True, True, 0, False, disabled)
+    return (
+        True,
+        False,
+        int(get_active_sm_count(ordinal)),
+        _is_no_compile_phase(),
+        disabled,
+    )
+
+
+@program_cache(scope="preparation", context_key=_prepared_dsmem_context_key)
+def _compile_prepared_fused_router_topk(
+    query_payload,
+    config_payload,
+    ordinal: int,
+):
+    """Compile a concrete ``FusedRouterTopKConfig`` for ``PreparationSession``."""
+    query = FusedRouterTopKQuery(**dict(query_payload))
+    config = FusedRouterTopKConfig.from_config(FrozenMapping(config_payload))
+    TUNING.validate_query(query, None)
+    bias_dtype = torch.bfloat16 if query.bias_dtype == "bfloat16" else torch.float32
+    try:
+        TUNING.validate_config(query, config, None)
+        launcher = compile_fused_router_topk(
+            ordinal,
+            query.hidden,
+            query.experts,
+            query.top_k,
+            max_rows=query.max_rows,
+            split_k=config.split_k,
+            warps=config.warps,
+            score_func=query.score_func,
+            renormalize=query.renormalize,
+            has_correction_bias=query.has_correction_bias,
+            has_image_bias=query.has_image_bias,
+            has_valid_tokens=query.has_valid_tokens,
+            bias_dtype=bias_dtype,
+            use_pdl=query.use_pdl,
+            use_dsmem=config.use_dsmem,
+        )
+    except ValueError as exc:
+        if config.use_dsmem and (
+            "not supported" in str(exc) or "disabled by" in str(exc)
+        ):
+            raise CandidateResourceIneligibleError(str(exc)) from exc
+        raise
+    return {"router": launcher}
+
+
+def _partials_nbytes(query: FusedRouterTopKQuery, config: FusedRouterTopKConfig) -> int:
+    if config.use_dsmem or config.split_k <= 1:
+        return 0
+    n_blocks, split_k, max_rows, tile_n = fused_router_topk_partials_shape(
+        query.max_rows, query.experts, config.split_k
+    )
+    return n_blocks * split_k * max_rows * tile_n * 4
+
+
+@dataclass(frozen=True)
+class PreparedFusedRouterTopK:
+    """Materialized prepared execution handle for ``FusedRouterTopKKernel``."""
+
+    query: FusedRouterTopKQuery
+    config: FusedRouterTopKConfig
+    device: torch.device
+    runner: object
+
+    @property
+    def split_k(self) -> int:
+        return self.config.split_k
+
+    @property
+    def warps(self) -> int:
+        return self.config.warps
+
+    @property
+    def use_dsmem(self) -> bool:
+        return self.config.use_dsmem
+
+    @property
+    def partials_shape(self) -> tuple[int, ...]:
+        if self.config.use_dsmem or self.config.split_k <= 1:
+            return (0,)
+        return fused_router_topk_partials_shape(
+            self.query.max_rows, self.query.experts, self.config.split_k
+        )
+
+    @property
+    def counter_shape(self) -> tuple[int]:
+        return fused_router_topk_counter_shape(self.query.experts)
+
+    def run(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        partials: torch.Tensor,
+        arrive_counter: torch.Tensor,
+        topk_logits: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        router_logits: torch.Tensor | None = None,
+        correction_bias: torch.Tensor | None = None,
+        image_correction_bias: torch.Tensor | None = None,
+        image_mask: torch.Tensor | None = None,
+        num_valid_tokens: torch.Tensor | None = None,
+        routed_scaling_factor: float = 1.0,
+        stream=None,
+    ) -> None:
+        self.runner(
+            x,
+            weight,
+            partials,
+            arrive_counter,
+            topk_logits,
+            topk_ids,
+            topk_weights,
+            router_logits=router_logits,
+            correction_bias=correction_bias,
+            image_correction_bias=image_correction_bias,
+            image_mask=image_mask,
+            num_valid_tokens=num_valid_tokens,
+            routed_scaling_factor=routed_scaling_factor,
+            stream=stream,
+        )
+
+    def prepare_call(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        partials: torch.Tensor,
+        arrive_counter: torch.Tensor,
+        topk_logits: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        router_logits: torch.Tensor | None = None,
+        correction_bias: torch.Tensor | None = None,
+        image_correction_bias: torch.Tensor | None = None,
+        image_mask: torch.Tensor | None = None,
+        num_valid_tokens: torch.Tensor | None = None,
+        routed_scaling_factor: float = 1.0,
+    ) -> PreparedCall:
+        def _invoke() -> None:
+            self.run(
+                x,
+                weight,
+                partials,
+                arrive_counter,
+                topk_logits,
+                topk_ids,
+                topk_weights,
+                router_logits=router_logits,
+                correction_bias=correction_bias,
+                image_correction_bias=image_correction_bias,
+                image_mask=image_mask,
+                num_valid_tokens=num_valid_tokens,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+
+        return PreparedCall(run=_invoke, output=topk_weights, owners=())
+
+
+class _BenchmarkFixtures:
+    """Weak-referenceable bundle of synthetic tensors shared only across live trials."""
+
+    def __init__(self, tensors: dict[str, torch.Tensor | None]) -> None:
+        self.tensors = tensors
+
+
+_BENCHMARK_FIXTURES: weakref.WeakValueDictionary[
+    tuple[object, ...], _BenchmarkFixtures
+] = weakref.WeakValueDictionary()
+
+
+def _fused_router_benchmark_call(state: PreparedFusedRouterTopK) -> PreparedCall:
+    """Build a self-cleaning representative benchmark call without pinning VRAM."""
+    query = state.query
+    device = state.device
+    bias_dtype = torch.bfloat16 if query.bias_dtype == "bfloat16" else torch.float32
+    key = (
+        device.type,
+        device.index,
+        query.hidden,
+        query.experts,
+        query.top_k,
+        query.max_rows,
+        query.has_correction_bias,
+        query.has_image_bias,
+        query.has_valid_tokens,
+        query.bias_dtype,
+    )
+    bundle = _BENCHMARK_FIXTURES.get(key)
+    if bundle is None:
+        gen = torch.Generator(device=device).manual_seed(2026)
+        x_seed = (
+            torch.randn((query.max_rows, query.hidden), device=device, generator=gen)
+            * 0.25
+        ).bfloat16()
+        tensors: dict[str, torch.Tensor | None] = {
+            "x_seed": x_seed,
+            "x": x_seed.clone(),
+            "weight": (
+                torch.randn((query.experts, query.hidden), device=device, generator=gen)
+                * 0.05
+            ).bfloat16(),
+            "arrive_counter": torch.zeros(
+                state.counter_shape, dtype=torch.int32, device=device
+            ),
+            "router_logits": torch.empty(
+                (query.max_rows, query.experts), dtype=torch.float32, device=device
+            ),
+            "topk_logits": torch.empty(
+                (query.max_rows, query.top_k), dtype=torch.float32, device=device
+            ),
+            "topk_ids": torch.empty(
+                (query.max_rows, query.top_k), dtype=torch.int32, device=device
+            ),
+            "topk_weights": torch.empty(
+                (query.max_rows, query.top_k), dtype=torch.float32, device=device
+            ),
+            "correction_bias": (
+                torch.randn(
+                    (query.experts,), device=device, generator=gen, dtype=bias_dtype
+                )
+                * 0.1
+                if query.has_correction_bias
+                else None
+            ),
+            "image_correction_bias": (
+                torch.randn(
+                    (query.experts,), device=device, generator=gen, dtype=bias_dtype
+                )
+                * 0.1
+                if query.has_image_bias
+                else None
+            ),
+            "image_mask": (
+                torch.zeros((query.max_rows,), dtype=torch.uint8, device=device)
+                if query.has_image_bias
+                else None
+            ),
+            "num_valid_tokens": (
+                torch.tensor([query.max_rows], dtype=torch.int32, device=device)
+                if query.has_valid_tokens
+                else None
+            ),
+        }
+        bundle = _BenchmarkFixtures(tensors)
+        _BENCHMARK_FIXTURES[key] = bundle
+
+    partials = torch.empty(state.partials_shape, dtype=torch.float32, device=device)
+    live: list[object] = [bundle, partials]
+
+    def _invoke() -> None:
+        b = live[0]
+        p = live[1]
+        assert isinstance(b, _BenchmarkFixtures)
+        t = b.tensors
+        state.run(
+            t["x"],
+            t["weight"],
+            p,
+            t["arrive_counter"],
+            t["topk_logits"],
+            t["topk_ids"],
+            t["topk_weights"],
+            router_logits=t["router_logits"],
+            correction_bias=t["correction_bias"],
+            image_correction_bias=t["image_correction_bias"],
+            image_mask=t["image_mask"],
+            num_valid_tokens=t["num_valid_tokens"],
+            routed_scaling_factor=1.0,
+        )
+
+    def _produce() -> None:
+        b = live[0]
+        assert isinstance(b, _BenchmarkFixtures)
+        t = b.tensors
+        t["x"].copy_(t["x_seed"])
+
+    def _restore() -> None:
+        if live:
+            b = live[0]
+            if isinstance(b, _BenchmarkFixtures):
+                b.tensors["arrive_counter"].zero_()
+
+    def _close() -> None:
+        live.clear()
+
+    return PreparedCall(
+        run=_invoke,
+        output=bundle.tensors["topk_weights"],
+        produce=_produce,
+        owners=(),
+        restore=_restore,
+        close=_close,
+    )
+
+
+def plan_fused_router_topk(
+    query: FusedRouterTopKQuery,
+    *,
+    invocation=FrozenMapping(),
+    override: FusedRouterTopKConfig | None = None,
+) -> Plan:
+    """Declare a prepared ``FusedRouterTopKKernel`` plan for ``PreparationSession``."""
+    if not isinstance(query, FusedRouterTopKQuery):
+        raise TypeError("FusedRouterTopK plan requires FusedRouterTopKQuery")
+    invocation = FrozenMapping(invocation)
+    if invocation:
+        raise ValueError("FusedRouterTopK has no invocation metadata")
+    TUNING.validate_query(query, None)
+    compile_query = TUNING.encode_query(
+        replace(query, autotune_effort="default", dsmem_allowed=True)
+    )
+
+    def compile_jobs(config: FusedRouterTopKConfig, device):
+        del device
+        return (
+            CompileJob.create(
+                "b12x.moe._fused_router_topk:_compile_prepared_fused_router_topk",
+                compile_query,
+                TUNING.encode_config(config),
+                CompileJob.DEVICE_ORDINAL,
+            ),
+        )
+
+    def memory_requirements(config: FusedRouterTopKConfig, device):
+        nbytes = _partials_nbytes(query, config)
+        if nbytes <= 0:
+            return MemoryRequirements()
+        return MemoryRequirements(
+            scratch=(
+                scratch_buffer_spec(
+                    "moe.fused_router_topk.partials",
+                    nbytes=nbytes,
+                    device=torch.device("cuda", device.ordinal),
+                ),
+            ),
+        )
+
+    def materialize(selection, device):
+        programs = _compile_prepared_fused_router_topk(
+            compile_query,
+            TUNING.encode_config(selection.config),
+            device.ordinal,
+        )
+        load_programs(programs)
+        launcher = programs["router"]
+        if selection.config.use_dsmem:
+            n_blocks = (query.experts + 15) // 16
+            if not validate_launcher_dsmem_cluster(
+                launcher,
+                grid_x=n_blocks,
+                cluster_size=selection.config.split_k,
+                threads_per_block=selection.config.warps * _LANES,
+                dynamic_smem_bytes=_fused_router_dsmem_smem_bytes(
+                    selection.config.warps, query.max_rows
+                ),
+                require_single_wave=False,
+                ordinal=device.ordinal,
+            ):
+                raise CandidateResourceIneligibleError(
+                    f"Compiled FusedRouterTopKKernel cannot launch cluster_size={selection.config.split_k} on device {device.ordinal}"
+                )
+        return attach_programs(
+            PreparedFusedRouterTopK(
+                query=query,
+                config=selection.config,
+                device=torch.device("cuda", device.ordinal),
+                runner=launcher,
+            ),
+            programs,
+        )
+
+    def benchmark_call(state: PreparedFusedRouterTopK) -> PreparedCall:
+        return _fused_router_benchmark_call(state)
+
+    return Plan(
+        contract=TUNING,
+        query=query,
+        invocation=invocation,
+        override=override,
+        shared=True,
+        _compile_jobs=compile_jobs,
+        _memory_requirements=memory_requirements,
+        _materialize=materialize,
+        _benchmark_call=benchmark_call,
+    )
+
+
 __all__ = [
     "FUSED_ROUTER_TOPK_MAX_EXPERTS",
     "FUSED_ROUTER_TOPK_MAX_K",
     "FUSED_ROUTER_TOPK_MAX_ROWS",
+    "FusedRouterTopKConfig",
     "FusedRouterTopKKernel",
+    "FusedRouterTopKQuery",
+    "PreparedFusedRouterTopK",
+    "TUNING",
     "compile_fused_router_topk",
     "fused_router_topk_counter_shape",
     "fused_router_topk_partials_shape",
+    "fused_router_topk_sm_budget",
     "fused_router_topk_split_k",
+    "plan_fused_router_topk",
     "supports_fused_router_topk",
 ]
