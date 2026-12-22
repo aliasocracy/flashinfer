@@ -165,6 +165,7 @@ def test_l2_cache_size_nonpositive_falls_back_by_capability(
     )
     assert resolve_l2_cache_bytes(l2_cache_size=bad_l2) == DEFAULT_L2_CACHE_BYTES
 
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -596,3 +597,47 @@ def test_csf_blocks_tuning_shared_exceptions_scales_with_l2_and_preserves_defaul
         ).shared_exceptions
         is False
     )
+
+
+def test_l2_cache_size_cpu_only_torch_and_no_unintended_cuda_init(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPU-only PyTorch and uninitialized CUDA must fall back safely without raising or initializing CUDA."""
+
+    def _raise_cpu_only(_idx: int):
+        raise AssertionError("Torch not compiled with CUDA enabled")
+
+    # 1. CPU-only PyTorch: is_available() is False and get_device_properties raises AssertionError.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _raise_cpu_only)
+
+    assert get_l2_cache_size(0) == DEFAULT_L2_CACHE_BYTES
+    assert get_l2_cache_size(torch.device("cuda", 0)) == DEFAULT_L2_CACHE_BYTES
+    assert get_l2_cache_size("cuda:0") == DEFAULT_L2_CACHE_BYTES
+    assert (
+        resolve_l2_cache_bytes(0, compute_capability=(12, 1))
+        == DEFAULT_SM121_L2_CACHE_BYTES
+    )
+
+    # 2. Even if is_available() is True, an AssertionError from get_device_properties is caught.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert get_l2_cache_size(0) == DEFAULT_L2_CACHE_BYTES
+    assert (
+        resolve_l2_cache_bytes(0, compute_capability=(12, 1))
+        == DEFAULT_SM121_L2_CACHE_BYTES
+    )
+
+    # 3. device=None when CUDA is available but not initialized must NOT trigger CUDA lazy-init.
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+
+    def _fail_current_device() -> int:
+        raise AssertionError("get_l2_cache_size(None) must not call current_device()")
+
+    def _fail_props(_idx: int):
+        raise AssertionError(
+            "get_l2_cache_size(None) must not probe GPU 0 before CUDA initialization"
+        )
+
+    monkeypatch.setattr(torch.cuda, "current_device", _fail_current_device)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _fail_props)
+    assert get_l2_cache_size(None) == DEFAULT_L2_CACHE_BYTES

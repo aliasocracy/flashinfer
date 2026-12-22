@@ -115,8 +115,6 @@ def _default_cuda_ordinal(torch_mod: object) -> int | None:
         offline = getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
         if type(offline) is int and offline >= 0:
             return offline
-    if cuda_mod.is_available():
-        return 0
     return None
 
 
@@ -129,11 +127,13 @@ def _query_cuda_l2_cache_bytes(
         return None, None
 
     try:
+        if not torch.cuda.is_available():
+            return None, None
         idx = _default_cuda_ordinal(torch) if ordinal is None else int(ordinal)
         if idx is None:
             return None, None
         props = torch.cuda.get_device_properties(idx)
-    except (RuntimeError, ValueError, TypeError, AttributeError):
+    except (AssertionError, RuntimeError, ValueError, TypeError, AttributeError):
         return None, None
 
     prop_cap: tuple[int, int] | None = None
