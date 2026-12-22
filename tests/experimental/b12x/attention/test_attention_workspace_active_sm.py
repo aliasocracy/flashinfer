@@ -636,22 +636,29 @@ def test_workspace_fused_indexer_cuda_eager_and_graph_replay_under_active_sm_lim
 def test_workspace_paged_indexer_schedule_metadata_cuda_under_active_sm_limit(
     sm_limit: int,
 ) -> None:
-    """Paged indexer logits using workspace runtime schedule metadata match unrestricted output."""
+    """Scheduled paged-indexer logits using workspace runtime schedule metadata match unrestricted output."""
     from b12x._lib.utils.device import (
         get_active_sm_count,
         get_num_sm,
         limit_active_sm_count,
     )
     from b12x.attention.dsa_indexer._impl import build_paged_mqa_schedule_metadata
-    from b12x.attention.dsa_indexer.kernel import run_paged_logits_kernel
+    from b12x.attention.dsa_indexer.kernel import (
+        _SCHEDULE_MIN_PAGES,
+        _should_use_schedule_multi_row_kernel,
+        run_paged_logits_kernel,
+    )
     from b12x.attention.dsa_indexer.reference import pack_index_k_cache_reference
 
     device = _require_sm12x()
     if sm_limit >= int(get_num_sm(device)):
         pytest.skip(f"sm_limit={sm_limit} >= physical SMs {get_num_sm(device)}")
 
-    rows, heads, pages = 4, 32, 16
+    rows, heads, pages = 4, 32, max(_SCHEDULE_MIN_PAGES, 1024)
     page_size = 64
+    pool_pages = 256
+    assert _should_use_schedule_multi_row_kernel(q_rows=rows, max_pages=pages)
+
     gen = torch.Generator(device="cpu").manual_seed(2026 + sm_limit)
     q_fp8 = (
         (torch.randn((rows, heads, 128), generator=gen) / 3)
@@ -660,18 +667,23 @@ def test_workspace_paged_indexer_schedule_metadata_cuda_under_active_sm_limit(
     )
     weights = torch.randn((rows, heads), generator=gen, dtype=torch.float32).to(device)
     k_bf16 = (
-        (torch.randn((rows * pages * page_size, 128), generator=gen) / 3)
+        (torch.randn((pool_pages * page_size, 128), generator=gen) / 3)
         .to(torch.bfloat16)
         .to(device)
     )
     index_k_cache = pack_index_k_cache_reference(k_bf16, page_size=page_size)
     page_table = (
-        torch.arange(rows * pages, dtype=torch.int32, device=device)
-        .view(rows, pages)
+        torch.randint(0, pool_pages, (rows, pages), generator=gen, dtype=torch.int32)
+        .to(device)
         .contiguous()
     )
     seqlens = torch.tensor(
-        [pages * page_size, pages * page_size - 17, 513, 192],
+        [
+            pages * page_size,
+            pages * page_size - 17,
+            (pages - 128) * page_size + 13,
+            (pages // 2) * page_size + 19,
+        ],
         dtype=torch.int32,
         device=device,
     )
@@ -731,6 +743,16 @@ def test_workspace_paged_indexer_schedule_metadata_cuda_under_active_sm_limit(
             sm_limit + 1,
             2,
         )
+        # Confirm scheduled dispatch actually enforces schedule_metadata presence.
+        with pytest.raises(ValueError, match="schedule_metadata is required"):
+            run_paged_logits_kernel(
+                q_fp8=q_fp8,
+                weights=weights,
+                index_k_cache=index_k_cache,
+                real_page_table=page_table,
+                seqlens_per_query=seqlens,
+                schedule_metadata=None,
+            )
         build_paged_mqa_schedule_metadata(
             seqlens,
             block_kv=page_size,
@@ -746,5 +768,36 @@ def test_workspace_paged_indexer_schedule_metadata_cuda_under_active_sm_limit(
             schedule_metadata=ws_lim.paged_indexer_schedule_metadata_runtime,
         )
         torch.cuda.synchronize(device)
+
+        # Capture and replay the scheduled kernel under CUDAGraph using workspace metadata.
+        capture_stream = torch.cuda.Stream(device=device)
+        capture_stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(capture_stream):
+            _ = run_paged_logits_kernel(
+                q_fp8=q_fp8,
+                weights=weights,
+                index_k_cache=index_k_cache,
+                real_page_table=page_table,
+                seqlens_per_query=seqlens,
+                schedule_metadata=ws_lim.paged_indexer_schedule_metadata_runtime,
+            )
+            torch.cuda.synchronize(device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=capture_stream):
+                graph_logits = run_paged_logits_kernel(
+                    q_fp8=q_fp8,
+                    weights=weights,
+                    index_k_cache=index_k_cache,
+                    real_page_table=page_table,
+                    seqlens_per_query=seqlens,
+                    schedule_metadata=ws_lim.paged_indexer_schedule_metadata_runtime,
+                )
+        torch.cuda.current_stream(device).wait_stream(capture_stream)
+
+        for _ in range(2):
+            graph_logits.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.equal(graph_logits, ref_logits)
 
     assert torch.equal(lim_logits, ref_logits)

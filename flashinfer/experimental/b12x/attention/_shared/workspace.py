@@ -147,6 +147,14 @@ def _resolve_paged_topk_supertile_k(value: int) -> int:
     return _align_up(value, _PAGED_INDEXER_TILE_BLOCK_K)
 
 
+def _workspace_active_sm_count(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 1
+    from b12x._lib.utils.device import get_active_sm_count
+
+    return int(get_active_sm_count(device))
+
+
 def _resolve_paged_indexer_persistent_ctas(
     *,
     device: torch.device,
@@ -154,9 +162,7 @@ def _resolve_paged_indexer_persistent_ctas(
 ) -> int:
     if device.type != "cuda":
         return 1
-    from b12x._lib.utils.device import get_active_sm_count
-
-    num_sms = int(get_active_sm_count(device))
+    num_sms = _workspace_active_sm_count(device)
     persistent_ctas = max(num_sms * 4, 1)
     if int(q_rows) >= 4:
         persistent_ctas = max(persistent_ctas // 2, 1)
@@ -1683,12 +1689,7 @@ class B12XAttentionWorkspace:
         if self.paged_indexer_schedule_metadata_runtime is not None:
             schedule_rows = int(self.paged_indexer_schedule_metadata_runtime.shape[0])
         else:
-            num_sms = 1
-            if self.device.type == "cuda":
-                from b12x._lib.utils.device import get_active_sm_count
-
-                num_sms = int(get_active_sm_count(self.device))
-            schedule_rows = int(num_sms) + 1
+            schedule_rows = _workspace_active_sm_count(self.device) + 1
         return (
             int(self.max_paged_q_rows)
             * int(self.max_page_table_width)
@@ -1871,14 +1872,13 @@ class B12XAttentionWorkspace:
         topk = int(self.indexer_topk)
         if topk <= 0:
             return
-        from b12x._lib.utils.device import get_active_sm_count
         from b12x.attention._shared.fused_indexer_scratch import (
             fused_indexer_scratch_max_rows,
             fused_indexer_scratch_capacity,
         )
 
         props = torch.cuda.get_device_properties(self.device)
-        num_sms = int(get_active_sm_count(self.device))
+        num_sms = _workspace_active_sm_count(self.device)
         max_rows = fused_indexer_scratch_max_rows(
             topk=topk,
             num_heads=int(self.indexer_num_q_heads),
@@ -1906,14 +1906,13 @@ class B12XAttentionWorkspace:
             raise RuntimeError(
                 "fused indexer scratch unavailable (non-CUDA workspace or topk<=0)"
             )
-        from b12x._lib.utils.device import get_active_sm_count
         from b12x.attention._shared.fused_indexer_scratch import (
             fused_indexer_scratch_max_rows,
             fused_indexer_scratch_capacity,
         )
 
         props = torch.cuda.get_device_properties(self.device)
-        num_sms = int(get_active_sm_count(self.device))
+        num_sms = _workspace_active_sm_count(self.device)
         max_rows = fused_indexer_scratch_max_rows(
             topk=int(topk),
             num_heads=int(self.indexer_num_q_heads),
@@ -1924,9 +1923,10 @@ class B12XAttentionWorkspace:
         )
         if cache[0].numel() < need_pack or cache[2].numel() < need_state:
             raise RuntimeError(
-                f"fused indexer scratch reserved for topk<={self.indexer_topk} but call needs "
-                f"topk={topk} (active_sms={num_sms}): pack have={cache[0].numel()} "
-                f"need={need_pack}, state have={cache[2].numel()} need={need_state}"
+                f"fused indexer scratch reserved for indexer_topk={self.indexer_topk} "
+                f"but call needs topk={topk} (active_sms={num_sms}): "
+                f"pack have={cache[0].numel()} need={need_pack}, "
+                f"state have={cache[2].numel()} need={need_state}"
             )
         return cache
 
@@ -1950,13 +1950,9 @@ class B12XAttentionWorkspace:
                 device=self.device,
             )
         if self.paged_indexer_schedule_metadata_runtime is None:
-            num_sms = 1
-            if self.device.type == "cuda":
-                from b12x._lib.utils.device import get_active_sm_count
-
-                num_sms = int(get_active_sm_count(self.device))
+            num_sms = _workspace_active_sm_count(self.device)
             self.paged_indexer_schedule_metadata_runtime = torch.empty(
-                (int(num_sms) + 1, 2),
+                (num_sms + 1, 2),
                 dtype=torch.int32,
                 device=self.device,
             )
