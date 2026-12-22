@@ -111,6 +111,13 @@ def _launch_raster_swizzle(launch) -> int:
     )
 
 
+@torch._dynamo.disable
+def _cuda_l2_cache_bytes(device: object) -> Optional[int]:
+    if getattr(device, "type", None) != "cuda":
+        return None
+    return get_l2_cache_size(device)
+
+
 def _sm_version_to_capability(
     sm_version: Optional[str],
 ) -> Optional[Tuple[int, int]]:
@@ -315,7 +322,7 @@ class _DenseGemmLaunch:
                 "dense_gemm (128, 256) tile requires unswapped MXFP8 BK64 TMA "
                 "without split-K, residual/RoPE, PDL, or evict-first"
             )
-        if self._use_prefill_128x256:
+        if self._use_prefill_128x256 and not self._quantize_c:
             self._prefill_128x256_l2_cache_bytes: Optional[int] = (
                 resolve_l2_cache_bytes(
                     compute_capability=_sm_version_to_capability(sm_version),
@@ -999,7 +1006,9 @@ class _Prefill128x256Launch(_DenseGemmLaunch):
             use_pdl=self._prefill_128x256_streamk_pdl,
             quantize_c=self._quantize_c,
             quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
-            l2_cache_bytes=self._prefill_128x256_l2_cache_bytes,
+            l2_cache_bytes=(
+                None if self._quantize_c else self._prefill_128x256_l2_cache_bytes
+            ),
         )(
             a_tensor,
             b_tensor,
@@ -1115,7 +1124,9 @@ class _StridedAPrefill128x256Launch(_DenseGemmLaunch):
             use_pdl=self._prefill_128x256_streamk_pdl,
             quantize_c=self._quantize_c,
             quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
-            l2_cache_bytes=self._prefill_128x256_l2_cache_bytes,
+            l2_cache_bytes=(
+                None if self._quantize_c else self._prefill_128x256_l2_cache_bytes
+            ),
         )(
             a_tensor,
             b_tensor,
@@ -2563,11 +2574,7 @@ def dense_gemm_fused_quant_a_grouped(
         positions_dtype = cutlass.Int64
         cos_sin_dtype = cutlass.BFloat16
     sm_count = get_active_sm_count(source.device)
-    l2_cache_bytes = (
-        get_l2_cache_size(source.device)
-        if getattr(source.device, "type", None) == "cuda"
-        else None
-    )
+    l2_cache_bytes = _cuda_l2_cache_bytes(source.device)
     if mma_tiler_mn is None:
         plan = _select_default_dense_gemm_plan(
             m,
@@ -2780,6 +2787,7 @@ def _get_compiled_dense_gemm(
     prefill_v15: Optional[bool] = None,
     prefill_atom_241: Optional[bool] = None,
     prefill_streamk: Optional[bool] = None,
+    l2_cache_bytes: Optional[int] = None,
 ) -> Callable:
     def _make_runtime_pointers(
         input_tensors: Optional[List[torch.Tensor]],
@@ -2967,8 +2975,9 @@ def _get_compiled_dense_gemm(
             resolve_l2_cache_bytes(
                 device_ordinal,
                 compute_capability=_sm_version_to_capability(sm_version),
+                l2_cache_size=l2_cache_bytes,
             )
-            if mma_tiler_mn == (128, 256)
+            if mma_tiler_mn == (128, 256) and not quantize_c
             else None
         ),
     )

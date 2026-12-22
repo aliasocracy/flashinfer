@@ -134,6 +134,7 @@ class _DenseLowering:
     prefill_atom_241: bool | None = None
     prefill_streamk: bool | None = None
     weight_codec: str | None = None
+    l2_cache_bytes: int | None = None
 
     def to_dict(self):
         from dataclasses import asdict
@@ -194,6 +195,7 @@ def _lower_dense_gemm(
     strided_a: bool = False,
     _prefill_atom_241_override: Optional[bool] = None,
     _prefill_streamk_override: Optional[bool] = None,
+    l2_cache_bytes: Optional[int] = None,
 ) -> _DenseLowering:
     """Lower the existing joint host rules without allocating or launching."""
     a_torch, sfa_torch = lhs
@@ -213,11 +215,8 @@ def _lower_dense_gemm(
     n, _, _ = b_torch.shape
     if sm_count is None:
         sm_count = get_active_sm_count(a_torch.device)
-    l2_cache_bytes = (
-        get_l2_cache_size(a_torch.device)
-        if getattr(a_torch.device, "type", None) == "cuda"
-        else None
-    )
+    if l2_cache_bytes is None and getattr(a_torch.device, "type", None) == "cuda":
+        l2_cache_bytes = get_l2_cache_size(a_torch.device)
     mxfp6_fmt_a: Optional[str] = None
     mxfp6_fmt_b: Optional[str] = None
     if ab_dtype == "float4_e2m1fn":
@@ -918,6 +917,7 @@ def _lower_dense_gemm(
         split_k_all_m=split_k_all_m,
         prefill_atom_241=_prefill_atom_241_override,
         prefill_streamk=_prefill_streamk_override,
+        l2_cache_bytes=l2_cache_bytes,
     )
 
 
@@ -1037,6 +1037,7 @@ def _compile_dense_lowering(payload, device_ordinal):
                 prefill_atom_241=use_241,
                 device_ordinal=device_ordinal,
                 weight_codec=p.weight_codec,
+                l2_cache_bytes=p.l2_cache_bytes,
             )
         programs = {"gemm": gemm}
         if split and not atomic:
@@ -1340,6 +1341,7 @@ def _lower_dense_gemm_fused_quant_a(
     a_inner_span=0,
     mma_tiler_mn=None,
     _atomic_output_precleared=False,
+    l2_cache_bytes=None,
 ) -> _DenseFusedQuantLowering:
     """Lower the existing fused-quant branches without allocation or compilation."""
     grouped = groups is not None
@@ -1420,11 +1422,8 @@ def _lower_dense_gemm_fused_quant_a(
     else:
         head_dim = nope_dim = rope_dim = 0
         positions_dtype, cos_sin_dtype = "int64", "bfloat16"
-    l2_cache_bytes = (
-        get_l2_cache_size(source.device)
-        if getattr(source.device, "type", None) == "cuda"
-        else None
-    )
+    if l2_cache_bytes is None and getattr(source.device, "type", None) == "cuda":
+        l2_cache_bytes = get_l2_cache_size(source.device)
     if mma_tiler_mn is None:
         selected = _select_default_dense_gemm_plan(
             m,

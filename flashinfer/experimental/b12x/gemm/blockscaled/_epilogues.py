@@ -1151,13 +1151,14 @@ def compile_swiglu_down(
     query = SwiGLUDownQuery(**dict(query_payload))
     ordinal = int(device_ordinal)
     sm_count = int(sm_count)
+    l2_cache_bytes = get_l2_cache_size(ordinal)
     default_plan, tile_k, policy = _resolve_swiglu_down_policy(
         query.rows,
         query.out_features,
         query.padded_k,
         sm_count,
         tactic=tactic,
-        l2_cache_bytes=get_l2_cache_size(ordinal),
+        l2_cache_bytes=l2_cache_bytes,
     )
     if policy.split_k_slices != 1:
         raise ValueError(
@@ -1210,6 +1211,7 @@ def compile_swiglu_down(
             "alpha_is_one": True,
             "device_ordinal": ordinal,
             "prefill_streamk": False if tactic in _SWIGLU_DOWN_DP_TACTICS else None,
+            "l2_cache_bytes": l2_cache_bytes,
         }
         if common["prefill_streamk"] is None and default_plan.mma_tiler_mn == (
             128,

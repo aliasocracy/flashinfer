@@ -641,3 +641,355 @@ def test_l2_cache_size_cpu_only_torch_and_no_unintended_cuda_init(
     monkeypatch.setattr(torch.cuda, "current_device", _fail_current_device)
     monkeypatch.setattr(torch.cuda, "get_device_properties", _fail_props)
     assert get_l2_cache_size(None) == DEFAULT_L2_CACHE_BYTES
+
+
+def test_probed_cuda_capability_overrides_caller_fallback_when_l2_nonpositive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Probed (major, minor)=(12, 1) must override caller fallback (12, 0) when L2_cache_size <= 0."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(L2_cache_size=0, major=12, minor=1),
+    )
+    assert (
+        resolve_l2_cache_bytes(0, compute_capability=(12, 0))
+        == DEFAULT_SM121_L2_CACHE_BYTES
+    )
+
+
+@pytest.mark.parametrize(
+    ("cc", "sm_count", "l2_mib", "expected_thresh_mib"),
+    [
+        ((12, 1), 48, 24, 16),
+        ((12, 0), 70, 48, 32),
+    ],
+)
+def test_offline_compile_pool_and_live_materialize_agree_on_compile_key_and_program_key(
+    monkeypatch: pytest.MonkeyPatch,
+    cc: tuple[int, int],
+    sm_count: int,
+    l2_mib: int,
+    expected_thresh_mib: int,
+) -> None:
+    """Offline CompilePool workers and live materialize() must emit identical compile_key and ProgramKey."""
+    from b12x._lib import compile_pool
+    from b12x._lib.compiler import KernelCompileSpec
+    from b12x._lib.dense_gemm import compile as dg_compile
+    from b12x._lib.dense_gemm import preparation as dg_prep
+    from b12x.gemm._preparation import _lower_query
+    from b12x.gemm._tuning import DenseGemmQuery
+    from b12x.gemm.blockscaled import _epilogues as bs_epilogues
+    from b12x.preparation import device as prep_device
+
+    l2_bytes = l2_mib * _MIB
+    live_props = SimpleNamespace(
+        major=cc[0],
+        minor=cc[1],
+        multi_processor_count=sm_count,
+        shared_memory_per_block_optin=101376,
+        shared_memory_per_multiprocessor=101376,
+        L2_cache_size=l2_bytes,
+        name=f"test-gpu-{l2_mib}m",
+        uuid=f"GPU-00000000-0000-0000-0000-0000000000{l2_mib:02d}",
+    )
+
+    # 1. Verify detect_device captures L2_cache_size onto DetectedDevice.
+    monkeypatch.setattr(prep_device, "_DEVICE_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_UUID_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_SHARED_MEMORY_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_L2_CACHE_SIZE_CACHE", {})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: live_props)
+
+    detected = prep_device.detect_device(0)
+    assert detected.l2_cache_size == l2_bytes
+    assert detected.identity is not None
+
+    # 2. Construct the exact OfflineCudaDeviceProperties shape created by CompilePool._initialize_worker.
+    offline_props = type(
+        "OfflineCudaDeviceProperties",
+        (),
+        {
+            "major": cc[0],
+            "minor": cc[1],
+            "multi_processor_count": sm_count,
+            "shared_memory_per_block": 101376,
+            "shared_memory_per_block_optin": 101376,
+            "shared_memory_per_multiprocessor": 101376,
+            "L2_cache_size": detected.l2_cache_size,
+            "name": detected.identity.product_name,
+            "uuid": detected.uuid,
+        },
+    )()
+    assert offline_props.L2_cache_size == l2_bytes
+
+    # 3. Verify _compile_dense_lowering (hardcoded sm_version="sm_120") emits identical
+    # compile_key and KernelCompileSpec across offline worker vs live parent materialize().
+    query = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=4096,
+        in_features=4096,
+        out_features=4096,
+        output_mode="provided",
+        alpha_mode="unit",
+        expected_m=4096,
+    )
+    lowering = _lower_query(
+        query,
+        detected,
+        {"mma_tiler_mn": (128, 256), "_tile_k_override": 64},
+    )
+    assert lowering.l2_cache_bytes == l2_bytes
+    payload = lowering.to_dict()
+    assert dg_prep._DenseLowering.from_dict(payload).l2_cache_bytes == l2_bytes
+
+    captured: dict[str, tuple[tuple[object, ...], str]] = {}
+
+    class _DummyDeviceCtx:
+        def __init__(self, _ordinal: int):
+            pass
+
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "device", _DummyDeviceCtx)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(dg_compile, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(
+        dg_compile,
+        "_max_active_clusters_for",
+        lambda _cluster_shape, sms: sms,
+    )
+    monkeypatch.setattr(
+        dg_compile, "raise_if_kernel_resolution_frozen", lambda *a, **k: None
+    )
+
+    for mode, props in (("offline_worker", offline_props), ("live_parent", live_props)):
+        monkeypatch.setattr(
+            torch.cuda, "get_device_properties", lambda _idx, p=props: p
+        )
+        dg_compile._get_compiled_dense_gemm.cache_clear()
+        dg_prep._compile_dense_lowering.cache_clear()
+
+        def _fake_compile(
+            launch, *args, compile_spec: KernelCompileSpec, mode=mode, **kwargs
+        ):
+            captured[f"dense:{mode}"] = (launch.compile_key(), compile_spec.hash_key)
+            return lambda *a, **k: None
+
+        monkeypatch.setattr(dg_compile, "b12x_compile", _fake_compile)
+        dg_prep._compile_dense_lowering(payload, 0)
+
+    assert captured["dense:offline_worker"] == captured["dense:live_parent"]
+    assert ("evict_c_threshold_bytes", expected_thresh_mib * _MIB) in captured[
+        "dense:live_parent"
+    ][0][-1]
+
+    # 4. Verify compile_swiglu_down (also hardcoded sm_version="sm_120") agrees identically
+    # between offline worker and live parent.
+    swiglu_q = bs_epilogues.SwiGLUDownQuery(
+        rows=4096,
+        width=4096,
+        padded_k=4096,
+        out_features=4096,
+        limit_finite=False,
+        limit=0.0,
+        round_silu=False,
+        clamp_after_silu=False,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        residual_capable=False,
+        write_scale_rows=False,
+    )
+    swiglu_payload = bs_epilogues.SWIGLU_DOWN_CONTRACT.encode_query(swiglu_q)
+    monkeypatch.setattr(
+        bs_epilogues,
+        "_get_compiled_swiglu_mxfp8_rows_quant",
+        lambda *a, **k: (lambda *aa, **kk: None),
+    )
+
+    for mode, props in (("offline_worker", offline_props), ("live_parent", live_props)):
+        monkeypatch.setattr(
+            torch.cuda, "get_device_properties", lambda _idx, p=props: p
+        )
+        dg_compile._get_compiled_dense_gemm.cache_clear()
+        bs_epilogues.compile_swiglu_down.cache_clear()
+
+        def _fake_compile_sw(
+            launch, *args, compile_spec: KernelCompileSpec, mode=mode, **kwargs
+        ):
+            captured[f"swiglu:{mode}"] = (launch.compile_key(), compile_spec.hash_key)
+            return lambda *a, **k: None
+
+        monkeypatch.setattr(dg_compile, "b12x_compile", _fake_compile_sw)
+        bs_epilogues.compile_swiglu_down(
+            swiglu_payload, 0, sm_count, tactic="cutedsl_128x256_k64"
+        )
+
+    assert captured["swiglu:offline_worker"] == captured["swiglu:live_parent"]
+    assert ("evict_c_threshold_bytes", expected_thresh_mib * _MIB) in captured[
+        "swiglu:live_parent"
+    ][0][-1]
+
+    # CompilePool validates invalid l2_cache_size eagerly.
+    with pytest.raises(ValueError, match="l2_cache_size"):
+        compile_pool.CompilePool(
+            device_ordinal=0,
+            compute_capability=cc,
+            device_uuid=detected.uuid or "GPU-test",
+            product_name=detected.identity.product_name,
+            sm_count=sm_count,
+            max_shared_memory_per_block=101376,
+            max_shared_memory_per_multiprocessor=101376,
+            workers=1,
+            l2_cache_size=0,
+        )
+
+
+def test_meta_tensor_lowering_propagates_l2_cache_bytes() -> None:
+    """Real device='meta' tensors in gemm and wo_projection preparation must propagate L2 bytes."""
+    from b12x._lib.dense_gemm.preparation import _lower_dense_gemm_fused_quant_a
+    from b12x.gemm._preparation import _lower_query
+    from b12x.gemm._tuning import DenseGemmQuery
+    from b12x.preparation.device import DetectedDevice
+
+    sm121_24m = DetectedDevice(
+        ordinal=0,
+        identity=DeviceIdentity("nvidia", (12, 1), 48, "nvidia gb10"),
+        l2_cache_size=24 * _MIB,
+    )
+    sm120_gc_96m = DetectedDevice(
+        ordinal=0,
+        identity=DeviceIdentity("nvidia", (12, 0), 48, "nvidia rtx pro 6000"),
+        l2_cache_size=96 * _MIB,
+    )
+
+    # 1. NVFP4 meta-tensor lowering via gemm._preparation._lower_query:
+    # A + SFA = 24.75 MiB spills 24 MiB L2 (cap=8) but fits 96 MiB L2 (cap=16).
+    fp4_query = DenseGemmQuery(
+        recipe="nvfp4",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=8192,
+        in_features=5376,
+        out_features=5376,
+        output_mode="provided",
+        alpha_mode="unit",
+        expected_m=8192,
+    )
+    low_fp4_gb10 = _lower_query(fp4_query, sm121_24m, {"mma_tiler_mn": (128, 128)})
+    low_fp4_gc = _lower_query(fp4_query, sm120_gc_96m, {"mma_tiler_mn": (128, 128)})
+    assert low_fp4_gb10.l2_cache_bytes == 24 * _MIB
+    assert low_fp4_gb10.swizzle_cap == 8
+    assert low_fp4_gc.l2_cache_bytes == 96 * _MIB
+    assert low_fp4_gc.swizzle_cap == 16
+
+    # 2. MXFP8 meta-tensor lowering via gemm._preparation._lower_query:
+    # 4096x4096x4096 (A = 16 MiB) disables large_m_unroll on 24 MiB L2, keeps True on 96 MiB L2.
+    fp8_query = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=4096,
+        in_features=4096,
+        out_features=4096,
+        output_mode="provided",
+        alpha_mode="unit",
+        expected_m=4096,
+    )
+    low_fp8_gb10 = _lower_query(fp8_query, sm121_24m, {"mma_tiler_mn": (128, 128)})
+    low_fp8_gc = _lower_query(fp8_query, sm120_gc_96m, {"mma_tiler_mn": (128, 128)})
+    assert low_fp8_gb10.l2_cache_bytes == 24 * _MIB
+    assert low_fp8_gb10.policy.large_m_unroll is False
+    assert low_fp8_gc.l2_cache_bytes == 96 * _MIB
+    assert low_fp8_gc.policy.large_m_unroll is True
+
+    # 3. _lower_dense_gemm_fused_quant_a accepts explicit l2_cache_bytes on real meta tensors.
+    source_meta = torch.empty((4, 4096), dtype=torch.bfloat16, device="meta")
+    b_meta = torch.empty((4096, 4096, 1), dtype=torch.float8_e4m3fn, device="meta")
+    sfb_meta = torch.empty(
+        (32, 4, 32, 4, 32, 1), dtype=torch.float8_e8m0fnu, device="meta"
+    )
+    out_meta = torch.empty((4, 4096, 1), dtype=torch.bfloat16, device="meta")
+    fused_low = _lower_dense_gemm_fused_quant_a(
+        source_meta,
+        b_meta,
+        sfb_meta,
+        sm_count=48,
+        out=out_meta,
+        expected_m=4,
+        l2_cache_bytes=96 * _MIB,
+    )
+    assert fused_low.sm_count == 48
+
+
+def test_l2_cache_memoization_and_dynamo_disable_and_simplifications(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify unpatched-only L2 cache memoization, dynamo disable wrappers, and dead-code cleanup."""
+    import inspect
+    from b12x._lib.dense_gemm import compile as dg_compile
+    from b12x._lib.dense_gemm import execution as dg_exec
+    from b12x._lib.dense_gemm._prefill_128x256 import (
+        _EVICT_C_THRESHOLD_BYTES,
+        Prefill128x256Mxfp8Kernel,
+        Prefill128x256SwiGLUQuantKernel,
+    )
+    from b12x._lib.quant import csf_blocks_tuning as csf
+    from b12x._lib.utils import l2 as l2_mod
+
+    # 1. Real unpatched torch.cuda.get_device_properties is recognized for caching;
+    # monkeypatched functions bypass _CUDA_L2_CACHE so tests never see stale entries.
+    assert l2_mod._is_unpatched_torch_get_device_properties(
+        torch.cuda.get_device_properties
+    )
+    monkeypatch.setattr(l2_mod, "_CUDA_L2_CACHE", {})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(L2_cache_size=24 * _MIB, major=12, minor=1),
+    )
+    assert not l2_mod._is_unpatched_torch_get_device_properties(
+        torch.cuda.get_device_properties
+    )
+    assert get_l2_cache_size(0) == 24 * _MIB
+    assert l2_mod._CUDA_L2_CACHE == {}
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(L2_cache_size=48 * _MIB, major=12, minor=0),
+    )
+    assert get_l2_cache_size(0) == 48 * _MIB
+    assert l2_mod._CUDA_L2_CACHE == {}
+
+    # 2. Eager dense_gemm / compile helpers are wrapped with @torch._dynamo.disable.
+    assert hasattr(dg_exec._cuda_l2_cache_bytes, "__wrapped__")
+    assert hasattr(dg_compile._cuda_l2_cache_bytes, "__wrapped__")
+
+    # 3. quantize_c=True ignores l2_cache_bytes; Prefill128x256SwiGLUQuantKernel has no l2_cache_bytes param.
+    qc_kern = Prefill128x256Mxfp8Kernel(quantize_c=True, l2_cache_bytes=24 * _MIB)
+    assert qc_kern.evict_c_threshold_bytes == _EVICT_C_THRESHOLD_BYTES
+    assert (
+        "l2_cache_bytes"
+        not in inspect.signature(Prefill128x256SwiGLUQuantKernel.__init__).parameters
+    )
+
+    # 4. Dead constant removed from csf_blocks_tuning.
+    assert not hasattr(csf, "_SM121_SHARED_EXCEPTIONS_MAX_OUTPUT_BYTES")

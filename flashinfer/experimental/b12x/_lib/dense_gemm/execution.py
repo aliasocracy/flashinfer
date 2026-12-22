@@ -82,6 +82,13 @@ from b12x._lib.dense_gemm.reductions import (
 )
 
 
+@torch._dynamo.disable
+def _cuda_l2_cache_bytes(device: object) -> Optional[int]:
+    if getattr(device, "type", None) != "cuda":
+        return None
+    return get_l2_cache_size(device)
+
+
 def dense_gemm_fused_quant_a(
     source: torch.Tensor,
     b: torch.Tensor,
@@ -140,11 +147,7 @@ def dense_gemm_fused_quant_a(
         raise ValueError(f"B must have shape [N,{k},1], got {tuple(b.shape)}")
     n = int(b.shape[0])
     sm_count = get_active_sm_count(source.device)
-    l2_cache_bytes = (
-        get_l2_cache_size(source.device)
-        if getattr(source.device, "type", None) == "cuda"
-        else None
-    )
+    l2_cache_bytes = _cuda_l2_cache_bytes(source.device)
     if mma_tiler_mn is None:
         plan = _select_default_dense_gemm_plan(
             m,
@@ -391,11 +394,7 @@ def dense_gemm(
     n, _, _ = b_torch.shape
     if sm_count is None:
         sm_count = get_active_sm_count(a_torch.device)
-    l2_cache_bytes = (
-        get_l2_cache_size(a_torch.device)
-        if getattr(a_torch.device, "type", None) == "cuda"
-        else None
-    )
+    l2_cache_bytes = _cuda_l2_cache_bytes(a_torch.device)
     mxfp6_fmt_a: Optional[str] = None
     mxfp6_fmt_b: Optional[str] = None
     if ab_dtype == "float4_e2m1fn":

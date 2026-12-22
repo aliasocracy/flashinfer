@@ -11,7 +11,8 @@ Design summary (strictly isolated from decode kernels):
     * TMA-first back-to-back TMA-A + TMA-B across K=128 pairs with 2-arrival
       mbarrier + K=128 pair SF register reuse (-50% global SF loads).
     * Hoisted ``tma_store_pipeline.producer_tail()`` outside persistent loop.
-    * ``L2::evict_first`` cache policy on C TMA stores when ``c_bytes >= 64 MiB``.
+    * ``L2::evict_first`` cache policy on C TMA stores when ``c_bytes >= evict_c_threshold_bytes``
+      (``(2 * l2_cache_bytes) // 3``: 64 MiB on 96 MiB SM120, 16 MiB on 24 MiB SM121).
     * Non-pow2 zero-phantom L2 strip swizzling (25->5, 20->5, 7->7, 6->6) with
       ``swizzle=1`` preserved in the candidate race set.
     * 288-thread ``atom_shape=(2,4,1)`` (1-slot B + register-neutral half-A
@@ -390,8 +391,10 @@ class Prefill128x256Mxfp8Kernel:
         self.use_pdl = bool(self.use_streamk and resolved_pdl)
         self.quantize_c = bool(quantize_c)
         self.quantize_c_write_scale_rows = bool(quantize_c_write_scale_rows)
-        self.evict_c_threshold_bytes = evict_c_threshold_bytes(
-            l2_cache_bytes=l2_cache_bytes
+        self.evict_c_threshold_bytes = (
+            _EVICT_C_THRESHOLD_BYTES
+            if self.quantize_c
+            else evict_c_threshold_bytes(l2_cache_bytes=l2_cache_bytes)
         )
         # Certified SM120 defaults:
         # - runtime-opaque 241 k_len + unified SK-guarded CFG for v15_241_DP
@@ -2865,7 +2868,6 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         swiglu_beta: float = 0.0,
         clamp_after_silu: bool = False,
         round_silu: bool = False,
-        l2_cache_bytes: Optional[int] = None,
     ):
         super().__init__(
             sf_vec_size=sf_vec_size,
@@ -2876,7 +2878,6 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
             use_pdl=use_pdl,
             quantize_c=True,
             quantize_c_write_scale_rows=quantize_c_write_scale_rows,
-            l2_cache_bytes=l2_cache_bytes,
         )
         self._has_limit = swiglu_limit is not None
         self._limit = 0.0 if swiglu_limit is None else float(swiglu_limit)

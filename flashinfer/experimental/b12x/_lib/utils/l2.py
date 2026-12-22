@@ -21,10 +21,13 @@ their source fingerprints.
 
 from __future__ import annotations
 
+import os
 import sys
 
 DEFAULT_L2_CACHE_BYTES = 96 << 20
 DEFAULT_SM121_L2_CACHE_BYTES = 24 << 20
+
+_CUDA_L2_CACHE: dict[int, tuple[int | None, tuple[int, int] | None]] = {}
 
 
 def _parse_compute_capability(value: object) -> tuple[int, int] | None:
@@ -102,12 +105,7 @@ def _parse_cuda_ordinal(device: object) -> tuple[bool, int | None]:
     return False, None
 
 
-def _default_cuda_ordinal(torch_mod: object) -> int | None:
-    cuda_mod = getattr(torch_mod, "cuda", None)
-    if cuda_mod is None:
-        return None
-    if cuda_mod.is_initialized():
-        return int(cuda_mod.current_device())
+def _offline_compile_ordinal() -> int | None:
     compiler = sys.modules.get("b12x._lib.compiler") or sys.modules.get(
         "flashinfer.experimental.b12x._lib.compiler"
     )
@@ -115,7 +113,27 @@ def _default_cuda_ordinal(torch_mod: object) -> int | None:
         offline = getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
         if type(offline) is int and offline >= 0:
             return offline
+    env_ordinal = os.environ.get("B12X_OFFLINE_COMPILE_DEVICE_ORDINAL")
+    if env_ordinal and env_ordinal.isdigit():
+        return int(env_ordinal)
     return None
+
+
+def _default_cuda_ordinal(torch_mod: object) -> int | None:
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    if cuda_mod is None:
+        return None
+    if cuda_mod.is_initialized():
+        return int(cuda_mod.current_device())
+    return _offline_compile_ordinal()
+
+
+def _is_unpatched_torch_get_device_properties(fn: object) -> bool:
+    return (
+        getattr(fn, "__module__", None) == "torch.cuda"
+        and getattr(fn, "__qualname__", None) == "get_device_properties"
+        and _offline_compile_ordinal() is None
+    )
 
 
 def _query_cuda_l2_cache_bytes(
@@ -132,7 +150,13 @@ def _query_cuda_l2_cache_bytes(
         idx = _default_cuda_ordinal(torch) if ordinal is None else int(ordinal)
         if idx is None:
             return None, None
-        props = torch.cuda.get_device_properties(idx)
+        get_props = torch.cuda.get_device_properties
+        use_cache = _is_unpatched_torch_get_device_properties(get_props)
+        if use_cache:
+            cached = _CUDA_L2_CACHE.get(idx)
+            if cached is not None:
+                return cached
+        props = get_props(idx)
     except (AssertionError, RuntimeError, ValueError, TypeError, AttributeError):
         return None, None
 
@@ -142,11 +166,17 @@ def _query_cuda_l2_cache_bytes(
     if type(major) is int and type(minor) is int and major >= 0 and minor >= 0:
         prop_cap = (major, minor)
 
+    l2_val: int | None = None
     for attr in ("L2_cache_size", "l2_cache_size"):
         val = getattr(props, attr, None)
         if type(val) is int and val > 0:
-            return val, prop_cap
-    return None, prop_cap
+            l2_val = val
+            break
+
+    result = (l2_val, prop_cap)
+    if use_cache:
+        _CUDA_L2_CACHE[idx] = result
+    return result
 
 
 def resolve_l2_cache_bytes(
@@ -164,8 +194,14 @@ def resolve_l2_cache_bytes(
        ``device.identity``.
     3. Live ``torch.cuda.get_device_properties(ordinal).L2_cache_size`` when
        ``device`` names a CUDA device, or when ``device`` and
-       ``compute_capability`` are both omitted and a CUDA device is active.
-    4. Architecture fallback: 24 MiB on ``(12, 1)``, 96 MiB otherwise.
+       ``compute_capability`` are both omitted and CUDA is already initialized
+       (or an offline compile worker ordinal is pinned). Index-less ``"cuda"``,
+       ``torch.device("cuda")``, and ``None`` never trigger CUDA lazy
+       initialization on an uninitialized runtime.
+    4. Architecture fallback: 24 MiB on ``(12, 1)``, 96 MiB otherwise. When a
+       live CUDA device probe supplies ``(major, minor)`` but reports a
+       non-positive ``L2_cache_size``, the probed capability takes precedence
+       over a caller-supplied fallback ``compute_capability``.
 
     Abstract descriptors such as ``DeviceIdentity`` never probe local host CUDA
     hardware when they do not carry a CUDA device specifier.
@@ -197,7 +233,7 @@ def resolve_l2_cache_bytes(
             queried_l2, prop_cap = _query_cuda_l2_cache_bytes(ordinal)
             if queried_l2 is not None:
                 return queried_l2
-            if cap is None:
+            if prop_cap is not None:
                 cap = prop_cap
         return default_l2_cache_bytes_for_capability(cap)
 
@@ -211,7 +247,14 @@ def resolve_l2_cache_bytes(
 
 
 def get_l2_cache_size(device: object | None = None) -> int:
-    """Return the L2 cache size in bytes for ``device`` (or active CUDA device)."""
+    """Return the L2 cache size in bytes for ``device``.
+
+    Passing an explicit CUDA ordinal (e.g. ``0`` or ``torch.device("cuda", 0)``)
+    queries that device when CUDA is available. Passing ``None``, ``"cuda"``, or
+    ``torch.device("cuda")`` queries the current device only when CUDA is
+    already initialized (or an offline compile worker ordinal is pinned) and
+    never triggers CUDA lazy initialization.
+    """
     return resolve_l2_cache_bytes(device)
 
 

@@ -17,7 +17,7 @@ from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import ScratchBufferSpec, scratch_tensor
-from b12x._lib.utils.l2 import DEFAULT_SM121_L2_CACHE_BYTES, resolve_l2_cache_bytes
+from b12x._lib.utils.l2 import resolve_l2_cache_bytes
 from b12x.preparation import (
     FrozenMapping,
     Knob,
@@ -116,7 +116,6 @@ def _validate_config(query, config, device):
 _PREFILL_MIN_GROUPS_PER_TASK = 8
 _SM120_DIRECT_ROUTES_MAX = 192
 _SM121_DIRECT_ROUTES_MAX = 192
-_SM121_SHARED_EXCEPTIONS_MAX_OUTPUT_BYTES = DEFAULT_SM121_L2_CACHE_BYTES
 
 
 def _is_sm120(device) -> bool:
@@ -129,8 +128,8 @@ def _is_sm121(device) -> bool:
 
 def _active_output_bytes(query: CsfExpansionQuery) -> int:
     # Worst-case expanded scale output bytes (1 byte per expanded scale element).
-    # Compressed exception and prefix record pages are excluded from this
-    # empirical 24 MiB threshold.
+    # Compressed exception and prefix record pages are excluded from the L2
+    # output-bytes comparison.
     experts = query.first[6]
     active_experts = min(query.routes, experts)
     bytes_per_expert = (

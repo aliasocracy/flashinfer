@@ -40,6 +40,7 @@ def _storage_nbytes(m: int, k: int) -> int:
 
 def _lowering(query, device):
     from b12x._lib.dense_gemm.preparation import _lower_dense_gemm
+    from b12x._lib.utils.l2 import resolve_l2_cache_bytes
 
     m, k, n = query.max_tokens, query.in_features, query.out_features
     a_dtype = torch.float8_e4m3fn if query.activation_format == "e4m3" else torch.uint8
@@ -91,6 +92,7 @@ def _lowering(query, device):
         a_fmt=query.activation_format,
         b_fmt=query.weight_format,
         row_scale=row_scale,
+        l2_cache_bytes=resolve_l2_cache_bytes(device),
     )
 
 
