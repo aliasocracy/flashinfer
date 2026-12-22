@@ -431,7 +431,11 @@ configuration. A `P8LaunchConfig` passed to `plan_execution` pins the choice
 and skips the race. The resident-grid cap has one owner per value: a cap
 configuration `0` selects the runtime's `grid_policy`, and a runtime built with
 `mac_override` pins its cap, which wins over any raced cap (the race then keeps
-the cap axis at `0` and rejects a configuration that names another).
+the cap axis at `0` and rejects a configuration that names another). Under
+`default` autotune effort, devices with `sm_count <= 128` race SM-relative
+sub-grid caps (`sm_count // 2` and `3 * sm_count // 4`) alongside `0` and full
+residency; on `0 < sm_count <= 64`, `mac=0` and `mac=sm_count` clamp identically
+and are deduplicated across `default` and `audit` efforts.
 
 Each capacity declares the arms its calls reach: three for the serving tile
 policy, because 1 and 2 tokens take the same direct arm (`select_tile(1)[0]`

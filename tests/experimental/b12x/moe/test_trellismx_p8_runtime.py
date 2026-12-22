@@ -2133,6 +2133,14 @@ def test_the_autotuner_races_the_p8_launch_configurations(gpu_layer3, tmp_path) 
             warmup_token_counts=(),
         )
 
+    from b12x.moe.fused_moe.trellismx_p8 import _p8_default_macs
+
+    sm_count = int(identity.sm_count)
+    default_legal_macs = _p8_default_macs(sm_count, ladder)
+    dedup_top = {top} if 0 < sm_count <= 64 else set()
+    default_macs = default_legal_macs - dedup_top
+    audit_macs = set(ladder) - dedup_top
+
     plan = moe.plan_execution(experts=gpu_layer3.attached, capacity=capacity())
     candidates = [config for _, config in plan.contract.choices(plan.query, identity)]
     # The direct arm's 16-row call reaches 128 routed rows, so the 128-row
@@ -2148,13 +2156,13 @@ def test_the_autotuner_races_the_p8_launch_configurations(gpu_layer3, tmp_path) 
         for tile in (0, 32)
         for stages in (2, 3)
         for warps in (4, 8)
-        for mac in (0, top)
+        for mac in default_macs
     }
-    assert len(expected) == 16
-    assert len(candidates) == 16
+    assert len(expected) == 8 * len(default_macs)
+    assert len(candidates) == len(expected)
     assert set(candidates) == expected
     assert P8LaunchConfig.serving() in candidates
-    # The audit effort races every rung of the resident-grid axis.
+    # The audit effort races every distinct rung of the resident-grid axis.
     with autotune_effort("audit"):
         audit_plan = moe.plan_execution(
             experts=gpu_layer3.attached, capacity=capacity()
@@ -2162,8 +2170,8 @@ def test_the_autotuner_races_the_p8_launch_configurations(gpu_layer3, tmp_path) 
     audit = [
         config for _, config in audit_plan.contract.choices(audit_plan.query, identity)
     ]
-    assert len(audit) == 8 * len(ladder)
-    assert {config.mac for config in audit} == set(ladder)
+    assert len(audit) == 8 * len(audit_macs)
+    assert {config.mac for config in audit} == audit_macs
     assert set(audit) == {
         P8LaunchConfig(
             direct_tile_m=tile,
@@ -2175,7 +2183,7 @@ def test_the_autotuner_races_the_p8_launch_configurations(gpu_layer3, tmp_path) 
         for tile in (0, 32)
         for stages in (2, 3)
         for warps in (4, 8)
-        for mac in ladder
+        for mac in audit_macs
     }
 
     def call(state):
@@ -2277,7 +2285,7 @@ def test_the_autotuner_races_the_p8_launch_configurations(gpu_layer3, tmp_path) 
     expected_crossover = {
         P8LaunchConfig(arm="auto", grouped_tile_m=tile, mac=mac)
         for tile in (0, 64)
-        for mac in (0, top)
+        for mac in default_macs
     } | {
         P8LaunchConfig(
             arm="direct",
@@ -2290,10 +2298,10 @@ def test_the_autotuner_races_the_p8_launch_configurations(gpu_layer3, tmp_path) 
         for tile in (0, 32)
         for stages in (2, 3)
         for warps in (4, 8)
-        for mac in (0, top)
+        for mac in default_macs
     }
     assert set(crossover_candidates) == expected_crossover
-    assert len(crossover_candidates) == 20
+    assert len(crossover_candidates) == 10 * len(default_macs)
 
     # Above the crossover band (M > 32), the grouped capacity races only the
     # grouped arm's tiles, and its candidates hold the quantized activation
@@ -2322,9 +2330,9 @@ def test_the_autotuner_races_the_p8_launch_configurations(gpu_layer3, tmp_path) 
     assert set(grouped_candidates) == {
         P8LaunchConfig(grouped_tile_m=tile, mac=mac)
         for tile in (0, 64)
-        for mac in (0, top)
+        for mac in default_macs
     }
-    assert len(grouped_candidates) == 4
+    assert len(grouped_candidates) == 2 * len(default_macs)
     grouped_reference = trellismx_moe_reference(
         grouped_x.cpu(),
         grouped_ids.cpu(),
@@ -2420,17 +2428,18 @@ def test_the_autotuner_races_the_p8_launch_configurations(gpu_layer3, tmp_path) 
         assert record["coverage"]["measured_count"] == len(candidates)
         # The space the race enumerated: every geometry combination of the
         # direct arm, both carrier strides before the correctness predicate,
-        # and every rung of the resident-grid axis. The default effort keeps
-        # two rungs (the policy and the bound); the audit effort admits all.
+        # and every rung of the resident-grid axis. Legal counts precede
+        # equivalence deduplication, while effective_count and candidates
+        # reflect deduplicated configs.
         assert record["coverage"]["cartesian_count"] == 16 * len(ladder)
-        assert record["coverage"]["legal_count"] == 16
-        assert record["coverage"]["effective_count"] == 16
+        assert record["coverage"]["legal_count"] == 8 * len(default_legal_macs)
+        assert record["coverage"]["effective_count"] == 8 * len(default_macs)
         assert record["coverage"]["legal_by_effort"] == {
-            "default": 16,
+            "default": 8 * len(default_legal_macs),
             "audit": 8 * len(ladder),
         }
         assert {item["admission"] for item in record["candidates"]} == {"default"}
-        assert {item["config"]["mac"] for item in record["candidates"]} == {0, top}
+        assert {item["config"]["mac"] for item in record["candidates"]} == default_macs
         measured = [
             item for item in record["candidates"] if item["latency_us"] is not None
         ]

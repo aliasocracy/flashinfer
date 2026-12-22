@@ -2221,7 +2221,7 @@ def _p8_default_macs(sm_count: int, macs: tuple[int, ...]) -> frozenset[int]:
 
 def _p8_equivalence_key(
     query: TrellisMxP8Query, device, config: P8LaunchConfig
-) -> tuple[object, ...]:
+) -> FrozenMapping:
     """Deduplicate mac encodings that resolve to the same runtime grid cap.
 
     On 0 < sm_count <= 64 (including 40-, 44-, and 48-SM SM121 variants and
@@ -2234,16 +2234,9 @@ def _p8_equivalence_key(
     effective_mac = int(config.mac)
     if not int(query.mac_pin) and 0 < sm_count <= 64 and effective_mac in (0, sm_count):
         effective_mac = sm_count
-    return (
-        config.backend,
-        config.arm,
-        config.direct_tile_m,
-        config.grouped_tile_m,
-        config.fc1_pipeline_stages,
-        config.fc1_warps,
-        config.rp2_stride,
-        effective_mac,
-    )
+    payload = config.to_dict()
+    payload["mac"] = effective_mac
+    return FrozenMapping(payload)
 
 
 # Measured SM121 (GB10, 48 SMs) direct-arm and grouped-arm default bounds.
@@ -2444,7 +2437,8 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
         predicates=(stride_fits, arm_axes_consistent),
         efficiency_predicates=(
             # The serving grid policy, full residency bound, and SM-relative
-            # sub-grid rungs when sm_count <= 128; audit races the full ladder.
+            # sub-grid rungs when sm_count <= 128; audit races the full ladder
+            # (modulo mac=0/sm_count deduplication on sm_count <= 64).
             lambda p: p["mac"] in default_macs,
         ),
         autotune_effort=query.autotune_effort,

@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import ast
 import inspect
 import tempfile
-import textwrap
 
 import pytest
 import torch
@@ -74,8 +72,10 @@ def _make_query(
     )
 
 
-def test_p8_m32_persistent_kernels_scale_grid_from_max_active_clusters() -> None:
-    """policy_m32_fc1, policy_m32_fc2, and direct_m32_fc2 launch grids from max_active_clusters."""
+def test_p8_m32_persistent_kernels_scale_grid_from_max_active_clusters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """policy_m32_fc1, policy_m32_fc2, and direct_m32_fc2 launch (1, 1, max(1, mac) * 2) at min_blocks_per_mp=2."""
     from b12x.moe._shared.p8.kernels import (
         direct_m32_fc2,
         policy_m32_fc1,
@@ -83,39 +83,102 @@ def test_p8_m32_persistent_kernels_scale_grid_from_max_active_clusters() -> None
     )
 
     targets = (
-        policy_m32_fc1.P8CoupledPrefillFC1Kernel,
-        policy_m32_fc2.P8CoupledPrefillFC2Kernel,
-        direct_m32_fc2.P8SmallMPhase2Kernel,
+        (policy_m32_fc1, policy_m32_fc1.P8CoupledPrefillFC1Kernel),
+        (policy_m32_fc2, policy_m32_fc2.P8CoupledPrefillFC2Kernel),
+        (direct_m32_fc2, direct_m32_fc2.P8SmallMPhase2Kernel),
     )
-    for cls in targets:
-        src = textwrap.dedent(inspect.getsource(cls.__call__))
-        tree = ast.parse(src)
-        launch_calls = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "launch"
-        ]
-        assert len(launch_calls) == 1, f"{cls.__qualname__} expected 1 launch call"
-        grid_kw = next(
-            (kw.value for kw in launch_calls[0].keywords if kw.arg == "grid"),
-            None,
-        )
-        assert isinstance(grid_kw, ast.Tuple) and len(grid_kw.elts) == 3
-        grid_z = grid_kw.elts[2]
-        assert not isinstance(grid_z, ast.Constant), (
-            f"{cls.__qualname__} still launches a hardcoded grid_z constant"
-        )
-        # Confirm max_active_clusters is referenced inside __call__ (not ignored).
-        loaded_names = {
-            node.id
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
-        }
-        assert "max_active_clusters" in loaded_names, (
-            f"{cls.__qualname__}.__call__ ignores max_active_clusters"
-        )
+    for mod, cls in targets:
+        monkeypatch.setattr(mod, "Int32", int)
+        if hasattr(mod, "cute"):
+            monkeypatch.setattr(
+                mod.cute, "recast_tensor", lambda tensor, _dtype: tensor
+            )
+
+        raw_call = inspect.unwrap(cls.__call__)
+        sig = inspect.signature(raw_call)
+        param_names = list(sig.parameters)[1:]  # exclude self
+        mac_idx = param_names.index("max_active_clusters")
+
+        for mac in (0, 1, 40, 48, 188):
+            recorded: dict[str, object] = {}
+
+            class _Launcher:
+                def launch(self, **kwargs) -> None:
+                    recorded.update(kwargs)
+
+            class _Stub:
+                threads_per_cta = 128
+
+                def kernel(self, *_args):
+                    return _Launcher()
+
+            args = [None] * len(param_names)
+            args[mac_idx] = mac
+            raw_call(_Stub(), *args)
+            assert recorded["grid"] == (1, 1, max(1, mac) * 2), (
+                f"{cls.__qualname__} mac={mac}: got grid={recorded.get('grid')}"
+            )
+            assert recorded["min_blocks_per_mp"] == 2, (
+                f"{cls.__qualname__} mac={mac}: got min_blocks_per_mp={recorded.get('min_blocks_per_mp')}"
+            )
+
+
+@pytest.mark.parametrize("sm_count", (40, 48, 84, 170, 188))
+def test_p8_runtime_race_coverage_and_ledger_counts_across_sm_counts(
+    sm_count: int,
+) -> None:
+    """CPU verification of P8_TUNING coverage and legal_by_effort formulas used by runtime race tests."""
+    from b12x.preparation._ledger import admission_levels
+    from b12x.preparation.tuning import CandidateIterator
+
+    dev = DeviceIdentity(
+        "nvidia", (12, 1) if sm_count <= 64 else (12, 0), sm_count, f"SM-{sm_count}"
+    )
+    ladder = _mac_ladder(sm_count)
+    top = ladder[-1]
+    default_legal_macs = _p8_default_macs(sm_count, ladder)
+    dedup_top = {top} if 0 < sm_count <= 64 else set()
+    default_macs = default_legal_macs - dedup_top
+    audit_macs = set(ladder) - dedup_top
+
+    # Direct band M=16, top_k=8 (128 routed rows -> only rp2_stride=192 legal; 8 compile geometries).
+    q16 = _make_query(num_tokens=16, direct_tokens=16, autotune_effort="default")
+    cfg_obj = P8_TUNING.configure(q16, device=dev)
+    iterator = CandidateIterator(cfg_obj)
+    candidates = list(iterator)
+    assert len(candidates) == 8 * len(default_macs)
+    assert {cfg.mac for _, cfg in candidates} == default_macs
+    assert iterator.cartesian_count == 16 * len(ladder)
+    assert iterator.legal_count == 8 * len(default_legal_macs)
+    assert iterator.effective_count == 8 * len(default_macs)
+
+    levels, counts = admission_levels(
+        cfg_obj.space,
+        candidates,
+        cartesian_count=iterator.cartesian_count,
+    )
+    assert set(levels) == {"default"}
+    assert counts == {
+        "default": 8 * len(default_legal_macs),
+        "audit": 8 * len(ladder),
+    }
+
+    q16_audit = _make_query(num_tokens=16, direct_tokens=16, autotune_effort="audit")
+    audit_candidates = [cfg for _, cfg in P8_TUNING.choices(q16_audit, dev)]
+    assert len(audit_candidates) == 8 * len(audit_macs)
+    assert {cfg.mac for cfg in audit_candidates} == audit_macs
+
+    # Crossover band M=17 (2 grouped + 8 direct = 10 compile geometries).
+    q17 = _make_query(num_tokens=17, direct_tokens=16, autotune_effort="default")
+    c17 = [cfg for _, cfg in P8_TUNING.choices(q17, dev)]
+    assert len(c17) == 10 * len(default_macs)
+    assert {cfg.mac for cfg in c17} == default_macs
+
+    # Grouped band M=33 (2 grouped tiles).
+    q33 = _make_query(num_tokens=33, direct_tokens=16, autotune_effort="default")
+    c33 = [cfg for _, cfg in P8_TUNING.choices(q33, dev)]
+    assert len(c33) == 2 * len(default_macs)
+    assert {cfg.mac for cfg in c33} == default_macs
 
 
 @pytest.mark.parametrize(
