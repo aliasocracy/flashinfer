@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 from contextlib import nullcontext
 import inspect
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import textwrap
@@ -191,21 +193,77 @@ def test_exl3_mxfp8_smem_and_stages_contract() -> None:
         exl3_mx.Exl3MxFC2Kernel16W(top_k=8, trellis_bits=3)
 
 
-def _find_ptxas() -> str | None:
-    found = shutil.which("ptxas")
-    if found:
-        return found
-    for candidate in ("/usr/local/cuda/bin/ptxas", "/usr/local/cuda-13.0/bin/ptxas"):
-        if Path(candidate).is_file():
+_PTXAS_MIN_VERSION = (12, 9)
+
+
+def _ptxas_version(path: str) -> tuple[int, int]:
+    text = subprocess.run(
+        [path, "--version"], capture_output=True, text=True, check=True
+    ).stdout
+    match = re.search(r"release (\d+)\.(\d+)", text)
+    return (int(match[1]), int(match[2])) if match else (0, 0)
+
+
+def _find_ptxas(min_version: tuple[int, int] = _PTXAS_MIN_VERSION) -> str | None:
+    candidates: list[str | None] = []
+    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    if cuda_home:
+        candidates.append(str(Path(cuda_home) / "bin" / "ptxas"))
+    candidates.extend(
+        [
+            shutil.which("ptxas"),
+            "/usr/local/cuda/bin/ptxas",
+            "/usr/local/cuda-13.0/bin/ptxas",
+            "/usr/local/cuda-13.2/bin/ptxas",
+        ]
+    )
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen or not os.access(candidate, os.X_OK):
+            continue
+        seen.add(candidate)
+        try:
+            version = _ptxas_version(candidate)
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        if version >= min_version:
             return candidate
     return None
+
+
+def test_find_ptxas_requires_cuda_12_9_or_newer(monkeypatch, tmp_path: Path) -> None:
+    old_bin = tmp_path / "cuda-12.8" / "bin" / "ptxas"
+    new_bin = tmp_path / "cuda-12.9" / "bin" / "ptxas"
+    for path in (old_bin, new_bin):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+
+    versions = {
+        str(old_bin): "Cuda compilation tools, release 12.8, V12.8.93\n",
+        str(new_bin): "Cuda compilation tools, release 12.9, V12.9.41\n",
+    }
+
+    def fake_run(cmd, **_kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=versions[cmd[0]], stderr="")
+
+    monkeypatch.setenv("CUDA_HOME", str(tmp_path / "cuda-12.8"))
+    monkeypatch.delenv("CUDA_PATH", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda _name: str(new_bin))
+    monkeypatch.setattr(os, "access", lambda p, _m: str(p) in versions)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert _find_ptxas() == str(new_bin)
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    assert _find_ptxas() is None
 
 
 @pytest.mark.parametrize("target", ["sm_120", "sm_121"])
 def test_streaming_u32_ptx_assembles_for_sm12x(tmp_path: Path, target: str) -> None:
     ptxas = _find_ptxas()
     if ptxas is None:
-        pytest.skip("ptxas not available in CPU environment")
+        pytest.skip("ptxas >= 12.9 not available in CPU environment")
 
     policy_ptx, _, _ = _extract_ptx_template(shared_create_l2_evict_first_policy)
     load_ptx, _, _ = _extract_ptx_template(exl3_mx._ld_global_nc_noalloc_l2_hint_u32)
@@ -263,7 +321,7 @@ def test_exl3_mxfp8_evict_first_gpu_execution_and_parity() -> None:
     sms = int(get_num_sm(device))
     stream = current_cuda_stream()
 
-    H, I, E, K, bits, m = 512, 128, 8, 2, 2, 513
+    H, I, E, K, bits, m = 512, 256, 8, 2, 2, 513
     launches = erl.compile_exl3_roofline_launches(
         capacity_tokens=m,
         hidden_size=H,
@@ -457,4 +515,5 @@ def test_exl3_mxfp8_evict_first_gpu_execution_and_parity() -> None:
         stream,
     )
     torch.cuda.synchronize()
+    assert bool((inter_s3.view(torch.int32) != 0x7FC00000).any().item())
     assert torch.equal(inter_s3, inter_s2)
