@@ -450,6 +450,22 @@ def test_dsmem_kill_switch_in_tuning_and_compile(monkeypatch) -> None:
             0, 5120, 384, 8, max_rows=32, split_k=4, use_dsmem=True
         )
 
+    # Blank values treat the toggle as unset; unrecognized strings fail closed with ValueError.
+    monkeypatch.setenv("B12X_SM120_DSMEM_SPLIT", "   ")
+    assert (
+        FusedRouterTopKQuery(
+            hidden=5120, experts=384, top_k=8, max_rows=32
+        ).dsmem_allowed
+        is True
+    )
+    monkeypatch.setenv("B12X_SM120_DSMEM_SPLIT", "falsee")
+    with pytest.raises(ValueError, match="invalid boolean env value"):
+        FusedRouterTopKQuery(hidden=5120, experts=384, top_k=8, max_rows=32)
+    with pytest.raises(ValueError, match="invalid boolean env value"):
+        mod.compile_fused_router_topk(
+            0, 5120, 384, 8, max_rows=32, split_k=4, use_dsmem=True
+        )
+
 
 def test_compile_key_and_cache_distinctness_across_knobs(monkeypatch) -> None:
     """Distinct (split_k, use_dsmem, warps, use_pdl, max_rows, bias_dtype) yield distinct keys."""
@@ -604,6 +620,7 @@ def test_plan_fused_router_topk_compile_jobs_memory_and_ineligibility(
     mem_sk5 = plan._memory_requirements(cfg_sk5, detected)
     assert len(mem_sk5.scratch) == 1
     assert mem_sk5.scratch[0].nbytes == expected_bytes
+    assert mem_sk5.scratch[0].alignment == 16
 
     # SelectionCache query encoding separates dsmem_allowed=True vs False.
     q_disabled = replace(q, dsmem_allowed=False)

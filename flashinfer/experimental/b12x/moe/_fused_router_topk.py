@@ -2176,6 +2176,7 @@ def plan_fused_router_topk(
                     "moe.fused_router_topk.partials",
                     nbytes=nbytes,
                     device=torch.device("cuda", device.ordinal),
+                    alignment=16,
                 ),
             ),
         )

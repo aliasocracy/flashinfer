@@ -57,11 +57,15 @@ def _parse_bool_env(value: str | None) -> bool | None:
     if value is None:
         return None
     normalized = value.strip().lower()
+    if not normalized:
+        return None
     if normalized in _TRUE_ENV_VALUES:
         return True
     if normalized in _FALSE_ENV_VALUES:
         return False
-    return None
+    raise ValueError(
+        f"invalid boolean env value: {value!r}; expected one of 0/1/true/false/yes/no/on/off"
+    )
 
 
 def _dsmem_env_disabled() -> bool:
