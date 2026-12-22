@@ -85,13 +85,40 @@ from b12x._lib.intrinsics.sync import (
     st_global_release_i32,
 )
 from b12x._lib.utils.device import require_min_compute_sms
+from b12x._lib.utils.l2 import (
+    DEFAULT_L2_CACHE_BYTES,
+    l2_working_set_threshold_bytes,
+    resolve_l2_cache_bytes,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.scale_layout import (
     sm120_make_smem_layout_sfa,
     sm120_make_smem_layout_sfb,
 )
 
-_EVICT_C_THRESHOLD_BYTES = 64 * 1024 * 1024  # 64 MiB
+_EVICT_C_THRESHOLD_BYTES = l2_working_set_threshold_bytes(
+    DEFAULT_L2_CACHE_BYTES
+)  # 64 MiB on 96 MiB L2
+
+
+def evict_c_threshold_bytes(
+    device: object | None = None,
+    *,
+    l2_cache_bytes: Optional[int] = None,
+    compute_capability: Optional[tuple[int, int]] = None,
+) -> int:
+    """Return the ``L2::evict_first`` C-store threshold ``(2 * l2) // 3`` in bytes.
+
+    Equals 64 MiB on 96 MiB SM120, 16 MiB on 24 MiB SM121 (GB10), and 32 MiB on
+    48 MiB SM120 SKUs.
+    """
+    resolved_l2 = resolve_l2_cache_bytes(
+        device,
+        compute_capability=compute_capability,
+        l2_cache_size=l2_cache_bytes,
+    )
+    return l2_working_set_threshold_bytes(resolved_l2)
+
 
 # 288-thread Hybrid DP + Tail-Wave / 2-Wave Stream-K constants (transient workspace only).
 STREAMK_SLOT_FLOATS = 128 * 256  # 32,768 FP32 elements per Stream-K tile
@@ -336,6 +363,7 @@ class Prefill128x256Mxfp8Kernel:
         quantize_c: bool = False,
         quantize_c_write_scale_rows: bool = True,
         b_pingpong: bool = True,
+        l2_cache_bytes: Optional[int] = None,
     ):
         if sf_vec_size != 32:
             raise ValueError(
@@ -362,6 +390,9 @@ class Prefill128x256Mxfp8Kernel:
         self.use_pdl = bool(self.use_streamk and resolved_pdl)
         self.quantize_c = bool(quantize_c)
         self.quantize_c_write_scale_rows = bool(quantize_c_write_scale_rows)
+        self.evict_c_threshold_bytes = evict_c_threshold_bytes(
+            l2_cache_bytes=l2_cache_bytes
+        )
         # Certified SM120 defaults:
         # - runtime-opaque 241 k_len + unified SK-guarded CFG for v15_241_DP
         # - 187-tile tail cap + 2-wave Stream-K
@@ -2198,7 +2229,7 @@ class Prefill128x256Mxfp8Kernel:
             * Int64(2)
         )
         c_store_policy = Int64(create_l2_evict_normal_policy())
-        if c_bytes >= Int64(_EVICT_C_THRESHOLD_BYTES):
+        if c_bytes >= Int64(self.evict_c_threshold_bytes):
             c_store_policy = Int64(create_l2_evict_first_policy())
 
         gC_mnl_slice = gC_mnl[(None, None, tile_m, tile_n, tile_l)]
@@ -2834,6 +2865,7 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         swiglu_beta: float = 0.0,
         clamp_after_silu: bool = False,
         round_silu: bool = False,
+        l2_cache_bytes: Optional[int] = None,
     ):
         super().__init__(
             sf_vec_size=sf_vec_size,
@@ -2844,6 +2876,7 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
             use_pdl=use_pdl,
             quantize_c=True,
             quantize_c_write_scale_rows=quantize_c_write_scale_rows,
+            l2_cache_bytes=l2_cache_bytes,
         )
         self._has_limit = swiglu_limit is not None
         self._limit = 0.0 if swiglu_limit is None else float(swiglu_limit)

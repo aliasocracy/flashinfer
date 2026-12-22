@@ -17,6 +17,7 @@ from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import ScratchBufferSpec, scratch_tensor
+from b12x._lib.utils.l2 import DEFAULT_SM121_L2_CACHE_BYTES, resolve_l2_cache_bytes
 from b12x.preparation import (
     FrozenMapping,
     Knob,
@@ -115,7 +116,7 @@ def _validate_config(query, config, device):
 _PREFILL_MIN_GROUPS_PER_TASK = 8
 _SM120_DIRECT_ROUTES_MAX = 192
 _SM121_DIRECT_ROUTES_MAX = 192
-_SM121_SHARED_EXCEPTIONS_MAX_OUTPUT_BYTES = 24 * 1024 * 1024
+_SM121_SHARED_EXCEPTIONS_MAX_OUTPUT_BYTES = DEFAULT_SM121_L2_CACHE_BYTES
 
 
 def _is_sm120(device) -> bool:
@@ -173,7 +174,7 @@ def _default_config(query: CsfExpansionQuery, device) -> CsfExpansionConfig:
     shared_exceptions = (
         query.first[2] == 4
         and query.second[2] == 4
-        and _active_output_bytes(query) <= _SM121_SHARED_EXCEPTIONS_MAX_OUTPUT_BYTES
+        and _active_output_bytes(query) <= resolve_l2_cache_bytes(device)
     )
     # On SM121, 1-bit (MXFP4) direct-route planes benefit from doubling work
     # per CTA to groups_per_task=16 (halving grid launch overhead without

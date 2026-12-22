@@ -70,16 +70,19 @@ from b12x._lib.dense_gemm.config import (
     _tile_major_cluster_limit,
 )
 from b12x._lib.dense_gemm._prefill_128x256 import (
+    _EVICT_C_THRESHOLD_BYTES,
     STREAMK_LOCKS_WORDS,
     STREAMK_MIN_K_TILES,
     Prefill128x256Mxfp8Kernel,
     Prefill128x256SwiGLUQuantKernel,
+    evict_c_threshold_bytes,
     prefill_128x256_pdl_enabled,
     require_streamk_min_compute_sms,
     split_streamk_workspace,
     streamk_rem_tiles,
     streamk_should_auto_enable,
 )
+from b12x._lib.utils.l2 import get_l2_cache_size, resolve_l2_cache_bytes
 from b12x._lib.dense_gemm.kernel import DenseGemmKernel
 from b12x._lib.dense_gemm.policy import _select_default_dense_gemm_plan
 
@@ -106,6 +109,20 @@ def _launch_raster_swizzle(launch) -> int:
         launch._n,
         launch._k,
     )
+
+
+def _sm_version_to_capability(
+    sm_version: Optional[str],
+) -> Optional[Tuple[int, int]]:
+    if not isinstance(sm_version, str):
+        return None
+    suffix = sm_version.strip().lower()
+    if suffix.startswith("sm_"):
+        suffix = suffix[3:]
+    suffix = suffix.rstrip("af")
+    if len(suffix) >= 2 and suffix.isdigit():
+        return (int(suffix[:-1]), int(suffix[-1]))
+    return None
 
 
 class _DenseGemmLaunch:
@@ -160,6 +177,7 @@ class _DenseGemmLaunch:
         prefill_atom_241: Optional[bool] = None,
         prefill_streamk: Optional[bool] = None,
         prefill_streamk_pdl: Optional[bool] = None,
+        l2_cache_bytes: Optional[int] = None,
     ):
         self._weight_only = weight_only
         self._weight_codec = weight_codec
@@ -297,6 +315,19 @@ class _DenseGemmLaunch:
                 "dense_gemm (128, 256) tile requires unswapped MXFP8 BK64 TMA "
                 "without split-K, residual/RoPE, PDL, or evict-first"
             )
+        if self._use_prefill_128x256:
+            self._prefill_128x256_l2_cache_bytes: Optional[int] = (
+                resolve_l2_cache_bytes(
+                    compute_capability=_sm_version_to_capability(sm_version),
+                    l2_cache_size=l2_cache_bytes,
+                )
+            )
+            self._prefill_128x256_evict_c_threshold_bytes = evict_c_threshold_bytes(
+                l2_cache_bytes=self._prefill_128x256_l2_cache_bytes
+            )
+        else:
+            self._prefill_128x256_l2_cache_bytes = None
+            self._prefill_128x256_evict_c_threshold_bytes = _EVICT_C_THRESHOLD_BYTES
         if not DenseGemmKernel.can_implement(
             ab_dtype,
             sf_dtype,
@@ -427,16 +458,26 @@ class _DenseGemmLaunch:
         ):
             key = key + (("oob_tile_skip", False),)
         if self._use_prefill_128x256:
-            key = key + (
-                (
-                    "prefill128x256_w323",
-                    self._prefill_128x256_v15,
-                    self._prefill_128x256_atom241,
-                    self._prefill_128x256_streamk,
-                    self._prefill_128x256_streamk_pdl,
-                    self._prefill_128x256_quantize_c,
-                ),
+            prefill_key: tuple[object, ...] = (
+                "prefill128x256_w323",
+                self._prefill_128x256_v15,
+                self._prefill_128x256_atom241,
+                self._prefill_128x256_streamk,
+                self._prefill_128x256_streamk_pdl,
+                self._prefill_128x256_quantize_c,
             )
+            if (
+                not self._quantize_c
+                and self._prefill_128x256_evict_c_threshold_bytes
+                != _EVICT_C_THRESHOLD_BYTES
+            ):
+                prefill_key = prefill_key + (
+                    (
+                        "evict_c_threshold_bytes",
+                        self._prefill_128x256_evict_c_threshold_bytes,
+                    ),
+                )
+            key = key + (prefill_key,)
         return key
 
     @cute.jit
@@ -958,6 +999,7 @@ class _Prefill128x256Launch(_DenseGemmLaunch):
             use_pdl=self._prefill_128x256_streamk_pdl,
             quantize_c=self._quantize_c,
             quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
+            l2_cache_bytes=self._prefill_128x256_l2_cache_bytes,
         )(
             a_tensor,
             b_tensor,
@@ -1073,6 +1115,7 @@ class _StridedAPrefill128x256Launch(_DenseGemmLaunch):
             use_pdl=self._prefill_128x256_streamk_pdl,
             quantize_c=self._quantize_c,
             quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
+            l2_cache_bytes=self._prefill_128x256_l2_cache_bytes,
         )(
             a_tensor,
             b_tensor,
@@ -2520,9 +2563,20 @@ def dense_gemm_fused_quant_a_grouped(
         positions_dtype = cutlass.Int64
         cos_sin_dtype = cutlass.BFloat16
     sm_count = get_active_sm_count(source.device)
+    l2_cache_bytes = (
+        get_l2_cache_size(source.device)
+        if getattr(source.device, "type", None) == "cuda"
+        else None
+    )
     if mma_tiler_mn is None:
         plan = _select_default_dense_gemm_plan(
-            m, n, k, sm_count, is_mxfp8=True, expected_m=expected_m
+            m,
+            n,
+            k,
+            sm_count,
+            is_mxfp8=True,
+            expected_m=expected_m,
+            l2_cache_bytes=l2_cache_bytes,
         )
         if plan.swap_ab or plan.load_path != "tma":
             raise ValueError(
@@ -2542,6 +2596,7 @@ def dense_gemm_fused_quant_a_grouped(
         tile_k=128,
         expected_m=expected_m,
         generalize_mxfp8_split_k=True,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if policy.split_k_slices != 1:
         raise ValueError("fused grouped MXFP8 quantization does not support split-K")
@@ -2907,6 +2962,14 @@ def _get_compiled_dense_gemm(
             prefill_128x256_pdl_enabled(device_ordinal)
             if mma_tiler_mn == (128, 256)
             else False
+        ),
+        l2_cache_bytes=(
+            resolve_l2_cache_bytes(
+                device_ordinal,
+                compute_capability=_sm_version_to_capability(sm_version),
+            )
+            if mma_tiler_mn == (128, 256)
+            else None
         ),
     )
     if (

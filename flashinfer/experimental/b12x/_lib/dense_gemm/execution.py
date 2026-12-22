@@ -45,6 +45,7 @@ from b12x._lib.utils.fp6_geometry import mxfp6_tile_k
 import time
 import torch
 from b12x._lib.dense_gemm._prefill_128x256 import streamk_should_auto_enable
+from b12x._lib.utils.l2 import get_l2_cache_size
 from b12x._lib.dense_gemm.buffers import _cached_alpha_one, _empty_dense_gemm_output
 from b12x._lib.dense_gemm.compile import (
     _get_compiled_dense_gemm,
@@ -139,9 +140,20 @@ def dense_gemm_fused_quant_a(
         raise ValueError(f"B must have shape [N,{k},1], got {tuple(b.shape)}")
     n = int(b.shape[0])
     sm_count = get_active_sm_count(source.device)
+    l2_cache_bytes = (
+        get_l2_cache_size(source.device)
+        if getattr(source.device, "type", None) == "cuda"
+        else None
+    )
     if mma_tiler_mn is None:
         plan = _select_default_dense_gemm_plan(
-            m, n, k, sm_count, is_mxfp8=True, expected_m=expected_m
+            m,
+            n,
+            k,
+            sm_count,
+            is_mxfp8=True,
+            expected_m=expected_m,
+            l2_cache_bytes=l2_cache_bytes,
         )
         if plan.swap_ab or plan.load_path != "tma":
             raise ValueError(
@@ -185,6 +197,7 @@ def dense_gemm_fused_quant_a(
         tile_k=128,
         expected_m=expected_m,
         generalize_mxfp8_split_k=True,
+        l2_cache_bytes=l2_cache_bytes,
     )
     split_k_slices = policy.split_k_slices
     split_k_output = split_k_slices > 1
@@ -378,6 +391,11 @@ def dense_gemm(
     n, _, _ = b_torch.shape
     if sm_count is None:
         sm_count = get_active_sm_count(a_torch.device)
+    l2_cache_bytes = (
+        get_l2_cache_size(a_torch.device)
+        if getattr(a_torch.device, "type", None) == "cuda"
+        else None
+    )
     mxfp6_fmt_a: Optional[str] = None
     mxfp6_fmt_b: Optional[str] = None
     if ab_dtype == "float4_e2m1fn":
@@ -394,7 +412,14 @@ def dense_gemm(
             128
             if block_fp8
             else _select_mxfp8_tile_k(
-                m, n, k, expected_m, sm_count, batch=l, plain_fp8=plain_fp8
+                m,
+                n,
+                k,
+                expected_m,
+                sm_count,
+                batch=l,
+                plain_fp8=plain_fp8,
+                l2_cache_bytes=l2_cache_bytes,
             )
         )
     elif ab_dtype in ("float6_e3m2fn", "float6_e2m3fn"):
@@ -644,6 +669,7 @@ def dense_gemm(
                 n=n,
             ),
             batch=l,
+            l2_cache_bytes=l2_cache_bytes,
         )
         if mma_tiler_mn is None:
             mma_tiler_mn = default_plan.mma_tiler_mn
@@ -792,6 +818,7 @@ def dense_gemm(
         generalize_mxfp8_split_k=(is_mxfp8 and not block_fp8 and not plain_fp8),
         generalize_block_fp8_split_k=block_fp8,
         allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
+        l2_cache_bytes=l2_cache_bytes,
     )
     split_k_all_m = False
     if _split_k_slices_override is not None:
@@ -1040,6 +1067,7 @@ def dense_gemm(
         plain_fp8=plain_fp8,
         is_mxfp6=is_mxfp6,
         swap_ab=swap_ab,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if _quantized_c is not None:
         quant_c_values, quant_c_scale_rows, quant_c_scale_mma = _quantized_c
