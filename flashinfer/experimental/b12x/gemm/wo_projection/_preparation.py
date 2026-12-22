@@ -262,10 +262,9 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     def fused_b(config, device):
         if not use_fused_b:
             return None
-        key = (device.identity, getattr(device, "l2_cache_size", None), config)
+        key = (device.identity, config)
         if key not in fused:
             from b12x._lib.dense_gemm.preparation import _lower_dense_gemm_fused_quant_a
-            from b12x._lib.utils.l2 import resolve_l2_cache_bytes
             from b12x.gemm._preparation import _metadata_operands
             from b12x.gemm._tuning import DenseGemmQuery
 
@@ -320,7 +319,6 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 ),
                 a_inner_span=span,
                 mma_tiler_mn=_fused_b_tile(query, config, device),
-                l2_cache_bytes=resolve_l2_cache_bytes(device),
             )
         return fused[key]
 

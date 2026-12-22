@@ -1096,6 +1096,7 @@ def test_limit_active_sm_count_caps_device_preparation_and_cache_identity(
     monkeypatch.setattr(prep_device, "_DEVICE_UUID_CACHE", {})
     monkeypatch.setattr(prep_device, "_DEVICE_SHARED_MEMORY_CACHE", {})
     monkeypatch.setattr(prep_device, "_DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_L2_CACHE_SIZE_CACHE", {})
 
     # Validation rejects non-positive ints, bools, and non-CUDA devices.
     for bad in (0, -2, True, False):

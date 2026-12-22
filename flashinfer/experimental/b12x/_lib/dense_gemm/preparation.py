@@ -1037,7 +1037,11 @@ def _compile_dense_lowering(payload, device_ordinal):
                 prefill_atom_241=use_241,
                 device_ordinal=device_ordinal,
                 weight_codec=p.weight_codec,
-                l2_cache_bytes=p.l2_cache_bytes,
+                l2_cache_bytes=(
+                    p.l2_cache_bytes
+                    if p.mma_tiler_mn == (128, 256) and not p.quantize_c
+                    else None
+                ),
             )
         programs = {"gemm": gemm}
         if split and not atomic:
@@ -1341,7 +1345,6 @@ def _lower_dense_gemm_fused_quant_a(
     a_inner_span=0,
     mma_tiler_mn=None,
     _atomic_output_precleared=False,
-    l2_cache_bytes=None,
 ) -> _DenseFusedQuantLowering:
     """Lower the existing fused-quant branches without allocation or compilation."""
     grouped = groups is not None
@@ -1422,8 +1425,6 @@ def _lower_dense_gemm_fused_quant_a(
     else:
         head_dim = nope_dim = rope_dim = 0
         positions_dtype, cos_sin_dtype = "int64", "bfloat16"
-    if l2_cache_bytes is None and getattr(source.device, "type", None) == "cuda":
-        l2_cache_bytes = get_l2_cache_size(source.device)
     if mma_tiler_mn is None:
         selected = _select_default_dense_gemm_plan(
             m,
@@ -1432,7 +1433,6 @@ def _lower_dense_gemm_fused_quant_a(
             sm_count,
             is_mxfp8=True,
             expected_m=expected_m,
-            l2_cache_bytes=l2_cache_bytes,
         )
         if selected.swap_ab or selected.load_path != "tma":
             raise ValueError("fused quantization requires the unswapped TMA plan")
@@ -1463,7 +1463,6 @@ def _lower_dense_gemm_fused_quant_a(
         tile_k=128,
         expected_m=expected_m,
         generalize_mxfp8_split_k=True,
-        l2_cache_bytes=l2_cache_bytes,
     )
     if grouped and policy.split_k_slices != 1:
         raise ValueError("grouped fused quantization does not support split-K")

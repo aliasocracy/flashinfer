@@ -106,6 +106,8 @@ def _parse_cuda_ordinal(device: object) -> tuple[bool, int | None]:
 
 
 def _offline_compile_ordinal() -> int | None:
+    # Mirrors b12x._lib.utils.device._default_cuda_ordinal / _offline_compile_active
+    # without importing device.py (which requires torch and cutlass at module scope).
     compiler = sys.modules.get("b12x._lib.compiler") or sys.modules.get(
         "flashinfer.experimental.b12x._lib.compiler"
     )

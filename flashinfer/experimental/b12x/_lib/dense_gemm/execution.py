@@ -62,6 +62,7 @@ from b12x._lib.dense_gemm.config import (
     _dense_gemm_policy_for,
     _prefill_128x256_streamk_enabled,
     _use_direct_sfa_live16,
+    _use_low_sm_dense_tactics,
     logger,
 )
 from b12x._lib.dense_gemm.policy import (
@@ -147,16 +148,9 @@ def dense_gemm_fused_quant_a(
         raise ValueError(f"B must have shape [N,{k},1], got {tuple(b.shape)}")
     n = int(b.shape[0])
     sm_count = get_active_sm_count(source.device)
-    l2_cache_bytes = _cuda_l2_cache_bytes(source.device)
     if mma_tiler_mn is None:
         plan = _select_default_dense_gemm_plan(
-            m,
-            n,
-            k,
-            sm_count,
-            is_mxfp8=True,
-            expected_m=expected_m,
-            l2_cache_bytes=l2_cache_bytes,
+            m, n, k, sm_count, is_mxfp8=True, expected_m=expected_m
         )
         if plan.swap_ab or plan.load_path != "tma":
             raise ValueError(
@@ -200,7 +194,6 @@ def dense_gemm_fused_quant_a(
         tile_k=128,
         expected_m=expected_m,
         generalize_mxfp8_split_k=True,
-        l2_cache_bytes=l2_cache_bytes,
     )
     split_k_slices = policy.split_k_slices
     split_k_output = split_k_slices > 1
@@ -394,7 +387,11 @@ def dense_gemm(
     n, _, _ = b_torch.shape
     if sm_count is None:
         sm_count = get_active_sm_count(a_torch.device)
-    l2_cache_bytes = _cuda_l2_cache_bytes(a_torch.device)
+    l2_cache_bytes = (
+        _cuda_l2_cache_bytes(a_torch.device)
+        if _use_low_sm_dense_tactics(sm_count)
+        else None
+    )
     mxfp6_fmt_a: Optional[str] = None
     mxfp6_fmt_b: Optional[str] = None
     if ab_dtype == "float4_e2m1fn":

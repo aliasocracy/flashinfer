@@ -1211,7 +1211,9 @@ def compile_swiglu_down(
             "alpha_is_one": True,
             "device_ordinal": ordinal,
             "prefill_streamk": False if tactic in _SWIGLU_DOWN_DP_TACTICS else None,
-            "l2_cache_bytes": l2_cache_bytes,
+            "l2_cache_bytes": (
+                l2_cache_bytes if default_plan.mma_tiler_mn == (128, 256) else None
+            ),
         }
         if common["prefill_streamk"] is None and default_plan.mma_tiler_mn == (
             128,

@@ -82,7 +82,7 @@ from b12x._lib.dense_gemm._prefill_128x256 import (
     streamk_rem_tiles,
     streamk_should_auto_enable,
 )
-from b12x._lib.utils.l2 import get_l2_cache_size, resolve_l2_cache_bytes
+from b12x._lib.utils.l2 import resolve_l2_cache_bytes
 from b12x._lib.dense_gemm.kernel import DenseGemmKernel
 from b12x._lib.dense_gemm.policy import _select_default_dense_gemm_plan
 
@@ -109,13 +109,6 @@ def _launch_raster_swizzle(launch) -> int:
         launch._n,
         launch._k,
     )
-
-
-@torch._dynamo.disable
-def _cuda_l2_cache_bytes(device: object) -> Optional[int]:
-    if getattr(device, "type", None) != "cuda":
-        return None
-    return get_l2_cache_size(device)
 
 
 def _sm_version_to_capability(
@@ -2574,16 +2567,9 @@ def dense_gemm_fused_quant_a_grouped(
         positions_dtype = cutlass.Int64
         cos_sin_dtype = cutlass.BFloat16
     sm_count = get_active_sm_count(source.device)
-    l2_cache_bytes = _cuda_l2_cache_bytes(source.device)
     if mma_tiler_mn is None:
         plan = _select_default_dense_gemm_plan(
-            m,
-            n,
-            k,
-            sm_count,
-            is_mxfp8=True,
-            expected_m=expected_m,
-            l2_cache_bytes=l2_cache_bytes,
+            m, n, k, sm_count, is_mxfp8=True, expected_m=expected_m
         )
         if plan.swap_ab or plan.load_path != "tma":
             raise ValueError(
@@ -2603,7 +2589,6 @@ def dense_gemm_fused_quant_a_grouped(
         tile_k=128,
         expected_m=expected_m,
         generalize_mxfp8_split_k=True,
-        l2_cache_bytes=l2_cache_bytes,
     )
     if policy.split_k_slices != 1:
         raise ValueError("fused grouped MXFP8 quantization does not support split-K")

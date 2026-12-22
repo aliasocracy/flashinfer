@@ -159,10 +159,12 @@ def _dense_autotune_geometry(query, device):
         _select_default_dense_gemm_plan,
         _select_mxfp8_tile_k,
     )
+    from b12x._lib.utils.l2 import resolve_l2_cache_bytes
 
     sm_count = _device_sm_count(device)
     if sm_count <= 0:
         return None
+    l2_cache_bytes = resolve_l2_cache_bytes(device)
     m = query.max_tokens
     plan_a = _select_default_dense_gemm_plan(
         m,
@@ -172,6 +174,7 @@ def _dense_autotune_geometry(query, device):
         is_mxfp8=True,
         expected_m=m,
         batch=query.groups,
+        l2_cache_bytes=l2_cache_bytes,
     )
     plan_b = _select_default_dense_gemm_plan(
         m,
@@ -181,6 +184,7 @@ def _dense_autotune_geometry(query, device):
         is_mxfp8=True,
         expected_m=m,
         batch=1,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if (
         plan_a.load_path != "tma"
@@ -190,12 +194,24 @@ def _dense_autotune_geometry(query, device):
     ):
         return None
     def_a_tk = _select_mxfp8_tile_k(
-        m, query.rank, query.group_width, m, sm_count, batch=query.groups
+        m,
+        query.rank,
+        query.group_width,
+        m,
+        sm_count,
+        batch=query.groups,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if plan_a.mma_tiler_mn[0] != 128 and query.group_width % 128 == 0:
         def_a_tk = 128
     def_b_tk = _select_mxfp8_tile_k(
-        m, query.hidden, query.groups * query.rank, m, sm_count, batch=1
+        m,
+        query.hidden,
+        query.groups * query.rank,
+        m,
+        sm_count,
+        batch=1,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if plan_b.mma_tiler_mn[0] != 128 and (query.groups * query.rank) % 128 == 0:
         def_b_tk = 128
@@ -212,6 +228,7 @@ def _dense_autotune_geometry(query, device):
         tile_k=def_a_tk,
         expected_m=m,
         generalize_mxfp8_split_k=True,
+        l2_cache_bytes=l2_cache_bytes,
     )
     policy_b = _dense_gemm_policy_for(
         m=m,
@@ -226,6 +243,7 @@ def _dense_autotune_geometry(query, device):
         tile_k=def_b_tk,
         expected_m=m,
         generalize_mxfp8_split_k=True,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if policy_a.split_k_slices != 1 or policy_b.split_k_slices != 1:
         return None
@@ -270,6 +288,7 @@ def _dense_autotune_geometry(query, device):
                 tile_k=64 if tile == (128, 256) else 128,
                 expected_m=m,
                 generalize_mxfp8_split_k=True,
+                l2_cache_bytes=l2_cache_bytes,
             )
             if p_check.split_k_slices != 1:
                 continue

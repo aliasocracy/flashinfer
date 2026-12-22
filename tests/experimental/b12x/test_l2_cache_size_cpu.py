@@ -857,8 +857,7 @@ def test_offline_compile_pool_and_live_materialize_agree_on_compile_key_and_prog
 
 
 def test_meta_tensor_lowering_propagates_l2_cache_bytes() -> None:
-    """Real device='meta' tensors in gemm and wo_projection preparation must propagate L2 bytes."""
-    from b12x._lib.dense_gemm.preparation import _lower_dense_gemm_fused_quant_a
+    """Real device='meta' tensors in gemm preparation must propagate L2 bytes."""
     from b12x.gemm._preparation import _lower_query
     from b12x.gemm._tuning import DenseGemmQuery
     from b12x.preparation.device import DetectedDevice
@@ -918,31 +917,12 @@ def test_meta_tensor_lowering_propagates_l2_cache_bytes() -> None:
     assert low_fp8_gc.l2_cache_bytes == 96 * _MIB
     assert low_fp8_gc.policy.large_m_unroll is True
 
-    # 3. _lower_dense_gemm_fused_quant_a accepts explicit l2_cache_bytes on real meta tensors.
-    source_meta = torch.empty((4, 4096), dtype=torch.bfloat16, device="meta")
-    b_meta = torch.empty((4096, 4096, 1), dtype=torch.float8_e4m3fn, device="meta")
-    sfb_meta = torch.empty(
-        (32, 4, 32, 4, 32, 1), dtype=torch.float8_e8m0fnu, device="meta"
-    )
-    out_meta = torch.empty((4, 4096, 1), dtype=torch.bfloat16, device="meta")
-    fused_low = _lower_dense_gemm_fused_quant_a(
-        source_meta,
-        b_meta,
-        sfb_meta,
-        sm_count=48,
-        out=out_meta,
-        expected_m=4,
-        l2_cache_bytes=96 * _MIB,
-    )
-    assert fused_low.sm_count == 48
-
 
 def test_l2_cache_memoization_and_dynamo_disable_and_simplifications(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify unpatched-only L2 cache memoization, dynamo disable wrappers, and dead-code cleanup."""
     import inspect
-    from b12x._lib.dense_gemm import compile as dg_compile
     from b12x._lib.dense_gemm import execution as dg_exec
     from b12x._lib.dense_gemm._prefill_128x256 import (
         _EVICT_C_THRESHOLD_BYTES,
@@ -979,12 +959,13 @@ def test_l2_cache_memoization_and_dynamo_disable_and_simplifications(
     assert get_l2_cache_size(0) == 48 * _MIB
     assert l2_mod._CUDA_L2_CACHE == {}
 
-    # 2. Eager dense_gemm / compile helpers are wrapped with @torch._dynamo.disable.
+    # 2. Eager dense_gemm helper is wrapped with @torch._dynamo.disable.
     assert hasattr(dg_exec._cuda_l2_cache_bytes, "__wrapped__")
-    assert hasattr(dg_compile._cuda_l2_cache_bytes, "__wrapped__")
 
     # 3. quantize_c=True ignores l2_cache_bytes; Prefill128x256SwiGLUQuantKernel has no l2_cache_bytes param.
-    qc_kern = Prefill128x256Mxfp8Kernel(quantize_c=True, l2_cache_bytes=24 * _MIB)
+    qc_kern = Prefill128x256Mxfp8Kernel(
+        quantize_c=True, use_pdl=False, l2_cache_bytes=24 * _MIB
+    )
     assert qc_kern.evict_c_threshold_bytes == _EVICT_C_THRESHOLD_BYTES
     assert (
         "l2_cache_bytes"
@@ -993,3 +974,192 @@ def test_l2_cache_memoization_and_dynamo_disable_and_simplifications(
 
     # 4. Dead constant removed from csf_blocks_tuning.
     assert not hasattr(csf, "_SM121_SHARED_EXCEPTIONS_MAX_OUTPUT_BYTES")
+
+
+def test_blockscaled_and_block_fp8_linear_propagate_l2_cache_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """blockscaled and block_fp8_linear preparation must preserve DetectedDevice / ordinal L2 capacity."""
+    from b12x.gemm.block_fp8_linear import _preparation as bfp8_prep
+    from b12x.gemm.block_fp8_linear._tuning import BlockFp8LinearQuery
+    from b12x.gemm.blockscaled import _preparation as bs_prep
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        BlockscaledQuery,
+        FixedBlockscaledQuery,
+    )
+    from b12x.preparation.device import DetectedDevice
+
+    sm120_48m = DetectedDevice(
+        ordinal=0,
+        identity=DeviceIdentity("nvidia", (12, 0), 48, "nvidia rtx 5070"),
+        l2_cache_size=48 * _MIB,
+    )
+    sm121_24m = DetectedDevice(
+        ordinal=0,
+        identity=DeviceIdentity("nvidia", (12, 1), 48, "nvidia gb10"),
+        l2_cache_size=24 * _MIB,
+    )
+
+    # 1. blockscaled packed lowering preserves DetectedDevice.l2_cache_size (48 MiB vs 24 MiB):
+    # NVFP4 8192x5376x5376 (A + SFA = 24.75 MiB): fits 48 MiB (32 MiB cutoff -> cap=16),
+    # spills 24 MiB (16 MiB cutoff -> cap=8).
+    bs_query = BlockscaledQuery(
+        recipe="nvfp4",
+        num_tokens=8192,
+        in_features=5376,
+        padded_in_features=5376,
+        out_features=5376,
+        expected_m=8192,
+    )
+    bs_cfg = BlockscaledConfig(mode="quantized")
+    low_bs_48m = bs_prep._lower_dense_with_hint(bs_query, bs_cfg, sm120_48m, 8192)
+    low_bs_24m = bs_prep._lower_dense_with_hint(bs_query, bs_cfg, sm121_24m, 8192)
+    assert low_bs_48m.l2_cache_bytes == 48 * _MIB
+    assert low_bs_48m.swizzle_cap == 16
+    assert low_bs_24m.l2_cache_bytes == 24 * _MIB
+    assert low_bs_24m.swizzle_cap == 8
+
+    # 2. blockscaled fixed lowering preserves DetectedDevice.l2_cache_size.
+    fixed_q = FixedBlockscaledQuery(
+        recipe="nvfp4",
+        call_kind="mm",
+        max_rows=8192,
+        in_features=5376,
+        padded_in_features=5376,
+        out_features=5376,
+        input_dtype="float4_e2m1fn",
+        output_dtype="bfloat16",
+        expected_m=8192,
+        alpha_mode="unit",
+    )
+    low_fixed_48m, _ = bs_prep._fixed_lowering(fixed_q, sm120_48m)
+    low_fixed_24m, _ = bs_prep._fixed_lowering(fixed_q, sm121_24m)
+    assert low_fixed_48m.l2_cache_bytes == 48 * _MIB
+    assert low_fixed_48m.swizzle_cap == 16
+    assert low_fixed_24m.l2_cache_bytes == 24 * _MIB
+    assert low_fixed_24m.swizzle_cap == 8
+
+    # 3. block_fp8_linear._dense_lowering preserves DetectedDevice.l2_cache_size (48 MiB)
+    # and compile_block_fp8 attaches get_l2_cache_size(ordinal) (24 MiB on GB10).
+    bfp8_q = BlockFp8LinearQuery(
+        max_tokens=4096,
+        in_features=4096,
+        out_features=4096,
+        source_dtype="bfloat16",
+        output_dtype="bfloat16",
+        output_mode="functional",
+        weight_block_size=32,
+    )
+    bfp8_cfg = bfp8_prep.TUNING.default_config(bfp8_q, sm120_48m.identity)
+    low_bfp8_48m = bfp8_prep._dense_lowering(bfp8_q, bfp8_cfg, sm120_48m)
+    assert low_bfp8_48m.l2_cache_bytes == 48 * _MIB
+
+    captured_lowering: list[dict[str, object]] = []
+
+    class _DummyDeviceCtx:
+        def __init__(self, _ordinal: int):
+            pass
+
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", _DummyDeviceCtx)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(L2_cache_size=24 * _MIB, major=12, minor=1),
+    )
+    monkeypatch.setattr(
+        "b12x._lib.quant.mxfp8_rows._get_compiled_mxfp8_rows_quant",
+        lambda *a, **k: (lambda *aa, **kk: None),
+    )
+    monkeypatch.setattr(
+        bfp8_prep._module__lib_dense_gemm_preparation,
+        "_compile_dense_lowering",
+        lambda payload, _ordinal: captured_lowering.append(payload) or None,
+    )
+    bfp8_prep.compile_block_fp8.cache_clear()
+    bfp8_prep.compile_block_fp8(
+        bfp8_prep.TUNING.encode_query(bfp8_q),
+        bfp8_prep.TUNING.encode_config(bfp8_cfg),
+        0,
+        48,
+    )
+    assert captured_lowering and captured_lowering[0]["l2_cache_bytes"] == 24 * _MIB
+
+
+def test_wo_projection_tuning_uses_device_l2_for_green_ctx_prefill() -> None:
+    """48-SM Green Context on 96 MiB SM120 must keep wo_b_large_m_unroll=True for 4096x4096 prefill."""
+    from b12x.gemm.wo_projection._tuning import (
+        WoProjectionQuery,
+        _dense_autotune_geometry,
+    )
+
+    query = WoProjectionQuery(
+        dtype="bfloat16",
+        max_tokens=4096,
+        groups=4,
+        group_width=4096,
+        rank=1024,
+        hidden=4096,
+        dynamic_tokens=False,
+        sfb_k_replicated=False,
+        wo_a_tiled=False,
+        wo_b_tiled=False,
+    )
+    gb10_24m = DeviceIdentity("nvidia", (12, 1), 48, "nvidia gb10")
+    sm120_gc_96m = DeviceIdentity("nvidia", (12, 0), 48, "nvidia rtx pro 6000")
+
+    geom_gb10 = _dense_autotune_geometry(query, gb10_24m)
+    geom_sm120_gc = _dense_autotune_geometry(query, sm120_gc_96m)
+    assert geom_gb10 is not None and geom_sm120_gc is not None
+    assert geom_gb10["def_b_unroll"] is False
+    assert geom_sm120_gc["def_b_unroll"] is True
+
+
+def test_compile_pool_initialize_worker_exposes_l2_cache_size_in_subprocess() -> None:
+    """Real CompilePool._initialize_worker must expose l2_cache_size on OfflineCudaDeviceProperties."""
+    repo_root = Path(__file__).resolve().parents[3]
+    exp_root = repo_root / "flashinfer" / "experimental"
+    code = """
+import multiprocessing
+import torch
+from b12x._lib.compile_pool import _initialize_worker
+from b12x._lib.utils.l2 import get_l2_cache_size
+
+act = multiprocessing.Array("q", (0, 0))
+_initialize_worker(
+    0,
+    (12, 0),
+    "GPU-00000000-0000-0000-0000-000000000048",
+    "nvidia rtx 5070 ti",
+    70,
+    101376,
+    101376,
+    act,
+    (),
+    70,
+    48 << 20,
+)
+props = torch.cuda.get_device_properties(0)
+assert props.L2_cache_size == (48 << 20), props.L2_cache_size
+assert get_l2_cache_size(0) == (48 << 20), get_l2_cache_size(0)
+assert get_l2_cache_size(None) == (48 << 20), get_l2_cache_size(None)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(repo_root),
+        env={
+            "PYTHONPATH": f"{repo_root}:{exp_root}",
+            "CUDA_VISIBLE_DEVICES": "",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
