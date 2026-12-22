@@ -93,6 +93,7 @@ from ._mxfp8_bmm_policy import (
     can_implement_geometry as _can_implement_geometry,
     default_prefill_tile_config as _default_prefill_tile_config,
     is_qualified_geometry as _is_qualified_geometry,
+    schedule_is_legal as _schedule_is_legal,
     supports_ptx92_e4m3_to_bf16 as _supports_ptx92_e4m3_to_bf16,
     tiny_tile_m_for_m as _tile_m_for_m,
 )
@@ -2258,16 +2259,17 @@ def _resolve_schedule_prefill_config(
     spec = _SCHEDULE_SPECS.get(schedule)
     if spec is None:
         raise ValueError(f"unsupported MXFP8 BMM schedule {schedule!r}")
-    if spec.variant == "tiny":
-        return None
-    if not _supports_ptx92_e4m3_to_bf16():
-        raise ValueError(
-            f"MXFP8 BMM schedule {schedule!r} requires PTX 9.2 (CUDA/NVRTC >= 13.2)"
-        )
-    if int(n) % spec.tile_n != 0 or int(k) % spec.tile_k != 0:
+    ptx92 = _supports_ptx92_e4m3_to_bf16()
+    if not _schedule_is_legal(n=n, k=k, schedule=schedule, ptx92_supported=ptx92):
+        if spec.variant == "prefill" and not ptx92:
+            raise ValueError(
+                f"MXFP8 BMM schedule {schedule!r} requires PTX 9.2 (CUDA/NVRTC >= 13.2)"
+            )
         raise ValueError(
             f"MXFP8 BMM schedule {schedule!r} is incompatible with N={n}, K={k}"
         )
+    if spec.variant == "tiny":
+        return None
     assert spec.tile_m is not None
     return (
         int(spec.tile_m),

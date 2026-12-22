@@ -100,20 +100,6 @@ def tiny_tile_m_for_m(m: int) -> int:
     return 16 if int(m) <= 16 else 32
 
 
-def normalize_b_major(b_major: str | int) -> str:
-    """Normalize a B-major axis specification to lowercase 'k' or 'n'."""
-    if isinstance(b_major, str):
-        key = b_major.lower()
-        if key in ("k", "n"):
-            return key
-    elif isinstance(b_major, int) and not isinstance(b_major, bool):
-        if int(b_major) == 0:
-            return "k"
-        if int(b_major) == 1:
-            return "n"
-    raise ValueError(f"unsupported MXFP8 B-major axis {b_major!r}")
-
-
 def is_qualified_geometry(*, b_major: str, groups: int, m: int, n: int, k: int) -> bool:
     """Return whether (b_major, groups, m, n, k) is in the qualified BMM domain."""
     return (
@@ -134,14 +120,10 @@ def can_implement_geometry(
     sf_axis: str,
 ) -> bool:
     """Return whether the native rowwise-MXFP8 BMM covers a query geometry."""
-    try:
-        major = normalize_b_major(b_major)
-    except ValueError:
-        return False
-    if not isinstance(sf_axis, str) or sf_axis.lower() != major:
+    if not isinstance(b_major, str) or b_major not in ("k", "n") or sf_axis != b_major:
         return False
     return is_qualified_geometry(
-        b_major=major,
+        b_major=b_major,
         groups=int(batch),
         m=int(max_m),
         n=int(n),
@@ -266,7 +248,6 @@ __all__ = [
     "default_prefill_tile_config",
     "default_schedule",
     "is_qualified_geometry",
-    "normalize_b_major",
     "schedule_is_legal",
     "schedule_tile_count",
     "supports_ptx92_e4m3_to_bf16",

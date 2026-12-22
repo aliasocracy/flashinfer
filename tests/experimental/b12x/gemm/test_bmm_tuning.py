@@ -538,7 +538,18 @@ def test_plan_materialize_forwards_selected_schedule_and_loads_programs(
 def test_validate_query_rejects_non_canonical_axes(
     b_major: object, sf_axis: object, k: int, n: int
 ) -> None:
-    """validate_query requires canonical lowercase b_major and matching sf_axis."""
+    """validate_query and can_implement_geometry agree on canonical lowercase axes."""
+    assert (
+        bmm_policy.can_implement_geometry(
+            batch=16,
+            max_m=64,
+            n=n,
+            k=k,
+            b_major=b_major,  # type: ignore[arg-type]
+            sf_axis=sf_axis,  # type: ignore[arg-type]
+        )
+        is False
+    )
     bad_query = BmmQuery(
         batch=16,
         max_rows=64,
@@ -550,6 +561,46 @@ def test_validate_query_rejects_non_canonical_axes(
     )
     with pytest.raises(ValueError, match="canonical lowercase"):
         TUNING.validate_query(bad_query, GB10_48)
+
+
+@pytest.mark.parametrize(
+    ("b_major", "sf_axis", "k", "n"),
+    [
+        (0, "k", 512, 256),
+        (1, "n", 192, 512),
+        ("K", "K", 512, 256),
+        ("N", "N", 192, 512),
+        ("k", "n", 512, 256),
+    ],
+)
+def test_mxfp8_bmm_can_implement_rejects_non_canonical_axes(
+    b_major: object, sf_axis: object, k: int, n: int
+) -> None:
+    """mxfp8_bmm.can_implement agrees with can_implement_geometry on non-canonical axes."""
+    from b12x.gemm._shared import mxfp8_bmm
+
+    assert (
+        mxfp8_bmm.can_implement(
+            batch=16,
+            max_m=64,
+            n=n,
+            k=k,
+            b_major=b_major,  # type: ignore[arg-type]
+            sf_axis=sf_axis,  # type: ignore[arg-type]
+        )
+        is False
+    )
+    assert (
+        mxfp8_bmm.can_implement(
+            batch=16,
+            max_m=64,
+            n=256,
+            k=512,
+            b_major="k",
+            sf_axis="k",
+        )
+        is True
+    )
 
 
 def test_plan_benchmark_call_shares_refcounted_fixture_and_releases_on_close() -> None:
@@ -622,6 +673,19 @@ def test_plan_benchmark_call_shares_refcounted_fixture_and_releases_on_close() -
     del call, calls
     gc.collect()
     assert all(ref() is None for ref in refs)
+
+    # Dropping an unclosed PreparedCall (e.g. after a mid-trial exception) still
+    # lets WeakValueDictionary + GC reclaim the entire shared fixture bundle.
+    unclosed_call = bmm_plan._benchmark_call(
+        SimpleNamespace(device=torch.device("cpu"), run=fake_state.run)
+    )
+    unclosed_call.produce()
+    unclosed_call.run()
+    unclosed_refs = [weakref.ref(t) for t in seen_runs[-1]]
+    seen_runs.clear()
+    del unclosed_call
+    gc.collect()
+    assert all(ref() is None for ref in unclosed_refs)
 
     # A subsequent benchmark_call allocates a fresh fixture cleanly and releases it on close.
     fresh_call = bmm_plan._benchmark_call(

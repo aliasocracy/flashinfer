@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import weakref
 
 import torch
 
@@ -39,6 +40,24 @@ def compile_bmm(query_payload, config_payload, device_ordinal):
         device=torch.device("cuda", device_ordinal),
         schedule=config.schedule,
     )
+
+
+class _BmmBenchmarkFixture:
+    __slots__ = ("__weakref__", "seed_lhs", "lhs", "b_values", "b_scales", "out")
+
+    def __init__(
+        self,
+        seed_lhs: torch.Tensor,
+        lhs: torch.Tensor,
+        b_values: torch.Tensor,
+        b_scales: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        self.seed_lhs = seed_lhs
+        self.lhs = lhs
+        self.b_values = b_values
+        self.b_scales = b_scales
+        self.out = out
 
 
 @dataclass(frozen=True)
@@ -110,12 +129,14 @@ def plan(query: BmmQuery, *, invocation=FrozenMapping(), override=None) -> Plan:
             torch.device("cuda", device.ordinal),
         )
 
-    shared_fixtures: dict[torch.device, list[object]] = {}
+    shared_fixtures: weakref.WeakValueDictionary[torch.device, _BmmBenchmarkFixture] = (
+        weakref.WeakValueDictionary()
+    )
 
     def benchmark_call(state: _BmmExecutionState) -> PreparedCall:
         device = state.device
-        entry = shared_fixtures.get(device)
-        if entry is None:
+        fixture: _BmmBenchmarkFixture | None = shared_fixtures.get(device)
+        if fixture is None:
             gen = torch.Generator(device=device).manual_seed(0)
             seed_lhs = torch.randn(
                 (query.batch, query.max_rows, query.in_features),
@@ -157,40 +178,29 @@ def plan(query: BmmQuery, *, invocation=FrozenMapping(), override=None) -> Plan:
                 dtype=torch.bfloat16,
                 device=device,
             )
-            entry = [(seed_lhs, lhs, b_values, b_scales, out), 0]
-            shared_fixtures[device] = entry
-        entry[1] = int(entry[1]) + 1
-        out = entry[0][4]
-        closed = False
+            fixture = _BmmBenchmarkFixture(seed_lhs, lhs, b_values, b_scales, out)
+            shared_fixtures[device] = fixture
+        out = fixture.out
 
         def _run():
-            tensors = entry[0]
-            assert tensors is not None
-            _, lhs_t, b_values_t, b_scales_t, out_t = tensors
+            current = fixture
+            assert current is not None
             return state.run(
-                lhs_t,
-                (b_values_t, b_scales_t),
-                out_t,
+                current.lhs,
+                (current.b_values, current.b_scales),
+                current.out,
                 b_major=query.b_major,
                 sf_axis=query.sf_axis,
             )
 
         def _produce():
-            tensors = entry[0]
-            assert tensors is not None
-            seed_lhs_t, lhs_t, _, _, _ = tensors
-            lhs_t.copy_(seed_lhs_t)
+            current = fixture
+            assert current is not None
+            current.lhs.copy_(current.seed_lhs)
 
         def _close() -> None:
-            nonlocal closed
-            if closed:
-                return
-            closed = True
-            entry[1] = int(entry[1]) - 1
-            if entry[1] == 0:
-                entry[0] = None
-                if shared_fixtures.get(device) is entry:
-                    shared_fixtures.pop(device, None)
+            nonlocal fixture
+            fixture = None
 
         return PreparedCall(
             run=_run,
