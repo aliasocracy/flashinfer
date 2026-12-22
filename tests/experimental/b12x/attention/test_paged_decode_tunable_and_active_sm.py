@@ -63,11 +63,13 @@ def _query(**changes) -> _tuning.PagedDecodeQuery:
 
 
 def test_paged_decode_contract_version_and_compile_knobs() -> None:
-    assert _tuning.TUNING.candidate_contract_version == 11
+    assert _tuning.TUNING.candidate_contract_version == 12
     assert _tuning.TUNING.config_schema_version == 22
     assert [(k.name, k.binding) for k in _tuning.TUNING.knobs] == [
         ("head_splits", ParameterBinding.COMPILE),
         ("split_kv", ParameterBinding.COMPILE),
+        ("max_splits", ParameterBinding.RUNTIME),
+        ("stage_rows", ParameterBinding.COMPILE),
         ("num_stages", ParameterBinding.COMPILE),
     ]
 
@@ -151,42 +153,39 @@ def test_paged_decode_default_effort_bounded_and_nested_across_architectures(
         cfg
         for _, cfg in _tuning.TUNING.choices(replace(q, autotune_effort="off"), device)
     }
-    def_cfgs = {
-        cfg
-        for _, cfg in _tuning.TUNING.choices(
-            replace(q, autotune_effort="default"), device
-        )
-    }
-    audit_cfgs = {
-        cfg
-        for _, cfg in _tuning.TUNING.choices(
-            replace(q, autotune_effort="audit"), device
-        )
-    }
+    def_q = replace(q, autotune_effort="default")
+    def_entries = tuple(_tuning.TUNING.choices(def_q, device))
+    def_cfgs = {cfg for _, cfg in def_entries}
+    audit_q = replace(q, autotune_effort="audit")
+    audit_space = _tuning.TUNING.parameter_space(audit_q, device)
 
     assert off_cfgs == {base}
     assert base in def_cfgs
-    assert off_cfgs <= def_cfgs <= audit_cfgs
-
-    legal_hs = tuple(
-        hs for hs in _tuning._head_split_choices(q) if _tuning._rows_fit(q, hs)
-    )
-    max_default = 6 if base.head_splits in legal_hs[:2] else 8
-    assert len(def_cfgs) <= max_default
-    if len(legal_hs) >= 2 or len(_tuning._stage_choices(q, base)) >= 2:
-        assert len(def_cfgs) >= 2
-
-    for cfg in audit_cfgs:
-        _tuning.validate_config(q, cfg, device)
+    for assign, cfg in def_entries:
+        _tuning.validate_config(def_q, cfg, device)
         assert (
             _tuning._stage_bytes(q, cfg.stage_rows, cfg.num_stages) + 2048
             <= _tuning.SMEM_LIMIT
         )
+        audit_space.validate(assign)
+        assert _tuning.TUNING.lower(audit_q, device, assign) == cfg
+
+    legal_hs = tuple(
+        hs for hs in _tuning._head_split_choices(q) if _tuning._rows_fit(q, hs)
+    )
+    compile_keys = {_preparation._compile_key(def_q, cfg) for cfg in def_cfgs}
+    max_compile = 8 if base.head_splits in legal_hs[:2] else 10
+    assert len(compile_keys) <= max_compile
+    assert len(def_cfgs) <= 24
+    if len(legal_hs) >= 2 or len(_tuning._stage_choices(q, base)) >= 2:
+        assert len(def_cfgs) >= 2
 
 
 def test_paged_decode_single_split_dominance_and_1d_stage_variation() -> None:
-    # SM121 high-occupancy query where _split_budget(q, hs) == 1 for all hs:
-    # default effort prunes dominated single-split split_kv=True candidates.
+    # SM121 under-subscribed orphan query (work=32 < 48 SMs, _split_budget == 1):
+    # default_config stays unsplit, while default effort prunes dominated
+    # single-split merges (split_kv=True, max_splits=1) and races multi-wave
+    # split_kv=True (max_splits in {2, 3}) alongside stage_rows=32.
     q_sm121 = _query(
         kv_dtype="float8_e4m3fn",
         num_q_heads=32,
@@ -203,12 +202,34 @@ def test_paged_decode_single_split_dominance_and_1d_stage_variation() -> None:
         16,
     )
     def_cfgs = {cfg for _, cfg in _tuning.TUNING.choices(q_sm121, SM121_48)}
-    assert all(not cfg.split_kv for cfg in def_cfgs)
-    assert {(cfg.head_splits, cfg.num_stages) for cfg in def_cfgs} == {
+    assert all(not cfg.split_kv or cfg.max_splits >= 2 for cfg in def_cfgs)
+    assert {
+        cfg.max_splits
+        for cfg in def_cfgs
+        if cfg.head_splits == 1 and cfg.stage_rows == 16
+    } == {1, 2, 3}
+    assert {
+        (cfg.head_splits, cfg.num_stages)
+        for cfg in def_cfgs
+        if cfg.stage_rows == 16 and not cfg.split_kv
+    } == {
         (1, 8),
         (1, 16),
         (1, 24),
         (2, 16),
+    }
+
+    # Saturated SM121 query (work=64 >= 48 SMs): default effort stays strictly
+    # unsplit with 1D stage_rows=16 perturbations plus stage_rows=32.
+    q_sat = replace(q_sm121, max_batch=16)
+    sat_cfgs = {cfg for _, cfg in _tuning.TUNING.choices(q_sat, SM121_48)}
+    assert all(not cfg.split_kv for cfg in sat_cfgs)
+    assert {(cfg.head_splits, cfg.stage_rows, cfg.num_stages) for cfg in sat_cfgs} == {
+        (1, 16, 8),
+        (1, 16, 16),
+        (1, 16, 24),
+        (2, 16, 16),
+        (1, 32, 8),
     }
 
     # On SM120 with sm_count=48, default_config keeps split_kv=True (max_splits=1);
@@ -232,16 +253,21 @@ def test_paged_decode_single_split_dominance_and_1d_stage_variation() -> None:
     )
     base_nv = _tuning.default_config(q_nvfp4, SM121_48)
     def_nv = {cfg for _, cfg in _tuning.TUNING.choices(q_nvfp4, SM121_48)}
-    assert len(def_nv) == 6
+    assert len({_preparation._compile_key(q_nvfp4, cfg) for cfg in def_nv}) <= 8
     for cfg in def_nv:
-        if cfg.num_stages != base_nv.num_stages:
-            assert (cfg.head_splits, cfg.split_kv) == (
+        if (
+            cfg.stage_rows == base_nv.stage_rows
+            and cfg.num_stages != base_nv.num_stages
+        ):
+            assert (cfg.head_splits, cfg.split_kv, cfg.max_splits) == (
                 base_nv.head_splits,
                 base_nv.split_kv,
+                base_nv.max_splits,
             )
     assert any(cfg.head_splits == 2 and cfg.split_kv for cfg in def_nv)
     assert any(cfg.head_splits == 1 and not cfg.split_kv for cfg in def_nv)
-    assert {cfg.num_stages for cfg in def_nv} == {8, 12, 16}
+    assert {cfg.num_stages for cfg in def_nv if cfg.stage_rows == 16} == {8, 12, 16}
+    assert {cfg.num_stages for cfg in def_nv if cfg.stage_rows == 32} == {6}
 
     # MSA block-sparse and tree-mask queries stay valid and bounded.
     q_msa = _query(
@@ -256,7 +282,8 @@ def test_paged_decode_single_split_dominance_and_1d_stage_variation() -> None:
     )
     msa_cfgs = {cfg for _, cfg in _tuning.TUNING.choices(q_msa, SM121_48)}
     assert _tuning.default_config(q_msa, SM121_48) in msa_cfgs
-    assert 2 <= len(msa_cfgs) <= 6
+    assert len({_preparation._compile_key(q_msa, cfg) for cfg in msa_cfgs}) <= 8
+    assert 2 <= len(msa_cfgs) <= 20
     for cfg in msa_cfgs:
         _tuning.validate_config(q_msa, cfg, SM121_48)
 
@@ -272,7 +299,8 @@ def test_paged_decode_single_split_dominance_and_1d_stage_variation() -> None:
     )
     tree_cfgs = {cfg for _, cfg in _tuning.TUNING.choices(q_tree, SM121_48)}
     assert _tuning.default_config(q_tree, SM121_48) in tree_cfgs
-    assert 2 <= len(tree_cfgs) <= 6
+    assert len({_preparation._compile_key(q_tree, cfg) for cfg in tree_cfgs}) <= 8
+    assert 2 <= len(tree_cfgs) <= 20
 
 
 def test_paged_decode_compile_key_and_jobs_differentiate_knobs_exclude_effort(
@@ -352,8 +380,9 @@ def test_paged_decode_audit_exposes_full_smem_legal_stage_domain() -> None:
         )
     }
     assert {cfg.num_stages for cfg in fp8_off} == {16}
-    assert {cfg.num_stages for cfg in fp8_def} == {8, 16, 24}
-    assert len(fp8_def) <= 6
+    assert {cfg.num_stages for cfg in fp8_def if cfg.stage_rows == 16} == {8, 16, 24}
+    assert {cfg.num_stages for cfg in fp8_def if cfg.stage_rows == 32} == {8}
+    assert len({_preparation._compile_key(q_fp8, cfg) for cfg in fp8_def}) <= 8
     fp8_audit_stages = {cfg.num_stages for cfg in fp8_audit}
     assert fp8_audit_stages == set(range(2, 25))
     assert {12, 20} <= fp8_audit_stages
@@ -393,8 +422,9 @@ def test_paged_decode_audit_exposes_full_smem_legal_stage_domain() -> None:
         )
     }
     assert {cfg.num_stages for cfg in bf16_off} == {9}
-    assert {cfg.num_stages for cfg in bf16_def} == {5, 9}
-    assert len(bf16_def) <= 6
+    assert {cfg.num_stages for cfg in bf16_def if cfg.stage_rows == 16} == {5, 9}
+    assert {cfg.num_stages for cfg in bf16_def if cfg.stage_rows == 32} == {4}
+    assert len({_preparation._compile_key(q_bf16, cfg) for cfg in bf16_def}) <= 8
     bf16_audit_stages = {cfg.num_stages for cfg in bf16_audit}
     assert bf16_audit_stages == set(range(2, 13))
     assert {8, 10, 11, 12} <= bf16_audit_stages
@@ -471,9 +501,10 @@ def test_paged_decode_scratch_envelope_matches_split_kv_and_head_splits() -> Non
         sum(s.nbytes for s in _preparation.scratch_specs(q, c, torch.device("cpu")))
         for c in def_cfgs
     )
-    # When base already uses split_kv=True at head_splits=1, peak candidate scratch
-    # does not grow beyond base.
-    assert max_cand_bytes == base_bytes
+    # With the 2-wave runtime max_splits rung (2 * base.max_splits), peak
+    # candidate scratch stays bounded by 2x base and within the 256 MiB cap.
+    assert max_cand_bytes == 2 * base_bytes
+    assert max_cand_bytes <= 256 << 20
     unsplit = [c for c in def_cfgs if not c.split_kv]
     assert unsplit
     assert _preparation.scratch_specs(q, unsplit[0], torch.device("cpu")) == ()

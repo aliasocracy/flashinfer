@@ -33,6 +33,7 @@ MAX_Q_PER_REQ = 16
 MAX_SPLITS = 128
 DESCALE_LAYOUTS = ("tensor", "request", "head")
 SINK_LAYOUTS = ("head", "row")
+_SPLIT_SCRATCH_BUDGET_BYTES = 256 << 20
 
 
 def _consumer_warps(query):
@@ -219,6 +220,24 @@ def _stage_bytes(query: PagedDecodeQuery, stage_rows: int, num_stages: int) -> i
     return max(ring, combine) + extra
 
 
+def _target_and_work_ctas(query: PagedDecodeQuery, head_splits: int) -> tuple[int, int]:
+    if is_nvfp4_kv_format(query.kv_dtype):
+        vo = vo_tile_width(query.head_dim_qk, query.head_dim_vo)
+        ncw = _consumer_warps(query)
+        per_cta = _stage_bytes(query, 16, 12 if ncw == 4 else 16)
+        ctas_per_sm = 2 if (ncw == 4 and 2 * (per_cta + 2048) <= SMEM_LIMIT) else 1
+        target_ctas = query.sm_count * ctas_per_sm
+        work_ctas = max(
+            query.max_batch
+            * query.num_kv_heads
+            * head_splits
+            * (query.head_dim_vo // vo),
+            1,
+        )
+        return target_ctas, work_ctas
+    return query.sm_count, max(query.max_batch * query.num_kv_heads * head_splits, 1)
+
+
 def _split_budget(query: PagedDecodeQuery, head_splits: int) -> int:
     if is_nvfp4_kv_format(query.kv_dtype):
         vo = vo_tile_width(query.head_dim_qk, query.head_dim_vo)
@@ -397,13 +416,21 @@ def _validate_query(query, device):
     validate_query(query)
 
 
+def _legal_stage_choices_for_rows(
+    query: PagedDecodeQuery, stage_rows: int
+) -> tuple[int, ...]:
+    if query.page_size % stage_rows:
+        return ()
+    max_stages = 1
+    while _stage_bytes(query, stage_rows, max_stages + 1) + 2048 <= SMEM_LIMIT:
+        max_stages += 1
+    return tuple(range(2, max_stages + 1)) if max_stages >= 2 else ()
+
+
 def _legal_stage_choices(
     query: PagedDecodeQuery, base: PagedDecodeConfig
 ) -> tuple[int, ...]:
-    max_stages = base.num_stages
-    while _stage_bytes(query, base.stage_rows, max_stages + 1) + 2048 <= SMEM_LIMIT:
-        max_stages += 1
-    return tuple(range(2, max_stages + 1))
+    return _legal_stage_choices_for_rows(query, base.stage_rows)
 
 
 def _stage_choices(
@@ -428,38 +455,180 @@ def _stage_choices(
     )
 
 
+def _split_kv_max_splits(query: PagedDecodeQuery, base: PagedDecodeConfig) -> int:
+    # Each split stores an FP32 output vector and one FP32 LSE per query head.
+    split_bytes = query.max_total_q * query.num_q_heads * (query.head_dim_vo + 1) * 4
+    mem_cap = (
+        MAX_SPLITS
+        if split_bytes <= 0
+        else min(MAX_SPLITS, max(1, _SPLIT_SCRATCH_BUDGET_BYTES // split_bytes))
+    )
+    cap = max(base.max_splits, mem_cap)
+    if query.msa_block_sparse:
+        max_useful = query.max_q_per_req * (MSA_TOPK * MSA_BLOCK_TOKENS // 64)
+        cap = min(cap, max(base.max_splits, max_useful))
+    return min(MAX_SPLITS, max(1, cap))
+
+
+def _default_split_ladder(
+    query: PagedDecodeQuery,
+    base: PagedDecodeConfig,
+    head_splits: int,
+    split_cap: int,
+) -> frozenset[int]:
+    base_single = (
+        head_splits == base.head_splits and base.split_kv and base.max_splits == 1
+    )
+    if split_cap < 2:
+        return frozenset({1}) if base_single else frozenset()
+    target_ctas, work_ctas = _target_and_work_ctas(query, head_splits)
+    budget = _split_budget(query, head_splits)
+    rungs: set[int] = set()
+    if budget >= 2:
+        rungs.update(
+            (
+                max(2, budget // 2),
+                min(split_cap, budget),
+                min(split_cap, max(2, (target_ctas + work_ctas - 1) // work_ctas)),
+                min(split_cap, max(2, (2 * target_ctas) // work_ctas)),
+            )
+        )
+    elif work_ctas < target_ctas:
+        # Under-subscribed orphan zone (target_ctas // 2 < work_ctas < target_ctas):
+        # floor division collapses budget to 1 while SMs sit idle, so race the
+        # 2-split ceil rung and the 2-wave floor (2 or 3 splits).
+        rungs.update(
+            (
+                min(split_cap, 2),
+                min(split_cap, max(2, (2 * target_ctas) // work_ctas)),
+            )
+        )
+    if head_splits == base.head_splits and base.split_kv:
+        rungs.add(base.max_splits)
+    return frozenset(
+        s for s in rungs if (s == 1 and base_single) or (2 <= s <= split_cap)
+    )
+
+
+def _equivalence_key(
+    query: PagedDecodeQuery,
+    device,
+    config: PagedDecodeConfig,
+) -> tuple[object, ...]:
+    del query, device
+    return (
+        config.head_splits,
+        config.split_kv,
+        config.max_splits if config.split_kv else 1,
+        config.stage_rows,
+        config.num_stages,
+        config.min_tiles_per_split if config.split_kv else None,
+    )
+
+
 def _parameters(query, device):
     base = default_config(query, device)
     legal_hs = tuple(hs for hs in _head_split_choices(query) if _rows_fit(query, hs))
     default_hs = frozenset((base.head_splits, *legal_hs[:2]))
-    legal_stages = _legal_stage_choices(query, base)
-    default_stages = frozenset(_stage_choices(query, base, legal_stages))
+    legal_stages_16 = _legal_stage_choices_for_rows(query, 16)
+    legal_stages_32 = _legal_stage_choices_for_rows(query, 32)
+    legal_stage_rows = tuple(
+        rows
+        for rows, stages in ((16, legal_stages_16), (32, legal_stages_32))
+        if stages
+    )
+    legal_stages_by_rows = {
+        16: frozenset(legal_stages_16),
+        32: frozenset(legal_stages_32),
+    }
+    all_legal_stages = tuple(sorted(set(legal_stages_16) | set(legal_stages_32)))
+    default_stages_16 = frozenset(_stage_choices(query, base, legal_stages_16))
+    stage32_base = (
+        min(legal_stages_32[-1], max(2, base.num_stages // 2))
+        if legal_stages_32
+        else None
+    )
+    split_cap = _split_kv_max_splits(query, base)
+    base_single_split = base.split_kv and base.max_splits == 1
+    can_split = split_cap >= 2 or base_single_split
+    if split_cap >= 2:
+        split_values = (
+            (1, *range(2, split_cap + 1))
+            if base_single_split
+            else tuple(range(2, split_cap + 1))
+        )
+    elif base_single_split:
+        split_values = (1,)
+    else:
+        split_values = (2,)
+    default_splits_by_hs = {
+        hs: _default_split_ladder(query, base, hs, split_cap) for hs in default_hs
+    }
+
+    def _is_legal(p) -> bool:
+        if not _rows_fit(query, p["head_splits"]):
+            return False
+        stage_rows = int(p["stage_rows"])
+        if int(p["num_stages"]) not in legal_stages_by_rows.get(stage_rows, ()):
+            return False
+        if p["split_kv"]:
+            max_splits = int(p["max_splits"])
+            if max_splits == 1:
+                return (
+                    base_single_split
+                    and p["head_splits"] == base.head_splits
+                    and stage_rows == base.stage_rows
+                    and int(p["num_stages"]) == base.num_stages
+                )
+            return 2 <= max_splits <= split_cap
+        return int(p["max_splits"]) == 1
+
+    def _default_effort(p) -> bool:
+        hs = int(p["head_splits"])
+        split_kv = bool(p["split_kv"])
+        max_splits = int(p["max_splits"])
+        stage_rows = int(p["stage_rows"])
+        num_stages = int(p["num_stages"])
+        if stage_rows == base.stage_rows:
+            if hs not in default_hs:
+                return False
+            if split_kv and max_splits not in default_splits_by_hs.get(hs, ()):
+                return False
+            if num_stages == base.num_stages:
+                return True
+            return (
+                hs == base.head_splits
+                and split_kv == base.split_kv
+                and max_splits == base.max_splits
+                and num_stages in default_stages_16
+            )
+        if stage32_base is None or stage_rows != 32:
+            return False
+        if hs != base.head_splits or num_stages != stage32_base:
+            return False
+        if not split_kv:
+            return True
+        return max_splits >= 2 and max_splits in default_splits_by_hs.get(hs, ())
+
     # Default effort races a bounded neighborhood around the heuristic base:
-    # up to {base, smallest, next} legal head slices across split_kv=(False, True)
-    # (skipping dominated single-split merge plans unless they are the base),
-    # plus 1D num_stages perturbations on the base (<= 6 candidates when
-    # base.head_splits is in legal_hs[:2], <= 8 otherwise). Audit lifts these
-    # efficiency predicates to expose the full legal space.
+    # - stage_rows=16: up to {base, smallest, next} legal head slices across
+    #   unsplit and a runtime-bound SM-relative max_splits wave ladder (half-wave,
+    #   1-wave floor/ceil, 2-wave, plus the under-subscribed orphan zone), and 1D
+    #   num_stages perturbations on the base anchor;
+    # - stage_rows=32: matched-capacity num_stages on base.head_splits across
+    #   unsplit and the same runtime-bound split ladder (+1 to +2 compiles).
+    # Audit lifts these efficiency predicates to expose the full legal space.
     return ParameterSpace.create(
         TUNING.knobs,
         values={
             "head_splits": _head_split_choices(query),
-            "split_kv": (False, True),
-            "num_stages": legal_stages,
+            "split_kv": (False, True) if can_split else (False,),
+            "max_splits": split_values,
+            "stage_rows": legal_stage_rows,
+            "num_stages": all_legal_stages,
         },
-        predicates=(lambda p: _rows_fit(query, p["head_splits"]),),
-        efficiency_predicates=(
-            lambda p: p["head_splits"] in default_hs,
-            lambda p: not p["split_kv"]
-            or _split_budget(query, p["head_splits"]) > 1
-            or (p["head_splits"] == base.head_splits and base.split_kv),
-            lambda p: p["num_stages"] == base.num_stages
-            or (
-                p["head_splits"] == base.head_splits
-                and p["split_kv"] == base.split_kv
-                and p["num_stages"] in default_stages
-            ),
-        ),
+        predicates=(_is_legal,),
+        efficiency_predicates=(_default_effort,),
         autotune_effort=query.autotune_effort,
     )
 
@@ -467,9 +636,8 @@ def _parameters(query, device):
 def _materialize(query, device, choice):
     base = default_config(query, device)
     config = {**base.to_dict(), **dict(choice)}
-    config["max_splits"] = (
-        _split_budget(query, config["head_splits"]) if config["split_kv"] else 1
-    )
+    if not config["split_kv"]:
+        config["max_splits"] = 1
     return PagedDecodeConfig(**config)
 
 
@@ -488,9 +656,18 @@ TUNING = TuningContract(
     knobs=(
         Knob(name="head_splits", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="split_kv", values=(False, True), binding=ParameterBinding.COMPILE),
+        Knob(
+            name="max_splits",
+            values=None,
+            binding=ParameterBinding.RUNTIME,
+            when=FrozenMapping({"split_kv": True}),
+            otherwise=1,
+        ),
+        Knob(name="stage_rows", values=(16, 32), binding=ParameterBinding.COMPILE),
         Knob(name="num_stages", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=11,
+    candidate_contract_version=12,
     parameters=_parameters,
     materialize=_materialize,
+    equivalence_key=_equivalence_key,
 )
