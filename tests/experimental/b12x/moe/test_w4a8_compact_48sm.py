@@ -110,6 +110,7 @@ def test_48sm_compact_grid_ladder_and_sm121_defaults():
                     k=q.hidden_size,
                     fc1_split_k=True,
                     sm_count=GB10.sm_count,
+                    coalesced=c.micro_fc1_coalesced,
                 )
                 assert (c.max_active_clusters * min_blocks) % GB10.sm_count == 0
                 assert c.max_active_clusters not in {16, 32, 42}

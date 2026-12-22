@@ -188,8 +188,12 @@ class MoeDecodeConfig:
     w4a16_small_m_occupancy: int = 1
     nvfp4_decode_tc: bool = False
     nvfp4_decode_tc_chunk_groups: int = 1
+    nvfp4_decode_tc_fc1_warps: int | None = None
+    micro_fc1_coalesced: bool | None = None
     split_phase_pdl: bool = False
     packed_m32: bool = False
+    w4a8_p1_group_n: int = 12
+    w4a8_p2_group_n: int = 8
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "MoeDecodeConfig":
@@ -222,9 +226,13 @@ class MoeDecodeConfig:
                 "w4a16_small_m_occupancy",
                 "nvfp4_decode_tc",
                 "nvfp4_decode_tc_chunk_groups",
+                "nvfp4_decode_tc_fc1_warps",
+                "micro_fc1_coalesced",
                 "csf_inline_phase2",
                 "split_phase_pdl",
                 "packed_m32",
+                "w4a8_p1_group_n",
+                "w4a8_p2_group_n",
             }
             != expected
         ):
@@ -312,12 +320,34 @@ class MoeDecodeConfig:
             raise TypeError("nvfp4_decode_tc_chunk_groups must be an integer")
         if nvfp4_decode_tc_chunk_groups not in (1, 2, 4):
             raise ValueError("nvfp4_decode_tc_chunk_groups must be 1, 2, or 4")
+        nvfp4_decode_tc_fc1_warps = payload.get("nvfp4_decode_tc_fc1_warps", None)
+        if nvfp4_decode_tc_fc1_warps is not None:
+            if type(nvfp4_decode_tc_fc1_warps) is not int:
+                raise TypeError("nvfp4_decode_tc_fc1_warps must be an integer or null")
+            if nvfp4_decode_tc_fc1_warps not in _NVFP4_DECODE_TC_FC1_WARPS:
+                raise ValueError(
+                    "nvfp4_decode_tc_fc1_warps must be one of "
+                    f"{_NVFP4_DECODE_TC_FC1_WARPS}"
+                )
+        micro_fc1_coalesced = payload.get("micro_fc1_coalesced", None)
+        if micro_fc1_coalesced is not None and type(micro_fc1_coalesced) is not bool:
+            raise TypeError("micro_fc1_coalesced must be a boolean or null")
         split_phase_pdl = payload.get("split_phase_pdl", False)
         if type(split_phase_pdl) is not bool:
             raise TypeError("split_phase_pdl must be a boolean")
         packed_m32 = payload.get("packed_m32", False)
         if type(packed_m32) is not bool:
             raise TypeError("packed_m32 must be a boolean")
+        w4a8_p1_group_n = payload.get("w4a8_p1_group_n", 12)
+        if type(w4a8_p1_group_n) is not int:
+            raise TypeError("w4a8_p1_group_n must be an integer")
+        if w4a8_p1_group_n not in _W4A8_P1_VALID_GROUP_N:
+            raise ValueError(f"w4a8_p1_group_n must be one of {_W4A8_P1_VALID_GROUP_N}")
+        w4a8_p2_group_n = payload.get("w4a8_p2_group_n", 8)
+        if type(w4a8_p2_group_n) is not int:
+            raise TypeError("w4a8_p2_group_n must be an integer")
+        if w4a8_p2_group_n not in _W4A8_P2_VALID_GROUP_N:
+            raise ValueError(f"w4a8_p2_group_n must be one of {_W4A8_P2_VALID_GROUP_N}")
         return cls(
             backend=backend,
             route_planner=route_planner,
@@ -325,6 +355,7 @@ class MoeDecodeConfig:
             micro_fc1_tile_n=micro_fc1_tile_n,
             micro_fc1_max_copy_groups=micro_fc1_max_copy_groups,
             micro_fc1_pipeline_stages=micro_fc1_pipeline_stages,
+            micro_fc1_coalesced=micro_fc1_coalesced,
             dynamic_tile_m=dynamic_tile_m,
             dynamic_mma_warps=dynamic_mma_warps,
             materialized_fc1_cta_budget=materialized_fc1_cta_budget,
@@ -344,8 +375,11 @@ class MoeDecodeConfig:
             w4a16_small_m_occupancy=w4a16_small_m_occupancy,
             nvfp4_decode_tc=nvfp4_decode_tc,
             nvfp4_decode_tc_chunk_groups=nvfp4_decode_tc_chunk_groups,
+            nvfp4_decode_tc_fc1_warps=nvfp4_decode_tc_fc1_warps,
             split_phase_pdl=split_phase_pdl,
             packed_m32=packed_m32,
+            w4a8_p1_group_n=w4a8_p1_group_n,
+            w4a8_p2_group_n=w4a8_p2_group_n,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -356,6 +390,7 @@ class MoeDecodeConfig:
             "micro_fc1_tile_n": self.micro_fc1_tile_n,
             "micro_fc1_max_copy_groups": self.micro_fc1_max_copy_groups,
             "micro_fc1_pipeline_stages": self.micro_fc1_pipeline_stages,
+            "micro_fc1_coalesced": self.micro_fc1_coalesced,
             "dynamic_tile_m": self.dynamic_tile_m,
             "dynamic_mma_warps": self.dynamic_mma_warps,
             "materialized_fc1_cta_budget": self.materialized_fc1_cta_budget,
@@ -375,8 +410,11 @@ class MoeDecodeConfig:
             "w4a16_small_m_occupancy": self.w4a16_small_m_occupancy,
             "nvfp4_decode_tc": self.nvfp4_decode_tc,
             "nvfp4_decode_tc_chunk_groups": self.nvfp4_decode_tc_chunk_groups,
+            "nvfp4_decode_tc_fc1_warps": self.nvfp4_decode_tc_fc1_warps,
             "split_phase_pdl": self.split_phase_pdl,
             "packed_m32": self.packed_m32,
+            "w4a8_p1_group_n": self.w4a8_p1_group_n,
+            "w4a8_p2_group_n": self.w4a8_p2_group_n,
         }
 
 
@@ -384,6 +422,11 @@ class MoeDecodeConfig:
 # counts must match; their tile shapes may differ. These are existing kernel
 # geometries, independent of the codec's packed storage and live token count.
 _W4A16_MOE_TILES = ((128, 64), (64, 128), (128, 128), (64, 256))
+_W4A8_P1_VALID_GROUP_N: tuple[int, ...] = (4, 6, 12)
+_W4A8_P2_VALID_GROUP_N: tuple[int, ...] = (4, 8, 10, 16, 20, 40)
+_NVFP4_DECODE_TC_FC1_WARPS: tuple[int, ...] = (1, 2, 4, 5, 6, 8)
+_COMPACT_MICRO_COALESCED_MAX_TOKENS = 170
+_COMPACT_MICRO_COALESCED_MAX_PAIRS = 1024
 
 
 def _split_packed_projections_supported(query):
@@ -1187,6 +1230,35 @@ def _packed_m32_eligible(query, config) -> bool:
     return bool(repacked and materialized)
 
 
+def _w4a8_l2_strip_group_eligible(query, config) -> bool:
+    """True when W4A8 Phase 1 (fast_m128_src) and Phase 2 (fast_k64_path) L2 strip grouping runs."""
+    if (
+        query.quant_mode != "w4a8_mx"
+        or query.source_format != "fp4_e8m0_k32"
+        or query.output_layout == "routes"
+        or query.split_fc1_scales
+        or config.backend != "dynamic"
+        or config.dynamic_route_mode != "grouped"
+        or query.activation not in {"silu", "situ", CLAMPED_RELU2}
+        or query.controls.get("dynamic_work_source") == "ready_queue"
+    ):
+        return False
+    tile = query.controls.get("dynamic_tile_mn")
+    if tile is not None and tuple(tile)[1] != 128:
+        return False
+    if config.dynamic_tile_m == 32:
+        return bool(config.packed_m32 and _packed_m32_eligible(query, config))
+    if config.dynamic_tile_m != 128:
+        return False
+    if not _compact_n64_w4a8_query(query):
+        if query.hidden_size % 256 != 0 or query.intermediate_size % 32 != 0:
+            return False
+    elif query.hidden_size % 128 != 0:
+        return False
+    repacked, materialized = _w4a8_repacked_and_materialized(query)
+    return bool(repacked and materialized)
+
+
 def _split_phase_pdl_eligible(query, config, device=None) -> bool:
     """Consumer-only SM120+ PDL on split-materialized W4A8 Phase 1 and Phase 2."""
     if device is not None and device.compute_capability[0] < 12:
@@ -1253,7 +1325,7 @@ def _compact_n64_external_route_plan_requires_m16(query: MoeDecodeQuery) -> bool
 
 
 def _compact_input_quantization_eligible(query, config):
-    return (
+    base_ok = (
         config.backend == "micro"
         and config.micro_fc1_tile_n == 128
         and _compact_w4a8_query(query)
@@ -1263,6 +1335,16 @@ def _compact_input_quantization_eligible(query, config):
         and query.hidden_size % 256 == 0
         and 2 <= query.num_tokens <= 16
     )
+    if not base_ok:
+        return False
+    if config.micro_fc1_coalesced is False:
+        return 4 <= query.num_tokens <= 8
+    if config.micro_fc1_coalesced is None and (
+        query.num_tokens > _COMPACT_MICRO_COALESCED_MAX_TOKENS
+        or query.routed_rows > _COMPACT_MICRO_COALESCED_MAX_PAIRS
+    ):
+        return 4 <= query.num_tokens <= 8
+    return True
 
 
 def _repacked_w4a8_decode_query(query):
@@ -1587,6 +1669,25 @@ def validate_moe_decode_config(
         raise ValueError(
             "one FC1 pipeline stage requires native compact micro and one copy group"
         )
+    if (
+        config.micro_fc1_coalesced is not None
+        and type(config.micro_fc1_coalesced) is not bool
+    ):
+        raise TypeError("micro_fc1_coalesced must be a boolean or null")
+    if config.micro_fc1_coalesced is not None:
+        if not (config.backend == "micro" and _compact_w4a8_query(query)):
+            raise ValueError(
+                "micro_fc1_coalesced requires native compact W4A8 micro execution"
+            )
+        if config.micro_fc1_coalesced and (
+            query.num_tokens > _COMPACT_MICRO_COALESCED_MAX_TOKENS
+            or query.routed_rows > _COMPACT_MICRO_COALESCED_MAX_PAIRS
+        ):
+            raise ValueError(
+                "coalesced compact W4A8 requires "
+                f"num_tokens <= {_COMPACT_MICRO_COALESCED_MAX_TOKENS} and "
+                f"routed_rows <= {_COMPACT_MICRO_COALESCED_MAX_PAIRS}"
+            )
     if type(config.materialized_fc1_cta_budget) is not int:
         raise TypeError("materialized_fc1_cta_budget must be an integer")
     if config.materialized_fc1_cta_budget not in (2, 3):
@@ -1634,6 +1735,21 @@ def validate_moe_decode_config(
             "split_phase_pdl requires SM120+ prequantized triton-planned W4A8 MX "
             "split-materialized M128 or packed M32 execution"
         )
+    if type(config.w4a8_p1_group_n) is not int:
+        raise TypeError("w4a8_p1_group_n must be an integer")
+    if config.w4a8_p1_group_n not in _W4A8_P1_VALID_GROUP_N:
+        raise ValueError(f"w4a8_p1_group_n must be one of {_W4A8_P1_VALID_GROUP_N}")
+    if type(config.w4a8_p2_group_n) is not int:
+        raise TypeError("w4a8_p2_group_n must be an integer")
+    if config.w4a8_p2_group_n not in _W4A8_P2_VALID_GROUP_N:
+        raise ValueError(f"w4a8_p2_group_n must be one of {_W4A8_P2_VALID_GROUP_N}")
+    if (
+        config.w4a8_p1_group_n != 12 or config.w4a8_p2_group_n != 8
+    ) and not _w4a8_l2_strip_group_eligible(query, config):
+        raise ValueError(
+            "w4a8_p1_group_n/w4a8_p2_group_n overrides require grouped W4A8 MX "
+            "split-materialized M128 or packed M32 execution"
+        )
     if (
         config.compact_fuse_input_quantization
         and not _compact_input_quantization_eligible(query, config)
@@ -1665,6 +1781,23 @@ def validate_moe_decode_config(
         raise ValueError(
             "nvfp4_decode_tc_chunk_groups > 1 requires nvfp4_decode_tc=True"
         )
+    if config.nvfp4_decode_tc_fc1_warps is not None:
+        if type(config.nvfp4_decode_tc_fc1_warps) is not int:
+            raise TypeError("nvfp4_decode_tc_fc1_warps must be an integer or null")
+        if config.nvfp4_decode_tc_fc1_warps not in _NVFP4_DECODE_TC_FC1_WARPS:
+            raise ValueError(
+                f"nvfp4_decode_tc_fc1_warps must be one of {_NVFP4_DECODE_TC_FC1_WARPS}"
+            )
+        if not config.nvfp4_decode_tc:
+            raise ValueError("nvfp4_decode_tc_fc1_warps requires nvfp4_decode_tc=True")
+        if (
+            query.hidden_size % 256 != 0
+            or (query.hidden_size // 256) % config.nvfp4_decode_tc_fc1_warps != 0
+        ):
+            raise ValueError(
+                f"nvfp4_decode_tc_fc1_warps={config.nvfp4_decode_tc_fc1_warps} "
+                f"must divide hidden_size // 256 for hidden_size={query.hidden_size}"
+            )
     if config.nvfp4_decode_tc and not (
         config.backend == "micro"
         and config.route_planner == "internal"
@@ -2813,6 +2946,12 @@ def _launch_parameter_space(query, device):
                 )
                 else (False,),
                 "micro_fc1_pipeline_stages": (2, 1),
+                "micro_fc1_coalesced": (None, False, True)
+                if (
+                    query.num_tokens <= _COMPACT_MICRO_COALESCED_MAX_TOKENS
+                    and query.routed_rows <= _COMPACT_MICRO_COALESCED_MAX_PAIRS
+                )
+                else (None, False),
             },
         )
     if _repacked_w4a8_decode_query(query):
@@ -3061,6 +3200,40 @@ def _tuning_parameters(query, device):
         )
     ):
         extra_values["split_phase_pdl"] = (False,)
+    probe_m128_any = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+    )
+    w4a8_l2_strip_query_ok = bool(
+        _w4a8_l2_strip_group_eligible(launch_query, probe_m128_any)
+        or packed_m32_query_ok
+    )
+    if not w4a8_l2_strip_query_ok:
+        extra_values["w4a8_p1_group_n"] = (12,)
+        extra_values["w4a8_p2_group_n"] = (8,)
+    if nvfp4_tc_supported and launch_query.hidden_size % 256 == 0:
+        k_blocks256 = launch_query.hidden_size // 256
+        valid_tc_fc1_warps = tuple(
+            w for w in _NVFP4_DECODE_TC_FC1_WARPS if k_blocks256 % w == 0
+        )
+        default_tc_fc1_warps = max(valid_tc_fc1_warps, default=1)
+        alt_high_warps = tuple(
+            w for w in valid_tc_fc1_warps if w != default_tc_fc1_warps and w >= 4
+        )
+        default_tc_fc1_warp_alts = (
+            alt_high_warps
+            if alt_high_warps
+            else tuple(
+                w for w in valid_tc_fc1_warps if w != default_tc_fc1_warps and w == 2
+            )
+        )
+        extra_values["nvfp4_decode_tc_fc1_warps"] = (None, *valid_tc_fc1_warps)
+    else:
+        default_tc_fc1_warp_alts = ()
+        extra_values["nvfp4_decode_tc_fc1_warps"] = (None,)
 
     from ._impl import _W4A8_PACKED_M32_MAX_TOKENS, _W4A8_PACKED_M32_MIN_TOKENS
 
@@ -3217,6 +3390,7 @@ def _tuning_parameters(query, device):
         )
 
     from b12x.moe._shared.kernels.w4a8_compact_micro import (
+        _coalesced_eligible,
         compact_micro_fc1_min_blocks,
     )
 
@@ -3299,6 +3473,7 @@ def _tuning_parameters(query, device):
             k=launch_query.hidden_size,
             fc1_split_k=True,
             sm_count=device.sm_count,
+            coalesced=p["micro_fc1_coalesced"],
         )
         sms = device.sm_count
         if (mac * min_blocks) % sms == 0:
@@ -3315,14 +3490,89 @@ def _tuning_parameters(query, device):
             return True
         return p["backend"] != "micro"
 
+    def compact_micro_coalesced_search(p):
+        if p["backend"] != "micro" or not compact_micro:
+            return True
+        mc = p["micro_fc1_coalesced"]
+        if mc is None:
+            return True
+        auto_coalesced = _coalesced_eligible(
+            launch_query.num_tokens,
+            launch_query.top_k,
+            p["micro_fc1_tile_n"],
+            k=launch_query.hidden_size,
+            fc1_split_k=True,
+            sm_count=device.sm_count,
+        )
+        # None resolves to auto_coalesced; omit the duplicate explicit bool at
+        # default effort while keeping the full (None, False, True) domain under audit.
+        return mc != auto_coalesced
+
+    def w4a8_l2_strip_search(p):
+        p1 = p["w4a8_p1_group_n"]
+        p2 = p["w4a8_p2_group_n"]
+        if p1 == 12 and p2 == 8:
+            return True
+        # At default effort, explore L2 strip overrides in the prefill/mid-batch
+        # regime (num_tokens >= 64) on the uncapped grid and separate P1/P2 axes;
+        # audit effort retains the full Cartesian legal domain at all token counts.
+        if launch_query.num_tokens < 64 or p["max_active_clusters"] is not None:
+            return False
+        return (p1 == 12 and p2 in (4, 16)) or (p1 in (4, 6) and p2 == 8)
+
+    def nvfp4_decode_tc_warps_search(p):
+        if not p["nvfp4_decode_tc"]:
+            return True
+        w = p["nvfp4_decode_tc_fc1_warps"]
+        return w is None or w in default_tc_fc1_warp_alts
+
+    final_knobs = (
+        tuple(
+            replace(
+                knob,
+                when=FrozenMapping(
+                    {
+                        "backend": "dynamic",
+                        "dynamic_route_mode": "grouped",
+                        "dynamic_tile_m": 128,
+                    }
+                ),
+            )
+            if knob.name in {"w4a8_p1_group_n", "w4a8_p2_group_n"}
+            else knob
+            for knob in space.knobs
+        )
+        if w4a8_l2_strip_query_ok and not packed_m32_query_ok
+        else space.knobs
+    )
+
     return ParameterSpace.create(
-        space.knobs,
+        final_knobs,
         values=extra_values,
         predicates=space.predicates
         + (
             lambda p: (
                 p["backend"] != "micro"
                 or (nvfp4_tc_supported if p["nvfp4_decode_tc"] else micro_supported)
+            ),
+            lambda p: (
+                (p["w4a8_p1_group_n"] == 12 and p["w4a8_p2_group_n"] == 8)
+                or (
+                    p["backend"] == "dynamic"
+                    and p["dynamic_route_mode"] == "grouped"
+                    and (
+                        p["dynamic_tile_m"] == 128
+                        or (p["dynamic_tile_m"] == 32 and p["packed_m32"])
+                    )
+                )
+            ),
+            lambda p: not (
+                p["backend"] == "micro"
+                and p["compact_fuse_input_quantization"]
+                and p["micro_fc1_coalesced"] is False
+                and not (
+                    p["micro_fc1_tile_n"] == 128 and 4 <= launch_query.num_tokens <= 8
+                )
             ),
             lambda p: (
                 (
@@ -3353,6 +3603,9 @@ def _tuning_parameters(query, device):
             uniform_trellis_search,
             compact_small_sm_grid_exact,
             large_prefill_w4a8_guard,
+            compact_micro_coalesced_search,
+            w4a8_l2_strip_search,
+            nvfp4_decode_tc_warps_search,
             # Caps below a quarter of the ladder's top rung never win a race.
             lambda p: (
                 p["max_active_clusters"] is None
@@ -3692,7 +3945,7 @@ NVFP4_PREFILL_DIRECT_POOL_TUNING = replace(
 TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=34,
-    config_schema_version=39,
+    config_schema_version=40,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
     encode_query=MoeDecodeQuery.to_dict,
@@ -3701,7 +3954,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=93,
+    candidate_contract_version=94,
     knobs=(
         Knob(
             name="backend",
@@ -3723,6 +3976,13 @@ TUNING = TuningContract(
             otherwise=1,
         ),
         Knob(
+            name="nvfp4_decode_tc_fc1_warps",
+            values=(None, *_NVFP4_DECODE_TC_FC1_WARPS),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "micro", "nvfp4_decode_tc": True}),
+            otherwise=None,
+        ),
+        Knob(
             name="micro_fc1_tile_n",
             values=(128,),
             binding=ParameterBinding.COMPILE,
@@ -3742,6 +4002,13 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "micro", "micro_fc1_max_copy_groups": 1}),
             otherwise=2,
+        ),
+        Knob(
+            name="micro_fc1_coalesced",
+            values=(None,),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "micro"}),
+            otherwise=None,
         ),
         Knob(
             name="route_planner",
@@ -3791,6 +4058,20 @@ TUNING = TuningContract(
                 }
             ),
             otherwise=False,
+        ),
+        Knob(
+            name="w4a8_p1_group_n",
+            values=_W4A8_P1_VALID_GROUP_N,
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "dynamic", "dynamic_route_mode": "grouped"}),
+            otherwise=12,
+        ),
+        Knob(
+            name="w4a8_p2_group_n",
+            values=_W4A8_P2_VALID_GROUP_N,
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "dynamic", "dynamic_route_mode": "grouped"}),
+            otherwise=8,
         ),
         Knob(
             name="nvfp4_share_input",

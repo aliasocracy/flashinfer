@@ -1266,6 +1266,8 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         "csf_inline_phase2": csf_inline_phase2,
         "split_phase_pdl": split_phase_pdl,
         "packed_m32": packed_m32,
+        "w4a8_p1_group_n": int(getattr(plan.decode_config, "w4a8_p1_group_n", 12)),
+        "w4a8_p2_group_n": int(getattr(plan.decode_config, "w4a8_p2_group_n", 8)),
     }
 
 
@@ -1396,6 +1398,7 @@ def _nvfp4_decode_tc_launches(plan, caps):
             ),
             device_ordinal=ordinal,
             chunk_groups=plan.decode_config.nvfp4_decode_tc_chunk_groups,
+            fc1_warps=plan.decode_config.nvfp4_decode_tc_fc1_warps,
         )
         for dtype in (torch.int32, torch.int64)
     }
@@ -1462,6 +1465,7 @@ def _compact_launches(
             plan.decode_config.micro_fc1_max_copy_groups,
             plan.decode_config.compact_fuse_input_quantization,
             plan.decode_config.micro_fc1_pipeline_stages,
+            coalesced=plan.decode_config.micro_fc1_coalesced,
             weight_pack=w4a8_weight_pack,
         )
         for dtype in (torch.int32, torch.int64)
@@ -1669,6 +1673,10 @@ def _program_carriers(
             w4a8_dynamic_options["split_phase_pdl"] = True
         if dynamic.get("packed_m32", False):
             w4a8_dynamic_options["packed_m32"] = True
+        if int(dynamic.get("w4a8_p1_group_n", 12)) != 12:
+            w4a8_dynamic_options["w4a8_p1_group_n"] = int(dynamic["w4a8_p1_group_n"])
+        if int(dynamic.get("w4a8_p2_group_n", 8)) != 8:
+            w4a8_dynamic_options["w4a8_p2_group_n"] = int(dynamic["w4a8_p2_group_n"])
         if (
             w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK
             and dynamic["w4a8_repacked"]
@@ -1983,6 +1991,10 @@ def compile_fused_moe_split_phases(
         w4a8_dynamic_options["split_phase_pdl"] = True
     if dynamic.get("packed_m32", False):
         w4a8_dynamic_options["packed_m32"] = True
+    if int(dynamic.get("w4a8_p1_group_n", 12)) != 12:
+        w4a8_dynamic_options["w4a8_p1_group_n"] = int(dynamic["w4a8_p1_group_n"])
+    if int(dynamic.get("w4a8_p2_group_n", 8)) != 8:
+        w4a8_dynamic_options["w4a8_p2_group_n"] = int(dynamic["w4a8_p2_group_n"])
     if (
         w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK
         and dynamic["w4a8_repacked"]

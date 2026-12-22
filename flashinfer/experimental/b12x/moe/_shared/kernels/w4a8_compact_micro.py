@@ -94,18 +94,23 @@ def compact_micro_fc1_min_blocks(
     k: int | None = None,
     fc1_split_k: bool = True,
     sm_count: int | None = None,
+    coalesced: bool | None = None,
 ) -> int:
     """Return FC1 min_blocks_per_mp for the resolved compact micro kernel."""
-    coalesced = _coalesced_eligible(
-        max_tokens,
-        num_topk,
-        fc1_tile_n,
-        k=k,
-        fc1_split_k=fc1_split_k,
-        sm_count=sm_count,
+    resolved_coalesced = (
+        _coalesced_eligible(
+            max_tokens,
+            num_topk,
+            fc1_tile_n,
+            k=k,
+            fc1_split_k=fc1_split_k,
+            sm_count=sm_count,
+        )
+        if coalesced is None
+        else bool(coalesced)
     )
     return compact_fc1_min_blocks_per_mp(
-        coalesced=coalesced, tile_n=fc1_tile_n, stages=fc1_pipeline_stages
+        coalesced=resolved_coalesced, tile_n=fc1_tile_n, stages=fc1_pipeline_stages
     )
 
 
@@ -779,6 +784,18 @@ def _compiled_direct_w4a8_compact(
     resolved_sms = (
         get_active_sm_count(device_index) if sm_count is None else int(sm_count)
     )
+    resolved_coalesced = (
+        _coalesced_eligible(
+            max_tokens,
+            num_topk,
+            fc1_tile_n,
+            k=k,
+            fc1_split_k=bool(fc1_split_k),
+            sm_count=resolved_sms,
+        )
+        if coalesced is None
+        else bool(coalesced)
+    )
     return _compiled_direct_w4a8_compact_cached(
         device_index,
         max_tokens,
@@ -796,7 +813,7 @@ def _compiled_direct_w4a8_compact(
         fc1_max_copy_groups,
         fuse_input_quantization,
         fc1_pipeline_stages,
-        coalesced,
+        resolved_coalesced,
         resolved_pdl,
         bool(fc1_split_k),
         resolved_sms,
