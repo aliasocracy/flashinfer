@@ -292,22 +292,21 @@ def _default_candidate_effective_keys(
         if len(selected) < 6 and n_tiles >= 2:
             _add_ranked(2, (8, 4, 6, 2), smt, limit=6 - len(selected))
     elif capped_rows <= 32:
-        smt4 = min(4, max_m_tiles)
         _add_ranked(1, (16, 12, 4, 6), 2, limit=1)
-        _add_ranked(1, (12, 4, 6, 16), smt4, limit=1)
+        _add_ranked(1, (12, 4, 6, 16), 4, limit=1)
         if _fits_wave(2):
-            _add_ranked(2, (8, 4, 6, 12, 2), smt4, limit=2)
+            _add_ranked(2, (8, 4, 6, 12, 2), 4, limit=2)
         if _fits_wave(4):
-            _add_ranked(4, (4, 2, 6, 3), smt4, limit=2)
+            _add_ranked(4, (4, 2, 6, 3), 4, limit=2)
             _add(4, 4, 2)
         if _fits_wave(8):
             _add(1, 8, 1)
         elif _fits_wave(6):
             _add(1, 6, 1)
         if len(selected) < 6:
-            _add_ranked(1, (16, 12, 6, 4, 2, 1), smt4, limit=6 - len(selected))
+            _add_ranked(1, (16, 12, 6, 4, 2, 1), 4, limit=6 - len(selected))
             if n_tiles >= 2:
-                _add_ranked(2, (8, 4, 2), smt4, limit=6 - len(selected))
+                _add_ranked(2, (8, 4, 2), 4, limit=6 - len(selected))
     elif capped_rows <= 64:
         if _fits_wave(4) or n_tiles >= 4:
             _add_ranked(4, (4, 2, 6, 3), 2, limit=1)

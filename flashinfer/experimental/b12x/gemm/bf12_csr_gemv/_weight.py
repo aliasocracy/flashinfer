@@ -71,7 +71,7 @@ def schedule_smem_bytes(
         max_rows, in_features, warps_per_n, n_groups, smem_m_tiles
     )
     if eff_wpn <= 1:
-        return 4
+        return 0
     partials_bytes = eff_ng * eff_wpn * eff_smt * BF12_SMEM_BYTES_PER_WARP_M_TILE
     row_ptr_bytes = (
         ((eff_ng * BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP * 4 + 15) // 16) * 16

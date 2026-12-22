@@ -748,7 +748,7 @@ def test_widened_schedules_parallel_reduction_and_distributed_csr_parity():
         ref = torch.mm(x.float(), w.float().T)
         _assert_gemv_close(out, ref, output_dtype=out_dtype)
 
-    # Non-divisor two-stage reduction (W=7 -> stage1_groups=3, 7 % 3 != 0) + partial N-tile.
+    # Non-divisor two-stage reduction (W=7 -> stage1_groups=4, 7 % 4 != 0) + partial N-tile.
     w_odd = _make_bf16_weight_with_outliers(
         48, 896, device, seed=707, extra_outlier_rows={0: 85, 15: 70}
     )

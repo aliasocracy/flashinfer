@@ -339,15 +339,15 @@ class BF12CSRGemvKernel:
             if self.warps_per_n > 1
             else 1
         )
-        rp_sz = (
-            self.n_groups * BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP
-            if self.warps_per_n > 1 and stage1_reduction_groups(self.warps_per_n) > 1
-            else 1
-        )
-        SharedStorage.__annotations__ = {
+        annotations: dict[str, object] = {
             "partials": cute.struct.Align[cute.struct.MemRange[Float32, sz], 16],
-            "row_ptrs": cute.struct.Align[cute.struct.MemRange[Int32, rp_sz], 16],
         }
+        if self.warps_per_n > 1 and stage1_reduction_groups(self.warps_per_n) > 1:
+            rp_sz = self.n_groups * BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP
+            annotations["row_ptrs"] = cute.struct.Align[
+                cute.struct.MemRange[Int32, rp_sz], 16
+            ]
+        SharedStorage.__annotations__ = annotations
         return cute.struct(SharedStorage)
 
     @cute.jit
@@ -726,7 +726,11 @@ class BF12CSRGemvKernel:
 
                     max_steps = (self.warps_per_n - 1) // stage1_groups
                     if warp < Int32(stage1_groups):
-                        if valid_tile and csr_nnz > Int32(0) and quad * Int32(2) < rows:
+                        if (
+                            valid_tile
+                            and csr_nnz > Int32(0)
+                            and Int32(mt_start * 8) + quad * Int32(2) < rows
+                        ):
                             rp_base = ng * Int32(BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP)
                             s_lo = row_ptrs[rp_base + group]
                             e_lo = cutlass.max(

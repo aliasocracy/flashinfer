@@ -184,7 +184,7 @@ def test_effort_off_preserves_exact_default_schedule_across_sms(
             assert _choices(query, device) == [expected_cfg]
 
 
-@pytest.mark.parametrize("max_rows", [1, 8, 16, 32, 64, 96, 128])
+@pytest.mark.parametrize("max_rows", [1, 8, 16, 17, 24, 32, 64, 96, 128])
 @pytest.mark.parametrize(
     "out_features,in_features",
     [
@@ -324,7 +324,10 @@ def test_validate_config_enforces_warps_and_static_smem_cap() -> None:
     # Two-stage (warps_per_n > 4) SMEM accounting includes 17-entry row_ptrs per group:
     # (6, 4, 4) -> 49152 + 272 = 49424 B > 49152 B -> rejected;
     # (4, 6, 4) uses single-stage (stage1_groups == 1, no row_ptrs SMEM) -> 49152 B -> legal.
+    assert schedule_smem_bytes(32, 4096, 1, 6, 1) == 0
     assert schedule_smem_bytes(32, 4096, 24, 1, 2) == 24576 + 80
+    assert schedule_smem_bytes(32, 4096, 4, 6, 4) == 49152
+    assert schedule_smem_bytes(32, 4096, 3, 8, 4) == 49152
     with pytest.raises(ValueError, match="static SMEM"):
         TUNING.validate_config(
             q_m32,
@@ -679,3 +682,58 @@ def test_distributed_csr_striding_partitions_row_exactly_once(
                 visited.append(idx)
                 idx += warps_per_n
     assert sorted(visited) == list(range(s, e))
+
+
+def test_effort_default_max_rows_24_preserves_smt4_candidates() -> None:
+    # max_rows in 17..24 has max_m_tiles=3; default candidate selection must pass
+    # knob value smem_m_tiles=4 (clamped to eff_smt=3) rather than dropping them.
+    q24 = BF12CSRGemvQuery(
+        max_rows=24, in_features=3072, out_features=16896, autotune_effort="default"
+    )
+    cfgs = _choices(q24, SM121_48)
+    assert len(cfgs) >= 4
+    effs = {_equivalence_key(q24, SM121_48, cfg) for cfg in cfgs}
+    assert any(ng == 2 and smt == 3 for _, ng, smt in effs)
+    assert any(cfg.n_groups == 2 and cfg.smem_m_tiles == 4 for cfg in cfgs)
+
+
+def test_shared_storage_size_matches_schedule_smem_bytes_for_all_legal_schedules() -> (
+    None
+):
+    pytest.importorskip("cutlass")
+    from b12x.gemm.bf12_csr_gemv._kernel import BF12CSRGemvKernel
+
+    max_rows, n, k = 32, 128, 4096
+    checked = 0
+    for wpn in _WARPS_PER_N_VALUES:
+        if wpn <= 1:
+            continue
+        for ng in _N_GROUPS_VALUES:
+            if wpn * ng > BF12_MAX_WARPS_PER_CTA:
+                continue
+            for smt in _SMEM_M_TILES_VALUES:
+                expected = schedule_smem_bytes(max_rows, k, wpn, ng, smt)
+                if expected > BF12_MAX_STATIC_SMEM_BYTES:
+                    continue
+                kernel = BF12CSRGemvKernel(
+                    n=n,
+                    k=k,
+                    max_rows=max_rows,
+                    warps_per_n=wpn,
+                    n_groups=ng,
+                    smem_m_tiles=smt,
+                )
+                actual = int(kernel._shared_storage_cls().size_in_bytes())
+                assert actual == expected, (
+                    f"SharedStorage size mismatch for {(wpn, ng, smt)}: "
+                    f"kernel={actual} B != schedule_smem_bytes={expected} B"
+                )
+                assert actual <= BF12_MAX_STATIC_SMEM_BYTES
+                checked += 1
+    assert checked >= 60
+    # Explicitly verify exact 48 KiB single-stage boundary configs.
+    for wpn, ng, smt in ((4, 6, 4), (3, 8, 4)):
+        kernel = BF12CSRGemvKernel(
+            n=n, k=k, max_rows=max_rows, warps_per_n=wpn, n_groups=ng, smem_m_tiles=smt
+        )
+        assert int(kernel._shared_storage_cls().size_in_bytes()) == 49152
