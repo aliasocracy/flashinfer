@@ -8,7 +8,6 @@ import math
 import os
 import re
 import shutil
-import struct
 import subprocess
 import tempfile
 from dataclasses import replace
@@ -18,6 +17,7 @@ import pytest
 import torch
 
 from ..conftest import require_b12x
+from ..test_sm120_decode_pdl import _extract_em_cuda_cubins, _find_cuobjdump
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _NVFP4_PATH = (
@@ -50,15 +50,26 @@ _PREP_PATH = (
 
 
 def _find_ptxas_12_9_or_newer() -> str | None:
-    ptxas = shutil.which("ptxas")
-    if ptxas is None:
-        return None
-    out = subprocess.check_output([ptxas, "--version"], text=True)
-    m = re.search(r"release\s+(\d+)\.(\d+)", out)
-    if not m:
-        return None
-    ver = (int(m.group(1)), int(m.group(2)))
-    return ptxas if ver >= (12, 9) else None
+    candidates: list[str] = []
+    which = shutil.which("ptxas")
+    if which:
+        candidates.append(which)
+    for env_var in ("CUDA_HOME", "CUDA_PATH"):
+        root = os.environ.get(env_var)
+        if root:
+            candidates.append(str(Path(root) / "bin" / "ptxas"))
+    for root in sorted(Path("/usr/local").glob("cuda*"), reverse=True):
+        candidates.append(str(root / "bin" / "ptxas"))
+    seen: set[str] = set()
+    for ptxas in candidates:
+        if ptxas in seen or not Path(ptxas).is_file():
+            continue
+        seen.add(ptxas)
+        out = subprocess.check_output([ptxas, "--version"], text=True)
+        m = re.search(r"release\s+(\d+)\.(\d+)", out)
+        if m and (int(m.group(1)), int(m.group(2))) >= (12, 9):
+            return ptxas
+    return None
 
 
 def test_compile_version_bumped_for_nvfp4_evict_first():
@@ -190,61 +201,30 @@ def test_ptxas_assembles_u64_cp_async_l2hint(arch: str):
         assert cubin_path.exists() and cubin_path.stat().st_size > 0
 
 
-def _extract_cuda_cubins(obj_path: Path, out_dir: Path) -> list[Path]:
-    data = obj_path.read_bytes()
-    pos = 1
-    found: list[Path] = []
-    while True:
-        idx = data.find(b"\x7fELF", pos)
-        if idx < 0:
-            break
-        if idx + 64 <= len(data):
-            e_machine = struct.unpack_from("<H", data, idx + 18)[0]
-            if e_machine == 190:
-                e_phoff, e_shoff = struct.unpack_from("<QQ", data, idx + 32)
-                e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(
-                    "<HHHH", data, idx + 54
-                )
-                end = max(
-                    e_shoff + e_shentsize * e_shnum,
-                    e_phoff + e_phentsize * e_phnum,
-                )
-                for i in range(e_shnum):
-                    sh_type = struct.unpack_from(
-                        "<I", data, idx + e_shoff + i * e_shentsize + 4
-                    )[0]
-                    sh_off, sh_sz = struct.unpack_from(
-                        "<QQ", data, idx + e_shoff + i * e_shentsize + 24
-                    )
-                    if sh_type != 8:
-                        end = max(end, sh_off + sh_sz)
-                cb = out_dir / f"{obj_path.stem}_{len(found)}.cubin"
-                cb.write_bytes(data[idx : idx + end])
-                found.append(cb)
-        pos = idx + 4
-    return found
-
-
-def test_vo_tiles_split_k_normal_v_evict_first_in_sass():
+def test_vo_tiles_split_k_normal_v_evict_first_in_sass(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
     """Verify D=(512, 256) (vo_tiles=2) emits distinct L2 policy descriptors for K (normal) vs V (evict-first)."""
     require_b12x()
+    from b12x._lib.compiler import clear_compile_cache
     from b12x.attention import paged_decode
 
     if not paged_decode.is_supported():
         pytest.skip("paged_decode is unsupported on this device")
-    cuobjdump = shutil.which("cuobjdump")
+    cuobjdump = _find_cuobjdump()
     if cuobjdump is None:
-        pytest.skip("cuobjdump not found in PATH")
+        pytest.skip("cuobjdump not found")
 
     from b12x.attention.paged_decode._preparation import compile_paged_decode
     from b12x.attention.paged_decode._tuning import PagedDecodeQuery, default_config
 
     sm_count = torch.cuda.get_device_properties(0).multi_processor_count
-    cdir = Path(tempfile.mkdtemp(prefix="b12x_pdec_nvfp4_sass_"))
-    prev_cache = os.environ.get("B12X_COMPILE_CACHE_DIR")
+    cache_dir = tmp_path / "b12x_cache"
+    cache_dir.mkdir()
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(cache_dir))
+    clear_compile_cache()
     try:
-        os.environ["B12X_COMPILE_CACHE_DIR"] = str(cdir)
-        compile_paged_decode.cache_clear()
         q = PagedDecodeQuery(
             kv_dtype="nvfp4_4o6kv",
             num_q_heads=16,
@@ -266,9 +246,13 @@ def test_vo_tiles_split_k_normal_v_evict_first_in_sass():
             dict(cfg.__dict__),
             0,
         )
+        obj_files = sorted(cache_dir.rglob("*.o"))
+        assert obj_files, f"expected compiled .o artifacts in {cache_dir}"
         descs: list[str] = []
-        for ob in sorted(cdir.rglob("*.o")):
-            for cb in _extract_cuda_cubins(ob, cdir):
+        for ob in obj_files:
+            for idx, cubin in enumerate(_extract_em_cuda_cubins(ob)):
+                cb = tmp_path / f"{ob.stem}_{idx}.cubin"
+                cb.write_bytes(cubin)
                 sass = subprocess.check_output(
                     [cuobjdump, "--dump-sass", str(cb)], text=True
                 )
@@ -282,12 +266,7 @@ def test_vo_tiles_split_k_normal_v_evict_first_in_sass():
             f"expected 2 distinct cache descriptors (K normal vs V evict-first), got {descs}"
         )
     finally:
-        if prev_cache is None:
-            os.environ.pop("B12X_COMPILE_CACHE_DIR", None)
-        else:
-            os.environ["B12X_COMPILE_CACHE_DIR"] = prev_cache
-        compile_paged_decode.cache_clear()
-        shutil.rmtree(cdir, ignore_errors=True)
+        clear_compile_cache()
 
 
 def _dequant_nvfp4_fp32(packed: torch.Tensor, scales_u8: torch.Tensor) -> torch.Tensor:
@@ -442,9 +421,7 @@ def test_paged_decode_nvfp4_evict_first_gpu_parity_and_cudagraph(
         cu = torch.arange(0, T + 1, Q, dtype=torch.int32, device=dev)
 
         tail_k = tail_ks = tail_v = tail_vs = None
-        context_lens = None
         if tail_pages > 0:
-            context_lens = torch.full((B,), L, dtype=torch.int32, device=dev)
             tail_k = torch.randint(
                 0,
                 256,
