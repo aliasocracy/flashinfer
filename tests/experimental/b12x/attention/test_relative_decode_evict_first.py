@@ -4,17 +4,14 @@ from __future__ import annotations
 
 import ast
 import math
-import os
-import shutil
-import struct
 import subprocess
-import tempfile
 from pathlib import Path
 
 import pytest
 import torch
 
 from ..conftest import require_b12x
+from ..test_sm120_decode_pdl import _extract_em_cuda_cubins, _find_cuobjdump
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _KERNEL_PATH = (
@@ -53,78 +50,61 @@ def test_relative_decode_tma_copies_pass_evict_first_cache_policy():
     """Verify RelativeDecodeKernel hoists create_l2_evict_first_policy and passes it to TMA K/V copies."""
     tree = ast.parse(_KERNEL_PATH.read_text(encoding="utf-8"))
 
-    imports_policy = False
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.ImportFrom)
-            and node.module == "b12x._lib.intrinsics.memory"
-        ):
-            if any(
-                alias.name == "create_l2_evict_first_policy" for alias in node.names
-            ):
-                imports_policy = True
+    imports_policy = any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "b12x._lib.intrinsics.memory"
+        and any(alias.name == "create_l2_evict_first_policy" for alias in node.names)
+        for node in ast.walk(tree)
+    )
     assert imports_policy, (
         "create_l2_evict_first_policy must be imported in relative_decode/_kernel.py"
     )
 
-    tma_copy_atoms: dict[str, bool] = {}
-    calls_policy = False
+    def _contains_policy_call(node: ast.AST) -> bool:
+        return any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "create_l2_evict_first_policy"
+            for n in ast.walk(node)
+        )
+
+    policy_vars: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            if (
-                isinstance(node.func, ast.Name)
-                and node.func.id == "create_l2_evict_first_policy"
-            ):
-                calls_policy = True
-            if (
-                isinstance(node.func, ast.Attribute)
-                and node.func.attr == "copy"
-                and node.args
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id in {"tma_atom_K", "tma_atom_V"}
-            ):
-                has_policy = any(kw.arg == "cache_policy" for kw in node.keywords)
-                tma_copy_atoms[node.args[0].id] = has_policy
-
-    assert calls_policy, (
-        "RelativeDecodeKernel producer must create L2::evict_first policy"
+        if isinstance(node, ast.Assign) and _contains_policy_call(node.value):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    policy_vars.add(tgt.id)
+    assert policy_vars, (
+        "RelativeDecodeKernel producer must assign create_l2_evict_first_policy() to a local variable"
     )
-    assert tma_copy_atoms == {"tma_atom_K": True, "tma_atom_V": True}
 
+    while_loops = [node for node in ast.walk(tree) if isinstance(node, ast.While)]
+    assert while_loops, "expected tile while-loop in RelativeDecodeKernel"
+    assert not any(_contains_policy_call(loop) for loop in while_loops), (
+        "create_l2_evict_first_policy() must be hoisted outside the tile while-loop"
+    )
 
-def _extract_cuda_cubins(obj_path: Path, out_dir: Path) -> list[Path]:
-    data = obj_path.read_bytes()
-    pos = 1
-    found: list[Path] = []
-    while True:
-        idx = data.find(b"\x7fELF", pos)
-        if idx < 0:
-            break
-        if idx + 64 <= len(data):
-            e_machine = struct.unpack_from("<H", data, idx + 18)[0]
-            if e_machine == 190:  # EM_CUDA
-                e_phoff, e_shoff = struct.unpack_from("<QQ", data, idx + 32)
-                e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(
-                    "<HHHH", data, idx + 54
-                )
-                end = max(
-                    e_shoff + e_shentsize * e_shnum,
-                    e_phoff + e_phentsize * e_phnum,
-                )
-                for i in range(e_shnum):
-                    sh_type = struct.unpack_from(
-                        "<I", data, idx + e_shoff + i * e_shentsize + 4
-                    )[0]
-                    sh_off, sh_sz = struct.unpack_from(
-                        "<QQ", data, idx + e_shoff + i * e_shentsize + 24
-                    )
-                    if sh_type != 8:  # SHT_NOBITS
-                        end = max(end, sh_off + sh_sz)
-                cb = out_dir / f"{obj_path.stem}_{len(found)}.cubin"
-                cb.write_bytes(data[idx : idx + end])
-                found.append(cb)
-        pos = idx + 4
-    return found
+    tma_copies: list[tuple[str, str | None]] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "copy"
+            and node.args
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id in {"tma_atom_K", "tma_atom_V"}
+        ):
+            bound_var = None
+            for kw in node.keywords:
+                if kw.arg == "cache_policy" and isinstance(kw.value, ast.Name):
+                    bound_var = kw.value.id
+            tma_copies.append((node.args[0].id, bound_var))
+
+    assert len(tma_copies) == 2, f"expected 2 TMA K/V copy sites, got {tma_copies}"
+    assert {atom for atom, _ in tma_copies} == {"tma_atom_K", "tma_atom_V"}
+    assert all(var in policy_vars for _, var in tma_copies), (
+        f"every TMA K/V cute.copy must bind cache_policy to {policy_vars}, got {tma_copies}"
+    )
 
 
 def _reference_relative_decode(
@@ -219,29 +199,33 @@ def _reference_relative_decode(
 
 
 @pytest.mark.parametrize("is_window", [False, True], ids=["paged", "window"])
-def test_relative_decode_cubin_emits_non_urz_tma_cache_policy(is_window: bool):
+def test_relative_decode_cubin_emits_non_urz_tma_cache_policy(
+    is_window: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
     """Compiled sm_12x cubin must encode a non-URZ L2 cache policy on every UTMALDG.4D."""
     require_b12x()
+    from b12x._lib.compiler import clear_compile_cache
     from b12x.attention import relative_decode
 
     if not relative_decode.is_supported():
         pytest.skip("relative_decode is unsupported on this device")
-    cuobjdump = shutil.which("cuobjdump")
+    cuobjdump = _find_cuobjdump()
     if cuobjdump is None:
-        pytest.skip("cuobjdump not found in PATH")
+        pytest.skip("cuobjdump not found")
 
     from b12x.attention.relative_decode._preparation import compile_relative_decode
-    from b12x.attention.relative_decode._tuning import (
-        RelativeDecodeQuery,
-        _default_config,
-    )
+    from b12x.attention.relative_decode._tuning import RelativeDecodeQuery, TUNING
+    from b12x.preparation.device import detect_device
 
-    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
-    cdir = Path(tempfile.mkdtemp(prefix="b12x_reldec_ef_test_"))
-    prev_cache = os.environ.get("B12X_COMPILE_CACHE_DIR")
+    dev = torch.device("cuda:0")
+    sm_count = torch.cuda.get_device_properties(dev).multi_processor_count
+    cache_dir = tmp_path / "b12x_cache"
+    cache_dir.mkdir()
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(cache_dir))
+    clear_compile_cache()
     try:
-        os.environ["B12X_COMPILE_CACHE_DIR"] = str(cdir)
-        compile_relative_decode.cache_clear()
         q = RelativeDecodeQuery(
             num_q_heads=12,
             num_kv_heads=2,
@@ -256,15 +240,19 @@ def test_relative_decode_cubin_emits_non_urz_tma_cache_policy(is_window: bool):
             max_total_q=1,
             sm_count=sm_count,
         )
-        cfg = _default_config(q)
+        cfg = TUNING.default_config(q, detect_device(dev).identity)
         compile_relative_decode(
             tuple(sorted(q.__dict__.items())),
             dict(cfg.__dict__),
             0,
         )
+        obj_files = sorted(cache_dir.rglob("*.o"))
+        assert obj_files, f"expected compiled .o artifacts in {cache_dir}"
         utmaldg_lines: list[str] = []
-        for ob in sorted(cdir.rglob("*.o")):
-            for cb in _extract_cuda_cubins(ob, cdir):
+        for ob in obj_files:
+            for idx, cubin in enumerate(_extract_em_cuda_cubins(ob)):
+                cb = tmp_path / f"{ob.stem}_{idx}.cubin"
+                cb.write_bytes(cubin)
                 sass = subprocess.check_output(
                     [cuobjdump, "--dump-sass", str(cb)], text=True
                 )
@@ -278,12 +266,7 @@ def test_relative_decode_cubin_emits_non_urz_tma_cache_policy(is_window: bool):
             f"found unhinted TMA load(s): {utmaldg_lines}"
         )
     finally:
-        if prev_cache is None:
-            os.environ.pop("B12X_COMPILE_CACHE_DIR", None)
-        else:
-            os.environ["B12X_COMPILE_CACHE_DIR"] = prev_cache
-        compile_relative_decode.cache_clear()
-        shutil.rmtree(cdir, ignore_errors=True)
+        clear_compile_cache()
 
 
 @pytest.mark.parametrize(
