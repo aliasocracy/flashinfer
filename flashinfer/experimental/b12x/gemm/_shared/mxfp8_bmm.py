@@ -1304,6 +1304,7 @@ class _Mxfp8MlaQueryKernel(_Mxfp8Kernel):
             raise ValueError(
                 "fused MXFP8 MLA query projection supports at most 32 rows"
             )
+        assert self.use_evict_first_b
         self.output_fp8 = bool(output_fp8)
 
     @property
@@ -1440,11 +1441,7 @@ class _Mxfp8MlaQueryKernel(_Mxfp8Kernel):
         acc.fill(0.0)
         a_regs = cute.make_rmem_tensor((self.m_blocks, 4), Uint32)
 
-        b_policy = (
-            create_l2_evict_first_policy()
-            if cutlass.const_expr(self.use_evict_first_b)
-            else Uint64(0)
-        )
+        b_policy = create_l2_evict_first_policy()
         for stage in cutlass.range_constexpr(self.stages - 1):
             self._stage_tile(
                 a_flat,
