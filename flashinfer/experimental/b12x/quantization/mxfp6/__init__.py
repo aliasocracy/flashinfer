@@ -4,6 +4,7 @@ The FP6 surface lives in ``b12x.quantization.mxfp6``; FP4/NVFP4 support lives
 elsewhere in ``b12x.quantization``.
 """
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Dict, Tuple
 
@@ -17,6 +18,7 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.intrinsics.math import align_up
 from b12x._lib.utils.fp6_geometry import MXFP6_SF_VEC_SIZE, mxfp6_packed_k_bytes
 from b12x._lib.utils.device import (
+    _normalize_cuda_device,
     current_cuda_stream,
     get_active_sm_count,
 )
@@ -133,8 +135,10 @@ def compile_bf16_to_fp6_tma(
     assert emit in ("packed", "bytes"), f"unsupported FP6 emit: {emit}"
     if per_row and emit != "bytes":
         raise ValueError("per_row quantization requires emit='bytes'")
-    mac = int(get_active_sm_count(device, available_sms=sm_count))
-    cache_key = (M, K, fmt, emit, per_row, mac)
+    norm_device, ordinal = _normalize_cuda_device(device)
+    mac = int(get_active_sm_count(norm_device, available_sms=sm_count))
+    spec_key = (M, K, fmt, emit, per_row, mac)
+    cache_key = (ordinal, *spec_key)
     cached = _KERNEL_CACHE_FP6.get(cache_key)
     if cached is not None:
         return cached
@@ -156,21 +160,27 @@ def compile_bf16_to_fp6_tma(
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
     )
-    raw = b12x_compile(
-        kernel,
-        bf16_fake,
-        gs_fake,
-        pa_fake,
-        sfa_fake,
-        mac,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "quantization.bf16_to_fp6_tma",
-            4,
-            cache_key,
-            labels=("M", "K", "fmt", "emit", "per_row", "mac"),
-        ),
+    dev_ctx = (
+        torch.cuda.device(ordinal)
+        if (ordinal is not None and torch.cuda.is_available())
+        else nullcontext()
     )
+    with dev_ctx:
+        raw = b12x_compile(
+            kernel,
+            bf16_fake,
+            gs_fake,
+            pa_fake,
+            sfa_fake,
+            mac,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "quantization.bf16_to_fp6_tma",
+                4,
+                spec_key,
+                labels=("M", "K", "fmt", "emit", "per_row", "mac"),
+            ),
+        )
 
     def launch(bf16_input, global_scale, packed_a_flat, scale_flat):
         expected_scale_shape = (M,) if per_row else (1,)

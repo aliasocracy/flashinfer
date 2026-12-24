@@ -1,5 +1,6 @@
 """BF16 → NVFP4 TMA quantization kernel API."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Dict, Tuple
 
@@ -15,6 +16,7 @@ from b12x._lib.compiler import (
 )
 from b12x._lib.intrinsics.math import align_up
 from b12x._lib.utils.device import (
+    _normalize_cuda_device,
     current_cuda_stream,
     get_active_sm_count,
 )
@@ -130,6 +132,18 @@ def compile_bf16_to_fp4_tma(
     where packed_a_flat and scale_flat come from ``BF16ToFP4TMAOutputs``.
     """
     _validate_tiled_shape(M, K)
+    if liveness_strategy not in {"retain", "packed"}:
+        raise ValueError(
+            f"liveness_strategy must be 'retain' or 'packed', got {liveness_strategy!r}"
+        )
+    norm_device, ordinal = _normalize_cuda_device(device)
+    mac = int(get_active_sm_count(norm_device, available_sms=sm_count))
+    spec_key = (M, K, mac)
+    cache_key = (ordinal, *spec_key)
+    cached = _KERNEL_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     ab = cutlass.Float4E2M1FN
     bf = cutlass.BFloat16
     bf16_fake = cute.runtime.make_fake_compact_tensor(
@@ -146,38 +160,34 @@ def compile_bf16_to_fp4_tma(
         (M * K // _SF_VEC_SIZE,),
         assumed_align=16,
     )
-    if liveness_strategy not in {"retain", "packed"}:
-        raise ValueError(
-            f"liveness_strategy must be 'retain' or 'packed', got {liveness_strategy!r}"
-        )
-    mac = int(get_active_sm_count(device, available_sms=sm_count))
-    cache_key = (M, K, mac)
-    cached = _KERNEL_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
     kernel = Bf16ToFp4TmaKernel("packed")
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
     )
     from cutlass.base_dsl.compiler import OptLevel
 
-    raw = b12x_compile(
-        kernel,
-        bf16_fake,
-        gs_fake,
-        pa_fake,
-        scale_fake,
-        mac,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "quantization.bf16_to_fp4_tma",
-            4,
-            cache_key,
-            labels=("M", "K", "mac"),
-        ),
-        dsl_compile_options=OptLevel(1),
+    dev_ctx = (
+        torch.cuda.device(ordinal)
+        if (ordinal is not None and torch.cuda.is_available())
+        else nullcontext()
     )
+    with dev_ctx:
+        raw = b12x_compile(
+            kernel,
+            bf16_fake,
+            gs_fake,
+            pa_fake,
+            scale_fake,
+            mac,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "quantization.bf16_to_fp4_tma",
+                4,
+                spec_key,
+                labels=("M", "K", "mac"),
+            ),
+            dsl_compile_options=OptLevel(1),
+        )
 
     def launch(bf16_input, global_scale, packed_a_flat, scale_flat):
         device = bf16_input.device

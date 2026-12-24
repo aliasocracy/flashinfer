@@ -1,12 +1,17 @@
-"""Regression tests for active-SM and device-ordinal handling in NVFP4/MXFP6 TMA quantizers."""
+"""Tests for active-SM sizing, per-ordinal caching, and device scoping in NVFP4/MXFP6 TMA quantizers."""
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
+import pytest
 import torch
 
+from b12x._lib.runtime_control import (
+    KernelResolutionFrozenError,
+    kernel_resolution_guard,
+)
 from b12x._lib.utils import device as device_utils
 from b12x.quantization import mxfp6 as mxfp6_mod
 from b12x.quantization.mxfp6 import _preparation as mxfp6_prep
@@ -16,11 +21,38 @@ from b12x.quantization.nvfp4 import _preparation as nvfp4_prep
 from b12x.testing.reference.helpers import require_b12x
 
 
+def _install_fake_cuda_device_context(monkeypatch, *, current_ordinal: int = 0):
+    """Patch torch.cuda availability and device context to track active ordinal."""
+    active_ordinal = [current_ordinal]
+    entered_ordinals: list[int] = []
+
+    @contextmanager
+    def _fake_device(ordinal):
+        prev = active_ordinal[0]
+        ord_int = int(ordinal)
+        entered_ordinals.append(ord_int)
+        active_ordinal[0] = ord_int
+        try:
+            yield
+        finally:
+            active_ordinal[0] = prev
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: active_ordinal[0])
+    monkeypatch.setattr(torch.cuda, "device", _fake_device)
+    return active_ordinal, entered_ordinals
+
+
 def test_nvfp4_tma_uses_active_sm_count_and_device_ordinal(monkeypatch):
-    compiled_calls: list[tuple[int, object]] = []
+    compiled_calls: list[tuple[int, int, int, object]] = []
     isolated_cache: dict = {}
+    active_ordinal, entered_ordinals = _install_fake_cuda_device_context(
+        monkeypatch, current_ordinal=0
+    )
     monkeypatch.setattr(nvfp4_impl, "_KERNEL_CACHE", isolated_cache)
-    monkeypatch.setattr(nvfp4_impl, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(
+        nvfp4_impl, "current_cuda_stream", lambda: ("stream", active_ordinal[0])
+    )
     monkeypatch.setattr(
         nvfp4_impl, "raise_if_kernel_resolution_frozen", lambda *_a, **_kw: None
     )
@@ -36,8 +68,12 @@ def test_nvfp4_tma_uses_active_sm_count_and_device_ordinal(monkeypatch):
 
     def _fake_compile(*args, **kwargs):
         # args: (kernel, bf16_fake, gs_fake, pa_fake, scale_fake, mac, stream)
-        compiled_calls.append((args[5], kwargs["compile_spec"]))
-        return SimpleNamespace(tag=f"nvfp4-{args[5]}")
+        stream_tag, stream_ord = args[6]
+        assert stream_tag == "stream"
+        compiled_calls.append(
+            (args[5], active_ordinal[0], stream_ord, kwargs["compile_spec"])
+        )
+        return SimpleNamespace(tag=f"nvfp4-dev{active_ordinal[0]}-{args[5]}")
 
     monkeypatch.setattr(nvfp4_impl, "b12x_compile", _fake_compile)
 
@@ -59,19 +95,33 @@ def test_nvfp4_tma_uses_active_sm_count_and_device_ordinal(monkeypatch):
         sm_count=44,
     )
 
-    assert [mac for mac, _ in compiled_calls] == [40, 48, 170, 44]
+    assert [
+        (mac, comp_ord, stream_ord) for mac, comp_ord, stream_ord, _ in compiled_calls
+    ] == [
+        (40, 0, 0),
+        (48, 0, 0),
+        (170, 1, 1),
+        (44, 0, 0),
+    ]
+    assert entered_ordinals == [0, 0, 1, 0]
+    assert active_ordinal[0] == 0
     assert (
         len({id(launch_40), id(launch_48), id(launch_dev1), id(launch_explicit)}) == 4
     )
-    spec_keys = [spec.json_key for _, spec in compiled_calls]
+    spec_keys = [spec.json_key for _, _, _, spec in compiled_calls]
     assert len(set(spec_keys)) == 4
 
 
 def test_mxfp6_tma_uses_active_sm_count_and_keys_cache_on_mac(monkeypatch):
-    compiled_calls: list[tuple[int, object]] = []
+    compiled_calls: list[tuple[int, int, int, object]] = []
     isolated_cache: dict = {}
+    active_ordinal, entered_ordinals = _install_fake_cuda_device_context(
+        monkeypatch, current_ordinal=0
+    )
     monkeypatch.setattr(mxfp6_mod, "_KERNEL_CACHE_FP6", isolated_cache)
-    monkeypatch.setattr(mxfp6_mod, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(
+        mxfp6_mod, "current_cuda_stream", lambda: ("stream", active_ordinal[0])
+    )
     monkeypatch.setattr(mxfp6_mod, "make_ptr", lambda *_a, **_kw: 0)
     monkeypatch.setattr(
         mxfp6_mod, "raise_if_kernel_resolution_frozen", lambda *_a, **_kw: None
@@ -88,8 +138,12 @@ def test_mxfp6_tma_uses_active_sm_count_and_keys_cache_on_mac(monkeypatch):
 
     def _fake_compile(*args, **kwargs):
         # args: (kernel, bf16_fake, gs_fake, pa_fake, sfa_fake, mac, stream)
-        compiled_calls.append((args[5], kwargs["compile_spec"]))
-        return SimpleNamespace(tag=f"mxfp6-{args[5]}")
+        stream_tag, stream_ord = args[6]
+        assert stream_tag == "stream"
+        compiled_calls.append(
+            (args[5], active_ordinal[0], stream_ord, kwargs["compile_spec"])
+        )
+        return SimpleNamespace(tag=f"mxfp6-dev{active_ordinal[0]}-{args[5]}")
 
     monkeypatch.setattr(mxfp6_mod, "b12x_compile", _fake_compile)
 
@@ -107,12 +161,168 @@ def test_mxfp6_tma_uses_active_sm_count_and_keys_cache_on_mac(monkeypatch):
         128, 128, device=torch.device("cuda", 0), sm_count=40
     )
 
-    assert [mac for mac, _ in compiled_calls] == [40, 48, 170]
+    assert [
+        (mac, comp_ord, stream_ord) for mac, comp_ord, stream_ord, _ in compiled_calls
+    ] == [
+        (40, 0, 0),
+        (48, 0, 0),
+        (170, 1, 1),
+    ]
+    assert entered_ordinals == [0, 0, 1]
+    assert active_ordinal[0] == 0
     assert launch_40 is launch_40_again
     assert launch_40 is not launch_48
     assert launch_48 is not launch_dev1
-    spec_keys = [spec.json_key for _, spec in compiled_calls]
+    spec_keys = [spec.json_key for _, _, _, spec in compiled_calls]
     assert len(set(spec_keys)) == 3
+
+
+@pytest.mark.parametrize("kind", ["nvfp4", "mxfp6"])
+def test_tma_quantizers_separate_homogeneous_multi_gpu_handles_and_scope_device(
+    monkeypatch, kind
+):
+    """Equal-SM GPUs keep distinct in-memory handles while sharing ordinal-free compile specs."""
+    compiled_calls: list[tuple[int, int, int, object]] = []
+    isolated_cache: dict = {}
+    active_ordinal, entered_ordinals = _install_fake_cuda_device_context(
+        monkeypatch, current_ordinal=0
+    )
+    monkeypatch.setattr(device_utils, "get_num_sm", lambda _dev: 48)
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda _ord, **_kw: None
+    )
+
+    def _fake_compile(*args, **kwargs):
+        stream_tag, stream_ord = args[6]
+        assert stream_tag == "stream"
+        compiled_calls.append(
+            (args[5], active_ordinal[0], stream_ord, kwargs["compile_spec"])
+        )
+        return SimpleNamespace(tag=f"{kind}-dev{active_ordinal[0]}-{args[5]}")
+
+    if kind == "nvfp4":
+        monkeypatch.setattr(nvfp4_impl, "_KERNEL_CACHE", isolated_cache)
+        monkeypatch.setattr(
+            nvfp4_impl, "current_cuda_stream", lambda: ("stream", active_ordinal[0])
+        )
+        monkeypatch.setattr(
+            nvfp4_impl, "raise_if_kernel_resolution_frozen", lambda *_a, **_kw: None
+        )
+        monkeypatch.setattr(nvfp4_impl, "attach_programs", lambda fn, _raw: fn)
+        monkeypatch.setattr(nvfp4_impl, "b12x_compile", _fake_compile)
+        compile_fn = lambda dev: nvfp4_impl.compile_bf16_to_fp4_tma(
+            128, 128, liveness_strategy="packed", device=dev
+        )
+    else:
+        monkeypatch.setattr(mxfp6_mod, "_KERNEL_CACHE_FP6", isolated_cache)
+        monkeypatch.setattr(
+            mxfp6_mod, "current_cuda_stream", lambda: ("stream", active_ordinal[0])
+        )
+        monkeypatch.setattr(mxfp6_mod, "make_ptr", lambda *_a, **_kw: 0)
+        monkeypatch.setattr(
+            mxfp6_mod, "raise_if_kernel_resolution_frozen", lambda *_a, **_kw: None
+        )
+        monkeypatch.setattr(mxfp6_mod, "attach_programs", lambda fn, _raw: fn)
+        monkeypatch.setattr(mxfp6_mod, "b12x_compile", _fake_compile)
+        compile_fn = lambda dev: mxfp6_mod.compile_bf16_to_fp6_tma(128, 128, device=dev)
+
+    launch_dev0 = compile_fn(torch.device("cuda", 0))
+    launch_dev1 = compile_fn(torch.device("cuda", 1))
+    launch_default = compile_fn(None)
+    launch_dev1_int = compile_fn(1)
+
+    assert launch_dev0 is not launch_dev1
+    assert launch_default is launch_dev0
+    assert launch_dev1_int is launch_dev1
+    assert [
+        (mac, comp_ord, stream_ord) for mac, comp_ord, stream_ord, _ in compiled_calls
+    ] == [
+        (48, 0, 0),
+        (48, 1, 1),
+    ]
+    assert entered_ordinals == [0, 1]
+    assert active_ordinal[0] == 0
+    assert compiled_calls[0][3].json_key == compiled_calls[1][3].json_key
+
+
+@pytest.mark.parametrize("kind", ["nvfp4", "mxfp6"])
+def test_tma_quantizers_skip_cuda_device_context_without_cuda(monkeypatch, kind):
+    isolated_cache: dict = {}
+    device_ctx_calls: list[object] = []
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "device",
+        lambda ord_val: device_ctx_calls.append(ord_val) or nullcontext(),
+    )
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda _ord, **_kw: None
+    )
+
+    if kind == "nvfp4":
+        monkeypatch.setattr(nvfp4_impl, "_KERNEL_CACHE", isolated_cache)
+        monkeypatch.setattr(nvfp4_impl, "current_cuda_stream", lambda: 0)
+        monkeypatch.setattr(
+            nvfp4_impl, "raise_if_kernel_resolution_frozen", lambda *_a, **_kw: None
+        )
+        monkeypatch.setattr(nvfp4_impl, "attach_programs", lambda fn, _raw: fn)
+        monkeypatch.setattr(nvfp4_impl, "b12x_compile", lambda *_a, **_kw: object())
+        nvfp4_impl.compile_bf16_to_fp4_tma(
+            128, 128, liveness_strategy="packed", sm_count=40
+        )
+    else:
+        monkeypatch.setattr(mxfp6_mod, "_KERNEL_CACHE_FP6", isolated_cache)
+        monkeypatch.setattr(mxfp6_mod, "current_cuda_stream", lambda: 0)
+        monkeypatch.setattr(mxfp6_mod, "make_ptr", lambda *_a, **_kw: 0)
+        monkeypatch.setattr(
+            mxfp6_mod, "raise_if_kernel_resolution_frozen", lambda *_a, **_kw: None
+        )
+        monkeypatch.setattr(mxfp6_mod, "attach_programs", lambda fn, _raw: fn)
+        monkeypatch.setattr(mxfp6_mod, "b12x_compile", lambda *_a, **_kw: object())
+        mxfp6_mod.compile_bf16_to_fp6_tma(128, 128, sm_count=40)
+
+    assert device_ctx_calls == []
+
+
+@pytest.mark.parametrize("kind", ["nvfp4", "mxfp6"])
+def test_tma_quantizers_kernel_resolution_guard_hits_warmed_budget_and_fails_closed(
+    monkeypatch, kind
+):
+    isolated_cache: dict = {}
+    _install_fake_cuda_device_context(monkeypatch, current_ordinal=0)
+    monkeypatch.setattr(device_utils, "get_num_sm", lambda _dev: 48)
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda _ord, **_kw: None
+    )
+
+    if kind == "nvfp4":
+        monkeypatch.setattr(nvfp4_impl, "_KERNEL_CACHE", isolated_cache)
+        monkeypatch.setattr(nvfp4_impl, "current_cuda_stream", lambda: 0)
+        monkeypatch.setattr(nvfp4_impl, "attach_programs", lambda fn, _raw: fn)
+        monkeypatch.setattr(nvfp4_impl, "b12x_compile", lambda *_a, **_kw: object())
+        compile_fn = lambda dev: nvfp4_impl.compile_bf16_to_fp4_tma(
+            128, 128, liveness_strategy="packed", device=dev
+        )
+    else:
+        monkeypatch.setattr(mxfp6_mod, "_KERNEL_CACHE_FP6", isolated_cache)
+        monkeypatch.setattr(mxfp6_mod, "current_cuda_stream", lambda: 0)
+        monkeypatch.setattr(mxfp6_mod, "make_ptr", lambda *_a, **_kw: 0)
+        monkeypatch.setattr(mxfp6_mod, "attach_programs", lambda fn, _raw: fn)
+        monkeypatch.setattr(mxfp6_mod, "b12x_compile", lambda *_a, **_kw: object())
+        compile_fn = lambda dev: mxfp6_mod.compile_bf16_to_fp6_tma(128, 128, device=dev)
+
+    with device_utils.limit_active_sm_count(40, device=0):
+        warmed = compile_fn(torch.device("cuda", 0))
+
+    with kernel_resolution_guard("capture"):
+        with device_utils.limit_active_sm_count(40, device=0):
+            assert compile_fn(torch.device("cuda", 0)) is warmed
+        with pytest.raises(KernelResolutionFrozenError):
+            compile_fn(torch.device("cuda", 0))
+        with device_utils.limit_active_sm_count(40, device=1):
+            with pytest.raises(KernelResolutionFrozenError):
+                compile_fn(torch.device("cuda", 1))
 
 
 def test_nvfp4_and_mxfp6_preparation_forward_device_sm_count(monkeypatch):
