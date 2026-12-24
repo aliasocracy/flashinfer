@@ -137,6 +137,8 @@ def compile_bf16_to_fp4_tma(
             f"liveness_strategy must be 'retain' or 'packed', got {liveness_strategy!r}"
         )
     norm_device, ordinal = _normalize_cuda_device(device)
+    if device is not None and (norm_device is None or norm_device.type != "cuda"):
+        raise ValueError(f"CUDA device required, got {device!r}")
     mac = int(get_active_sm_count(norm_device, available_sms=sm_count))
     spec_key = (M, K, mac)
     cache_key = (ordinal, *spec_key)
@@ -190,34 +192,36 @@ def compile_bf16_to_fp4_tma(
         )
 
     def launch(bf16_input, global_scale, packed_a_flat, scale_flat):
-        device = bf16_input.device
+        target_device = (
+            torch.device("cuda", ordinal) if ordinal is not None else bf16_input.device
+        )
         _validate_launch_tensor(
             bf16_input,
             name="bf16_input",
             dtype=torch.bfloat16,
             shape=(M, K),
-            device=device,
+            device=target_device,
         )
         _validate_launch_tensor(
             global_scale,
             name="global_scale",
             dtype=torch.float32,
             shape=(1,),
-            device=device,
+            device=target_device,
         )
         _validate_launch_tensor(
             packed_a_flat,
             name="packed_a_flat",
             dtype=torch.uint8,
             shape=(M * K // 2,),
-            device=device,
+            device=target_device,
         )
         _validate_launch_tensor(
             scale_flat,
             name="scale_flat",
             dtype=torch.uint8,
             shape=(M * K // _SF_VEC_SIZE,),
-            device=device,
+            device=target_device,
         )
         if bf16_input.data_ptr() % 16 != 0:
             raise ValueError("bf16_input must be 16-byte aligned")
@@ -240,7 +244,13 @@ def compile_bf16_to_fp4_tma(
             .permute(1, 2, 0)
             .view(torch.float4_e2m1fn_x2)
         )
-        raw(bf16_input, global_scale, pa_view, scale_flat, current_cuda_stream())
+        launch_ctx = (
+            torch.cuda.device(ordinal)
+            if (ordinal is not None and torch.cuda.is_available())
+            else nullcontext()
+        )
+        with launch_ctx:
+            raw(bf16_input, global_scale, pa_view, scale_flat, current_cuda_stream())
 
     attach_programs(launch, raw)
     _KERNEL_CACHE[cache_key] = launch

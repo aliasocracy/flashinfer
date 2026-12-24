@@ -142,7 +142,12 @@ def compile_mxfp6_dense(query_payload, config_payload, ordinal, sm_count):
                 sm_count=sm_count,
             )
             row_gs = (
-                compile_fp6_row_gs(padded_m, query.in_features, query.activation_format)
+                compile_fp6_row_gs(
+                    padded_m,
+                    query.in_features,
+                    query.activation_format,
+                    device=torch.device("cuda", int(ordinal)),
+                )
                 if query.per_row_global_scale
                 else None
             )

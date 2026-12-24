@@ -254,7 +254,7 @@ def _quantize_matrix_fp6_bytes_per_row(
 
     device = mat_bf16.device
     x = mat_bf16.contiguous()
-    gs_launch = compile_fp6_row_gs(m, k, fmt=fmt)
+    gs_launch = compile_fp6_row_gs(m, k, fmt=fmt, device=device)
     gs_pr = torch.empty(m, dtype=torch.float32, device=device)
     inv_gs = torch.empty(m, dtype=torch.bfloat16, device=device)
     alpha = torch.empty(1, dtype=torch.float32, device=device)

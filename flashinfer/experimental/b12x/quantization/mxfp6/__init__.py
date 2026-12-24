@@ -136,6 +136,8 @@ def compile_bf16_to_fp6_tma(
     if per_row and emit != "bytes":
         raise ValueError("per_row quantization requires emit='bytes'")
     norm_device, ordinal = _normalize_cuda_device(device)
+    if device is not None and (norm_device is None or norm_device.type != "cuda"):
+        raise ValueError(f"CUDA device required, got {device!r}")
     mac = int(get_active_sm_count(norm_device, available_sms=sm_count))
     spec_key = (M, K, fmt, emit, per_row, mac)
     cache_key = (ordinal, *spec_key)
@@ -223,11 +225,21 @@ def compile_bf16_to_fp6_tma(
                     f"{tensor.device}, contiguous {tensor.is_contiguous()}, "
                     f"data_ptr % {alignment} = {tensor.data_ptr() % alignment}"
                 )
+        if ordinal is not None and bf16_input.device != torch.device("cuda", ordinal):
+            raise ValueError(
+                f"bf16_input must be on cuda:{ordinal}, got {bf16_input.device}"
+            )
         if any(tensor.device != bf16_input.device for _, tensor, *_ in expected[1:]):
             raise ValueError("all BF16-to-FP6 tensors must be on one device")
         pa_storage = packed_a_flat.view(1, M, packed_k_bytes).permute(1, 2, 0)
         sfa_p = make_ptr(sf, scale_flat.data_ptr(), AddressSpace.gmem, assumed_align=16)
-        raw(bf16_input, global_scale, pa_storage, sfa_p, current_cuda_stream())
+        launch_ctx = (
+            torch.cuda.device(ordinal)
+            if (ordinal is not None and torch.cuda.is_available())
+            else nullcontext()
+        )
+        with launch_ctx:
+            raw(bf16_input, global_scale, pa_storage, sfa_p, current_cuda_stream())
 
     launch = attach_programs(launch, raw)
     _KERNEL_CACHE_FP6[cache_key] = launch

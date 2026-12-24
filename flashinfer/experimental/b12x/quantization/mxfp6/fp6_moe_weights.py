@@ -146,7 +146,7 @@ def _quantize_codes(
                 values_bf16[e].contiguous(), gs_one, out.packed_a_flat, out.scale_flat
             )
             packed[e] = out.packed_a_storage.view(m, packed_k)
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(values_bf16.device)
         return packed
 
     from b12x._lib.fp6 import quantize_grouped_mxfp6_torch
