@@ -393,6 +393,8 @@ def test_mxfp6_factories_evict_planning_and_unretained_entries(
         monkeypatch.setattr(mod, "get_max_active_clusters", lambda *_a, **_kw: 8)
     if hasattr(mod, "get_num_sm"):
         monkeypatch.setattr(mod, "get_num_sm", lambda *_a, **_kw: 80)
+    if hasattr(mod, "get_active_sm_count"):
+        monkeypatch.setattr(mod, "get_active_sm_count", lambda *_a, **_kw: 8)
 
     with _isolated_mapping_cache(monkeypatch, cache):
         planned = factory(*args)

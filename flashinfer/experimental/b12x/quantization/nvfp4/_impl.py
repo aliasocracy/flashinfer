@@ -16,8 +16,7 @@ from b12x._lib.compiler import (
 from b12x._lib.intrinsics.math import align_up
 from b12x._lib.utils.device import (
     current_cuda_stream,
-    get_max_active_clusters,
-    get_num_sm,
+    get_active_sm_count,
 )
 from b12x._lib.utils.pointers import make_ptr
 from b12x.quantization.nvfp4._kernel import Bf16ToFp4TmaKernel
@@ -122,6 +121,8 @@ def compile_bf16_to_fp4_tma(
     K: int,
     *,
     liveness_strategy: str,
+    device: torch.device | int | str | None = None,
+    sm_count: int | None = None,
 ):
     """Compile the BF16→FP4 TMA kernel for (M, K). Returns a launch callable.
 
@@ -145,11 +146,11 @@ def compile_bf16_to_fp4_tma(
         (M * K // _SF_VEC_SIZE,),
         assumed_align=16,
     )
-    mac = min(get_max_active_clusters(1), get_num_sm(torch.device("cuda")))
     if liveness_strategy not in {"retain", "packed"}:
         raise ValueError(
             f"liveness_strategy must be 'retain' or 'packed', got {liveness_strategy!r}"
         )
+    mac = int(get_active_sm_count(device, available_sms=sm_count))
     cache_key = (M, K, mac)
     cached = _KERNEL_CACHE.get(cache_key)
     if cached is not None:

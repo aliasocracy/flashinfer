@@ -18,8 +18,7 @@ from b12x._lib.intrinsics.math import align_up
 from b12x._lib.utils.fp6_geometry import MXFP6_SF_VEC_SIZE, mxfp6_packed_k_bytes
 from b12x._lib.utils.device import (
     current_cuda_stream,
-    get_max_active_clusters,
-    get_num_sm,
+    get_active_sm_count,
 )
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.program_cache import register_program_cache
@@ -102,7 +101,14 @@ def allocate_bf16_to_fp6_tma_outputs(
 
 
 def compile_bf16_to_fp6_tma(
-    M: int, K: int, fmt: str = "e3m2", emit: str = "packed", per_row: bool = False
+    M: int,
+    K: int,
+    fmt: str = "e3m2",
+    emit: str = "packed",
+    per_row: bool = False,
+    *,
+    device: torch.device | int | str | None = None,
+    sm_count: int | None = None,
 ):
     """Compile the BF16→MX-FP6 TMA kernel for (M, K) in ``fmt`` (``e3m2``/``e2m3``).
 
@@ -127,7 +133,8 @@ def compile_bf16_to_fp6_tma(
     assert emit in ("packed", "bytes"), f"unsupported FP6 emit: {emit}"
     if per_row and emit != "bytes":
         raise ValueError("per_row quantization requires emit='bytes'")
-    cache_key = (M, K, fmt, emit, per_row)
+    mac = int(get_active_sm_count(device, available_sms=sm_count))
+    cache_key = (M, K, fmt, emit, per_row, mac)
     cached = _KERNEL_CACHE_FP6.get(cache_key)
     if cached is not None:
         return cached
@@ -145,7 +152,6 @@ def compile_bf16_to_fp6_tma(
         cutlass.Uint8, (M, packed_k_bytes, 1), stride_order=(1, 0, 2), assumed_align=16
     )
     sfa_fake = make_ptr(sf, 16, AddressSpace.gmem, assumed_align=16)
-    mac = min(get_max_active_clusters(1), get_num_sm(torch.device("cuda")))
     kernel = FP6TestKernel(fmt, emit=emit, per_row=per_row)
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
@@ -160,8 +166,9 @@ def compile_bf16_to_fp6_tma(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "quantization.bf16_to_fp6_tma",
-            3,
+            4,
             cache_key,
+            labels=("M", "K", "fmt", "emit", "per_row", "mac"),
         ),
     )
 
