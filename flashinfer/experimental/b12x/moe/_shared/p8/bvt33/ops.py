@@ -192,6 +192,21 @@ def b33_st_shared_v4_u32(
     )
 
 
+@dsl_user_op
+def b33_red_add_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Float32(val).ir_value(loc=loc, ip=ip)],
+        "red.global.add.f32 [$0], $1;",
+        "l,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 # =============================================================================
 # 2. Fast SM120 Sign-Bit XOR, Deferred-UE E4M3 Dot, and 4x QMMA (sfb=127)
 # =============================================================================
@@ -694,6 +709,7 @@ __all__ = [
     "b33_ld_nc_v4_u32",
     "b33_ld_shared_u16",
     "b33_mma_4x_e4m3_sfb127",
+    "b33_red_add_f32",
     "b33_st_shared_v2_u32",
     "b33_st_shared_v4_u32",
     "b33_ue8m0_to_f32",

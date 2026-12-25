@@ -40,12 +40,14 @@ from b12x.moe._shared.p8.bvt33.kernels_decode import (
     Bvt33M16W2Kernel,
 )
 from b12x.moe._shared.p8.bvt33.kernels_prefill import (
+    Bvt33CastF32ToBf16Kernel,
     Bvt33WsFc1M128SiluKernel,
     Bvt33WsFc2M128Kernel,
+    Bvt33ZeroF32Kernel,
 )
 from b12x.moe._shared.p8.bvt33.lut import build_canonical_pair8k_u16
 
-BVT33_COMPILE_VERSION = 9
+BVT33_COMPILE_VERSION = 10
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
 
@@ -99,6 +101,9 @@ class Bvt33CompiledPrograms:
     m16_w2: object
     ws_fc1: object
     ws_fc2: object
+    zero_f32: object
+    cast_f32: object
+    cast_f32_accum: object
     reduce_topk: object
     reduce_topk_accum: object
 
@@ -192,15 +197,21 @@ def _compile_bvt33_bundle(
     route_grp_128 = None
     ws_fc1 = None
     ws_fc2 = None
+    zero_f32 = None
+    cast_f32 = None
+    cast_f32_accum = None
     if need_prefill:
         route_grp_128 = _c(
             "route_grp_128",
-            Bvt32RouteGroupKernel(experts=experts, topk=topk, hidden=hidden, tile_m_shift=7, zero_invalid_routes=True, route_is_fp16=True, use_pdl=use_pdl),
+            Bvt32RouteGroupKernel(experts=experts, topk=topk, hidden=hidden, tile_m_shift=7, zero_invalid_routes=False, route_is_fp16=True, use_pdl=use_pdl),
             9, 1,
         )
         ws_fc1 = _c("ws_fc1", Bvt33WsFc1M128SiluKernel(hidden=hidden, inter=intermediate, apply_h128=apply_h128_mid, grid_ctas=n_sms, use_noalloc=use_noalloc, use_pdl=use_pdl), 14, 0)
-        ws_fc2 = _c("ws_fc2", Bvt33WsFc2M128Kernel(hidden=hidden, inter=intermediate, grid_ctas=n_sms * 2, use_noalloc=use_noalloc, use_pdl=use_pdl), 13, 0)
-        progs.extend([route_grp_128, ws_fc1, ws_fc2])
+        ws_fc2 = _c("ws_fc2", Bvt33WsFc2M128Kernel(hidden=hidden, inter=intermediate, topk=topk, grid_ctas=n_sms * 2, use_noalloc=use_noalloc, use_pdl=use_pdl), 14, 0)
+        zero_f32 = _c("zero_f32", Bvt33ZeroF32Kernel(hidden=hidden, grid_ctas=n_sms, use_pdl=use_pdl), 1, 1)
+        cast_f32 = _c("cast_f32", Bvt33CastF32ToBf16Kernel(hidden=hidden, accumulate_output=False, grid_ctas=n_sms, use_pdl=use_pdl), 2, 1)
+        cast_f32_accum = _c("cast_f32_accum", Bvt33CastF32ToBf16Kernel(hidden=hidden, accumulate_output=True, grid_ctas=n_sms, use_pdl=use_pdl), 2, 1)
+        progs.extend([route_grp_128, ws_fc1, ws_fc2, zero_f32, cast_f32, cast_f32_accum])
 
     bundle = Bvt33CompiledPrograms(
         prep_a=prep_a,
@@ -215,6 +226,9 @@ def _compile_bvt33_bundle(
         m16_w2=m16_w2,
         ws_fc1=ws_fc1,
         ws_fc2=ws_fc2,
+        zero_f32=zero_f32,
+        cast_f32=cast_f32,
+        cast_f32_accum=cast_f32_accum,
         reduce_topk=reduce_topk,
         reduce_topk_accum=reduce_topk_accum,
     )
@@ -266,7 +280,16 @@ def _bvt33_scratch_layout(E: int, H: int, I: int, topk: int, tokens: int) -> tup
     offsets["d_inter_sf"] = (mid_base + _align_up(R * I), R * (I // 32))
     cur = mid_base + max(mid_mxfp8, mid_dec_f16)
 
-    alloc("route_output", R * H * 2)
+    # Output union: Regime 0/1 (M <= 1024) uses FP16 per-route buffer (<= 60 MiB),
+    # while Regime 2 (M > 1024) uses L2-resident FP32 fused scatter buffer (M*H*4, 80 MiB @ M=4096)
+    # instead of 240-480 MiB route_output, saving 160-320 MiB/GPU of retained scratch VRAM.
+    ro_nb = min(M, 1024) * topk * H * 2
+    acc_nb = M * H * 4
+    out_base = cur
+    offsets["route_output"] = (out_base, ro_nb)
+    offsets["d_accum_f32"] = (out_base, acc_nb)
+    cur = _align_up(out_base + max(ro_nb, acc_nb))
+
     alloc("d_sorted_tok", R * 4)
     alloc("d_sorted_route", R * 4)
     alloc("d_tile_eid", max_tiles * 4)
@@ -489,13 +512,17 @@ class Bvt33Pair8kNativeTPMoE:
         if regime < 0:
             if M <= 128 and R <= self.regime0_max_r:
                 regime = 0
-            elif M <= self.regime1_max_m:
+            elif M <= self.regime1_max_m or per_route_out:
                 regime = 1
             else:
                 regime = 2
 
         ids_c = topk_ids if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()) else topk_ids.to(torch.int32).contiguous()
-        route_buf = output if (per_route_out and output is not None) else v("route_output").view(torch.float16).view(M, self.topk, self.hidden)
+        route_buf = output if (per_route_out and output is not None) else (
+            v("route_output").view(torch.float16).view(min(M, 1024), self.topk, self.hidden)
+            if regime < 2
+            else v("d_accum_f32")
+        )
         p_rt = _ptr(route_buf)
 
         p_w1c, p_w1o, p_w1r, p_w1s = _ptr(self.w1_codes), _ptr(self.w1_expert_offsets), _ptr(self.w1_expert_rates), _ptr(self.w1_row_scales)
@@ -533,12 +560,22 @@ class Bvt33Pair8kNativeTPMoE:
                 progs.m16_w1_8w(p_w1c, p_w1o, p_w1r, p_w1s, p_lut, p_pa, p_sf, p_stok, p_teid, p_toff, p_tcnt, p_meta, p_ia, p_isf, stream)
             progs.m16_w2(p_w2c, p_w2o, p_w2r, p_w2s, p_lut, p_ia, p_isf, p_srt, p_teid, p_toff, p_tcnt, p_meta, p_rt, stream)
         else:
+            assert topk_weights is not None
+            if accumulate_output and output is None:
+                raise ValueError("Bvt33Pair8kNativeTPMoE skip_zero_scatter=True requires a caller-owned output tensor")
+            wts_c = topk_weights if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()) else topk_weights.to(torch.float32).contiguous()
+            out_bf16 = output if output is not None else torch.empty((M, self.hidden), dtype=torch.bfloat16, device=self.device)
             p_stok, p_srt = _ptr(v("d_sorted_tok")), _ptr(v("d_sorted_route"))
             p_teid, p_toff, p_tcnt, p_meta = _ptr(v("d_tile_eid")), _ptr(v("d_tile_off")), _ptr(v("d_tile_cnt")), _ptr(v("d_meta"))
             p_ia, p_isf = _ptr(v("d_inter_a")), _ptr(v("d_inter_sf"))
-            progs.route_grp_128(p_ids, p_w1r, p_stok, p_srt, p_teid, p_toff, p_tcnt, p_meta, p_rt, Int32(M), stream)
+            p_acc = _ptr(v("d_accum_f32"))
+            progs.route_grp_128(p_ids, p_w1r, p_stok, p_srt, p_teid, p_toff, p_tcnt, p_meta, p_acc, Int32(M), stream)
+            progs.zero_f32(p_acc, Int32(M), stream)
             progs.ws_fc1(p_w1c, p_w1o, p_w1r, p_w1s, p_lut, p_pa, p_sf, p_stok, p_teid, p_toff, p_tcnt, p_meta, p_ia, p_isf, stream)
-            progs.ws_fc2(p_w2c, p_w2o, p_w2r, p_w2s, p_lut, p_ia, p_isf, p_srt, p_teid, p_toff, p_tcnt, p_meta, p_rt, stream)
+            progs.ws_fc2(p_w2c, p_w2o, p_w2r, p_w2s, p_lut, p_ia, p_isf, p_srt, _ptr(wts_c), p_teid, p_toff, p_tcnt, p_meta, p_acc, stream)
+            caster = progs.cast_f32_accum if accumulate_output else progs.cast_f32
+            caster(p_acc, _ptr(out_bf16), Int32(M), stream)
+            return out_bf16
 
         if per_route_out:
             return route_buf
