@@ -1915,7 +1915,10 @@ def prepare_trellismx_bvt32_experts(
     import uuid
     from ._impl import PreparedWeightLayout, _TRELLISMX_PRE_QUANTIZED_A
     from .trellismx import TrellisMxBoundaryOps, TrellisMxMetadata, plan_trellismx
-    from b12x.moe._shared.p8.bvt32.runtime import BVT32_PROGRAM_FACTORY
+    if bool(getattr(runtime, "is_bvt33_pair8k", False)):
+        from b12x.moe._shared.p8.bvt33.runtime import BVT33_PROGRAM_FACTORY as _bvt_program_factory
+    else:
+        from b12x.moe._shared.p8.bvt32.runtime import BVT32_PROGRAM_FACTORY as _bvt_program_factory
 
     if not bool(getattr(runtime, "is_bvt32", False)):
         raise ValueError(
@@ -1990,8 +1993,8 @@ def prepare_trellismx_bvt32_experts(
         activation="silu",
         swiglu_limit=float(getattr(runtime, "swiglu_limit", 10.0)),
         swiglu_clamp_after_silu=False,
-        codebook="bvt32-e2m1",
-        alphabet="e2m1",
+        codebook=str(getattr(runtime, "codebook", "bvt32-e2m1")),
+        alphabet=str(getattr(runtime, "alphabet", "e2m1")),
         scale_format="fp16-row",
     )
     attachment = TrellisMxP8Attachment(
@@ -2005,7 +2008,7 @@ def prepare_trellismx_bvt32_experts(
         _settings=(),
         resident_nbytes=int(runtime.resident_nbytes),
         token=uuid.uuid4().hex,
-        programs=(BVT32_PROGRAM_FACTORY, runtime.program_spec),
+        programs=(_bvt_program_factory, runtime.program_spec),
     )
     w13_view = runtime.w1_codes.view(torch.int16)
     w2_view = runtime.w2_codes.view(torch.int16)
@@ -2706,7 +2709,11 @@ def _scratch_specs(
 ) -> tuple:
     """The caller-owned arena one capacity's calls need, from the runtime's layout."""
 
-    if getattr(spec, "is_bvt32", False):
+    if getattr(spec, "is_bvt33_pair8k", False):
+        from b12x.moe._shared.p8.bvt33.runtime import bvt33_capacity_scratch_nbytes
+
+        nbytes = bvt33_capacity_scratch_nbytes(spec, int(tokens))
+    elif getattr(spec, "is_bvt32", False):
         from b12x.moe._shared.p8.bvt32.runtime import bvt32_capacity_scratch_nbytes
 
         nbytes = bvt32_capacity_scratch_nbytes(spec, int(tokens))
