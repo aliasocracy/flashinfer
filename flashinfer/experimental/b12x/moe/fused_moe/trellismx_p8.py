@@ -1994,7 +1994,7 @@ def prepare_trellismx_bvt32_experts(
         swiglu_limit=float(getattr(runtime, "swiglu_limit", 10.0)),
         swiglu_clamp_after_silu=False,
         codebook=str(getattr(runtime, "codebook", "bvt32-e2m1")),
-        alphabet=str(getattr(runtime, "alphabet", "e2m1")),
+        alphabet=meta.alphabet,
         scale_format="fp16-row",
     )
     attachment = TrellisMxP8Attachment(
