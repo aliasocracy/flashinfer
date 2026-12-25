@@ -45,7 +45,7 @@ from b12x.moe._shared.p8.bvt33.kernels_prefill import (
 )
 from b12x.moe._shared.p8.bvt33.lut import build_canonical_pair8k_u16
 
-BVT33_COMPILE_VERSION = 8
+BVT33_COMPILE_VERSION = 9
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
 
@@ -68,12 +68,13 @@ class Bvt33ProgramSpec:
     apply_h128_in: bool = True
     apply_h128_mid: bool = True
     use_pdl: bool = True
-    use_noalloc: bool = True
+    use_noalloc: bool = False
     dec_w1_pre_expand_x: bool = False
-    m16_w2_ctas_per_sm: int = 5
-    m16_w2_max_regs: int = 96
-    regime0_max_r: int = 64
-    m16_w1_4w_min_m: int = 16
+    m16_w2_ctas_per_sm: int = 6
+    m16_w2_max_regs: int = 80
+    regime0_max_r: int = 48
+    regime1_max_m: int = 1024
+    m16_w1_4w_min_m: int = 32
     is_v9_e2m1: bool = True
     is_bvt32: bool = True
     is_bvt33_pair8k: bool = True
@@ -308,12 +309,13 @@ class Bvt33Pair8kNativeTPMoE:
         intermediate: int,
         swiglu_limit: float = 10.0,
         use_pdl: bool = True,
-        use_noalloc: bool = True,
+        use_noalloc: bool = False,
         dec_w1_pre_expand_x: bool = False,
-        m16_w2_ctas_per_sm: int = 5,
-        m16_w2_max_regs: int = 96,
-        regime0_max_r: int = 64,
-        m16_w1_4w_min_m: int = 16,
+        m16_w2_ctas_per_sm: int = 6,
+        m16_w2_max_regs: int = 80,
+        regime0_max_r: int = 48,
+        regime1_max_m: int = 1024,
+        m16_w1_4w_min_m: int = 32,
     ):
         self.layer = int(layer)
         self.tp_rank = int(tp_rank)
@@ -333,6 +335,7 @@ class Bvt33Pair8kNativeTPMoE:
         self.m16_w2_ctas_per_sm = int(m16_w2_ctas_per_sm)
         self.m16_w2_max_regs = int(m16_w2_max_regs)
         self.regime0_max_r = int(regime0_max_r)
+        self.regime1_max_m = int(regime1_max_m)
         self.m16_w1_4w_min_m = int(m16_w1_4w_min_m)
         self.n_sms = int(get_visible_sm_count(self.device))
         self.apply_h128_in = bool(int(metadata.get("apply_h128_in", "1")))
@@ -379,6 +382,7 @@ class Bvt33Pair8kNativeTPMoE:
             m16_w2_ctas_per_sm=self.m16_w2_ctas_per_sm,
             m16_w2_max_regs=self.m16_w2_max_regs,
             regime0_max_r=self.regime0_max_r,
+            regime1_max_m=self.regime1_max_m,
             m16_w1_4w_min_m=self.m16_w1_4w_min_m,
         )
 
@@ -414,11 +418,12 @@ class Bvt33Pair8kNativeTPMoE:
         self._compiled = programs
         self._compiled_max_tokens = max(self._compiled_max_tokens, int(tokens))
 
-    def _require_programs(self, tokens: int) -> Bvt33CompiledPrograms:
-        need_prefill = int(tokens) > 128
+    def _require_programs(self, tokens: int, *, force_prefill: bool = False) -> Bvt33CompiledPrograms:
+        need_prefill = bool(force_prefill) or (int(tokens) > 128)
         if self._compiled is None or (need_prefill and self._compiled.ws_fc1 is None):
-            self._compiled = compile_bvt33_programs(self.program_spec, max(int(tokens), self._compiled_max_tokens), 0)
-            self._compiled_max_tokens = max(self._compiled_max_tokens, int(tokens))
+            req_toks = max(int(tokens), self._compiled_max_tokens, 256 if need_prefill else 0)
+            self._compiled = compile_bvt33_programs(self.program_spec, req_toks, 0)
+            self._compiled_max_tokens = max(self._compiled_max_tokens, req_toks)
         return self._compiled
 
     def scratch_views(self, tokens: int, scratch: torch.Tensor, config=None) -> dict[str, torch.Tensor]:
@@ -460,7 +465,7 @@ class Bvt33Pair8kNativeTPMoE:
     ) -> torch.Tensor:
         M = int(topk_ids.shape[0])
         R = M * self.topk
-        progs = self._require_programs(M)
+        progs = self._require_programs(M, force_prefill=(int(force_regime) == 2))
         offs, req = _bvt33_scratch_layout(self.experts, self.hidden, self.intermediate, self.topk, M)
         raw = scratch.view(torch.uint8)
         if raw.numel() < req:
@@ -484,7 +489,7 @@ class Bvt33Pair8kNativeTPMoE:
         if regime < 0:
             if M <= 128 and R <= self.regime0_max_r:
                 regime = 0
-            elif M <= 128:
+            elif M <= self.regime1_max_m:
                 regime = 1
             else:
                 regime = 2
@@ -500,19 +505,17 @@ class Bvt33Pair8kNativeTPMoE:
         if regime == 0:
             p_act = _ptr(v("d_act_raw"))
             n16_tiles = self.intermediate // 16
-            if force_dec_n_rep < 0:
-                progs.dec_w1_n8(p_w1c, p_w1o, p_w1r, p_w1s, p_lut, p_pa, p_sf, p_ids, p_act, Int32(R), stream)
-            elif n16_tiles * R <= self.n_sms * 5 and force_dec_n_rep == 0:
-                # M=1 (R=8): N=8 gives 1,152 CTAs <= 1,316 (7 CTAs/SM -> 1 full wave across all 188 SMs!)
+            if force_dec_n_rep < 0 or (force_dec_n_rep == 0 and R <= 16):
+                # M=1..2 (R<=16): N=8 maximizes CTA wave balance across mixed rates
                 progs.dec_w1_n8(p_w1c, p_w1o, p_w1r, p_w1s, p_lut, p_pa, p_sf, p_ids, p_act, Int32(R), stream)
             else:
-                # M=2..8 (R=16..64): N=16 * n_rep keeps ~1 full wave while reusing s_pair + s_x up to 8x!
-                rep_w1 = int(force_dec_n_rep) if force_dec_n_rep > 0 else _pick_n_rep(n16_tiles, R, self.n_sms * 5)
+                # M=3..6 (R=24..48): N=16 rep=1 beats N=8 by -10% on GB202
+                rep_w1 = int(force_dec_n_rep) if force_dec_n_rep > 0 else 1
                 progs.dec_w1_n16(p_w1c, p_w1o, p_w1r, p_w1s, p_lut, p_pa, p_sf, p_ids, p_act, Int32(R), Int32(rep_w1), stream)
 
             n64_tiles = self.hidden // 64
-            if n64_tiles * R <= self.n_sms * 5 and force_dec_n_rep <= 0:
-                # M=1 (R=8): n_tile=32 gives 1,280 CTAs <= 1,504 (8 CTAs/SM -> 1 full wave!)
+            if force_dec_n_rep <= 0 and R <= 8:
+                # M=1 (R=8): n_tile=32 gives 1,280 CTAs <= 1,504 (8 CTAs/SM -> 1 full wave)
                 progs.dec_w2_32(p_w2c, p_w2o, p_w2r, p_w2s, p_lut, p_act, p_ids, p_rt, Int32(R), Int32(1), stream)
             else:
                 rep_w2 = int(force_dec_n_rep) if force_dec_n_rep > 0 else _pick_n_rep(n64_tiles, R, self.n_sms * 6)
@@ -522,7 +525,8 @@ class Bvt33Pair8kNativeTPMoE:
             p_teid, p_toff, p_tcnt, p_meta = _ptr(v("d_tile_eid")), _ptr(v("d_tile_off")), _ptr(v("d_tile_cnt")), _ptr(v("d_meta"))
             p_ia, p_isf = _ptr(v("d_inter_a")), _ptr(v("d_inter_sf"))
             progs.route_grp_16(p_ids, p_w1r, p_stok, p_srt, p_teid, p_toff, p_tcnt, p_meta, p_rt, Int32(M), stream)
-            use_4w = (force_m16_w1 == "4w") or (force_m16_w1 == "" and M >= self.m16_w1_4w_min_m)
+            # Empirically optimal GB202 schedule: 8W beats 4W on M=16..24; 4W wins on M=8..15 & M>=32 (96-100.6% GDDR7 peak)
+            use_4w = (force_m16_w1 == "4w") or (force_m16_w1 == "" and (M < 16 or M >= self.m16_w1_4w_min_m))
             if use_4w:
                 progs.m16_w1_4w(p_w1c, p_w1o, p_w1r, p_w1s, p_lut, p_pa, p_sf, p_stok, p_teid, p_toff, p_tcnt, p_meta, p_ia, p_isf, stream)
             else:
