@@ -1,0 +1,559 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Antonio Fiumano (@repne, https://github.com/repne/isoindex)
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU contract, tuning, and SM120/SM121 CUDA recall/parity tests for b12x.attention.isoindex."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+import pytest
+import torch
+
+from b12x.attention.isoindex._preparation import IsoIndexPagedPool, _select_compile_key
+from b12x.attention.isoindex._tuning import (
+    D_IDX,
+    ISOINDEX_TUNING,
+    LSB_BITS,
+    PAGE_SIZE_GROUPS,
+    IsoIndexConfig,
+    IsoIndexQuery,
+    bytes_per_page,
+    default_config,
+    plane_specs,
+    resolve_ctas,
+    validate_config,
+    validate_query,
+)
+from b12x.attention.isoindex.reference import (
+    IsoIndexGauge,
+    compute_nested_tables,
+    exact_relu_index_scores,
+    fit_centered_bures_gauge,
+)
+from b12x.preparation import DeviceIdentity
+
+
+def _cuda_enabled() -> bool:
+    return (
+        os.environ.get("FLARE_RUN_CUDA_TESTS") == "1"
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] >= 12
+    )
+
+
+def _fake_device(sm_count: int, cc: tuple[int, int] = (12, 1)) -> DeviceIdentity:
+    return DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=cc,
+        sm_count=sm_count,
+        product_name=f"Synthetic SM{cc[0]}{cc[1]} ({sm_count} SMs)",
+    )
+
+
+def test_isoindex_lazy_import_without_cutlass():
+    script = """
+import builtins
+
+orig_import = builtins.__import__
+def guard(name, *args, **kwargs):
+    if name == "cutlass" or name.startswith("cutlass."):
+        raise ImportError("cutlass blocked in CPU-only import test")
+    return orig_import(name, *args, **kwargs)
+
+builtins.__import__ = guard
+import b12x.attention.isoindex as ii
+import b12x.attention.isoindex._tuning as iit
+import b12x.attention.isoindex.reference as iir
+assert ii.META.qualname == "attention.isoindex"
+assert iit.ISOINDEX_TUNING.component_id == "attention.isoindex"
+assert callable(iir.fit_centered_bures_gauge)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.stderr, proc.stdout)
+
+
+@pytest.mark.parametrize("sm_count", [40, 44, 48, 170, 188])
+@pytest.mark.parametrize("lsb_bits", LSB_BITS)
+@pytest.mark.parametrize("max_batch", [1, 4, 16])
+@pytest.mark.parametrize(
+    ("variant", "heads", "group_size", "budget", "signed"),
+    [
+        ("qsa", 4, 4, 512, False),
+        ("dsa", 64, 1, 2048, True),
+        ("dsa", 4, 4, 512, False),
+    ],
+)
+def test_isoindex_tuning_contract_invariants(
+    sm_count: int,
+    lsb_bits: int,
+    max_batch: int,
+    variant: str,
+    heads: int,
+    group_size: int,
+    budget: int,
+    signed: bool,
+):
+    dev = _fake_device(sm_count, cc=(12, 1) if sm_count <= 48 else (12, 0))
+    for effort in ("off", "default", "audit"):
+        query = IsoIndexQuery(
+            variant=variant,
+            num_index_heads=heads,
+            group_size=group_size,
+            budget_groups=budget,
+            lsb_bits=lsb_bits,
+            max_batch=max_batch,
+            max_groups=16384,
+            signed_weights=signed,
+            autotune_effort=effort,
+        )
+        validate_query(query)
+        dcfg = default_config(query, dev)
+        validate_config(query, dcfg, dev)
+        choices = tuple(cfg for _, cfg in ISOINDEX_TUNING.choices(query, dev))
+        assert dcfg in choices
+        if effort == "off":
+            assert choices == (dcfg,)
+        for cfg in choices:
+            validate_config(query, cfg, dev)
+            assert (
+                ISOINDEX_TUNING.decode_config(ISOINDEX_TUNING.encode_config(cfg)) == cfg
+            )
+            p1, flt, ref = resolve_ctas(
+                variant=variant,
+                batch=max_batch,
+                max_groups=query.max_groups,
+                num_sms=sm_count,
+                config=cfg,
+            )
+            assert p1 >= 1 and flt >= 1 and ref >= 1
+
+
+def test_isoindex_plane_specs_and_pool_views():
+    for lsb_bits, expected_bytes_per_group in ((2, 66), (4, 98)):
+        specs = plane_specs(4, lsb_bits)
+        assert len(specs) == 3
+        assert bytes_per_page(lsb_bits) == PAGE_SIZE_GROUPS * expected_bytes_per_group
+        pool = IsoIndexPagedPool.allocate(4, lsb_bits, device="cpu")
+        assert pool.bytes_per_page() == bytes_per_page(lsb_bits)
+        assert pool.nbytes() == 4 * bytes_per_page(lsb_bits)
+        alias = IsoIndexPagedPool.from_views(pool.msb_u8, pool.lsb_u8, pool.scale_s2)
+        assert alias.msb_u8.data_ptr() == pool.msb_u8.data_ptr()
+
+
+def test_isoindex_compile_keys_distinguish_qsa_variants():
+    q = IsoIndexQuery(variant="qsa", max_batch=8)
+    c_base = IsoIndexConfig()
+    c_wave_only = IsoIndexConfig(p1_wave_mult=2, flt_wave_mult=4, ref_wave_mult=12)
+    c_quad = IsoIndexConfig(pass1_quad=True)
+    c_vec4 = IsoIndexConfig(filter_vec4=True)
+    c_nc = IsoIndexConfig(refine_cache_nc=True)
+    assert _select_compile_key(q, c_base) == _select_compile_key(q, c_wave_only)
+    assert _select_compile_key(q, c_base) != _select_compile_key(q, c_quad)
+    assert _select_compile_key(q, c_base) != _select_compile_key(q, c_vec4)
+    assert _select_compile_key(q, c_base) != _select_compile_key(q, c_nc)
+
+
+def test_isoindex_gauge_and_reference_math():
+    torch.manual_seed(0)
+    lut2, sub2 = compute_nested_tables(2)
+    lut4, sub4 = compute_nested_tables(4)
+    assert lut2.shape == (16,) and sub2.shape == (4, 3)
+    assert lut4.shape == (64,) and sub4.shape == (4, 15)
+
+    q_fit = torch.randn(256, D_IDX)
+    k_fit = torch.randn(256, D_IDX) * 2.0 + 0.5
+    gauge = fit_centered_bures_gauge(q_fit, k_fit)
+    prod = gauge.GQ_nope @ gauge.GK_nope
+    assert torch.allclose(prod, torch.eye(64), atol=1e-4, rtol=1e-4)
+
+    scores = exact_relu_index_scores(
+        torch.randn(2, 4, D_IDX),
+        torch.randn(32, D_IDX),
+    )
+    assert scores.shape == (2, 32) and (scores >= 0).all()
+
+
+@pytest.mark.skipif(
+    not _cuda_enabled(),
+    reason="Requires SM120/SM121 CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
+)
+@pytest.mark.parametrize("active_sms", [None, 40])
+@pytest.mark.parametrize("lsb_bits", [2, 4])
+def test_isoindex_qsa_pack_and_select_recall_cuda(
+    active_sms: int | None,
+    lsb_bits: int,
+):
+    from contextlib import nullcontext
+
+    from b12x.attention import isoindex
+    from b12x.preparation import PreparationSession, limit_active_sm_count
+
+    torch.manual_seed(123 + lsb_bits)
+    dev = torch.device("cuda:0")
+    batch = 2
+    n_groups = 2048  # 8192 tokens -> select top 512 groups (2051 positions)
+    n_pages = n_groups // PAGE_SIZE_GROUPS
+
+    ctx = limit_active_sm_count(active_sms) if active_sms is not None else nullcontext()
+    with ctx:
+        caps = isoindex.Caps(
+            device=dev,
+            variant="qsa",
+            num_index_heads=4,
+            group_size=4,
+            budget_groups=512,
+            lsb_bits=lsb_bits,
+            max_batch=batch,
+            max_groups=n_groups,
+        )
+        p = isoindex.plan(caps)
+        with PreparationSession(device=dev, autotune=False) as session:
+            p = session.prepare(
+                (p.request(name="test", prepare_call=p._benchmark_call),)
+            ).plans["test"]
+
+        k_comp = torch.randn((n_groups, D_IDX), device=dev, dtype=torch.bfloat16)
+        iq = torch.randn((batch, 4, D_IDX), device=dev, dtype=torch.bfloat16)
+        # Boost 64 clear top groups so top-k recall is strongly distinguishable.
+        for b in range(batch):
+            for idx in range(64):
+                k_comp[b * 64 + idx] = iq[b].mean(dim=0) * 3.0
+
+        gauge = isoindex.fit_centered_bures_gauge(iq.reshape(-1, D_IDX), k_comp)
+        pool = isoindex.IsoIndexPagedPool.allocate(n_pages, lsb_bits, dev)
+        slots = torch.arange(n_groups, device=dev, dtype=torch.int32)
+        isoindex.pack_groups(
+            p, pool=pool, gauge=gauge, k_in=k_comp, slot_mapping=slots, from_raw=False
+        )
+
+        bt = (
+            torch.arange(n_pages, device=dev, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(batch, -1)
+            .contiguous()
+        )
+        seqlen = n_groups * 4
+        qpos = torch.full((batch,), seqlen - 1, device=dev, dtype=torch.int64)
+        seqlens = torch.full((batch,), seqlen, device=dev, dtype=torch.int32)
+        out_pos = torch.full((batch, 512 * 4 + 3), -999, device=dev, dtype=torch.int32)
+
+        binding = isoindex.bind(
+            p,
+            pool=pool,
+            gauge=gauge,
+            index_query=iq,
+            comp_block_table=bt,
+            query_positions=qpos,
+            sequence_lengths=seqlens,
+            selected_positions=out_pos,
+        )
+        got = isoindex.run(binding)
+        torch.cuda.synchronize(dev)
+
+        ref_scores = exact_relu_index_scores(iq, k_comp)
+        for b in range(batch):
+            ref_top = set(torch.topk(ref_scores[b], 512).indices.tolist())
+            got_pos = [int(x) for x in got[b].tolist() if int(x) >= 0]
+            got_groups = {pos // 4 for pos in got_pos}
+            recall = len(ref_top & got_groups) / 512.0
+            assert recall >= 0.90, (
+                f"QSA Rec@512={recall:.3f} < 0.90 (lsb={lsb_bits}, sms={active_sms})"
+            )
+
+
+@pytest.mark.skipif(
+    not _cuda_enabled(),
+    reason="Requires SM120/SM121 CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
+)
+@pytest.mark.parametrize("active_sms", [None, 40])
+def test_isoindex_dsa64_pack_select_and_cuda_graph(active_sms: int | None):
+    from contextlib import nullcontext
+
+    from b12x.attention import isoindex
+    from b12x.preparation import PreparationSession, limit_active_sm_count
+
+    torch.manual_seed(99)
+    dev = torch.device("cuda:0")
+    batch = 2
+    n_groups = 4096
+    n_pages = n_groups // PAGE_SIZE_GROUPS
+
+    ctx = limit_active_sm_count(active_sms) if active_sms is not None else nullcontext()
+    with ctx:
+        caps = isoindex.Caps(
+            device=dev,
+            variant="dsa",
+            num_index_heads=64,
+            group_size=1,
+            budget_groups=2048,
+            lsb_bits=4,
+            max_batch=batch,
+            max_groups=n_groups,
+            signed_weights=True,
+        )
+        p = isoindex.plan(caps)
+        with PreparationSession(device=dev, autotune=True) as session:
+            p = session.prepare(
+                (p.request(name="test", prepare_call=p._benchmark_call),)
+            ).plans["test"]
+
+        k_comp = torch.randn((n_groups, D_IDX), device=dev, dtype=torch.bfloat16)
+        iq = torch.randn((batch, 64, D_IDX), device=dev, dtype=torch.bfloat16)
+        hw = torch.randn((batch, 64), device=dev, dtype=torch.float32) * 0.25 + 0.5
+        gauge = isoindex.IsoIndexGauge.identity(dev)
+        pool = isoindex.IsoIndexPagedPool.allocate(n_pages, 4, dev)
+        slots = torch.arange(n_groups, device=dev, dtype=torch.int32)
+        isoindex.pack_groups(
+            p, pool=pool, gauge=gauge, k_in=k_comp, slot_mapping=slots, from_raw=False
+        )
+
+        bt = (
+            torch.arange(n_pages, device=dev, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(batch, -1)
+            .contiguous()
+        )
+        qpos = torch.full((batch,), n_groups - 1, device=dev, dtype=torch.int64)
+        seqlens = torch.full((batch,), n_groups, device=dev, dtype=torch.int32)
+        out_eager = torch.full((batch, 2048), -999, device=dev, dtype=torch.int32)
+        out_graph = torch.full((batch, 2048), -999, device=dev, dtype=torch.int32)
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+            for spec in p.prepared.state.scratch_specs()
+        )
+
+        b_eager = isoindex.bind(
+            p,
+            scratch=scratch,
+            pool=pool,
+            gauge=gauge,
+            index_query=iq,
+            head_weights=hw,
+            comp_block_table=bt,
+            query_positions=qpos,
+            sequence_lengths=seqlens,
+            selected_positions=out_eager,
+        )
+        isoindex.run(b_eager)
+        torch.cuda.synchronize(dev)
+
+        b_graph = isoindex.bind(
+            p,
+            scratch=scratch,
+            pool=pool,
+            gauge=gauge,
+            index_query=iq,
+            head_weights=hw,
+            comp_block_table=bt,
+            query_positions=qpos,
+            sequence_lengths=seqlens,
+            selected_positions=out_graph,
+        )
+        g_obj = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_obj):
+            isoindex.run(b_graph)
+        out_graph.fill_(-999)
+        g_obj.replay()
+        torch.cuda.synchronize(dev)
+
+        assert torch.equal(
+            torch.sort(out_graph, dim=-1).values,
+            torch.sort(out_eager, dim=-1).values,
+        )
+        ref_scores = exact_relu_index_scores(iq, k_comp, head_weights=hw)
+        for b in range(batch):
+            ref_top = set(torch.topk(ref_scores[b], 2048).indices.tolist())
+            got_set = {int(x) for x in out_graph[b].tolist() if int(x) >= 0}
+            recall = len(ref_top & got_set) / 2048.0
+            assert recall >= 0.88, (
+                f"DSA64 Rec@2048={recall:.3f} < 0.88 (sms={active_sms})"
+            )
+
+
+def test_isoindex_aliasing_autograd_and_non_cuda_rejected():
+    from b12x.attention import isoindex
+    from b12x.attention.isoindex._preparation import _check_no_alias, _check_tensor
+
+    bad_caps = isoindex.Caps(
+        device="cpu",
+        variant="qsa",
+        num_index_heads=4,
+        group_size=4,
+        budget_groups=512,
+        lsb_bits=2,
+        max_batch=1,
+        max_groups=1024,
+    )
+    with pytest.raises(ValueError, match="CUDA device"):
+        isoindex.plan(bad_caps)
+
+    base = torch.zeros((2, 2051), dtype=torch.int32)
+    with pytest.raises(ValueError, match="must not alias"):
+        _check_no_alias("selected_positions", base, (("comp_block_table", base),))
+
+    grad_t = torch.zeros((2, 4, 128), dtype=torch.float32, requires_grad=True)
+    with pytest.raises(ValueError, match="must not require grad"):
+        _check_tensor(
+            "index_query", grad_t, device=torch.device("cpu"), dtype=torch.float32
+        )
+
+
+@pytest.mark.skipif(
+    not _cuda_enabled(),
+    reason="Requires SM120/SM121 CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
+)
+def test_isoindex_benchmark_call_refcount_and_no_owner_leak_cuda():
+    from b12x.attention import isoindex
+    from b12x.preparation import PreparationSession
+
+    dev = torch.device("cuda:0")
+    caps = isoindex.Caps(
+        device=dev,
+        variant="qsa",
+        num_index_heads=4,
+        group_size=4,
+        budget_groups=512,
+        lsb_bits=2,
+        max_batch=1,
+        max_groups=1024,
+        include_pack=False,
+    )
+    p = isoindex.plan(caps)
+    with PreparationSession(device=dev, autotune=False, compile_workers=1) as session:
+        res = session.prepare(
+            (p.request(name="leak_check", prepare_call=p._benchmark_call),)
+        )
+        prepared_plan = res.plans["leak_check"]
+        assert prepared_plan.prepared.owners == ()
+        c1 = p._benchmark_call(prepared_plan.prepared.state)
+        c2 = p._benchmark_call(prepared_plan.prepared.state)
+        assert c1.owners == () and c2.owners == ()
+        assert c1.output is c2.output
+        c1.close()
+        c1.close()
+        c2.close()
+
+
+def test_isoindex_compile_key_distinct_by_config():
+    from b12x.attention.isoindex._preparation import _select_compile_key
+    from b12x.attention.isoindex._tuning import IsoIndexConfig, IsoIndexQuery
+
+    q = IsoIndexQuery(
+        variant="qsa",
+        num_index_heads=4,
+        group_size=4,
+        budget_groups=512,
+        lsb_bits=2,
+        max_batch=4,
+        max_groups=4096,
+    )
+    c0 = IsoIndexConfig(pass1_quad=False, filter_vec4=False, refine_cache_nc=False)
+    c1 = IsoIndexConfig(pass1_quad=True, filter_vec4=True, refine_cache_nc=True)
+    assert _select_compile_key(q, c0) != _select_compile_key(q, c1)
+
+
+def test_isoindex_multigpu_launch_device_and_stream_isolation(monkeypatch):
+    import collections
+    import contextlib
+    import sys
+    from types import SimpleNamespace
+
+    import b12x._lib.utils.device as device_utils
+    from b12x.attention.isoindex import _preparation as prep
+    from b12x.attention.isoindex._tuning import IsoIndexConfig, IsoIndexQuery
+
+    active_dev = [torch.device("cuda:0")]
+    observed = []
+
+    @contextlib.contextmanager
+    def fake_cuda_device(dev):
+        prev = active_dev[0]
+        active_dev[0] = torch.device(dev)
+        try:
+            yield
+        finally:
+            active_dev[0] = prev
+
+    def fake_current_stream():
+        return f"stream_for_{active_dev[0]}"
+
+    class _FakeKernel:
+        def __call__(self, *args):
+            observed.append((str(active_dev[0]), args[-1]))
+
+    fake_cutlass = SimpleNamespace(
+        BFloat16="bf16",
+        Float16="f16",
+        Float32=float,
+        Int32=int,
+        Int64=int,
+        Uint8="u8",
+        Uint32="u32",
+    )
+    monkeypatch.setitem(sys.modules, "cutlass", fake_cutlass)
+    monkeypatch.setitem(
+        sys.modules,
+        "b12x.attention.isoindex._kernels_qsa",
+        SimpleNamespace(tensor_ptr=lambda _t, _dt: 0),
+    )
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(device_utils, "current_cuda_stream", fake_current_stream)
+    monkeypatch.setattr("b12x.preparation.get_active_sm_count", lambda _dev: 48)
+
+    q = IsoIndexQuery(
+        variant="qsa",
+        num_index_heads=4,
+        group_size=4,
+        budget_groups=512,
+        lsb_bits=2,
+        max_batch=1,
+        max_groups=1024,
+        include_pack=False,
+    )
+    cfg = IsoIndexConfig()
+    fk = _FakeKernel()
+    state = prep.PreparedIsoIndex(
+        query=q,
+        config=cfg,
+        device=torch.device("cuda:1"),
+        select_programs=collections.defaultdict(lambda: fk),
+        pack_programs=None,
+        lut=torch.zeros((4,), dtype=torch.float32),
+        sub_thresh=torch.zeros((3,), dtype=torch.float32),
+        dummy_f32=torch.zeros((128,), dtype=torch.float32),
+        dummy_i64=torch.zeros((1,), dtype=torch.int64),
+        identity_req_ids=torch.zeros((1,), dtype=torch.int64),
+    )
+    dummy_iq = torch.zeros((1, 4, 128), dtype=torch.bfloat16)
+    dummy_1d = torch.zeros((16,), dtype=torch.uint8)
+    pool = prep.IsoIndexPagedPool.allocate(1, 2, torch.device("cpu"))
+    from b12x.attention.isoindex.reference import IsoIndexGauge
+
+    gauge = IsoIndexGauge.identity("cpu")
+    ws = {spec.name: dummy_1d for spec in state.scratch_specs()}
+    binding = prep.Binding(
+        plan=SimpleNamespace(),
+        pool=pool,
+        gauge=gauge,
+        index_query=dummy_iq,
+        comp_block_table=torch.zeros((1, 32), dtype=torch.int32),
+        query_positions=torch.zeros((1,), dtype=torch.int64),
+        sequence_lengths=torch.zeros((1,), dtype=torch.int32),
+        selected_positions=torch.zeros((1, 2051), dtype=torch.int32),
+        ws=ws,
+    )
+    state.run(binding)
+    assert active_dev[0] == torch.device("cuda:0")
+    assert len(observed) == 6
+    assert all(dev == "cuda:1" and st == "stream_for_cuda:1" for dev, st in observed), (
+        f"bad device/stream isolation: {observed}"
+    )
