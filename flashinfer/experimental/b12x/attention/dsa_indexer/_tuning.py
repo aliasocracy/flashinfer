@@ -314,6 +314,7 @@ def _fp8_paged_fused_kernel_supported(query: DsaIndexerQuery) -> bool:
         topk=query.top_k,
         num_rows=query.max_q_rows,
         width=query.max_page_table_width * query.page_size,
+        num_heads=query.num_q_heads,
     ) and _num_q_head_tiles(query.num_q_heads) in (1, 2, 4)
 
 
@@ -674,6 +675,10 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
         ):
             raise ValueError(f"{query.route} route requires an SM120 or SM121 device")
         eff_route = _resolve_fp8_effective_route(query, config, _device)
+        if eff_route == FP8_ROUTE_PAGED_FUSED and not _fp8_paged_fused_kernel_supported(
+            query
+        ):
+            raise ValueError("paged_fused fp8_route is unavailable for this query")
         if (
             eff_route == FP8_ROUTE_PACKED_CONTIGUOUS
             and not _fp8_packed_contiguous_weights_supported(query)

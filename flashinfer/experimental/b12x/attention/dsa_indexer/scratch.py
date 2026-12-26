@@ -1093,6 +1093,7 @@ def _resolve_indexer_paged_route(
                 topk=int(caps.topk),
                 num_rows=int(caps.max_q_rows),
                 width=int(width),
+                num_heads=int(caps.num_q_heads),
             )
             and _num_q_head_tiles(int(caps.num_q_heads)) in (1, 2, 4)
         ):
