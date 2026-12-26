@@ -28,7 +28,6 @@ from ._tuning import (
     TUNING,
     IsoIndexConfig,
     IsoIndexQuery,
-    _device_sm_count,
     bytes_per_page,
     plane_specs,
     resolve_ctas,
@@ -37,7 +36,7 @@ from ._tuning import (
 )
 from .reference import IsoIndexGauge, compute_nested_tables_cpu
 
-_COMPILE_VERSION = 1
+_COMPILE_VERSION = 2
 _TORCH_DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "uint8": torch.uint8,
     "float16": torch.float16,
@@ -116,27 +115,6 @@ class IsoIndexPagedPool:
 
     def nbytes(self) -> int:
         return self.num_pages * self.bytes_per_page()
-
-
-def _select_compile_key(query: IsoIndexQuery, config: IsoIndexConfig) -> tuple:
-    base = [
-        ("variant", query.variant),
-        ("num_index_heads", query.num_index_heads),
-        ("group_size", query.group_size),
-        ("budget_groups", query.budget_groups),
-        ("lsb_bits", query.lsb_bits),
-        ("signed_weights", query.signed_weights),
-        ("apply_norm_rope", query.apply_norm_rope),
-    ]
-    if query.variant == "qsa":
-        base.extend(
-            (
-                ("pass1_quad", config.pass1_quad),
-                ("filter_vec4", config.filter_vec4),
-                ("refine_cache_nc", config.refine_cache_nc),
-            )
-        )
-    return tuple(base)
 
 
 @program_cache(scope="preparation")
@@ -450,7 +428,7 @@ def compile_isoindex_select(query_payload, config_payload, ordinal):
 
 @program_cache(scope="preparation")
 def compile_isoindex_pack(lsb_bits: int, ordinal: int):
-    from cutlass import Float32, Int32
+    from cutlass import Float32, Int32, Int64
 
     from ._kernels_qsa import IsoIndexPackKernel, dummy_ptrs
 
@@ -482,6 +460,7 @@ def compile_isoindex_pack(lsb_bits: int, ordinal: int):
                     d_f16,
                 ),
                 Int32(1),
+                Int64(PAGE_SIZE_GROUPS),
                 Float32(1e-6),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
@@ -881,14 +860,6 @@ class PreparedIsoIndex:
             if binding.request_ids is None
             else binding.request_ids
         )
-        sm_cnt = max(1, int(get_active_sm_count(self.device)))
-        ctas_p1, ctas_flt, ctas_ref = resolve_ctas(
-            variant=query.variant,
-            batch=b,
-            max_groups=max_g,
-            num_sms=sm_cnt,
-            config=cfg,
-        )
         ws = binding.ws
         q_fp8_u32 = ws["isoindex.q_fp8"].view(torch.uint32)
         progs = self.select_programs
@@ -897,6 +868,16 @@ class PreparedIsoIndex:
             from b12x._lib.utils.device import current_cuda_stream
 
             stream = current_cuda_stream()
+            sm_cnt = max(1, int(get_active_sm_count(self.device, stream=stream)))
+            ctas_p1, ctas_flt, ctas_ref = resolve_ctas(
+                variant=query.variant,
+                batch=b,
+                max_groups=max_g,
+                num_sms=sm_cnt,
+                config=cfg,
+                num_index_heads=query.num_index_heads,
+                lsb_bits=query.lsb_bits,
+            )
             if query.variant == "qsa":
                 qw = self.dummy_f32 if binding.q_norm_w is None else binding.q_norm_w
                 rc = self.dummy_f32 if binding.rope_cos is None else binding.rope_cos
@@ -1208,6 +1189,20 @@ class PreparedIsoIndex:
                 raise ValueError(
                     "from_raw=True requires group_pos, k_norm_w, rope_cos, rope_sin"
                 )
+            _check_tensor("group_pos", group_pos, device=dev, dtype=torch.int64)
+            if group_pos.shape != (n_groups,):
+                raise ValueError(f"group_pos shape must be ({n_groups},)")
+            _check_tensor("k_norm_w", k_norm_w, device=dev, dtype=torch.float32)
+            if k_norm_w.shape != (D_IDX,):
+                raise ValueError(f"k_norm_w shape must be ({D_IDX},)")
+            _check_tensor("rope_cos", rope_cos, device=dev, dtype=torch.float32)
+            if rope_cos.ndim != 2 or rope_cos.shape[1] != 32:
+                raise ValueError("rope_cos must have shape (max_seq, 32)")
+            _check_tensor("rope_sin", rope_sin, device=dev, dtype=torch.float32)
+            if rope_sin.ndim != 2 or rope_sin.shape[1] != 32:
+                raise ValueError("rope_sin must have shape (max_seq, 32)")
+            if rope_sin.shape != rope_cos.shape:
+                raise ValueError("rope_sin shape must match rope_cos shape")
         elif k_in.shape != (n_groups, D_IDX):
             raise ValueError(f"k_in shape must be ({n_groups}, {D_IDX})")
 
@@ -1215,6 +1210,7 @@ class PreparedIsoIndex:
         kw = self.dummy_f32 if k_norm_w is None else k_norm_w
         rc = self.dummy_f32 if rope_cos is None else rope_cos
         rs = self.dummy_f32 if rope_sin is None else rope_sin
+        num_slots = Int64(pool.num_pages * PAGE_SIZE_GROUPS)
         with torch.cuda.device(dev):
             from b12x._lib.utils.device import current_cuda_stream
 
@@ -1239,6 +1235,7 @@ class PreparedIsoIndex:
                         tensor_ptr(pool.scale_s2, Float16),
                     ),
                     Int32(n_groups),
+                    num_slots,
                     Float32(float(rms_eps)),
                     stream,
                 ),
@@ -1275,13 +1272,21 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         validate_config(query, override)
     compile_query = replace(query, autotune_effort="default")
 
+    def _compile_config_payload(config: IsoIndexConfig) -> dict[str, object]:
+        # Wave multipliers are runtime launch knobs and do not alter compiled cubins.
+        return IsoIndexConfig(
+            pass1_quad=config.pass1_quad,
+            filter_vec4=config.filter_vec4,
+            refine_cache_nc=config.refine_cache_nc,
+        ).to_dict()
+
     def jobs(config: IsoIndexConfig, detected):
         del detected
         out = [
             CompileJob.create(
                 "b12x.attention.isoindex._preparation:compile_isoindex_select",
                 TUNING.encode_query(compile_query),
-                config.to_dict(),
+                _compile_config_payload(config),
                 CompileJob.DEVICE_ORDINAL,
             )
         ]
@@ -1304,7 +1309,9 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     def materialize(selection, detected):
         cfg = selection.config
         sel_progs = compile_isoindex_select(
-            TUNING.encode_query(compile_query), cfg.to_dict(), detected.ordinal
+            TUNING.encode_query(compile_query),
+            _compile_config_payload(cfg),
+            detected.ordinal,
         )
         load_programs(sel_progs)
         pack_progs = None

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass
 
@@ -14,44 +15,53 @@ import torch
 COARSE_EDGE = 0.981599
 
 
+@functools.cache
+def _cached_nested_tables_cpu(
+    lsb_bits: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    with torch.device("cpu"):
+
+        def _cdf(x):
+            return torch.special.ndtr(x)
+
+        def _ppf(p):
+            return torch.special.ndtri(p)
+
+        def _pdf(x):
+            return torch.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+
+        edges = [-10.0, -COARSE_EDGE, 0.0, COARSE_EDGE, 10.0]
+        k_levels = 1 << lsb_bits
+        all_c, all_t = [], []
+        for b in range(4):
+            lo = torch.tensor(edges[b], dtype=torch.float64)
+            hi = torch.tensor(edges[b + 1], dtype=torch.float64)
+            qs = torch.linspace(
+                _cdf(lo).item(), _cdf(hi).item(), k_levels + 1, dtype=torch.float64
+            )
+            t = _ppf(qs[1:-1].clamp(1e-12, 1.0 - 1e-12))
+            c = torch.zeros(k_levels, dtype=torch.float64)
+            for _ in range(60):
+                bounds = torch.cat([lo.unsqueeze(0), t, hi.unsqueeze(0)])
+                a, bb = bounds[:-1], bounds[1:]
+                mass = (_cdf(bb) - _cdf(a)).clamp(min=1e-15)
+                c = (_pdf(a) - _pdf(bb)) / mass
+                t = 0.5 * (c[:-1] + c[1:])
+            all_c.append(c)
+            all_t.append(t)
+        lut = torch.stack(all_c, dim=0).reshape(-1).to(dtype=torch.float32).contiguous()
+        sub_t = torch.stack(all_t, dim=0).to(dtype=torch.float32).contiguous()
+        return lut, sub_t
+
+
 def compute_nested_tables_cpu(
     lsb_bits: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute conditional Lloyd-Max centroids and thresholds on CPU (zero CUDA allocs)."""
     if lsb_bits not in (2, 4):
         raise ValueError(f"lsb_bits must be 2 or 4, got {lsb_bits}")
-
-    def _cdf(x):
-        return torch.special.ndtr(x)
-
-    def _ppf(p):
-        return torch.special.ndtri(p)
-
-    def _pdf(x):
-        return torch.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
-
-    edges = [-10.0, -COARSE_EDGE, 0.0, COARSE_EDGE, 10.0]
-    k_levels = 1 << lsb_bits
-    all_c, all_t = [], []
-    for b in range(4):
-        lo = torch.tensor(edges[b], dtype=torch.float64)
-        hi = torch.tensor(edges[b + 1], dtype=torch.float64)
-        qs = torch.linspace(
-            _cdf(lo).item(), _cdf(hi).item(), k_levels + 1, dtype=torch.float64
-        )
-        t = _ppf(qs[1:-1].clamp(1e-12, 1.0 - 1e-12))
-        c = torch.zeros(k_levels, dtype=torch.float64)
-        for _ in range(60):
-            bounds = torch.cat([lo.unsqueeze(0), t, hi.unsqueeze(0)])
-            a, bb = bounds[:-1], bounds[1:]
-            mass = (_cdf(bb) - _cdf(a)).clamp(min=1e-15)
-            c = (_pdf(a) - _pdf(bb)) / mass
-            t = 0.5 * (c[:-1] + c[1:])
-        all_c.append(c)
-        all_t.append(t)
-    lut = torch.stack(all_c, dim=0).reshape(-1).to(dtype=torch.float32).contiguous()
-    sub_t = torch.stack(all_t, dim=0).to(dtype=torch.float32).contiguous()
-    return lut, sub_t
+    lut, sub_t = _cached_nested_tables_cpu(lsb_bits)
+    return lut.clone(), sub_t.clone()
 
 
 def compute_nested_tables(

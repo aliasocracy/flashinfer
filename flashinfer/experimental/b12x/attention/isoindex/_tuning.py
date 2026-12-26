@@ -27,7 +27,8 @@ LSB_BITS = (2, 4)
 P1_WAVE_MULTS = (2, 3, 4, 6)
 FLT_WAVE_MULTS = (2, 4, 6)
 REF_WAVE_MULTS = (4, 8, 12)
-DSA_HEAD_COUNTS = (4, 8, 16, 32, 64)
+DSA_HEAD_COUNTS = (4, 16, 32, 64)
+DSA_BUDGET_GROUPS = (512, 2048)
 
 
 def plane_specs(
@@ -60,30 +61,6 @@ def bytes_per_page(lsb_bits: int = 4) -> int:
             n *= dim
         total += n * elem_sizes[dt]
     return total
-
-
-def _device_sm_count(device) -> int:
-    if device is None:
-        return 48
-    for attr in ("sm_count", "multi_processor_count"):
-        sm = getattr(device, attr, None)
-        if sm is not None and int(sm) > 0:
-            return int(sm)
-    ident = getattr(device, "identity", None)
-    if ident is not None:
-        for attr in ("sm_count", "multi_processor_count"):
-            sm = getattr(ident, attr, None)
-            if sm is not None and int(sm) > 0:
-                return int(sm)
-    try:
-        from b12x.preparation import get_active_sm_count
-
-        sm = int(get_active_sm_count(device))
-        if sm > 0:
-            return sm
-    except Exception:
-        pass
-    return 48
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -175,6 +152,10 @@ def validate_query(query: IsoIndexQuery) -> None:
             raise ValueError(
                 f"DSA IsoIndex requires group_size in (1, 4), got {query.group_size}"
             )
+        if query.budget_groups not in DSA_BUDGET_GROUPS:
+            raise ValueError(
+                f"DSA IsoIndex requires budget_groups in {DSA_BUDGET_GROUPS}, got {query.budget_groups}"
+            )
         if query.apply_norm_rope:
             raise ValueError(
                 "DSA IsoIndex expects post-norm/RoPE queries (apply_norm_rope=False)"
@@ -188,20 +169,32 @@ def resolve_ctas(
     max_groups: int,
     num_sms: int,
     config: IsoIndexConfig,
+    num_index_heads: int = 4,
+    lsb_bits: int = 4,
 ) -> tuple[int, int, int]:
     """Resolve ``(ctas_p1, ctas_flt, ctas_ref)`` from active SM count and ``config``."""
     b = max(1, int(batch))
     g = max(1, int(max_groups))
     sms = max(1, int(num_sms))
     if variant == "qsa":
-        p1_cap = max(1, (g + 63) // 64)
-        flt_cap = max(1, (g + 255) // 256)
+        if config.pass1_quad:
+            p1_cap = max(1, (g + 127) // 128)
+            p1_batch = max(1, (b + 3) // 4)
+        else:
+            p1_cap = max(1, (g + 63) // 64)
+            p1_batch = b
+        flt_span = 1024 if config.filter_vec4 else 256
+        flt_cap = max(1, (g + flt_span - 1) // flt_span)
+        ref_span = 32
     else:
         p1_cap = max(1, (g + 127) // 128)
+        p1_batch = b
         flt_cap = max(1, (g + 1023) // 1024)
-    ctas_p1 = min(p1_cap, max(1, (config.p1_wave_mult * sms) // b))
+        ref_span = 64 if (int(num_index_heads) >= 32 and int(lsb_bits) == 2) else 16
+    ref_cap = max(1, (g + ref_span - 1) // ref_span)
+    ctas_p1 = min(p1_cap, max(1, (config.p1_wave_mult * sms) // p1_batch))
     ctas_flt = min(flt_cap, max(1, (config.flt_wave_mult * sms) // b))
-    ctas_ref = max(1, (config.ref_wave_mult * sms) // b)
+    ctas_ref = min(ref_cap, max(1, (config.ref_wave_mult * sms) // b))
     return ctas_p1, ctas_flt, ctas_ref
 
 
