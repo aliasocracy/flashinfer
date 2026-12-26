@@ -969,6 +969,9 @@ class B12XFusedIndexerScratchCaps:
 
 
 # --- dispatch gates -----------------------------------------------------------
+_SM12X_SMEM_LIMIT_BYTES = 101376
+
+
 def supports_fused_indexer(
     *,
     topk: int,
@@ -3152,14 +3155,14 @@ class DSAFusedIndexerKernel:
             and not (self.coop_merge_possible and self.mxfp4_merge_bits == 16)
         )
         smem_bytes = self._get_shared_storage_cls().size_in_bytes()
-        if smem_bytes > 101376:
+        if smem_bytes > _SM12X_SMEM_LIMIT_BYTES:
             if self.selection_groups != 1:
                 raise ValueError(
                     "private MXFP4 carries exceed the SM120 shared-memory limit"
                 )
             raise ValueError(
                 f"DSAFusedIndexerKernel requires {smem_bytes} B shared memory, "
-                "exceeding the 101376 B SM120/SM121 per-CTA limit"
+                f"exceeding the {_SM12X_SMEM_LIMIT_BYTES} B SM120/SM121 per-CTA limit"
             )
 
     def merge_scratch_elements(self, num_groups: int) -> tuple[int, int]:

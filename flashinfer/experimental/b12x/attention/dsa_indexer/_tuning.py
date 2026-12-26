@@ -461,9 +461,8 @@ def _resolve_fp8_effective_route(
         ):
             return FP8_ROUTE_PREFILL_FUSED
         return FP8_ROUTE_PACKED_CONTIGUOUS
-    if os.getenv("B12X_FUSED_INDEXER", "1") != "0":
+    if _fp8_paged_fused_kernel_supported(query):
         from .fused_indexer import resolve_fused_indexer_path
-        from .kernel import _num_q_head_tiles
 
         if resolve_fused_indexer_path(
             topk=query.top_k,
@@ -471,7 +470,7 @@ def _resolve_fp8_effective_route(
             width=query.max_page_table_width * query.page_size,
             num_heads=query.num_q_heads,
             compute_capability=cap,
-        ) and _num_q_head_tiles(query.num_q_heads) in (1, 2, 4):
+        ):
             return FP8_ROUTE_PAGED_FUSED
     return FP8_ROUTE_PAGED_TILED
 
@@ -648,10 +647,6 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
                 if _device is not None and cap not in _SM12X_CAPABILITIES:
                     raise ValueError(
                         "paged_fused fp8_route requires an SM120 or SM121 device"
-                    )
-                if not _fp8_paged_fused_kernel_supported(query):
-                    raise ValueError(
-                        "paged_fused fp8_route is unavailable for this query"
                     )
             elif config.fp8_route == FP8_ROUTE_PAGED_TILED:
                 if query.shared_page_table or query.mode == "prefill":

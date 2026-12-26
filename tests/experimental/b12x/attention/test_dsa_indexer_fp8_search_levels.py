@@ -1856,7 +1856,7 @@ def test_fp8_decode_64h_topk2048_rejects_smem_overflowing_fused_route(
         compute_capability=device.compute_capability,
     )
 
-    with pytest.raises(ValueError, match="101376"):
+    with pytest.raises(ValueError, match=r"106496.*101376"):
         DSAFusedIndexerKernel(num_heads_static=64, topk=2048, mxfp4=False)
 
     q_auto = _make_fp8_query(
@@ -2015,3 +2015,97 @@ def test_fp8_decode_64h_topk2048_auto_executes_tiled_cuda() -> None:
         )
         got = torch.sort(out_s, dim=-1, descending=True).values
         torch.testing.assert_close(got, ref_scores, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("topk", [512, 1024, 2048])
+@pytest.mark.parametrize("num_heads", [4, 16, 32, 64])
+def test_supports_fused_indexer_matches_smem_constructibility_matrix(
+    topk: int, num_heads: int
+):
+    """Pin supports_fused_indexer against actual SharedStorage <= 101,376 B across (topk, heads)."""
+    from b12x.attention.dsa_indexer.fused_indexer import (
+        DSAFusedIndexerKernel,
+        supports_fused_indexer,
+    )
+
+    expected_ok = not (topk == 2048 and num_heads > 32)
+    assert (
+        supports_fused_indexer(topk=topk, num_rows=4, width=8192, num_heads=num_heads)
+        is expected_ok
+    )
+    if expected_ok:
+        kernel = DSAFusedIndexerKernel(
+            num_heads_static=num_heads, topk=topk, mxfp4=False
+        )
+        assert kernel._get_shared_storage_cls().size_in_bytes() <= 101376
+    else:
+        with pytest.raises(ValueError, match=r"106496.*101376"):
+            DSAFusedIndexerKernel(num_heads_static=num_heads, topk=topk, mxfp4=False)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"score_mode": "msa"},
+        {"source_layout": "contiguous"},
+        {"page_size": 128},
+    ],
+)
+def test_fp8_auto_decode_structural_exclusions_fall_back_to_paged_tiled(
+    overrides: dict,
+):
+    """Valid route='auto' decode queries excluded from paged_fused must keep default_config legal."""
+    from dataclasses import replace
+
+    from b12x.attention.dsa_indexer._tuning import (
+        FP8_ROUTE_PAGED_TILED,
+        TUNING,
+        _resolve_fp8_effective_route,
+    )
+    from b12x.attention.dsa_indexer.scratch import (
+        B12XIndexerPagedScratchCaps,
+        INDEXER_PAGED_ROUTE_TILED,
+        _resolve_indexer_paged_route,
+    )
+
+    device = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA GB10",
+        compute_capability=(12, 1),
+        sm_count=48,
+    )
+    base_query = _make_fp8_query(
+        mode="decode",
+        rows=4,
+        heads=32,
+        topk=512,
+        max_pages=128,
+        effort="off",
+    )
+    query = replace(base_query, **overrides)
+    default_cfg = TUNING.default_config(query, device)
+    TUNING.validate_config(query, default_cfg, device)
+    assert (
+        _resolve_fp8_effective_route(query, default_cfg, device)
+        == FP8_ROUTE_PAGED_TILED
+    )
+    plan = TUNING.eligible_plan(query, device)
+    assert plan is not None
+    assert any(cfg == default_cfg for _name, cfg in TUNING.choices(query, device))
+
+    if overrides.get("source_layout") is None:
+        caps = B12XIndexerPagedScratchCaps(
+            device=torch.device("cuda:0"),
+            mode="decode",
+            num_q_heads=32,
+            topk=512,
+            max_q_rows=4,
+            max_page_table_width=128,
+            page_size=int(query.page_size),
+            score_mode=str(query.score_mode),
+            route="auto",
+        )
+        route, _ = _resolve_indexer_paged_route(
+            caps, supertile_tokens=16384, compute_capability=(12, 1)
+        )
+        assert route == INDEXER_PAGED_ROUTE_TILED
