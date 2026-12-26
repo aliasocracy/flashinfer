@@ -15,6 +15,7 @@
 - ``sparse_mla``: top-k-selected MLA, including strided physical records.
 - ``compressed_sparse_mla``: sparse MLA directly from compressed KV pages
   (DSV4).
+- ``isoindex``: SM120/SM121 two-pass 2-bit sparse attention indexer for QSA and signed-weight DSA64.
 - ``dsa_indexer``: the DSA index stage — quantize -> score -> select.
 - ``qsa``: grouped-selector sparse GQA over caller-populated, read-only main
   BF16 paged K/V.
@@ -38,6 +39,7 @@ _OP_MODULES = (
     "sparse_mla",
     "compressed_sparse_mla",
     "dsa_indexer",
+    "isoindex",
     "row_topk",
     "qsa",
     "relative_decode",
