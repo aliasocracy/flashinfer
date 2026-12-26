@@ -64,16 +64,13 @@ def _inv_stride_interleave(x: torch.Tensor) -> torch.Tensor:
     return x.reshape(*x.shape[:-1], blocks, 64).transpose(-2, -1).reshape(x.shape)
 
 
-def _inv_fwht_rad(x: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
-    return fwht_block64(x) * signs.to(device=x.device, dtype=torch.float32)
-
-
 def bisect_axis_raw_cpu(
     head_dim: int,
     *,
     lam_v: float = 0.75,
     phase_cluster: bool = False,
     use_stride: bool = False,
+    signs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return the 1D FP32 CPU bisection axis (zero CUDA allocations for materialize)."""
     if head_dim not in (64, 128, 256):
@@ -83,17 +80,21 @@ def bisect_axis_raw_cpu(
     base = F.normalize(
         torch.randn(d_full, 1, generator=gen, dtype=torch.float32), dim=-2
     ).squeeze(-1)
-    rad_signs = _make_rademacher_signs_cpu(head_dim)
+    rad_signs = (
+        _make_rademacher_signs_cpu(head_dim)
+        if signs is None
+        else signs.detach().to(device="cpu", dtype=torch.float32)
+    )
 
-    def _rot_inv_cpu(vec: torch.Tensor) -> torch.Tensor:
+    def _rot_inv(vec: torch.Tensor) -> torch.Tensor:
         y = fwht_block64(vec.view(1, 1, 1, head_dim)) * rad_signs
         if use_stride:
             y = _inv_stride_interleave(y)
         return y.reshape(head_dim)
 
-    ax_k = base[:head_dim] if phase_cluster else _rot_inv_cpu(base[:head_dim])
+    ax_k = base[:head_dim] if phase_cluster else _rot_inv(base[:head_dim])
     if lam_v > 0.0:
-        ax_v = _rot_inv_cpu(base[head_dim:])
+        ax_v = _rot_inv(base[head_dim:])
         out = torch.cat((ax_k, ax_v), dim=0)
     else:
         out = ax_k
@@ -110,35 +111,13 @@ def bisect_axis_raw(
     signs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return the 1D FP32 bisection axis matching ``repne/isocast`` ``_get_bisect_ax_raw``."""
-    if signs is None:
-        out = bisect_axis_raw_cpu(
-            head_dim,
-            lam_v=lam_v,
-            phase_cluster=phase_cluster,
-            use_stride=use_stride,
-        )
-        return out.to(device=device, dtype=torch.float32).contiguous()
-    if head_dim not in (64, 128, 256):
-        raise ValueError(f"head_dim must be in (64, 128, 256), got {head_dim}")
-    d_full = (2 * head_dim) if lam_v > 0.0 else head_dim
-    gen = torch.Generator(device="cpu").manual_seed(11)
-    base = F.normalize(
-        torch.randn(d_full, 1, generator=gen, dtype=torch.float32), dim=-2
-    ).squeeze(-1)
-    rad_signs = signs.detach().to(device="cpu", dtype=torch.float32)
-
-    def _rot_inv(vec: torch.Tensor) -> torch.Tensor:
-        y = _inv_fwht_rad(vec.view(1, 1, 1, head_dim), rad_signs)
-        if use_stride:
-            y = _inv_stride_interleave(y)
-        return y.reshape(head_dim)
-
-    ax_k = base[:head_dim] if phase_cluster else _rot_inv(base[:head_dim])
-    if lam_v > 0.0:
-        ax_v = _rot_inv(base[head_dim:])
-        out = torch.cat((ax_k, ax_v), dim=0)
-    else:
-        out = ax_k
+    out = bisect_axis_raw_cpu(
+        head_dim,
+        lam_v=lam_v,
+        phase_cluster=phase_cluster,
+        use_stride=use_stride,
+        signs=signs,
+    )
     return out.to(device=device, dtype=torch.float32).contiguous()
 
 

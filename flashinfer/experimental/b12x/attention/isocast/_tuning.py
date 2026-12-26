@@ -104,10 +104,10 @@ def bytes_per_page(num_kv_heads: int, head_dim: int) -> int:
     return total
 
 
-def _device_sm_count(device) -> int:
-    """Resolve active SM count without importing cutlass or assuming a GPU SKU."""
+def _device_sm_count(device) -> int | None:
+    """Resolve SM count from a DetectedDevice/DeviceIdentity/torch.device, or None if unavailable."""
     if device is None:
-        return 48
+        return None
     for attr in ("sm_count", "multi_processor_count"):
         sm = getattr(device, attr, None)
         if sm is not None and int(sm) > 0:
@@ -126,7 +126,17 @@ def _device_sm_count(device) -> int:
             return sm
     except Exception:
         pass
-    return 48
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(device)
+            sm = int(props.multi_processor_count)
+            if sm > 0:
+                return sm
+    except Exception:
+        pass
+    return None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -211,6 +221,10 @@ def validate_query(query: IsoCastQuery) -> None:
         raise ValueError(f"mode must be one of {MODES}, got {query.mode!r}")
     if not isinstance(query.paged, bool):
         raise TypeError("paged must be bool")
+    if not query.paged:
+        raise ValueError(
+            "b12x.attention.isocast currently requires paged=True (PagedIsoCastPool ABI)"
+        )
     if not isinstance(query.return_lse, bool):
         raise TypeError("return_lse must be bool")
     if not isinstance(query.include_pack, bool):
@@ -282,6 +296,7 @@ def resolve_splits(
 
     k_loc = max(1, min(base_kloc, _MAX_K_LOC))
     if config.decouple_exact:
+        m_far = min(m_far, _MAX_M1_SPLITS - 1)
         if m_far + k_loc > _MAX_M1_SPLITS:
             k_loc = max(1, _MAX_M1_SPLITS - m_far)
         m1 = m_far + k_loc
@@ -290,6 +305,44 @@ def resolve_splits(
         m1 = max(m_far, k_loc)
         ex_start_split = m1 - k_loc
     return m1, m_far, ex_start_split, k_loc
+
+
+def max_split_caps(
+    query: IsoCastQuery,
+    config: IsoCastConfig,
+    num_sms: int | None,
+) -> tuple[int, int]:
+    """Return envelope-safe ``(m_cap, k_cap)`` covering every legal ``(batch, cells, t_ex)``."""
+    k_cap = (
+        min(_MAX_K_LOC, max(1, (query.max_exact_tokens + 7) // 8))
+        if query.max_exact_tokens > 0
+        else 1
+    )
+    if num_sms is None or int(num_sms) <= 0:
+        return _MAX_M1_SPLITS, k_cap
+    sms = int(num_sms)
+    c_cap = max(1, query.max_cells_per_req)
+    # m_far is non-increasing in bh and non-decreasing in cells; evaluating b=1
+    # and b=max_batch at c_cap bounds m_far across all legal runtime calls.
+    m1_b1, m_far_b1, _, _ = resolve_splits(
+        bh=query.num_kv_heads,
+        cells=c_cap,
+        t_ex=query.max_exact_tokens,
+        head_dim=query.head_dim,
+        num_sms=sms,
+        config=config,
+    )
+    m1_bmax, _, _, _ = resolve_splits(
+        bh=query.max_bh,
+        cells=c_cap,
+        t_ex=query.max_exact_tokens,
+        head_dim=query.head_dim,
+        num_sms=sms,
+        config=config,
+    )
+    worst = max(m1_b1, m1_bmax, m_far_b1 + (k_cap if query.max_exact_tokens > 0 else 0))
+    m_cap = max(1, min(_MAX_M1_SPLITS, worst))
+    return m_cap, k_cap
 
 
 def resolve_pass2_grid(
@@ -315,7 +368,7 @@ def resolve_pass2_grid(
 
 def default_config(query: IsoCastQuery, device=None) -> IsoCastConfig:
     validate_query(query)
-    sms = _device_sm_count(device)
+    sms = _device_sm_count(device) or 48
     m1, _, _, _, decoupled = _baseline_splits(
         query.max_bh,
         query.max_cells_per_req,

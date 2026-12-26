@@ -13,11 +13,7 @@ import sys
 import pytest
 import torch
 
-from b12x.attention.isocast._preparation import (
-    PagedIsoCastPool,
-    _decode_compile_key,
-    _pack_compile_key,
-)
+from b12x.attention.isocast._preparation import PagedIsoCastPool, scratch_specs
 from b12x.attention.isocast._tuning import (
     HEAD_DIMS,
     ISOCAST_TUNING,
@@ -29,6 +25,7 @@ from b12x.attention.isocast._tuning import (
     bytes_per_page,
     default_config,
     plane_specs,
+    max_split_caps,
     resolve_pass2_grid,
     resolve_splits,
     validate_config,
@@ -195,7 +192,7 @@ def test_isocast_plane_specs_alignment_and_compression():
     pool = PagedIsoCastPool.allocate(2, 4, 128, device="cpu")
     assert pool.bytes_per_page() == bytes_per_page(4, 128)
     assert pool.nbytes() == 2 * bytes_per_page(4, 128)
-    alias = PagedIsoCastPool.from_views(
+    alias = PagedIsoCastPool(
         pool.plane_p1,
         pool.cell_stats,
         pool.plane_mo,
@@ -206,8 +203,13 @@ def test_isocast_plane_specs_alignment_and_compression():
     assert alias.plane_p1.data_ptr() == pool.plane_p1.data_ptr()
 
 
-def test_isocast_compile_keys_distinct_for_compile_knobs_only():
-    q = IsoCastQuery(
+def test_isocast_compile_jobs_distinguish_compile_knobs_and_bind_ordinal():
+    from b12x.attention import isocast
+    from b12x.preparation import CompileJob
+
+    dev = _fake_device(48, cc=(12, 1))
+    caps = isocast.Caps(
+        device="cuda:0",
         num_q_heads=32,
         num_kv_heads=4,
         head_dim=128,
@@ -215,7 +217,9 @@ def test_isocast_compile_keys_distinct_for_compile_knobs_only():
         max_pages_per_req=16,
         max_exact_tokens=192,
         mode="balanced",
+        include_pack=True,
     )
+    p = isocast.plan(caps)
     c_base = IsoCastConfig(
         m_far_mult="default",
         decouple_exact=False,
@@ -230,31 +234,142 @@ def test_isocast_compile_keys_distinct_for_compile_knobs_only():
         reduce_block_size=32,
         bisect_cap_1cta_sm=False,
     )
-    c_tiled = IsoCastConfig(
-        m_far_mult="default",
-        decouple_exact=False,
-        page_tiled=True,
-        reduce_block_size=32,
-        bisect_cap_1cta_sm=False,
+    c_tiled = IsoCastConfig(page_tiled=True)
+    c_red256 = IsoCastConfig(reduce_block_size=256)
+    c_cap = IsoCastConfig(bisect_cap_1cta_sm=True)
+
+    j_base = p._compile_jobs(c_base, dev)
+    j_launch = p._compile_jobs(c_launch_only, dev)
+    j_tiled = p._compile_jobs(c_tiled, dev)
+    j_red256 = p._compile_jobs(c_red256, dev)
+    j_cap = p._compile_jobs(c_cap, dev)
+
+    assert len(j_base) == 2
+    assert all(CompileJob.DEVICE_ORDINAL in job.args for job in j_base)
+    assert j_base == j_launch
+    assert j_base[0] != j_tiled[0] and j_base[1] == j_tiled[1]
+    assert j_base[0] != j_red256[0] and j_base[1] == j_red256[1]
+    assert j_base[0] == j_cap[0] and j_base[1] != j_cap[1]
+
+
+def test_isocast_is_supported_and_supports_contracts(monkeypatch):
+    import b12x._lib.gating as gating
+    from b12x.attention import isocast
+
+    monkeypatch.setattr(gating, "has_cutlass_dsl", lambda *_a, **_kw: True)
+    caps_ok = isocast.Caps(
+        device="cuda:0",
+        num_q_heads=32,
+        num_kv_heads=4,
+        head_dim=128,
+        max_batch=1,
+        max_pages_per_req=16,
+        max_exact_tokens=192,
     )
-    c_red256 = IsoCastConfig(
-        m_far_mult="default",
-        decouple_exact=False,
-        page_tiled=False,
-        reduce_block_size=256,
-        bisect_cap_1cta_sm=False,
+    for cc, expected in (
+        ((12, 0), True),
+        ((12, 1), True),
+        ((10, 3), False),
+        ((9, 0), False),
+    ):
+        monkeypatch.setattr(
+            gating, "get_compute_capability", lambda _dev=None, _cc=cc: _cc
+        )
+        assert isocast.is_supported("cuda:0") is expected
+        assert isocast.supports(caps_ok) is expected
+
+    monkeypatch.setattr(gating, "get_compute_capability", lambda _dev=None: (12, 1))
+    monkeypatch.setattr(gating, "has_cutlass_dsl", lambda *_a, **_kw: False)
+    assert not isocast.is_supported("cuda:0")
+    assert not isocast.supports(caps_ok)
+
+    # paged=False is rejected cleanly
+    monkeypatch.setattr(gating, "has_cutlass_dsl", lambda *_a, **_kw: True)
+    caps_flat = isocast.Caps(
+        device="cuda:0",
+        num_q_heads=32,
+        num_kv_heads=4,
+        head_dim=128,
+        max_batch=1,
+        max_pages_per_req=16,
+        max_exact_tokens=192,
+        paged=False,
     )
-    c_cap = IsoCastConfig(
-        m_far_mult="default",
-        decouple_exact=False,
-        page_tiled=False,
-        reduce_block_size=32,
-        bisect_cap_1cta_sm=True,
-    )
-    assert _decode_compile_key(q, c_base) == _decode_compile_key(q, c_launch_only)
-    assert _decode_compile_key(q, c_base) != _decode_compile_key(q, c_tiled)
-    assert _decode_compile_key(q, c_base) != _decode_compile_key(q, c_red256)
-    assert _pack_compile_key(q, c_base) != _pack_compile_key(q, c_cap)
+    assert not isocast.supports(caps_flat)
+    with pytest.raises(ValueError, match="paged=True"):
+        isocast.plan(caps_flat)
+
+
+def test_isocast_split_caps_envelope_covers_subbatch_shorter_context_and_max_splits():
+    # Reproduces both Blocker #2 OOB scenarios (shorter context & sub-batch) + m_far==384 edge
+    cases = [
+        (1, 4, 128, 64, 192, 48),
+        (8, 4, 128, 256, 192, 48),
+        (1, 2, 128, 256, 192, 188),
+        (4, 4, 256, 128, 0, 188),
+    ]
+    for max_b, h_kv, d, max_pages, max_ex, sms in cases:
+        q = IsoCastQuery(
+            num_q_heads=h_kv * 4,
+            num_kv_heads=h_kv,
+            head_dim=d,
+            max_batch=max_b,
+            max_pages_per_req=max_pages,
+            max_exact_tokens=max_ex,
+        )
+        for decouple in (False, True):
+            for mult in ("half", "default", "double"):
+                cfg = IsoCastConfig(m_far_mult=mult, decouple_exact=decouple)
+                m_cap, k_cap = max_split_caps(q, cfg, sms)
+                specs = {
+                    sp.name: sp
+                    for sp in scratch_specs(q, cfg, torch.device("cpu"), num_sms=sms)
+                }
+                assert specs["isocast.m_chunk"].shape == (q.max_bh, q.group_size, m_cap)
+                assert specs["isocast.m_ex"].shape == (q.max_bh, k_cap, q.group_size)
+                for b in range(1, max_b + 1):
+                    for cells in (1, 16, 64, q.max_cells_per_req):
+                        if cells > q.max_cells_per_req:
+                            continue
+                        for t_ex in (0, min(32, max_ex), max_ex):
+                            m1, m_far, ex_start, k_loc = resolve_splits(
+                                bh=b * h_kv,
+                                cells=cells,
+                                t_ex=t_ex,
+                                head_dim=d,
+                                num_sms=sms,
+                                config=cfg,
+                            )
+                            assert m1 <= m_cap, (b, cells, t_ex, m1, m_cap)
+                            assert k_loc <= k_cap, (b, cells, t_ex, k_loc, k_cap)
+                            assert ex_start >= 0 and ex_start + k_loc <= m1
+
+
+def test_isocast_pool_requires_grad_and_alignment_rejected():
+    pool = PagedIsoCastPool.allocate(1, 2, 64, device="cpu")
+    # Unaligned sub-view for plane_p1 (offset by 1 byte)
+    raw = torch.empty(pool.plane_p1.numel() + 1, dtype=torch.uint8)
+    unaligned_p1 = raw[1:].view(pool.plane_p1.shape)
+    if unaligned_p1.data_ptr() % 8 != 0:
+        with pytest.raises(ValueError, match="8-byte aligned"):
+            PagedIsoCastPool(
+                unaligned_p1,
+                pool.cell_stats,
+                pool.plane_mo,
+                pool.plane_v,
+                pool.s_V,
+                pool.plane_k_lsb,
+            )
+    grad_sv = pool.s_V.clone().requires_grad_(True)
+    with pytest.raises(ValueError, match="must not require grad"):
+        PagedIsoCastPool(
+            pool.plane_p1,
+            pool.cell_stats,
+            pool.plane_mo,
+            pool.plane_v,
+            grad_sv,
+            pool.plane_k_lsb,
+        )
 
 
 def test_isocast_validation_rejects_invalid_inputs():
@@ -672,27 +787,6 @@ def test_isocast_aliasing_autograd_and_non_cuda_rejected():
         )
 
 
-def test_isocast_compile_cache_keyed_by_ordinal():
-    from b12x.attention.isocast._preparation import (
-        _decode_compile_key,
-        _pack_compile_key,
-    )
-    from b12x.attention.isocast._tuning import IsoCastConfig, IsoCastQuery
-
-    q = IsoCastQuery(
-        num_q_heads=16,
-        num_kv_heads=4,
-        head_dim=128,
-        max_batch=1,
-        max_pages_per_req=4,
-        max_exact_tokens=32,
-    )
-    c0 = IsoCastConfig(page_tiled=False, reduce_block_size=32, bisect_cap_1cta_sm=False)
-    c1 = IsoCastConfig(page_tiled=True, reduce_block_size=256, bisect_cap_1cta_sm=True)
-    assert _decode_compile_key(q, c0) != _decode_compile_key(q, c1)
-    assert _pack_compile_key(q, c0) != _pack_compile_key(q, c1)
-
-
 def test_isocast_multigpu_launch_device_and_stream_isolation(monkeypatch):
     import collections
     import contextlib
@@ -738,7 +832,15 @@ def test_isocast_multigpu_launch_device_and_stream_isolation(monkeypatch):
     )
     monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
     monkeypatch.setattr(device_utils, "current_cuda_stream", fake_current_stream)
-    monkeypatch.setattr("b12x.preparation.get_active_sm_count", lambda _dev: 48)
+    observed_sm_calls = []
+
+    def fake_get_active_sm_count(dev, stream=None):
+        observed_sm_calls.append((str(dev), str(active_dev[0]), stream))
+        return 48
+
+    monkeypatch.setattr(
+        "b12x.preparation.get_active_sm_count", fake_get_active_sm_count
+    )
 
     q = IsoCastQuery(
         num_q_heads=16,
@@ -779,7 +881,10 @@ def test_isocast_multigpu_launch_device_and_stream_isolation(monkeypatch):
         head_dim=64,
         device=torch.device("cuda:1"),
     )
-    ws = {spec.name: dummy_1d for spec in state.scratch_specs()}
+    ws = {
+        spec.name: torch.zeros(spec.shape, dtype=spec.dtype)
+        for spec in state.scratch_specs()
+    }
     binding = prep.Binding(
         plan=SimpleNamespace(),
         q=dummy_q,
@@ -802,6 +907,7 @@ def test_isocast_multigpu_launch_device_and_stream_isolation(monkeypatch):
     assert all(dev == "cuda:1" and st == "stream_for_cuda:1" for dev, st in observed), (
         f"bad device/stream isolation: {observed}"
     )
+    assert observed_sm_calls == [("cuda:1", "cuda:1", "stream_for_cuda:1")]
 
 
 @pytest.mark.skipif(
@@ -839,3 +945,237 @@ def test_isocast_benchmark_call_refcount_and_no_owner_leak_cuda():
         c1.close()
         c1.close()  # idempotent
         c2.close()
+
+
+@pytest.mark.skipif(
+    not _cuda_enabled(),
+    reason="Requires SM120/SM121 CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
+)
+def test_isocast_shorter_context_subbatch_clamped_lengths_and_append_cuda():
+    from b12x.attention import isocast
+    from b12x.preparation import PreparationSession
+
+    torch.manual_seed(314)
+    dev = torch.device("cuda:0")
+    h_q, h_kv, d = 16, 4, 128
+    max_b, max_pages, max_ex = 4, 4, 192
+    caps = isocast.Caps(
+        device=dev,
+        num_q_heads=h_q,
+        num_kv_heads=h_kv,
+        head_dim=d,
+        max_batch=max_b,
+        max_pages_per_req=max_pages,
+        max_exact_tokens=max_ex,
+        mode="balanced",
+        include_pack=True,
+    )
+    cfg = IsoCastConfig(decouple_exact=True, page_tiled=True)
+    p = isocast.plan(caps, override=cfg)
+    with PreparationSession(device=dev, autotune=False, compile_workers=1) as session:
+        p = session.prepare(
+            (p.request(name="edge", prepare_call=p._benchmark_call),)
+        ).plans["edge"]
+
+        state = p.prepared.state
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+            for spec in state.scratch_specs()
+        )
+        signs = make_rademacher_signs(d, device=dev)
+
+        # Host validation checks on pack/transform helpers
+        with pytest.raises(ValueError, match="q_sb0 shape mismatch"):
+            isocast.compute_sb0_gauge(
+                p,
+                k_sb0=torch.zeros((1, h_kv, 16, d), device=dev, dtype=torch.bfloat16),
+                signs=signs,
+                lam_d_out=torch.empty((1, h_kv, d), device=dev, dtype=torch.float32),
+                signs_q_out=torch.empty((1, h_kv, d), device=dev, dtype=torch.float32),
+                signs_k_out=torch.empty((1, h_kv, d), device=dev, dtype=torch.float32),
+                q_sb0=torch.zeros((1, 0, 16, d), device=dev, dtype=torch.bfloat16),
+            )
+        with pytest.raises(ValueError, match="signs_k must have shape"):
+            isocast.transform_exact(
+                p,
+                k_in=torch.zeros((1, h_kv, 8, d), device=dev, dtype=torch.bfloat16),
+                v_in=torch.zeros((1, h_kv, 8, d), device=dev, dtype=torch.bfloat16),
+                signs=signs,
+                signs_k=torch.ones((d,), device=dev, dtype=torch.float32),
+                k_out=torch.empty((1, h_kv, 16, d), device=dev, dtype=torch.bfloat16),
+                v_out=torch.empty((1, h_kv, 16, d), device=dev, dtype=torch.bfloat16),
+            )
+
+        # Pack 1 page (512 far tokens) + 63 exact tokens + 1 k_new/v_new appended at slot 2
+        n_pages_used = 1
+        far_toks = n_pages_used * PAGE_TOKENS
+        t_ex_pre = 63
+        k_far = (
+            torch.randn((1, h_kv, far_toks, d), device=dev, dtype=torch.bfloat16) * 0.5
+        )
+        v_far = (
+            torch.randn((1, h_kv, far_toks, d), device=dev, dtype=torch.bfloat16) * 0.5
+        )
+        k_ex_raw = (
+            torch.randn((1, h_kv, t_ex_pre, d), device=dev, dtype=torch.bfloat16) * 0.5
+        )
+        v_ex_raw = (
+            torch.randn((1, h_kv, t_ex_pre, d), device=dev, dtype=torch.bfloat16) * 0.5
+        )
+        k_new = torch.randn((1, h_kv, 1, d), device=dev, dtype=torch.bfloat16) * 0.5
+        v_new = torch.randn((1, h_kv, 1, d), device=dev, dtype=torch.bfloat16) * 0.5
+        q_tok = torch.randn((1, h_q, 1, d), device=dev, dtype=torch.bfloat16) * 0.5
+
+        pool = isocast.PagedIsoCastPool.allocate(4, h_kv, d, device=dev)
+        page_table = torch.tensor([[0]], device=dev, dtype=torch.int32)
+        vref_sum = torch.empty((1, h_kv), device=dev, dtype=torch.float32)
+        # Test pack with empty scratch=() (allocates only the 3 pack buffers)
+        isocast.bisect_and_pack_paged(
+            p,
+            k_far_raw=k_far,
+            v_far_raw=v_far,
+            signs=signs,
+            pool=pool,
+            page_table=page_table,
+            out_vref_sum=vref_sum,
+        )
+        # Place exact KV into slot 2 of a 3-slot pool and reference via k_ex_slot_ids=[2]
+        k_ex_pool = torch.zeros((3, h_kv, max_ex, d), device=dev, dtype=torch.bfloat16)
+        v_ex_pool = torch.zeros((3, h_kv, max_ex, d), device=dev, dtype=torch.bfloat16)
+        isocast.transform_exact(
+            p,
+            k_in=k_ex_raw,
+            v_in=v_ex_raw,
+            signs=signs,
+            k_out=k_ex_pool[2:3],
+            v_out=v_ex_pool[2:3],
+        )
+        out = torch.full((1, 1, h_q, d), float("nan"), device=dev, dtype=torch.bfloat16)
+        b_obj = isocast.bind(
+            p,
+            scratch=scratch,
+            q=q_tok,
+            k_exact=k_ex_pool,
+            v_exact=v_ex_pool,
+            pool=pool,
+            page_table=page_table,
+            num_cells_per_req=torch.tensor([PAGE_CELLS], device=dev, dtype=torch.int32),
+            t_ex_per_req=torch.tensor([t_ex_pre + 1], device=dev, dtype=torch.int32),
+            max_cells=PAGE_CELLS,
+            signs=signs,
+            output=out,
+            k_new=k_new,
+            v_new=v_new,
+            k_ex_slot_ids=torch.tensor([2], device=dev, dtype=torch.int32),
+        )
+        isocast.run(b_obj)
+        torch.cuda.synchronize(dev)
+
+        k_all = torch.cat([k_far, k_ex_raw, k_new], dim=2)
+        v_all = torch.cat([v_far, v_ex_raw, v_new], dim=2)
+        ref = exact_gqa_decode_reference(q_tok, k_all, v_all)
+        cos = torch.nn.functional.cosine_similarity(
+            out.float().reshape(-1), ref.float().reshape(-1), dim=0
+        ).item()
+        assert cos >= 0.97, f"sub-batch/shorter-context/append cosine={cos:.4f} < 0.97"
+
+        # Out-of-range device num_cells_per_req and t_ex_per_req must clamp safely without GPU fault
+        out_clamped = torch.full(
+            (1, 1, h_q, d), float("nan"), device=dev, dtype=torch.bfloat16
+        )
+        b_clamp = isocast.bind(
+            p,
+            scratch=scratch,
+            q=q_tok,
+            k_exact=k_ex_pool,
+            v_exact=v_ex_pool,
+            pool=pool,
+            page_table=page_table,
+            num_cells_per_req=torch.tensor([999999], device=dev, dtype=torch.int32),
+            t_ex_per_req=torch.tensor([999999], device=dev, dtype=torch.int32),
+            max_cells=PAGE_CELLS,
+            signs=signs,
+            output=out_clamped,
+            k_ex_slot_ids=torch.tensor([2], device=dev, dtype=torch.int32),
+        )
+        isocast.run(b_clamp)
+        torch.cuda.synchronize(dev)
+        assert torch.isfinite(out_clamped).all()
+
+
+@pytest.mark.skipif(
+    not _cuda_enabled(),
+    reason="Requires SM120/SM121 CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
+)
+def test_isocast_max_exact_tokens_zero_autotune_and_run_cuda():
+    from b12x.attention import isocast
+    from b12x.preparation import PreparationSession
+
+    torch.manual_seed(271)
+    dev = torch.device("cuda:0")
+    h_q, h_kv, d = 16, 4, 128
+    caps = isocast.Caps(
+        device=dev,
+        num_q_heads=h_q,
+        num_kv_heads=h_kv,
+        head_dim=d,
+        max_batch=1,
+        max_pages_per_req=2,
+        max_exact_tokens=0,
+        mode="balanced",
+        include_pack=True,
+    )
+    p = isocast.plan(caps)
+    with PreparationSession(device=dev, autotune=True, compile_workers=1) as session:
+        res = session.prepare(
+            (p.request(name="zero_ex", prepare_call=p._benchmark_call),)
+        )
+        p = res.plans["zero_ex"]
+        assert p.prepared.owners == ()
+
+        pool = isocast.PagedIsoCastPool.allocate(2, h_kv, d, device=dev)
+        signs = make_rademacher_signs(d, device=dev)
+        k_far = (
+            torch.randn((1, h_kv, 2 * PAGE_TOKENS, d), device=dev, dtype=torch.bfloat16)
+            * 0.5
+        )
+        v_far = (
+            torch.randn((1, h_kv, 2 * PAGE_TOKENS, d), device=dev, dtype=torch.bfloat16)
+            * 0.5
+        )
+        pt = torch.tensor([[0, 1]], device=dev, dtype=torch.int32)
+        isocast.bisect_and_pack_paged(
+            p,
+            k_far_raw=k_far,
+            v_far_raw=v_far,
+            signs=signs,
+            pool=pool,
+            page_table=pt,
+            out_vref_sum=torch.empty((1, h_kv), device=dev, dtype=torch.float32),
+        )
+        q_tok = torch.randn((1, h_q, 1, d), device=dev, dtype=torch.bfloat16) * 0.5
+        k_ex0 = torch.empty((1, h_kv, 0, d), device=dev, dtype=torch.bfloat16)
+        v_ex0 = torch.empty((1, h_kv, 0, d), device=dev, dtype=torch.bfloat16)
+        out = torch.full((1, 1, h_q, d), float("nan"), device=dev, dtype=torch.bfloat16)
+        b_obj = isocast.bind(
+            p,
+            q=q_tok,
+            k_exact=k_ex0,
+            v_exact=v_ex0,
+            pool=pool,
+            page_table=pt,
+            num_cells_per_req=torch.tensor(
+                [2 * PAGE_CELLS], device=dev, dtype=torch.int32
+            ),
+            t_ex_per_req=torch.tensor([0], device=dev, dtype=torch.int32),
+            max_cells=2 * PAGE_CELLS,
+            signs=signs,
+            output=out,
+        )
+        isocast.run(b_obj)
+        torch.cuda.synchronize(dev)
+        ref = exact_gqa_decode_reference(q_tok, k_far, v_far)
+        cos = torch.nn.functional.cosine_similarity(
+            out.float().reshape(-1), ref.float().reshape(-1), dim=0
+        ).item()
+        assert cos >= 0.97, f"max_exact_tokens=0 cosine={cos:.4f} < 0.97"

@@ -1443,247 +1443,6 @@ def quantize_v_4b_scalar(dv: Float32, inv_rv: Float32) -> Tuple[Int32, Float32]:
 # ============================================================================
 
 
-class PackCellsV3Kernel:
-    def __init__(self, D: int, in_is_fp32: bool):
-        assert D in (64, 128, 256)
-        self.D = int(D)
-        self.in_is_fp32 = bool(in_is_fp32)
-
-    @cute.jit
-    def __call__(self, ptrs: tuple, total_cells: Int32, stream: cuda.CUstream):
-        self.kernel(ptrs).launch(
-            grid=(total_cells, 1, 1), block=(32, 1, 1), stream=stream
-        )
-
-    @cute.kernel
-    def kernel(self, ptrs: tuple):
-        (
-            k_cells,
-            v_cells,
-            plane_p1,
-            plane_mo,
-            plane_v,
-            s_V_out,
-            plane_k_lsb,
-            raw_stats,
-            v_tot2_out,
-        ) = ptrs
-
-        D = self.D
-        K_TILES = D // 32
-        D_TILES = D // 16
-        P1_STRIDE = 2 * D + 8 * D + 64 + 64
-
-        cell_flat = Int32(cute.arch.block_idx()[0])
-        tid = Int32(cute.arch.thread_idx()[0])
-        gid = tid >> Int32(2)
-        tg = tid & Int32(3)
-
-        alloc = cutlass.memory.SmemAllocator()
-        s_buf = alloc.allocate_tensor(
-            Float32, cute.make_layout((32 * D,)), byte_alignment=16
-        )
-        s_c01 = alloc.allocate_tensor(
-            Uint8, cute.make_layout((32 * D,)), byte_alignment=16
-        )
-
-        p1_base = plane_p1.toint() + cell_flat.to(Int64) * Int64(P1_STRIDE)
-        k_bar_addr = p1_base
-        k_msb_addr = p1_base + Int64(2 * D)
-        s_K_addr = p1_base + Int64(10 * D)
-        k_err_addr = p1_base + Int64(10 * D + 64)
-
-        base_tok = cell_flat.to(Int64) * Int64(32 * D)
-        k_in_base = k_cells.toint() + base_tok * Int64(4 if self.in_is_fp32 else 2)
-        for idx_s in cutlass.range_constexpr(D):
-            idx = Int32(idx_s * 32) + tid
-            if cutlass.const_expr(self.in_is_fp32):
-                s_buf[idx] = ld_global_f32(k_in_base + idx.to(Int64) * Int64(4))
-            else:
-                s_buf[idx] = bf16_bits_to_f32(
-                    ld_global_u16_zext(k_in_base + idx.to(Int64) * Int64(2))
-                )
-        cute.arch.sync_warp()
-
-        for d_s in cutlass.range_constexpr(D // 32):
-            d = Int32(d_s * 32) + tid
-            ksum = Float32(0.0)
-            for i in cutlass.range_constexpr(32):
-                ksum = ksum + Float32(s_buf[Int32(i * D) + d])
-            cb_bits = cvt_f32_to_bf16_bits(ksum * Float32(1.0 / 32.0))
-            st_global_u16(k_bar_addr + d.to(Int64) * Int64(2), cb_bits)
-            cbf = bf16_bits_to_f32(cb_bits)
-            for i in cutlass.range_constexpr(32):
-                s_buf[Int32(i * D) + d] = Float32(s_buf[Int32(i * D) + d]) - cbf
-        cute.arch.sync_warp()
-
-        sq_sum = Float32(0.0)
-        row_off = tid * Int32(D)
-        d_i = Int32(0)
-        while d_i < Int32(D):
-            v = Float32(s_buf[row_off + d_i])
-            sq_sum = sq_sum + v * v
-            d_i = d_i + Int32(1)
-        r_i = fmax_f32(sqrt_rn_f32(sq_sum * Float32(1.0 / float(D))), Float32(1e-7))
-        sk_bits = f32_to_f16_bits(r_i * Float32(INV_ALPHA_2))
-        st_global_u16(s_K_addr + tid.to(Int64) * Int64(2), sk_bits)
-        sk_f = f16_bits_to_f32(sk_bits)
-        inv_reff = div_rn_f32(
-            Float32(1.0), fmax_f32(sk_f * Float32(ALPHA_2B), Float32(1e-7))
-        )
-
-        err_sq = Float32(0.0)
-        d_i = Int32(0)
-        while d_i < Int32(D):
-            dv = Float32(s_buf[row_off + d_i])
-            c0, c1, e2 = quantize_k_2p2_scalar(dv, inv_reff, sk_f)
-            s_c01[row_off + d_i] = ((c0 << Int32(2)) | c1).to(Uint8)
-            err_sq = err_sq + e2
-            d_i = d_i + Int32(1)
-        kerr_bits = f32_to_f16_bits(sqrt_rn_f32(err_sq * Float32(1.0 / float(D))))
-        st_global_u16(k_err_addr + tid.to(Int64) * Int64(2), kerr_bits)
-        ke_f = f16_bits_to_f32(kerr_bits)
-        rho1 = sqrt_rn_f32(warp_sum_f32(ke_f * ke_f) * Float32(1.0 / 32.0))
-        cute.arch.sync_warp()
-
-        k_lsb_base = plane_k_lsb.toint() + cell_flat.to(Int64) * Int64(
-            2 * K_TILES * 32 * 4
-        )
-        for mt in cutlass.range_constexpr(2):
-            r0 = Int32(mt * 16) + gid
-            r1 = r0 + Int32(8)
-            for kt in cutlass.range_constexpr(K_TILES):
-                k0 = Int32(kt * 32) + Int32(4) * tg
-                k1 = k0 + Int32(16)
-                wm = Uint32(0)
-                wl = Uint32(0)
-                for j in cutlass.range_constexpr(4):
-                    p00 = Uint32(s_c01[r0 * Int32(D) + k0 + Int32(j)])
-                    p10 = Uint32(s_c01[r1 * Int32(D) + k0 + Int32(j)])
-                    p01 = Uint32(s_c01[r0 * Int32(D) + k1 + Int32(j)])
-                    p11 = Uint32(s_c01[r1 * Int32(D) + k1 + Int32(j)])
-                    wm = wm | ((p00 >> Uint32(2)) << Uint32(4 * j))
-                    wm = wm | ((p10 >> Uint32(2)) << Uint32(4 * j + 2))
-                    wm = wm | ((p01 >> Uint32(2)) << Uint32(16 + 4 * j))
-                    wm = wm | ((p11 >> Uint32(2)) << Uint32(16 + 4 * j + 2))
-                    wl = wl | ((p00 & Uint32(3)) << Uint32(4 * j))
-                    wl = wl | ((p10 & Uint32(3)) << Uint32(4 * j + 2))
-                    wl = wl | ((p01 & Uint32(3)) << Uint32(16 + 4 * j))
-                    wl = wl | ((p11 & Uint32(3)) << Uint32(16 + 4 * j + 2))
-                tile_off_b = (Int32((mt * K_TILES + kt) * 32) + tid).to(Int64) * Int64(
-                    4
-                )
-                st_global_u32(k_msb_addr + tile_off_b, wm)
-                st_global_u32(k_lsb_base + tile_off_b, wl)
-        cute.arch.sync_warp()
-
-        # ---- V pass ----
-        v_in_base = v_cells.toint() + base_tok * Int64(4 if self.in_is_fp32 else 2)
-        for idx_s in cutlass.range_constexpr(D):
-            idx = Int32(idx_s * 32) + tid
-            if cutlass.const_expr(self.in_is_fp32):
-                s_buf[idx] = ld_global_f32(v_in_base + idx.to(Int64) * Int64(4))
-            else:
-                s_buf[idx] = bf16_bits_to_f32(
-                    ld_global_u16_zext(v_in_base + idx.to(Int64) * Int64(2))
-                )
-        cute.arch.sync_warp()
-
-        v_n2 = Float32(0.0)
-        d_i = Int32(0)
-        while d_i < Int32(D):
-            val = Float32(s_buf[row_off + d_i])
-            v_n2 = v_n2 + val * val
-            d_i = d_i + Int32(1)
-        v_max_norm = warp_max_f32(sqrt_rn_f32(v_n2))
-        v_n2_sum = warp_sum_f32(v_n2)
-
-        v_bar_addr = plane_mo.toint() + cell_flat.to(Int64) * Int64(D * 2)
-        for d_s in cutlass.range_constexpr(D // 32):
-            d = Int32(d_s * 32) + tid
-            vsum = Float32(0.0)
-            for i in cutlass.range_constexpr(32):
-                vsum = vsum + Float32(s_buf[Int32(i * D) + d])
-            vb_bits = cvt_f32_to_bf16_bits(vsum * Float32(1.0 / 32.0))
-            st_global_u16(v_bar_addr + d.to(Int64) * Int64(2), vb_bits)
-            vbf = bf16_bits_to_f32(vb_bits)
-            for i in cutlass.range_constexpr(32):
-                s_buf[Int32(i * D) + d] = Float32(s_buf[Int32(i * D) + d]) - vbf
-        cute.arch.sync_warp()
-
-        dv_n2 = Float32(0.0)
-        d_i = Int32(0)
-        while d_i < Int32(D):
-            dv = Float32(s_buf[row_off + d_i])
-            dv_n2 = dv_n2 + dv * dv
-            d_i = d_i + Int32(1)
-        inv_rv = div_rn_f32(
-            Float32(1.0),
-            fmax_f32(sqrt_rn_f32(dv_n2 * Float32(1.0 / float(D))), Float32(1e-7)),
-        )
-        dot_dv_mu = Float32(0.0)
-        mu2 = Float32(0.0)
-        d_i = Int32(0)
-        while d_i < Int32(D):
-            dv = Float32(s_buf[row_off + d_i])
-            code4, mu = quantize_v_4b_scalar(dv, inv_rv)
-            s_c01[row_off + d_i] = code4.to(Uint8)
-            dot_dv_mu = dot_dv_mu + dv * mu
-            mu2 = mu2 + mu * mu
-            d_i = d_i + Int32(1)
-        sv_f = fmax_f32(
-            Float32(0.0), div_rn_f32(dot_dv_mu, fmax_f32(mu2, Float32(1e-7)))
-        )
-        st_global_u16(
-            s_V_out.toint()
-            + (cell_flat.to(Int64) * Int64(32) + tid.to(Int64)) * Int64(2),
-            f32_to_f16_bits(sv_f),
-        )
-
-        dv_n2_sum = warp_sum_f32(dv_n2)
-        if tid == Int32(0):
-            rs_base = raw_stats.toint() + cell_flat.to(Int64) * Int64(12)
-            st_global_f32(rs_base + Int64(0), v_max_norm)
-            st_global_f32(
-                rs_base + Int64(4), sqrt_rn_f32(dv_n2_sum * Float32(1.0 / 32.0))
-            )
-            st_global_f32(rs_base + Int64(8), rho1)
-            st_global_f32(
-                v_tot2_out.toint() + cell_flat.to(Int64) * Int64(4),
-                v_n2_sum * Float32(1.0 / 32.0),
-            )
-        cute.arch.sync_warp()
-
-        pv_base = plane_v.toint() + cell_flat.to(Int64) * Int64(D_TILES * 2 * 32 * 4)
-        for dt in cutlass.range_constexpr(D_TILES):
-            d0 = Int32(dt * 16) + gid
-            d1 = d0 + Int32(8)
-            for tt in cutlass.range_constexpr(2):
-                i0 = Int32(tt * 16) + Int32(4) * tg
-                lo16 = (
-                    Uint32(s_c01[(i0 + Int32(0)) * Int32(D) + d0])
-                    | (Uint32(s_c01[(i0 + Int32(1)) * Int32(D) + d0]) << Uint32(4))
-                    | (Uint32(s_c01[(i0 + Int32(2)) * Int32(D) + d0]) << Uint32(8))
-                    | (Uint32(s_c01[(i0 + Int32(3)) * Int32(D) + d0]) << Uint32(12))
-                )
-                hi16 = (
-                    Uint32(s_c01[(i0 + Int32(0)) * Int32(D) + d1])
-                    | (Uint32(s_c01[(i0 + Int32(1)) * Int32(D) + d1]) << Uint32(4))
-                    | (Uint32(s_c01[(i0 + Int32(2)) * Int32(D) + d1]) << Uint32(8))
-                    | (Uint32(s_c01[(i0 + Int32(3)) * Int32(D) + d1]) << Uint32(12))
-                )
-                st_global_u32(
-                    pv_base + (Int32((dt * 2 + tt) * 32) + tid).to(Int64) * Int64(4),
-                    lo16 | (hi16 << Uint32(16)),
-                )
-
-
-# ============================================================================
-# KERNEL 0b: Causal Cumulative Super-Block RMS -> cell_stats
-#   Grid: (B * H_kv, 1, 1), Block: (256, 1, 1) (8 warps)
-# ============================================================================
-
-
 class FinalizeVrefV3Kernel:
     def __init__(self, paged: bool = False):
         self.paged = bool(paged)
@@ -3334,6 +3093,14 @@ class Pass1V3Kernel:
         else:
             if has_texd != Int32(0):
                 T_ex = ld_global_u32(t_ex_dev.toint()).to(Int32)
+        if T_ex < Int32(0):
+            T_ex = Int32(0)
+        if T_ex > T_ex_host:
+            T_ex = T_ex_host
+        if C_b < Int32(0):
+            C_b = Int32(0)
+        if C_b > C:
+            C_b = C
 
         ex_bh = ex_b.to(Int64) * H_kv.to(Int64) + h_kv.to(Int64)
         signs_addr = signs.toint()
@@ -5449,6 +5216,10 @@ class Pass2V3Kernel:
                 ).to(Int32)
             else:
                 C_b = C
+            if C_b < Int32(0):
+                C_b = Int32(0)
+            if C_b > C:
+                C_b = C
             c = split_id * Int32(4) + warp_id
             if (split_id < M2_far) & (c < C_b):
                 cf = bh.to(Int64) * C.to(Int64) + c.to(Int64)
@@ -5644,6 +5415,10 @@ class Pass2V3Kernel:
                         num_cells_per_req.toint() + b_req.to(Int64) * Int64(4)
                     ).to(Int32)
                 else:
+                    C_b = C
+                if C_b < Int32(0):
+                    C_b = Int32(0)
+                if C_b > C:
                     C_b = C
                 p2_cta_cells = p2_step << Int32(2)
                 page_c0 = split_id * p2_cta_cells
@@ -6071,11 +5846,5 @@ class MergeV3Kernel:
 
 
 # ============================================================================
-# Compilation Cache, Safe Pointer Helpers & Per-Device Dummy Buffers
+# Safe Pointer Helpers
 # ============================================================================
-
-_COMPILED_CACHE: dict = {}
-_DUMMY_BUFS: dict = {}
-_LAST_TIER_TENSOR = None
-_LAST_TOTAL_CELLS = 0
-_LAST_TOTAL_CELLS_TENSOR = None

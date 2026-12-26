@@ -36,6 +36,7 @@ from ._tuning import (
     _MAX_M1_SPLITS,
     _device_sm_count,
     bytes_per_page,
+    max_split_caps,
     mode_routing_params,
     plane_specs,
     resolve_pass2_grid,
@@ -54,7 +55,7 @@ _PACK_TRANSFORM_ID = "attention.isocast.transform_exact"
 _PACK_BISECT_ID = "attention.isocast.bisect"
 _PACK_FUSED_ID = "attention.isocast.pack_fused"
 _PACK_VREF_ID = "attention.isocast.finalize_vref"
-_COMPILE_VERSION = 1
+_COMPILE_VERSION = 2
 
 _S_ACC = 16
 
@@ -109,6 +110,10 @@ class PagedIsoCastPool:
         ):
             t = planes[name]
             expected_dtype = _TORCH_DTYPE_BY_NAME[dtype_name]
+            if t.requires_grad:
+                raise ValueError(
+                    f"PagedIsoCastPool plane {name!r} must not require grad"
+                )
             if (
                 t.device != dev
                 or t.dtype != expected_dtype
@@ -121,6 +126,15 @@ class PagedIsoCastPool:
                     f"contiguous={t.is_contiguous()}, expected "
                     f"shape={expected_shape} dtype={expected_dtype} device={dev}"
                 )
+            if (
+                name in ("plane_p1", "cell_stats", "plane_mo", "s_V")
+                and t.numel() > 0
+                and (t.data_ptr() % 8 != 0)
+            ):
+                raise ValueError(
+                    f"PagedIsoCastPool plane {name!r} must be 8-byte aligned "
+                    f"(got data_ptr={t.data_ptr():#x})"
+                )
         self.num_pages = num_pages
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
@@ -131,19 +145,6 @@ class PagedIsoCastPool:
         self.plane_v = plane_v
         self.s_V = s_V
         self.plane_k_lsb = plane_k_lsb
-
-    @classmethod
-    def from_views(
-        cls,
-        plane_p1: torch.Tensor,
-        cell_stats: torch.Tensor,
-        plane_mo: torch.Tensor,
-        plane_v: torch.Tensor,
-        s_V: torch.Tensor,
-        plane_k_lsb: torch.Tensor,
-    ) -> "PagedIsoCastPool":
-        """Wrap preallocated contiguous SoA plane views (zero allocation)."""
-        return cls(plane_p1, cell_stats, plane_mo, plane_v, s_V, plane_k_lsb)
 
     @classmethod
     def allocate(
@@ -175,23 +176,6 @@ class PagedIsoCastPool:
 
     def nbytes(self) -> int:
         return self.num_pages * self.bytes_per_page()
-
-
-def _decode_compile_key(query: IsoCastQuery, config: IsoCastConfig) -> tuple:
-    return (
-        ("head_dim", query.head_dim),
-        ("paged", query.paged),
-        ("page_tiled", config.page_tiled),
-        ("reduce_block_size", config.reduce_block_size),
-    )
-
-
-def _pack_compile_key(query: IsoCastQuery, config: IsoCastConfig) -> tuple:
-    return (
-        ("head_dim", query.head_dim),
-        ("paged", query.paged),
-        ("bisect_cap_1cta_sm", config.bisect_cap_1cta_sm),
-    )
 
 
 @program_cache(scope="preparation")
@@ -576,21 +560,7 @@ def scratch_specs(
     g = query.group_size
     d = query.head_dim
     c_cap = max(1, query.max_cells_per_req)
-    if num_sms is None:
-        m_cap = _MAX_M1_SPLITS
-        k_cap = _MAX_K_LOC if query.max_exact_tokens > 0 else 1
-    else:
-        m1, _, _, k_loc = resolve_splits(
-            bh=bh,
-            cells=c_cap,
-            t_ex=query.max_exact_tokens,
-            head_dim=d,
-            num_sms=num_sms,
-            config=config,
-        )
-        # Reserve enough headroom so active SM changes never overflow scratch.
-        m_cap = max(m1, min(_MAX_M1_SPLITS, max(64, m1 * 2)))
-        k_cap = max(1, k_loc)
+    m_cap, k_cap = max_split_caps(query, config, num_sms)
 
     specs: list[ScratchBufferSpec] = [
         ScratchBufferSpec(
@@ -850,7 +820,7 @@ class PreparedIsoCast:
     query: IsoCastQuery
     config: IsoCastConfig
     device: torch.device
-    num_sms: int
+    num_sms: int | None
     decode_programs: dict
     pack_programs: dict | None
     dummy_buf: torch.Tensor
@@ -1128,37 +1098,55 @@ class PreparedIsoCast:
 
         from b12x.preparation import get_active_sm_count
 
-        active_sms = min(self.num_sms, max(1, int(get_active_sm_count(self.device))))
-        m1, m_far, ex_start_split, k_loc = resolve_splits(
-            bh=bh,
-            cells=c_ws,
-            t_ex=t_ex_cap,
-            head_dim=d,
-            num_sms=active_sms,
-            config=cfg,
-        )
-        m2, m2_far, ex_start_p2, p2_step = resolve_pass2_grid(
-            bh=bh,
-            cells=c_ws,
-            head_dim=d,
-            num_sms=active_sms,
-            k_loc=k_loc,
-            page_tiled=cfg.page_tiled,
-        )
-        eps, kappa_t2, alpha_mo, eps_mo_mult = mode_routing_params(query.mode)
         ws = binding.ws
+        m_cap_ws = int(ws["isocast.m_chunk"].shape[2])
+        k_cap_ws = int(ws["isocast.m_ex"].shape[1])
 
         with torch.cuda.device(self.device):
             from b12x._lib.utils.device import current_cuda_stream
 
             stream = current_cuda_stream()
+            active_sms = max(1, int(get_active_sm_count(self.device, stream=stream)))
+            m1, m_far, ex_start_split, k_loc = resolve_splits(
+                bh=bh,
+                cells=c_ws,
+                t_ex=t_ex_cap,
+                head_dim=d,
+                num_sms=active_sms,
+                config=cfg,
+            )
+            if k_loc > k_cap_ws:
+                k_loc = k_cap_ws
+            if cfg.decouple_exact and k_loc > 0:
+                if m_far + k_loc > m_cap_ws:
+                    m_far = max(1, m_cap_ws - k_loc)
+                    if m_far + k_loc > m_cap_ws:
+                        k_loc = max(1, m_cap_ws - m_far)
+                m1 = m_far + k_loc
+                ex_start_split = m_far
+            else:
+                if m_far > m_cap_ws:
+                    m_far = m_cap_ws
+                m1 = max(m_far, k_loc)
+                ex_start_split = m1 - k_loc
+            m2, m2_far, ex_start_p2, p2_step = resolve_pass2_grid(
+                bh=bh,
+                cells=c_ws,
+                head_dim=d,
+                num_sms=active_sms,
+                k_loc=k_loc,
+                page_tiled=cfg.page_tiled,
+            )
+            eps, kappa_t2, alpha_mo, eps_mo_mult = mode_routing_params(query.mode)
             if binding.record_tiers:
                 ws["isocast.tier_cnt"].zero_()
 
+            k_ex_t = binding.k_exact if binding.k_exact.numel() > 0 else self.dummy_buf
+            v_ex_t = binding.v_exact if binding.v_exact.numel() > 0 else self.dummy_buf
             p1_ptrs = (
                 tensor_ptr(binding.q, BFloat16),
-                tensor_ptr(binding.k_exact, BFloat16),
-                tensor_ptr(binding.v_exact, BFloat16),
+                tensor_ptr(k_ex_t, BFloat16),
+                tensor_ptr(v_ex_t, BFloat16),
                 tensor_ptr(binding.pool.plane_p1, Uint8),
                 tensor_ptr(binding.signs, Float32),
                 self._opt_ptr(binding.signs_q, Float32),
@@ -1333,10 +1321,21 @@ class PreparedIsoCast:
             align=vec_align,
             contiguous=False,
         )
+        if k_sb0.ndim != 4:
+            raise ValueError(f"k_sb0 must be 4D, got {k_sb0.ndim}D")
         b, h_kv, sb, d_in = k_sb0.shape
         if h_kv != query.num_kv_heads or d_in != d or sb <= 0 or b <= 0:
             raise ValueError("k_sb0 shape mismatch")
+        if (
+            k_sb0.stride(3) != 1
+            or k_sb0.stride(2) % d != 0
+            or k_sb0.stride(1) % d != 0
+            or (b > 1 and k_sb0.stride(0) % d != 0)
+        ):
+            raise ValueError("k_sb0 stride layout violates IsoCast v3 ABI")
         _check_device_dtype("signs", signs, device=dev, dtype=torch.float32, align=8)
+        if signs.shape != (d,):
+            raise ValueError(f"signs must have shape ({d},), got {tuple(signs.shape)}")
         for nm, out_t in (
             ("lam_d_out", lam_d_out),
             ("signs_q_out", signs_q_out),
@@ -1362,12 +1361,21 @@ class PreparedIsoCast:
                 contiguous=False,
             )
             if (
-                q_sb0.shape[0] != b
+                q_sb0.ndim != 4
+                or q_sb0.shape[0] != b
+                or q_sb0.shape[1] <= 0
                 or q_sb0.shape[2] != sb
                 or q_sb0.shape[3] != d
                 or q_sb0.shape[1] % h_kv != 0
             ):
                 raise ValueError("q_sb0 shape mismatch")
+            if (
+                q_sb0.stride(3) != 1
+                or q_sb0.stride(2) % d != 0
+                or q_sb0.stride(1) % d != 0
+                or (b > 1 and q_sb0.stride(0) % d != 0)
+            ):
+                raise ValueError("q_sb0 stride layout violates IsoCast v3 ABI")
             g = int(q_sb0.shape[1] // h_kv)
             q_b_str = int(q_sb0.stride(0) // d) if b > 1 else 0
             q_h_str = int(q_sb0.stride(1) // d)
@@ -1447,26 +1455,70 @@ class PreparedIsoCast:
             align=vec_align,
             contiguous=False,
         )
+        if k_in.ndim != 4 or v_in.ndim != 4:
+            raise ValueError("k_in and v_in must be 4D")
         b, h_kv, t_ex, d_in = k_in.shape
         if v_in.shape != k_in.shape or h_kv != query.num_kv_heads or d_in != d:
             raise ValueError("k_in/v_in shape mismatch")
+        for nm, tin in (("k_in", k_in), ("v_in", v_in)):
+            if (
+                tin.stride(3) != 1
+                or tin.stride(2) % d != 0
+                or tin.stride(1) % d != 0
+                or (b > 1 and tin.stride(0) % d != 0)
+            ):
+                raise ValueError(f"{nm} stride layout violates IsoCast v3 ABI")
         if t_ex == 0:
             return
         _check_device_dtype("signs", signs, device=dev, dtype=torch.float32, align=8)
+        if signs.shape != (d,):
+            raise ValueError(f"signs must have shape ({d},), got {tuple(signs.shape)}")
         _check_device_dtype(
             "k_out", k_out, device=dev, dtype=torch.bfloat16, align=4, contiguous=False
         )
         _check_device_dtype(
             "v_out", v_out, device=dev, dtype=torch.bfloat16, align=4, contiguous=False
         )
+        out_off = int(out_tok_off)
+        if (
+            k_out.ndim != 4
+            or v_out.shape != k_out.shape
+            or k_out.shape[0] < b
+            or k_out.shape[1] != h_kv
+            or k_out.shape[3] != d
+            or out_off < 0
+            or out_off + t_ex > k_out.shape[2]
+        ):
+            raise ValueError("k_out/v_out shape or out_tok_off bounds mismatch")
+        if (
+            k_out.stride(3) != 1
+            or v_out.stride(3) != 1
+            or k_out.stride(2) != d
+            or v_out.stride(2) != d
+            or k_out.stride(1) % d != 0
+            or v_out.stride(1) != k_out.stride(1)
+            or (
+                b > 1
+                and (
+                    k_out.stride(0) != h_kv * k_out.stride(1)
+                    or v_out.stride(0) != h_kv * v_out.stride(1)
+                )
+            )
+        ):
+            raise ValueError("k_out/v_out stride layout violates IsoCast v3 ABI")
         out_tok_stride = int(k_out.stride(1) // d)
         if signs_k is not None:
             _check_device_dtype(
                 "signs_k", signs_k, device=dev, dtype=torch.float32, align=8
             )
+            if signs_k.shape not in ((b, h_kv, d), (b * h_kv, d)):
+                raise ValueError(
+                    f"signs_k must have shape ({b}, {h_kv}, {d}) or ({b * h_kv}, {d}), got {tuple(signs_k.shape)}"
+                )
 
         has_raw = 0
         raw_tok_stride = 0
+        raw_off = int(raw_tok_off)
         if (k_raw_out is None) != (v_raw_out is None):
             raise ValueError(
                 "k_raw_out and v_raw_out must be both provided or both None"
@@ -1488,6 +1540,36 @@ class PreparedIsoCast:
                 align=4,
                 contiguous=False,
             )
+            if (
+                k_raw_out.ndim != 4
+                or v_raw_out.shape != k_raw_out.shape
+                or k_raw_out.shape[0] < b
+                or k_raw_out.shape[1] != h_kv
+                or k_raw_out.shape[3] != d
+                or raw_off < 0
+                or raw_off + t_ex > k_raw_out.shape[2]
+            ):
+                raise ValueError(
+                    "k_raw_out/v_raw_out shape or raw_tok_off bounds mismatch"
+                )
+            if (
+                k_raw_out.stride(3) != 1
+                or v_raw_out.stride(3) != 1
+                or k_raw_out.stride(2) != d
+                or v_raw_out.stride(2) != d
+                or k_raw_out.stride(1) % d != 0
+                or v_raw_out.stride(1) != k_raw_out.stride(1)
+                or (
+                    b > 1
+                    and (
+                        k_raw_out.stride(0) != h_kv * k_raw_out.stride(1)
+                        or v_raw_out.stride(0) != h_kv * v_raw_out.stride(1)
+                    )
+                )
+            ):
+                raise ValueError(
+                    "k_raw_out/v_raw_out stride layout violates IsoCast v3 ABI"
+                )
             raw_tok_stride = int(k_raw_out.stride(1) // d)
             has_raw = 1
 
@@ -1573,6 +1655,16 @@ class PreparedIsoCast:
             align=vec_align,
             contiguous=False,
         )
+        if not isinstance(pool, PagedIsoCastPool):
+            raise TypeError("pool must be a PagedIsoCastPool")
+        if (
+            pool.device != dev
+            or pool.num_kv_heads != query.num_kv_heads
+            or pool.head_dim != d
+        ):
+            raise ValueError("pool device/geometry does not match plan")
+        if k_far_raw.ndim != 4 or v_far_raw.ndim != 4:
+            raise ValueError("k_far_raw and v_far_raw must be 4D")
         b, h_kv, far_span, d_in = k_far_raw.shape
         if (
             v_far_raw.shape != k_far_raw.shape
@@ -1584,18 +1676,40 @@ class PreparedIsoCast:
             raise ValueError(
                 "k_far_raw/v_far_raw shape or 512-token divisibility mismatch"
             )
+        for nm, tin in (("k_far_raw", k_far_raw), ("v_far_raw", v_far_raw)):
+            if (
+                tin.stride(3) != 1
+                or tin.stride(2) % d != 0
+                or tin.stride(1) % d != 0
+                or (b > 1 and tin.stride(0) % d != 0)
+            ):
+                raise ValueError(f"{nm} stride layout violates IsoCast v3 ABI")
         num_sb = far_span // PAGE_TOKENS
         if b > query.max_batch or num_sb > query.max_pages_per_req:
             raise ValueError("bisect_and_pack_paged exceeds plan batch/pages capacity")
+        if int(prev_vref_count) < 0:
+            raise ValueError(
+                f"prev_vref_count must be nonnegative, got {prev_vref_count}"
+            )
         if phase_cluster and w_d is None:
             raise ValueError("phase_cluster=True requires explicit w_d")
         if (lam_d is None) != (signs_k is None):
             raise ValueError("lam_d and signs_k must be both provided or both None")
         _check_device_dtype("signs", signs, device=dev, dtype=torch.float32, align=8)
+        if signs.shape != (d,):
+            raise ValueError(f"signs must have shape ({d},), got {tuple(signs.shape)}")
         _check_device_dtype("page_table", page_table, device=dev, dtype=torch.int32)
         _check_device_dtype(
             "out_vref_sum", out_vref_sum, device=dev, dtype=torch.float32
         )
+        if prev_vref_sum is not None:
+            _check_device_dtype(
+                "prev_vref_sum", prev_vref_sum, device=dev, dtype=torch.float32
+            )
+            if prev_vref_sum.numel() != b * h_kv:
+                raise ValueError(
+                    f"prev_vref_sum must have {b * h_kv} elements, got {prev_vref_sum.numel()}"
+                )
         if page_table.ndim != 2 or page_table.shape[0] != b:
             raise ValueError("page_table shape mismatch")
         max_pages = int(page_table.shape[1])
@@ -1609,10 +1723,30 @@ class PreparedIsoCast:
             _check_device_dtype(
                 "signs_k", signs_k, device=dev, dtype=torch.float32, align=8
             )
+            if lam_d.shape not in ((b, h_kv, d), (b * h_kv, d)):
+                raise ValueError(
+                    f"lam_d must have shape ({b}, {h_kv}, {d}) or ({b * h_kv}, {d})"
+                )
+            if signs_k.shape not in ((b, h_kv, d), (b * h_kv, d)):
+                raise ValueError(
+                    f"signs_k must have shape ({b}, {h_kv}, {d}) or ({b * h_kv}, {d})"
+                )
         if w_d is not None:
             _check_device_dtype("w_d", w_d, device=dev, dtype=torch.float32)
+            if w_d.shape not in ((b, h_kv, d), (b * h_kv, d)):
+                raise ValueError(
+                    f"w_d must have shape ({b}, {h_kv}, {d}) or ({b * h_kv}, {d})"
+                )
 
-        ws = _unpack_scratch(scratch, self.scratch_specs())
+        if not scratch:
+            pack_specs = tuple(
+                spec
+                for spec in self.scratch_specs()
+                if spec.name.startswith("isocast.pack_")
+            )
+            ws = _unpack_scratch((), pack_specs)
+        else:
+            ws = _unpack_scratch(scratch, self.scratch_specs())
         perm_buf = ws["isocast.pack_perm"]
         raw_stats = ws["isocast.pack_raw_stats"]
         v_tot2 = ws["isocast.pack_v_tot2"]
@@ -1749,13 +1883,26 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         validate_config(query, override)
     compile_query = replace(query, autotune_effort="default")
 
+    def _decode_compile_cfg(config: IsoCastConfig) -> dict[str, object]:
+        # m_far_mult, decouple_exact, bisect_cap_1cta_sm do not affect decode cubins.
+        return IsoCastConfig(
+            page_tiled=config.page_tiled,
+            reduce_block_size=config.reduce_block_size,
+        ).to_dict()
+
+    def _pack_compile_cfg(config: IsoCastConfig) -> dict[str, object]:
+        # Only bisect_cap_1cta_sm affects pack cubins.
+        return IsoCastConfig(
+            bisect_cap_1cta_sm=config.bisect_cap_1cta_sm,
+        ).to_dict()
+
     def jobs(config: IsoCastConfig, detected):
         del detected
         out = [
             CompileJob.create(
                 "b12x.attention.isocast._preparation:compile_isocast_decode",
                 TUNING.encode_query(compile_query),
-                config.to_dict(),
+                _decode_compile_cfg(config),
                 CompileJob.DEVICE_ORDINAL,
             )
         ]
@@ -1764,7 +1911,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
                 CompileJob.create(
                     "b12x.attention.isocast._preparation:compile_isocast_pack",
                     TUNING.encode_query(compile_query),
-                    config.to_dict(),
+                    _pack_compile_cfg(config),
                     CompileJob.DEVICE_ORDINAL,
                 )
             )
@@ -1783,13 +1930,17 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     def materialize(selection, detected):
         cfg = selection.config
         decode_progs = compile_isocast_decode(
-            TUNING.encode_query(compile_query), cfg.to_dict(), detected.ordinal
+            TUNING.encode_query(compile_query),
+            _decode_compile_cfg(cfg),
+            detected.ordinal,
         )
         load_programs(decode_progs)
         pack_progs = None
         if query.include_pack:
             pack_progs = compile_isocast_pack(
-                TUNING.encode_query(compile_query), cfg.to_dict(), detected.ordinal
+                TUNING.encode_query(compile_query),
+                _pack_compile_cfg(cfg),
+                detected.ordinal,
             )
             load_programs(pack_progs)
         dev = torch.device("cuda", detected.ordinal)
@@ -1903,13 +2054,13 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
                 )
                 q = q_seed.clone()
                 k_ex = torch.randn(
-                    (b, h_kv, max(1, t_ex), d),
+                    (b, h_kv, t_ex, d),
                     device=dev,
                     dtype=torch.bfloat16,
                     generator=gen,
                 )
                 v_ex = torch.randn(
-                    (b, h_kv, max(1, t_ex), d),
+                    (b, h_kv, t_ex, d),
                     device=dev,
                     dtype=torch.bfloat16,
                     generator=gen,
@@ -1957,25 +2108,37 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             out,
             out_lse,
         ) = fixture
-        ws_bufs = tuple(
-            torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
-            for spec in state.scratch_specs()
-        )
-        binding = state.bind(
-            plan=plan_holder[0],
-            scratch=ws_bufs,
-            q=q,
-            k_exact=k_ex,
-            v_exact=v_ex,
-            pool=pool,
-            page_table=page_table,
-            num_cells_per_req=num_cells,
-            t_ex_per_req=t_ex_dev,
-            max_cells=cells_req,
-            signs=signs,
-            output=out,
-            output_lse=out_lse,
-        )
+
+        def _release_ref() -> None:
+            with bench_lock:
+                refs = int(bench_state["refs"]) - 1
+                bench_state["refs"] = max(0, refs)
+                if refs <= 0:
+                    bench_state["fixture"] = None
+
+        try:
+            ws_bufs = tuple(
+                torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+                for spec in state.scratch_specs()
+            )
+            binding = state.bind(
+                plan=plan_holder[0],
+                scratch=ws_bufs,
+                q=q,
+                k_exact=k_ex,
+                v_exact=v_ex,
+                pool=pool,
+                page_table=page_table,
+                num_cells_per_req=num_cells,
+                t_ex_per_req=t_ex_dev,
+                max_cells=cells_req,
+                signs=signs,
+                output=out,
+                output_lse=out_lse,
+            )
+        except BaseException:
+            _release_ref()
+            raise
         closed = False
 
         def close() -> None:
@@ -1983,11 +2146,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             if closed:
                 return
             closed = True
-            with bench_lock:
-                refs = int(bench_state["refs"]) - 1
-                bench_state["refs"] = max(0, refs)
-                if refs <= 0:
-                    bench_state["fixture"] = None
+            _release_ref()
 
         return PreparedCall(
             run=lambda: state.run(binding),
