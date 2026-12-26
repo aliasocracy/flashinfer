@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for Pure-CuTeDSL SM120 BVT v3.2 MoE runtime and kernels."""
+
 from __future__ import annotations
 
 import pathlib
@@ -34,6 +35,8 @@ def _make_synthetic_bvt32_runtime(
     inter: int = 256,
     topk: int = 4,
     device: torch.device,
+    swiglu_limit: float = 10.0,
+    use_pdl: bool = False,
 ) -> tuple[Bvt32NativeTPMoE, dict[str, str]]:
     """Build a compact multi-rate synthetic BVT v3.2 runtime covering all rates 0..8."""
     torch.manual_seed(1234)
@@ -89,21 +92,28 @@ def _make_synthetic_bvt32_runtime(
         topk=topk,
         hidden=hidden,
         intermediate=inter,
-        swiglu_limit=10.0,
-        use_pdl=False,
+        swiglu_limit=swiglu_limit,
+        use_pdl=use_pdl,
     )
     return rt, meta
 
 
 def test_bvt32_pure_cutedsl_no_cuda_or_ctypes():
     pkg = pathlib.Path(Bvt32NativeTPMoE.__module__.replace(".", "/"))
-    bvt_dir = pathlib.Path(__file__).resolve().parents[4] / "flashinfer/experimental/b12x/moe/_shared/p8/bvt32"
+    bvt_dir = (
+        pathlib.Path(__file__).resolve().parents[4]
+        / "flashinfer/experimental/b12x/moe/_shared/p8/bvt32"
+    )
     assert bvt_dir.is_dir()
     for p in bvt_dir.iterdir():
-        assert p.suffix not in (".cu", ".cuh", ".so", ".cpp", ".o"), f"Unexpected non-CuTeDSL file: {p}"
+        assert p.suffix not in (".cu", ".cuh", ".so", ".cpp", ".o"), (
+            f"Unexpected non-CuTeDSL file: {p}"
+        )
         if p.suffix == ".py":
             txt = p.read_text()
-            assert "import ctypes" not in txt and "from ctypes" not in txt, f"ctypes forbidden in {p.name}"
+            assert "import ctypes" not in txt and "from ctypes" not in txt, (
+                f"ctypes forbidden in {p.name}"
+            )
             assert "load_inline" not in txt, f"load_inline forbidden in {p.name}"
 
 
@@ -125,6 +135,165 @@ def test_bvt32_decode_geometry_validation():
     )
 
 
+def test_bvt32_static_bounds_and_check_owner_validation(monkeypatch):
+    import b12x.moe._shared.p8.bvt32.runtime as bvt32_rt_mod
+    from b12x.moe.fused_moe.trellismx_p8 import TrellisMxP8IncompatibleError
+
+    monkeypatch.setattr(bvt32_rt_mod, "get_visible_sm_count", lambda _dev: 48)
+    cpu = torch.device("cpu")
+
+    def _minimal_tensors(experts: int = 8, hidden: int = 512, inter: int = 256):
+        return {
+            "w1_codes": torch.zeros((64,), dtype=torch.uint8),
+            "w1_expert_offsets": torch.zeros((experts,), dtype=torch.int64),
+            "w1_expert_rates": torch.zeros((experts,), dtype=torch.uint8),
+            "w1_row_scales": torch.ones((experts, 2 * inter), dtype=torch.float16),
+            "w2_codes": torch.zeros((64,), dtype=torch.uint8),
+            "w2_expert_offsets": torch.zeros((experts,), dtype=torch.int64),
+            "w2_expert_rates": torch.zeros((experts,), dtype=torch.uint8),
+            "w2_row_scales": torch.ones((experts, hidden), dtype=torch.float16),
+        }
+
+    # Static SMEM & hardcoded swiglu_limit bounds must fail closed on invalid configurations.
+    for kwargs, match in (
+        (
+            {"experts": 513, "hidden": 512, "inter": 256, "swiglu_limit": 10.0},
+            "experts <= 512",
+        ),
+        (
+            {"experts": 8, "hidden": 6144, "inter": 256, "swiglu_limit": 10.0},
+            "hidden <= 5120",
+        ),
+        (
+            {"experts": 8, "hidden": 768, "inter": 256, "swiglu_limit": 10.0},
+            "hidden % 512 == 0",
+        ),
+        (
+            {"experts": 8, "hidden": 512, "inter": 4224, "swiglu_limit": 10.0},
+            "intermediate <= 4096",
+        ),
+        (
+            {"experts": 8, "hidden": 512, "inter": 192, "swiglu_limit": 10.0},
+            "intermediate % 128 == 0",
+        ),
+        (
+            {"experts": 8, "hidden": 512, "inter": 256, "swiglu_limit": 7.0},
+            "swiglu_limit=10.0",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            Bvt32NativeTPMoE(
+                _minimal_tensors(kwargs["experts"], kwargs["hidden"], kwargs["inter"]),
+                {"num_experts": str(kwargs["experts"])},
+                layer=0,
+                tp_rank=0,
+                world_size=2,
+                device=cpu,
+                topk=4,
+                hidden=kwargs["hidden"],
+                intermediate=kwargs["inter"],
+                swiglu_limit=kwargs["swiglu_limit"],
+            )
+
+    # check_owner must NOT silently skip tensor-identity validation for BVT32 (is_v9_e2m1=True).
+    rt = Bvt32NativeTPMoE(
+        _minimal_tensors(8, 512, 256),
+        {"num_experts": "8", "tp_size": "2", "rank": "0", "layer": "0"},
+        layer=0,
+        tp_rank=0,
+        world_size=2,
+        device=cpu,
+        topk=4,
+        hidden=512,
+        intermediate=256,
+        swiglu_limit=10.0,
+    )
+    experts_bundle = prepare_trellismx_bvt32_experts(
+        rt, {"tp_size": "2", "rank": "0", "layer": "0"}, top_k=4
+    )
+    att = trellismx_p8_attachment(experts_bundle)
+    assert att is not None
+    # Mutating owner's w1_fp4 away from the attached prepared record must raise.
+    bad_impl = experts_bundle._impl
+    orig_w1 = bad_impl.w1_fp4
+    object.__setattr__(bad_impl, "w1_fp4", torch.zeros_like(orig_w1))
+    with pytest.raises(TrellisMxP8IncompatibleError, match="w1_fp4"):
+        att.check_owner(bad_impl, bad_impl.representation.value)
+    object.__setattr__(bad_impl, "w1_fp4", orig_w1)
+
+
+def test_bvt32_compile_forwards_ordinal(monkeypatch):
+    import b12x.moe._shared.p8.bvt32.runtime as bvt32_rt_mod
+
+    seen: list[int] = []
+    monkeypatch.setattr(
+        bvt32_rt_mod,
+        "_compile_bvt32_bundle",
+        lambda *args, **kwargs: (seen.append(int(kwargs["ordinal"])), object())[1],
+    )
+    spec = bvt32_rt_mod.Bvt32ProgramSpec(
+        experts=16, hidden=512, intermediate=256, topk=4, n_sms=48
+    )
+    compile_bvt32_programs(spec, 64, ordinal=3)
+    assert seen == [3]
+
+
+@pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
+@pytest.mark.parametrize("use_pdl", [False, True])
+def test_bvt32_pdl_and_regime2_vs_regime1_parity_cuda(use_pdl: bool):
+    dev = torch.device("cuda:0")
+    m_tokens = 192
+    rt, _ = _make_synthetic_bvt32_runtime(device=dev, use_pdl=use_pdl)
+    progs = compile_bvt32_programs(rt.program_spec, m_tokens, 0)
+    rt.install_compiled_programs(progs, m_tokens, None)
+    scratch = torch.empty(
+        bvt32_capacity_scratch_nbytes(rt.program_spec, m_tokens),
+        dtype=torch.uint8,
+        device=dev,
+    )
+
+    torch.manual_seed(901 + int(use_pdl))
+    x = torch.randn((m_tokens, 512), dtype=torch.bfloat16, device=dev) * 0.25
+    topk_ids = torch.randint(0, 16, (m_tokens, 4), dtype=torch.int32, device=dev)
+    topk_ids[0, 0] = RATE_400_DUAL2
+    topk_ids[-1, -1] = -1
+    topk_w = torch.softmax(
+        torch.randn((m_tokens, 4), dtype=torch.float32, device=dev), dim=-1
+    )
+    topk_w[-1, -1] = 0.0
+
+    out_r1 = torch.empty((m_tokens, 512), dtype=torch.bfloat16, device=dev)
+    out_r2 = torch.empty((m_tokens, 512), dtype=torch.bfloat16, device=dev)
+    rt._run_chunk(
+        x,
+        topk_ids,
+        topk_w,
+        out_r1,
+        scratch=scratch,
+        prepacked_input=False,
+        per_route_out=False,
+        force_regime=1,
+    )
+    rt._run_chunk(
+        x,
+        topk_ids,
+        topk_w,
+        out_r2,
+        scratch=scratch,
+        prepacked_input=False,
+        per_route_out=False,
+        force_regime=2,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_r1).all() and torch.isfinite(out_r2).all()
+    cos = torch.nn.functional.cosine_similarity(
+        out_r1.float().flatten(), out_r2.float().flatten(), dim=0
+    ).item()
+    assert cos > 0.998, (
+        f"Regime 2 vs Regime 1 cosine mismatch (use_pdl={use_pdl}): {cos}"
+    )
+
+
 @pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
 @pytest.mark.parametrize("m_tokens", [1, 4, 8, 32, 128, 192])
 def test_bvt32_all_regimes_and_invalid_routes_cuda(m_tokens: int):
@@ -136,7 +305,11 @@ def test_bvt32_all_regimes_and_invalid_routes_cuda(m_tokens: int):
 
     progs = compile_bvt32_programs(rt.program_spec, m_tokens, 0)
     rt.install_compiled_programs(progs, m_tokens, None)
-    scratch = torch.empty(bvt32_capacity_scratch_nbytes(rt.program_spec, m_tokens), dtype=torch.uint8, device=dev)
+    scratch = torch.empty(
+        bvt32_capacity_scratch_nbytes(rt.program_spec, m_tokens),
+        dtype=torch.uint8,
+        device=dev,
+    )
 
     views = rt.scratch_views(m_tokens, scratch)
     assert views["supports_prepacked_input"] is True
@@ -150,7 +323,9 @@ def test_bvt32_all_regimes_and_invalid_routes_cuda(m_tokens: int):
     # Include R400_DUAL2 expert (8) and invalid -1 sentinel routes!
     topk_ids[0, 0] = RATE_400_DUAL2
     topk_ids[-1, -1] = -1
-    topk_w = torch.softmax(torch.randn((m_tokens, 4), dtype=torch.float32, device=dev), dim=-1)
+    topk_w = torch.softmax(
+        torch.randn((m_tokens, 4), dtype=torch.float32, device=dev), dim=-1
+    )
     topk_w[-1, -1] = 0.0
 
     out = torch.empty((m_tokens, 512), dtype=torch.bfloat16, device=dev)
@@ -167,13 +342,35 @@ def test_bvt32_all_regimes_and_invalid_routes_cuda(m_tokens: int):
     torch.cuda.synchronize()
     expected = (base.float() + out.float()).to(torch.bfloat16)
     max_acc_err = (out_acc.float() - expected.float()).abs().max().item()
-    assert max_acc_err <= 2e-2, f"skip_zero_scatter accumulate mismatch at M={m_tokens}: max_err={max_acc_err}"
+    assert max_acc_err <= 2e-2, (
+        f"skip_zero_scatter accumulate mismatch at M={m_tokens}: max_err={max_acc_err}"
+    )
 
     # Verify cross-regime consistency (Regime 0 vs Regime 1 at M=4)
     if m_tokens == 4:
         out_r0 = torch.empty_like(out)
         out_r1 = torch.empty_like(out)
-        rt._run_chunk(x, topk_ids, topk_w, out_r0, scratch=scratch, prepacked_input=False, per_route_out=False, force_regime=0)
-        rt._run_chunk(x, topk_ids, topk_w, out_r1, scratch=scratch, prepacked_input=False, per_route_out=False, force_regime=1)
-        cos = torch.nn.functional.cosine_similarity(out_r0.float().flatten(), out_r1.float().flatten(), dim=0).item()
+        rt._run_chunk(
+            x,
+            topk_ids,
+            topk_w,
+            out_r0,
+            scratch=scratch,
+            prepacked_input=False,
+            per_route_out=False,
+            force_regime=0,
+        )
+        rt._run_chunk(
+            x,
+            topk_ids,
+            topk_w,
+            out_r1,
+            scratch=scratch,
+            prepacked_input=False,
+            per_route_out=False,
+            force_regime=1,
+        )
+        cos = torch.nn.functional.cosine_similarity(
+            out_r0.float().flatten(), out_r1.float().flatten(), dim=0
+        ).item()
         assert cos > 0.998, f"Regime 0 vs Regime 1 cosine mismatch: {cos}"

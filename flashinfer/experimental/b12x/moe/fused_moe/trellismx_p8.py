@@ -600,7 +600,11 @@ class _P8Entry:
         return (
             CompileJob.create(
                 factory,
-                (metadata if getattr(metadata, "is_v9_e2m1", False) else launch_spec(metadata, config)),
+                (
+                    metadata
+                    if getattr(metadata, "is_v9_e2m1", False)
+                    else launch_spec(metadata, config)
+                ),
                 int(tokens),
                 CompileJob.DEVICE_ORDINAL,
             ),
@@ -633,17 +637,20 @@ class _P8Entry:
     ) -> None:
         """Raise unless the expert bundle and its plan execute this record."""
 
-        if getattr(self.program_spec(), "is_v9_e2m1", False):
-            return
         plan = owner.plan
         contract = self.contract
+        expected_codebook = (
+            record.trellis_codebook
+            if getattr(self.program_spec(), "is_v9_e2m1", False)
+            else contract.codebook
+        )
         for name, actual, required in (
             ("source_format", owner.source_format, "trellismx"),
             ("io_dtype", plan.io_dtype, "bfloat16"),
             ("activation", plan.activation, contract.activation),
             ("quant_modes", plan.quant_modes, frozenset({"w4a8_mx"})),
             ("trellis_bits", plan.trellis_bits, contract.bits),
-            ("trellis_codebook", plan.trellis_codebook, contract.codebook),
+            ("trellis_codebook", plan.trellis_codebook, expected_codebook),
             ("num_experts", plan.num_experts, contract.num_experts),
             ("hidden_size", plan.hidden_size, contract.hidden_size),
             ("intermediate_size", plan.intermediate_size, contract.intermediate_size),
@@ -1911,9 +1918,12 @@ def prepare_trellismx_bvt32_experts(
     from b12x.moe._shared.p8.bvt32.runtime import BVT32_PROGRAM_FACTORY
 
     if not bool(getattr(runtime, "is_bvt32", False)):
-        raise ValueError("prepare_trellismx_bvt32_experts requires a Bvt32NativeTPMoE runtime")
+        raise ValueError(
+            "prepare_trellismx_bvt32_experts requires a Bvt32NativeTPMoE runtime"
+        )
     if backend is None:
         from .trellismx_p8_runtime import in_tree_p8_backend
+
         backend = in_tree_p8_backend()
 
     experts = int(_attribute(runtime, "experts"))
@@ -1921,7 +1931,9 @@ def prepare_trellismx_bvt32_experts(
     local = int(_attribute(runtime, "intermediate"))
     runtime_topk = int(_attribute(runtime, "topk"))
     if int(top_k) != runtime_topk:
-        raise ValueError(f"top_k={int(top_k)} does not match BVT32 runtime topk={runtime_topk}")
+        raise ValueError(
+            f"top_k={int(top_k)} does not match BVT32 runtime topk={runtime_topk}"
+        )
 
     meta_compat = {
         "schema": "trellismx-p8-coupled-per-expert-rank.v2",
@@ -1958,10 +1970,11 @@ def prepare_trellismx_bvt32_experts(
     unit = torch.ones((experts,), dtype=torch.float32, device=dev)
     gate_suh = runtime.gate_up_suh
     down_svh = runtime.down_svh
+    plan_bits = int(impl_plan.trellis_bits)
     boundary = TrellisMxBoundaryOps(
         hidden_size=hidden,
         intermediate_size=local,
-        bits=2,
+        bits=plan_bits,
         gate_up_suh=gate_suh,
         down_svh=down_svh,
     )
@@ -1971,7 +1984,7 @@ def prepare_trellismx_bvt32_experts(
         hidden_size=hidden,
         intermediate_size=local,
         top_k=runtime_topk,
-        bits=2,
+        bits=plan_bits,
         rate_set=tuple(runtime.rate_set),
         io_dtype=torch.bfloat16,
         activation="silu",
@@ -2013,7 +2026,7 @@ def prepare_trellismx_bvt32_experts(
         hidden_size=hidden,
         intermediate_size=local,
         params_dtype=torch.bfloat16,
-        trellis_bits=2,
+        trellis_bits=plan_bits,
         trellis_codebook=impl_plan.trellis_codebook,
         trellis_alphabet="e2m1",
         per_expert_rates=True,

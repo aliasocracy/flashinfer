@@ -479,10 +479,18 @@ def _trellismx_output_h512_reduce_and_push_cta(
                 svh0, svh1, svh2, svh3 = _p8_ld_global_nc_f16x4_to_f32x4(
                     Int64(down_svh_ptr.toint()) + Int64(col_base + t_col) * Int64(2)
                 )
-                smem_h512[t_col + Int32(0)] = _mul_rn_f32(smem_h512[t_col + Int32(0)], svh0)
-                smem_h512[t_col + Int32(1)] = _mul_rn_f32(smem_h512[t_col + Int32(1)], svh1)
-                smem_h512[t_col + Int32(2)] = _mul_rn_f32(smem_h512[t_col + Int32(2)], svh2)
-                smem_h512[t_col + Int32(3)] = _mul_rn_f32(smem_h512[t_col + Int32(3)], svh3)
+                smem_h512[t_col + Int32(0)] = _mul_rn_f32(
+                    smem_h512[t_col + Int32(0)], svh0
+                )
+                smem_h512[t_col + Int32(1)] = _mul_rn_f32(
+                    smem_h512[t_col + Int32(1)], svh1
+                )
+                smem_h512[t_col + Int32(2)] = _mul_rn_f32(
+                    smem_h512[t_col + Int32(2)], svh2
+                )
+                smem_h512[t_col + Int32(3)] = _mul_rn_f32(
+                    smem_h512[t_col + Int32(3)], svh3
+                )
             cute.arch.sync_threads()
 
         # Exact outer H512 (div.rn.f32 by SQRT512_F32).

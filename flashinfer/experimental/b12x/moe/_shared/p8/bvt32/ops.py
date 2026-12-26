@@ -8,6 +8,7 @@ in pure CuTeDSL with ZERO .cu/.so/nvcc/ctypes dependencies.
 BVT v3.1 format & trellis decode architecture based on Block Vector Trellis (BVT) by
 Derek Yates / Eidonix (https://github.com/eidonix-ai/bvt, Apache-2.0).
 """
+
 from __future__ import annotations
 
 from typing import Tuple
@@ -70,12 +71,17 @@ RATE_400_DUAL2 = 8
 # 2. Low-Level SM120 PTX Primitives (Pure @dsl_user_op)
 # =============================================================================
 
+
 @dsl_user_op
 def b3_prmt(lo: Uint32, hi: Uint32, sel: Uint32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
         llvm.inline_asm(
             T.i32(),
-            [Uint32(lo).ir_value(loc=loc, ip=ip), Uint32(hi).ir_value(loc=loc, ip=ip), Uint32(sel).ir_value(loc=loc, ip=ip)],
+            [
+                Uint32(lo).ir_value(loc=loc, ip=ip),
+                Uint32(hi).ir_value(loc=loc, ip=ip),
+                Uint32(sel).ir_value(loc=loc, ip=ip),
+            ],
             "prmt.b32 $0, $1, $2, $3;",
             "=r,r,r,r",
             has_side_effects=False,
@@ -124,7 +130,9 @@ def b3_shf_r(lo: Uint32, hi: Uint32, sh: int, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
-def b3_ld_cs_v4_u32(addr: Int64, *, loc=None, ip=None) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+def b3_ld_cs_v4_u32(
+    addr: Int64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [Int64(addr).ir_value(loc=loc, ip=ip)],
@@ -319,7 +327,9 @@ def b3_ld_nc_v2_u32(addr: Int64, *, loc=None, ip=None) -> Tuple[Uint32, Uint32]:
 
 
 @dsl_user_op
-def b3_ld_cs_v4_f32(addr: Int64, *, loc=None, ip=None) -> Tuple[Float32, Float32, Float32, Float32]:
+def b3_ld_cs_v4_f32(
+    addr: Int64, *, loc=None, ip=None
+) -> Tuple[Float32, Float32, Float32, Float32]:
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
         [Int64(addr).ir_value(loc=loc, ip=ip)],
@@ -415,10 +425,16 @@ def b3_st_global_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def b3_st_global_v2_u32(addr: Int64, v0: Uint32, v1: Uint32, *, loc=None, ip=None) -> None:
+def b3_st_global_v2_u32(
+    addr: Int64, v0: Uint32, v1: Uint32, *, loc=None, ip=None
+) -> None:
     llvm.inline_asm(
         None,
-        [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(v0).ir_value(loc=loc, ip=ip), Uint32(v1).ir_value(loc=loc, ip=ip)],
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+        ],
         "st.global.v2.b32 [$0], {$1, $2};",
         "l,r,r",
         has_side_effects=True,
@@ -430,7 +446,9 @@ def b3_st_global_v2_u32(addr: Int64, v0: Uint32, v1: Uint32, *, loc=None, ip=Non
 
 
 @dsl_user_op
-def b3_st_global_v4_u32(addr: Int64, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint32, *, loc=None, ip=None) -> None:
+def b3_st_global_v4_u32(
+    addr: Int64, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint32, *, loc=None, ip=None
+) -> None:
     llvm.inline_asm(
         None,
         [
@@ -451,7 +469,16 @@ def b3_st_global_v4_u32(addr: Int64, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uin
 
 
 @dsl_user_op
-def b3_st_global_v4_f32(addr: Int64, v0: Float32, v1: Float32, v2: Float32, v3: Float32, *, loc=None, ip=None) -> None:
+def b3_st_global_v4_f32(
+    addr: Int64,
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
     llvm.inline_asm(
         None,
         [
@@ -472,10 +499,16 @@ def b3_st_global_v4_f32(addr: Int64, v0: Float32, v1: Float32, v2: Float32, v3: 
 
 
 @dsl_user_op
-def b3_st_global_v2_f32(addr: Int64, v0: Float32, v1: Float32, *, loc=None, ip=None) -> None:
+def b3_st_global_v2_f32(
+    addr: Int64, v0: Float32, v1: Float32, *, loc=None, ip=None
+) -> None:
     llvm.inline_asm(
         None,
-        [Int64(addr).ir_value(loc=loc, ip=ip), Float32(v0).ir_value(loc=loc, ip=ip), Float32(v1).ir_value(loc=loc, ip=ip)],
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(v0).ir_value(loc=loc, ip=ip),
+            Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
         "st.global.v2.f32 [$0], {$1, $2};",
         "l,f,f",
         has_side_effects=True,
@@ -591,7 +624,9 @@ def b3_ld_shared_v2_u32(addr: Uint32, *, loc=None, ip=None) -> Tuple[Uint32, Uin
 
 
 @dsl_user_op
-def b3_ld_shared_v4_f32(addr: Uint32, *, loc=None, ip=None) -> Tuple[Float32, Float32, Float32, Float32]:
+def b3_ld_shared_v4_f32(
+    addr: Uint32, *, loc=None, ip=None
+) -> Tuple[Float32, Float32, Float32, Float32]:
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
         [Uint32(addr).ir_value(loc=loc, ip=ip)],
@@ -687,10 +722,16 @@ def b3_st_shared_u8(addr: Uint32, val: Uint32, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def b3_st_shared_v2_f32(addr: Uint32, v0: Float32, v1: Float32, *, loc=None, ip=None) -> None:
+def b3_st_shared_v2_f32(
+    addr: Uint32, v0: Float32, v1: Float32, *, loc=None, ip=None
+) -> None:
     llvm.inline_asm(
         None,
-        [Uint32(addr).ir_value(loc=loc, ip=ip), Float32(v0).ir_value(loc=loc, ip=ip), Float32(v1).ir_value(loc=loc, ip=ip)],
+        [
+            Uint32(addr).ir_value(loc=loc, ip=ip),
+            Float32(v0).ir_value(loc=loc, ip=ip),
+            Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
         "st.shared.v2.f32 [$0], {$1, $2};",
         "r,f,f",
         has_side_effects=True,
@@ -706,7 +747,10 @@ def b3_atomic_add_shared_u32(addr: Uint32, val: Uint32, *, loc=None, ip=None) ->
     return Uint32(
         llvm.inline_asm(
             T.i32(),
-            [Uint32(addr).ir_value(loc=loc, ip=ip), Uint32(val).ir_value(loc=loc, ip=ip)],
+            [
+                Uint32(addr).ir_value(loc=loc, ip=ip),
+                Uint32(val).ir_value(loc=loc, ip=ip),
+            ],
             "atom.shared.add.u32 $0, [$1], $2;",
             "=r,r,r",
             has_side_effects=True,
@@ -768,50 +812,82 @@ def b3_cp_async_16b_cg_zfill0(dst: Uint32, src: Int64, *, loc=None, ip=None) -> 
 @dsl_user_op
 def b3_cp_async_commit(*, loc=None, ip=None) -> None:
     llvm.inline_asm(
-        None, [], "cp.async.commit_group;", "",
-        has_side_effects=True, is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+        None,
+        [],
+        "cp.async.commit_group;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
 @dsl_user_op
 def b3_cp_async_wait(n_wait: int, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
-        None, [], f"cp.async.wait_group {int(n_wait)};", "",
-        has_side_effects=True, is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+        None,
+        [],
+        f"cp.async.wait_group {int(n_wait)};",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
 @dsl_user_op
 def b3_bar_sync(bar_id: int, count: int, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
-        None, [], f"bar.sync {int(bar_id)}, {int(count)};", "",
-        has_side_effects=True, is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+        None,
+        [],
+        f"bar.sync {int(bar_id)}, {int(count)};",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
 @dsl_user_op
 def b3_bar_arrive(bar_id: int, count: int, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
-        None, [], f"bar.arrive {int(bar_id)}, {int(count)};", "",
-        has_side_effects=True, is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+        None,
+        [],
+        f"bar.arrive {int(bar_id)}, {int(count)};",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
 @dsl_user_op
 def b3_warp_sched_fence(*, loc=None, ip=None) -> None:
     llvm.inline_asm(
-        None, [], "bar.warp.sync 0xffffffff;", "",
-        has_side_effects=True, is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+        None,
+        [],
+        "bar.warp.sync 0xffffffff;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
 @dsl_user_op
-def b3_ldmatrix_x4(smem_addr: Uint32, *, loc=None, ip=None) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+def b3_ldmatrix_x4(
+    smem_addr: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [Uint32(smem_addr).ir_value(loc=loc, ip=ip)],
@@ -904,7 +980,9 @@ def b3_e2m1x8_dot_h2x4_f32(
 
 
 @dsl_user_op
-def b3_e4m3x4_scale_to_h2x2(u4: Uint32, ue8m0: Uint32, *, loc=None, ip=None) -> Tuple[Uint32, Uint32]:
+def b3_e4m3x4_scale_to_h2x2(
+    u4: Uint32, ue8m0: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
     """Unpack 4x E4M3 + UE8M0 scale byte -> 2x packed half2 (Uint32)."""
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
@@ -943,7 +1021,9 @@ def b3_e4m3x4_scale_to_h2x2(u4: Uint32, ue8m0: Uint32, *, loc=None, ip=None) -> 
 
 
 @dsl_user_op
-def b3_unpack_bf16x2_to_f32x2(u: Uint32, *, loc=None, ip=None) -> Tuple[Float32, Float32]:
+def b3_unpack_bf16x2_to_f32x2(
+    u: Uint32, *, loc=None, ip=None
+) -> Tuple[Float32, Float32]:
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.f32(), T.f32()]),
         [Uint32(u).ir_value(loc=loc, ip=ip)],
@@ -1030,7 +1110,16 @@ def b3_pack_f32x2_to_bf16x2(a: Float32, b: Float32, *, loc=None, ip=None) -> Uin
 
 
 @dsl_user_op
-def b3_f32x4_to_e4m3x4(a0: Float32, a1: Float32, a2: Float32, a3: Float32, inv_s: Float32, *, loc=None, ip=None) -> Uint32:
+def b3_f32x4_to_e4m3x4(
+    a0: Float32,
+    a1: Float32,
+    a2: Float32,
+    a3: Float32,
+    inv_s: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
     return Uint32(
         llvm.inline_asm(
             T.i32(),
@@ -1065,7 +1154,9 @@ def b3_f32x4_to_e4m3x4(a0: Float32, a1: Float32, a2: Float32, a3: Float32, inv_s
 
 
 @dsl_user_op
-def b3_pow2_ceil_ue8m0(max_abs: Float32, *, loc=None, ip=None) -> Tuple[Uint32, Float32]:
+def b3_pow2_ceil_ue8m0(
+    max_abs: Float32, *, loc=None, ip=None
+) -> Tuple[Uint32, Float32]:
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.f32()]),
         [Float32(max_abs).ir_value(loc=loc, ip=ip)],
@@ -1179,10 +1270,15 @@ def b3_clamp10(u: Float32, *, loc=None, ip=None) -> Float32:
 def b3_fabs_f32(x: Float32, *, loc=None, ip=None) -> Float32:
     return Float32(
         llvm.inline_asm(
-            T.f32(), [Float32(x).ir_value(loc=loc, ip=ip)],
-            "abs.f32 $0, $1;", "=f,f",
-            has_side_effects=False, is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "abs.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
         )
     )
 
@@ -1191,10 +1287,15 @@ def b3_fabs_f32(x: Float32, *, loc=None, ip=None) -> Float32:
 def b3_fmax_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
     return Float32(
         llvm.inline_asm(
-            T.f32(), [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
-            "max.f32 $0, $1, $2;", "=f,f,f",
-            has_side_effects=False, is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+            T.f32(),
+            [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
+            "max.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
         )
     )
 
@@ -1203,10 +1304,15 @@ def b3_fmax_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
 def b3_shfl_xor_f32(v: Float32, mask: int, *, loc=None, ip=None) -> Float32:
     return Float32(
         llvm.inline_asm(
-            T.f32(), [Float32(v).ir_value(loc=loc, ip=ip)],
-            f"shfl.sync.bfly.b32 $0, $1, {int(mask)}, 0x1f, 0xffffffff;", "=f,f",
-            has_side_effects=True, is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+            T.f32(),
+            [Float32(v).ir_value(loc=loc, ip=ip)],
+            f"shfl.sync.bfly.b32 $0, $1, {int(mask)}, 0x1f, 0xffffffff;",
+            "=f,f",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
         )
     )
 
@@ -1215,37 +1321,71 @@ def b3_shfl_xor_f32(v: Float32, mask: int, *, loc=None, ip=None) -> Float32:
 def b3_shfl_idx_f32(v: Float32, src_lane: Int32, *, loc=None, ip=None) -> Float32:
     return Float32(
         llvm.inline_asm(
-            T.f32(), [Float32(v).ir_value(loc=loc, ip=ip), Int32(src_lane).ir_value(loc=loc, ip=ip)],
-            "shfl.sync.idx.b32 $0, $1, $2, 0x1f, 0xffffffff;", "=f,f,r",
-            has_side_effects=True, is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+            T.f32(),
+            [
+                Float32(v).ir_value(loc=loc, ip=ip),
+                Int32(src_lane).ir_value(loc=loc, ip=ip),
+            ],
+            "shfl.sync.idx.b32 $0, $1, $2, 0x1f, 0xffffffff;",
+            "=f,f,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
         )
     )
 
 
 @dsl_user_op
-def b3_shfl_up_i32(v: Int32, delta: int, membermask: int = 0xFFFFFFFF, *, loc=None, ip=None) -> Int32:
+def b3_shfl_up_i32(
+    v: Int32, delta: int, membermask: int = 0xFFFFFFFF, *, loc=None, ip=None
+) -> Int32:
     return Int32(
         llvm.inline_asm(
-            T.i32(), [Int32(v).ir_value(loc=loc, ip=ip)],
-            f"shfl.sync.up.b32 $0, $1, {int(delta)}, 0, {int(membermask)};", "=r,r",
-            has_side_effects=True, is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+            T.i32(),
+            [Int32(v).ir_value(loc=loc, ip=ip)],
+            f"shfl.sync.up.b32 $0, $1, {int(delta)}, 0, {int(membermask)};",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
         )
     )
 
 
 @dsl_user_op
 def b3_mma_4x_sfb_const(
-    d00: Float32, d01: Float32, d02: Float32, d03: Float32,
-    d10: Float32, d11: Float32, d12: Float32, d13: Float32,
-    d20: Float32, d21: Float32, d22: Float32, d23: Float32,
-    d30: Float32, d31: Float32, d32: Float32, d33: Float32,
-    a0: Uint32, a1: Uint32, a2: Uint32, a3: Uint32,
-    b00: Uint32, b01: Uint32,
-    b10: Uint32, b11: Uint32,
-    b20: Uint32, b21: Uint32,
-    b30: Uint32, b31: Uint32,
+    d00: Float32,
+    d01: Float32,
+    d02: Float32,
+    d03: Float32,
+    d10: Float32,
+    d11: Float32,
+    d12: Float32,
+    d13: Float32,
+    d20: Float32,
+    d21: Float32,
+    d22: Float32,
+    d23: Float32,
+    d30: Float32,
+    d31: Float32,
+    d32: Float32,
+    d33: Float32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b00: Uint32,
+    b01: Uint32,
+    b10: Uint32,
+    b11: Uint32,
+    b20: Uint32,
+    b21: Uint32,
+    b30: Uint32,
+    b31: Uint32,
     sfa: Uint32,
     sfb_const: int = 127,
     *,
@@ -1278,7 +1418,24 @@ def b3_mma_4x_sfb_const(
         for v in (a0, a1, a2, a3, b00, b01, b10, b11, b20, b21, b30, b31, sfa)
     ] + [
         Float32(v).ir_value(loc=loc, ip=ip)
-        for v in (d00, d01, d02, d03, d10, d11, d12, d13, d20, d21, d22, d23, d30, d31, d32, d33)
+        for v in (
+            d00,
+            d01,
+            d02,
+            d03,
+            d10,
+            d11,
+            d12,
+            d13,
+            d20,
+            d21,
+            d22,
+            d23,
+            d30,
+            d31,
+            d32,
+            d33,
+        )
     ]
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.f32()] * 16),
@@ -1291,12 +1448,15 @@ def b3_mma_4x_sfb_const(
         loc=loc,
         ip=ip,
     )
-    return tuple(Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(16))
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(16)
+    )
 
 
 # =============================================================================
 # 3. Warp Transforms (H128 + K32_PERM)
 # =============================================================================
+
 
 @cute.jit
 def b3_had128_warp4(v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: Int32):
@@ -1332,7 +1492,11 @@ def b3_had128_warp4(v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: In
 def b3_k32_perm_warp4(p0: Float32, p1: Float32, p2: Float32, p3: Float32, lane: Int32):
     block = lane >> Int32(3)
     word = lane & Int32(7)
-    src_lo = (block << Int32(3)) | (word & Int32(4)) | ((word & Int32(1)) ^ ((word >> Int32(2)) & Int32(1)))
+    src_lo = (
+        (block << Int32(3))
+        | (word & Int32(4))
+        | ((word & Int32(1)) ^ ((word >> Int32(2)) & Int32(1)))
+    )
     src_hi = src_lo | Int32(2)
     u0 = b3_shfl_idx_f32(p0, src_lo)
     u1 = b3_shfl_idx_f32(p1, src_lo)
@@ -1358,6 +1522,7 @@ def b3_k32_perm_warp4(p0: Float32, p1: Float32, p2: Float32, p3: Float32, lane: 
 # 4. Zero-SMEM Korobov-Weyl 1-IMAD + 2-PRMT Unpackers & Super-Block Loader
 # =============================================================================
 
+
 @cute.jit
 def bvt3_unpack4_p16_pinned(s_win: Uint32, pal0_lo: Uint32, pal1_lo: Uint32) -> Uint32:
     h = s_win * Uint32(BVT3_KMIX) + Uint32(BVT3_KADD)
@@ -1369,35 +1534,54 @@ def bvt3_unpack4_p16_pinned(s_win: Uint32, pal0_lo: Uint32, pal1_lo: Uint32) -> 
 
 
 @cute.jit
-def bvt3_unpack_qmma_const(word: Uint32, pal0_lo: Uint32, pal1_lo: Uint32, rate: cutlass.Constexpr[int]):
+def bvt3_unpack_qmma_const(
+    word: Uint32, pal0_lo: Uint32, pal1_lo: Uint32, rate: cutlass.Constexpr[int]
+):
     if cutlass.const_expr(int(rate) == RATE_400_RAW):
         lo16 = word & Uint32(0xFFFF)
         hi16 = word >> Uint32(16)
         t0 = b3_prmt(lo16, Uint32(0), Uint32(0x4140))
         t1 = b3_prmt(hi16, Uint32(0), Uint32(0x4140))
-        b0 = ((t0 << Uint32(2)) & Uint32(0x003C003C)) | ((t0 << Uint32(6)) & Uint32(0x3C003C00))
-        b1 = ((t1 << Uint32(2)) & Uint32(0x003C003C)) | ((t1 << Uint32(6)) & Uint32(0x3C003C00))
+        b0 = ((t0 << Uint32(2)) & Uint32(0x003C003C)) | (
+            (t0 << Uint32(6)) & Uint32(0x3C003C00)
+        )
+        b1 = ((t1 << Uint32(2)) & Uint32(0x003C003C)) | (
+            (t1 << Uint32(6)) & Uint32(0x3C003C00)
+        )
         return b0, b1
     else:
         k_step = BVT3_RATE_KSTEP[int(rate)]
         k_mask = (1 << BVT3_RATE_L[int(rate)]) - 1
         b0 = bvt3_unpack4_p16_pinned(word & Uint32(k_mask), pal0_lo, pal1_lo)
-        b1 = bvt3_unpack4_p16_pinned((word >> Uint32(k_step)) & Uint32(k_mask), pal0_lo, pal1_lo)
+        b1 = bvt3_unpack4_p16_pinned(
+            (word >> Uint32(k_step)) & Uint32(k_mask), pal0_lo, pal1_lo
+        )
         return b0, b1
 
 
 @cute.jit
 def bvt3_unpack_presplit_const(
-    word: Uint32, p0_n0: Uint32, p1_n0: Uint32, p0_n4: Uint32, p1_n4: Uint32, rate: cutlass.Constexpr[int]
+    word: Uint32,
+    p0_n0: Uint32,
+    p1_n0: Uint32,
+    p0_n4: Uint32,
+    p1_n4: Uint32,
+    rate: cutlass.Constexpr[int],
 ) -> Uint32:
     if cutlass.const_expr(int(rate) == RATE_400_RAW):
-        b0, b1 = bvt3_unpack_qmma_const(word, Uint32(BVT3_PAL0_LO), Uint32(BVT3_PAL1_LO), RATE_400_RAW)
-        return ((b0 >> Uint32(2)) & Uint32(0x0F0F0F0F)) | ((b1 << Uint32(2)) & Uint32(0xF0F0F0F0))
+        b0, b1 = bvt3_unpack_qmma_const(
+            word, Uint32(BVT3_PAL0_LO), Uint32(BVT3_PAL1_LO), RATE_400_RAW
+        )
+        return ((b0 >> Uint32(2)) & Uint32(0x0F0F0F0F)) | (
+            (b1 << Uint32(2)) & Uint32(0xF0F0F0F0)
+        )
     else:
         k_step = BVT3_RATE_KSTEP[int(rate)]
         k_mask = (1 << BVT3_RATE_L[int(rate)]) - 1
         h0 = (word & Uint32(k_mask)) * Uint32(BVT3_KMIX) + Uint32(BVT3_KADD)
-        h1 = ((word >> Uint32(k_step)) & Uint32(k_mask)) * Uint32(BVT3_KMIX) + Uint32(BVT3_KADD)
+        h1 = ((word >> Uint32(k_step)) & Uint32(k_mask)) * Uint32(BVT3_KMIX) + Uint32(
+            BVT3_KADD
+        )
         sel0 = h0 >> Uint32(16)
         sel1 = h1 >> Uint32(16)
         a0 = b3_prmt(p0_n0, Uint32(BVT3_PAL0_HI_N0), sel0)
@@ -1420,18 +1604,26 @@ def bvt3_unpack_seq_nib8_const(
         k_step = BVT3_RATE_KSTEP[int(rate)]
         k_mask = (1 << BVT3_RATE_L[int(rate)]) - 1
         h0 = (word & Uint32(k_mask)) * Uint32(BVT3_KMIX) + Uint32(BVT3_KADD)
-        h1 = ((word >> Uint32(k_step)) & Uint32(k_mask)) * Uint32(BVT3_KMIX) + Uint32(BVT3_KADD)
+        h1 = ((word >> Uint32(k_step)) & Uint32(k_mask)) * Uint32(BVT3_KMIX) + Uint32(
+            BVT3_KADD
+        )
         sel0 = h0 >> Uint32(16)
         sel1 = h1 >> Uint32(16)
         b0 = (
             b3_prmt(p0_n0, Uint32(BVT3_PAL0_HI_N0), sel0)
             | b3_prmt(p1_n0, Uint32(BVT3_PAL1_HI_N0), sel0 ^ Uint32(0x8888))
-            | ((((h0 >> Uint32(12)) & Uint32(0xF)) * Uint32(BVT3_SIGN_SCATTER_N0)) & Uint32(0x08080808))
+            | (
+                (((h0 >> Uint32(12)) & Uint32(0xF)) * Uint32(BVT3_SIGN_SCATTER_N0))
+                & Uint32(0x08080808)
+            )
         )
         b1 = (
             b3_prmt(p0_n0, Uint32(BVT3_PAL0_HI_N0), sel1)
             | b3_prmt(p1_n0, Uint32(BVT3_PAL1_HI_N0), sel1 ^ Uint32(0x8888))
-            | ((((h1 >> Uint32(12)) & Uint32(0xF)) * Uint32(BVT3_SIGN_SCATTER_N0)) & Uint32(0x08080808))
+            | (
+                (((h1 >> Uint32(12)) & Uint32(0xF)) * Uint32(BVT3_SIGN_SCATTER_N0))
+                & Uint32(0x08080808)
+            )
         )
         return b3_prmt(b0 | (b0 >> Uint32(4)), b1 | (b1 >> Uint32(4)), Uint32(0x6420))
 
@@ -1479,7 +1671,9 @@ def bvt3_load_raw_const(sbp: Int64, lane: Int32, rate: cutlass.Constexpr[int]):
 
 
 @cute.jit
-def bvt3_extract_ks_const(raw, ks: cutlass.Constexpr[int], rate: cutlass.Constexpr[int]):
+def bvt3_extract_ks_const(
+    raw, ks: cutlass.Constexpr[int], rate: cutlass.Constexpr[int]
+):
     """Extract (c0_ks, c1_ks) circular bitstream windows on demand for sub-tile ks in 0..3."""
     r = int(rate)
     k = int(ks)
@@ -1487,7 +1681,11 @@ def bvt3_extract_ks_const(raw, ks: cutlass.Constexpr[int], rate: cutlass.Constex
         px, py, m, h = raw
         if cutlass.const_expr(k == 0):
             return px, py
-        a1 = (m & Uint32(0xFFFF)) | ((h & Uint32(0xFF)) << Uint32(16)) | (px << Uint32(24))
+        a1 = (
+            (m & Uint32(0xFFFF))
+            | ((h & Uint32(0xFF)) << Uint32(16))
+            | (px << Uint32(24))
+        )
         b1 = (m >> Uint32(16)) | ((h >> Uint32(8)) << Uint32(16)) | (py << Uint32(24))
         if cutlass.const_expr(k == 1):
             return b3_shf_r(px, a1, 14), b3_shf_r(py, b1, 14)
@@ -1535,8 +1733,14 @@ def bvt3_extract_ks_const(raw, ks: cutlass.Constexpr[int], rate: cutlass.Constex
             return px, pz
         elif cutlass.const_expr(k == 1):
             return b3_shf_r(px, py, 22), b3_shf_r(pz, pw, 22)
-        a2 = (e16 & Uint32(0xFFFF)) | ((e8 & Uint32(0xFF)) << Uint32(16)) | (px << Uint32(24))
-        b2 = (e16 >> Uint32(16)) | ((e8 >> Uint32(8)) << Uint32(16)) | (pz << Uint32(24))
+        a2 = (
+            (e16 & Uint32(0xFFFF))
+            | ((e8 & Uint32(0xFF)) << Uint32(16))
+            | (px << Uint32(24))
+        )
+        b2 = (
+            (e16 >> Uint32(16)) | ((e8 >> Uint32(8)) << Uint32(16)) | (pz << Uint32(24))
+        )
         if cutlass.const_expr(k == 2):
             return b3_shf_r(py, a2, 12), b3_shf_r(pw, b2, 12)
         else:
@@ -1576,7 +1780,9 @@ def bvt3_extract_ks_const(raw, ks: cutlass.Constexpr[int], rate: cutlass.Constex
 
 
 @cute.jit
-def bvt3_load_raw_half_const(sbp: Int64, lane: Int32, half: Int32, rate: cutlass.Constexpr[int]):
+def bvt3_load_raw_half_const(
+    sbp: Int64, lane: Int32, half: Int32, rate: cutlass.Constexpr[int]
+):
     """Load ONLY half (8 rows: 0..7 if half==0 else 8..15) of an (N16, K128) superblock."""
     r = int(rate)
     l64 = Int64(lane)
@@ -1613,12 +1819,16 @@ def bvt3_load_raw_half_const(sbp: Int64, lane: Int32, half: Int32, rate: cutlass
         return p0, p1, e, h
     else:
         p0, p1 = b3_ld_cs_v2_u32(sbp + (l64 << Int64(4)) + (h64 << Int64(3)))
-        q0, q1 = b3_ld_cs_v2_u32(sbp + Int64(512) + (l64 << Int64(4)) + (h64 << Int64(3)))
+        q0, q1 = b3_ld_cs_v2_u32(
+            sbp + Int64(512) + (l64 << Int64(4)) + (h64 << Int64(3))
+        )
         return p0, p1, q0, q1
 
 
 @cute.jit
-def bvt3_extract_ks_half_const(raw, ks: cutlass.Constexpr[int], rate: cutlass.Constexpr[int]) -> Uint32:
+def bvt3_extract_ks_half_const(
+    raw, ks: cutlass.Constexpr[int], rate: cutlass.Constexpr[int]
+) -> Uint32:
     """Extract single 8-row circular bitstream window for sub-tile ks in 0..3."""
     r = int(rate)
     k = int(ks)
@@ -1719,7 +1929,11 @@ def bvt3_load_lane_const(sbp: Int64, lane: Int32, rate: cutlass.Constexpr[int]):
         m = b3_ld_cs_u32(sbp + Int64(256) + (l64 << Int64(2)))
         h = b3_ld_cs_u16(sbp + Int64(384) + (l64 << Int64(1)))
         a0 = px
-        a1 = (m & Uint32(0xFFFF)) | ((h & Uint32(0xFF)) << Uint32(16)) | (a0 << Uint32(24))
+        a1 = (
+            (m & Uint32(0xFFFF))
+            | ((h & Uint32(0xFF)) << Uint32(16))
+            | (a0 << Uint32(24))
+        )
         c00 = a0
         c01 = b3_shf_r(a0, a1, 14)
         c02 = b3_shf_r(a0, a1, 28)
@@ -1734,8 +1948,14 @@ def bvt3_load_lane_const(sbp: Int64, lane: Int32, rate: cutlass.Constexpr[int]):
     elif cutlass.const_expr(r == 1):
         px, py, pz, pw = b3_ld_cs_v4_u32(sbp + (l64 << Int64(4)))
         return (
-            px, b3_shf_r(px, py, 16), py, b3_shf_r(py, px, 16),
-            pz, b3_shf_r(pz, pw, 16), pw, b3_shf_r(pw, pz, 16),
+            px,
+            b3_shf_r(px, py, 16),
+            py,
+            b3_shf_r(py, px, 16),
+            pz,
+            b3_shf_r(pz, pw, 16),
+            pw,
+            b3_shf_r(pw, pz, 16),
         )
     elif cutlass.const_expr(r == 2):
         px, py, pz, pw = b3_ld_cs_v4_u32(sbp + (l64 << Int64(4)))
@@ -1743,8 +1963,14 @@ def bvt3_load_lane_const(sbp: Int64, lane: Int32, rate: cutlass.Constexpr[int]):
         a2 = (e & Uint32(0xFF)) | (px << Uint32(8))
         b2 = (e >> Uint32(8)) | (pz << Uint32(8))
         return (
-            px, b3_shf_r(px, py, 18), b3_shf_r(py, a2, 4), b3_shf_r(py, a2, 22),
-            pz, b3_shf_r(pz, pw, 18), b3_shf_r(pw, b2, 4), b3_shf_r(pw, b2, 22),
+            px,
+            b3_shf_r(px, py, 18),
+            b3_shf_r(py, a2, 4),
+            b3_shf_r(py, a2, 22),
+            pz,
+            b3_shf_r(pz, pw, 18),
+            b3_shf_r(pw, b2, 4),
+            b3_shf_r(pw, b2, 22),
         )
     elif cutlass.const_expr(r == 3):
         px, py, pz, pw = b3_ld_cs_v4_u32(sbp + (l64 << Int64(4)))
@@ -1752,25 +1978,49 @@ def bvt3_load_lane_const(sbp: Int64, lane: Int32, rate: cutlass.Constexpr[int]):
         a2 = (e & Uint32(0xFFFF)) | (px << Uint32(16))
         b2 = (e >> Uint32(16)) | (pz << Uint32(16))
         return (
-            px, b3_shf_r(px, py, 20), b3_shf_r(py, a2, 8), b3_shf_r(py, a2, 28),
-            pz, b3_shf_r(pz, pw, 20), b3_shf_r(pw, b2, 8), b3_shf_r(pw, b2, 28),
+            px,
+            b3_shf_r(px, py, 20),
+            b3_shf_r(py, a2, 8),
+            b3_shf_r(py, a2, 28),
+            pz,
+            b3_shf_r(pz, pw, 20),
+            b3_shf_r(pw, b2, 8),
+            b3_shf_r(pw, b2, 28),
         )
     elif cutlass.const_expr(r == 4):
         px, py, pz, pw = b3_ld_cs_v4_u32(sbp + (l64 << Int64(4)))
         e16 = b3_ld_cs_u32(sbp + Int64(512) + (l64 << Int64(2)))
         e8 = b3_ld_cs_u16(sbp + Int64(640) + (l64 << Int64(1)))
-        a2 = (e16 & Uint32(0xFFFF)) | ((e8 & Uint32(0xFF)) << Uint32(16)) | (px << Uint32(24))
-        b2 = (e16 >> Uint32(16)) | ((e8 >> Uint32(8)) << Uint32(16)) | (pz << Uint32(24))
+        a2 = (
+            (e16 & Uint32(0xFFFF))
+            | ((e8 & Uint32(0xFF)) << Uint32(16))
+            | (px << Uint32(24))
+        )
+        b2 = (
+            (e16 >> Uint32(16)) | ((e8 >> Uint32(8)) << Uint32(16)) | (pz << Uint32(24))
+        )
         return (
-            px, b3_shf_r(px, py, 22), b3_shf_r(py, a2, 12), b3_shf_r(a2, px >> Uint32(8), 2),
-            pz, b3_shf_r(pz, pw, 22), b3_shf_r(pw, b2, 12), b3_shf_r(b2, pz >> Uint32(8), 2),
+            px,
+            b3_shf_r(px, py, 22),
+            b3_shf_r(py, a2, 12),
+            b3_shf_r(a2, px >> Uint32(8), 2),
+            pz,
+            b3_shf_r(pz, pw, 22),
+            b3_shf_r(pw, b2, 12),
+            b3_shf_r(b2, pz >> Uint32(8), 2),
         )
     elif cutlass.const_expr(r == 5):
         px, py, pz, pw = b3_ld_cs_v4_u32(sbp + (l64 << Int64(4)))
         ex, ey = b3_ld_cs_v2_u32(sbp + Int64(512) + (l64 << Int64(3)))
         return (
-            px, b3_shf_r(px, py, 24), b3_shf_r(py, ex, 16), b3_shf_r(ex, px, 8),
-            pz, b3_shf_r(pz, pw, 24), b3_shf_r(pw, ey, 16), b3_shf_r(ey, pz, 8),
+            px,
+            b3_shf_r(px, py, 24),
+            b3_shf_r(py, ex, 16),
+            b3_shf_r(ex, px, 8),
+            pz,
+            b3_shf_r(pz, pw, 24),
+            b3_shf_r(pw, ey, 16),
+            b3_shf_r(ey, pz, 8),
         )
     elif cutlass.const_expr(r == 6):
         px, py, pz, pw = b3_ld_cs_v4_u32(sbp + (l64 << Int64(4)))
@@ -1779,8 +2029,14 @@ def bvt3_load_lane_const(sbp: Int64, lane: Int32, rate: cutlass.Constexpr[int]):
         a3 = (h & Uint32(0xFFFF)) | (px << Uint32(16))
         b3 = (h >> Uint32(16)) | (pz << Uint32(16))
         return (
-            px, b3_shf_r(px, py, 28), b3_shf_r(py, ex, 24), b3_shf_r(ex, a3, 20),
-            pz, b3_shf_r(pz, pw, 28), b3_shf_r(pw, ey, 24), b3_shf_r(ey, b3, 20),
+            px,
+            b3_shf_r(px, py, 28),
+            b3_shf_r(py, ex, 24),
+            b3_shf_r(ex, a3, 20),
+            pz,
+            b3_shf_r(pz, pw, 28),
+            b3_shf_r(pw, ey, 24),
+            b3_shf_r(ey, b3, 20),
         )
     else:
         # RATE_400_RAW (7): 1024B raw 4b e2m1
