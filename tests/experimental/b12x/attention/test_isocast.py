@@ -32,7 +32,7 @@ from b12x.attention.isocast._tuning import (
     validate_query,
 )
 from b12x.attention.isocast.reference import (
-    bisect_axis_raw,
+    bisect_axis_raw_cpu,
     exact_gqa_decode_reference,
     fwht_block64,
     make_rademacher_signs,
@@ -433,7 +433,7 @@ def test_isocast_reference_fwht_isometry_and_exact_gqa():
     assert torch.allclose(x.norm(dim=-1), y.norm(dim=-1), atol=1e-4, rtol=1e-4)
     assert torch.allclose(fwht_block64(y), x, atol=1e-4, rtol=1e-4)
 
-    ax = bisect_axis_raw(128, lam_v=0.75, phase_cluster=False, use_stride=False)
+    ax = bisect_axis_raw_cpu(128, lam_v=0.75, phase_cluster=False, use_stride=False)
     assert ax.shape == (256,) and ax.dtype == torch.float32 and torch.isfinite(ax).all()
 
     q = torch.randn(2, 8, 1, 128, dtype=torch.bfloat16)
@@ -825,10 +825,16 @@ def test_isocast_multigpu_launch_device_and_stream_isolation(monkeypatch):
         Uint8="u8",
     )
     monkeypatch.setitem(sys.modules, "cutlass", fake_cutlass)
+    ptr_calls = [0]
+
+    def fake_tensor_ptr(_t, _dt):
+        ptr_calls[0] += 1
+        return 0
+
     monkeypatch.setitem(
         sys.modules,
         "b12x.attention.isocast._kernels",
-        SimpleNamespace(tensor_ptr=lambda _t, _dt: 0),
+        SimpleNamespace(tensor_ptr=fake_tensor_ptr),
     )
     monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
     monkeypatch.setattr(device_utils, "current_cuda_stream", fake_current_stream)
@@ -901,13 +907,40 @@ def test_isocast_multigpu_launch_device_and_stream_isolation(monkeypatch):
         ws=ws,
         softmax_scale=0.125,
     )
-    state.run(binding)
+    # Pre-bind builds pointer tuples and queries active SM count once; repeated run() does zero extra queries or ptr wraps.
+    p1_a, red_a, p2_a, m_a = state._build_launch_args(binding)
+    cached_binding = prep.Binding(
+        plan=binding.plan,
+        q=binding.q,
+        k_exact=binding.k_exact,
+        v_exact=binding.v_exact,
+        pool=binding.pool,
+        page_table=binding.page_table,
+        num_cells_per_req=binding.num_cells_per_req,
+        t_ex_per_req=binding.t_ex_per_req,
+        max_cells=binding.max_cells,
+        signs=binding.signs,
+        output=binding.output,
+        output_lse=binding.output_lse,
+        ws=binding.ws,
+        softmax_scale=binding.softmax_scale,
+        pass1_args=p1_a,
+        reduce_p1_args=red_a,
+        pass2_args=p2_a,
+        merge_args=m_a,
+    )
+    assert observed_sm_calls == [("cuda:1", "cuda:1", "stream_for_cuda:1")]
+    ptrs_after_bind = ptr_calls[0]
+    assert ptrs_after_bind > 0
+    state.run(cached_binding)
+    state.run(cached_binding)
     assert active_dev[0] == torch.device("cuda:0")
-    assert len(observed) >= 4
+    assert len(observed) == 8
     assert all(dev == "cuda:1" and st == "stream_for_cuda:1" for dev, st in observed), (
         f"bad device/stream isolation: {observed}"
     )
     assert observed_sm_calls == [("cuda:1", "cuda:1", "stream_for_cuda:1")]
+    assert ptr_calls[0] == ptrs_after_bind
 
 
 @pytest.mark.skipif(
@@ -1179,3 +1212,146 @@ def test_isocast_max_exact_tokens_zero_autotune_and_run_cuda():
             out.float().reshape(-1), ref.float().reshape(-1), dim=0
         ).item()
         assert cos >= 0.97, f"max_exact_tokens=0 cosine={cos:.4f} < 0.97"
+
+
+@pytest.mark.skipif(
+    not _cuda_enabled(),
+    reason="Requires SM120/SM121 CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
+)
+def test_isocast_phase_cluster_wd_1d_and_modes_stride_m_cuda():
+    """Verify Blocker 1 (phase_cluster=True with 1D (D,) w_d across B*H_kv > 1), b<=0 guards,
+    accurate/fast modes, and stride_m=2 output layout on SM121 CUDA."""
+    from b12x.attention import isocast
+    from b12x.preparation import PreparationSession
+
+    torch.manual_seed(789)
+    dev = torch.device("cuda:0")
+    b, h_kv, g, d = 2, 4, 4, 128
+    h_q = h_kv * g
+    num_pages_req = 2
+    far_tokens = num_pages_req * PAGE_TOKENS
+    t_ex = 64
+
+    for mode, stride_m in (("accurate", 2), ("fast", 1)):
+        caps = isocast.Caps(
+            device=dev,
+            num_q_heads=h_q,
+            num_kv_heads=h_kv,
+            head_dim=d,
+            max_batch=b,
+            max_pages_per_req=num_pages_req,
+            max_exact_tokens=t_ex,
+            mode=mode,
+            stride_m=stride_m,
+            include_pack=True,
+        )
+        p = isocast.plan(caps)
+        with PreparationSession(
+            device=dev, autotune=False, compile_workers=1
+        ) as session:
+            p = session.prepare(
+                (p.request(name=f"iso_{mode}", prepare_call=p._benchmark_call),)
+            ).plans[f"iso_{mode}"]
+
+            pool = isocast.PagedIsoCastPool.allocate(b * num_pages_req, h_kv, d, dev)
+            signs = make_rademacher_signs(d, device=dev)
+            k_far = torch.randn(
+                (b, h_kv, far_tokens, d), device=dev, dtype=torch.bfloat16
+            )
+            v_far = torch.randn(
+                (b, h_kv, far_tokens, d), device=dev, dtype=torch.bfloat16
+            )
+            k_ex_raw = torch.randn((b, h_kv, t_ex, d), device=dev, dtype=torch.bfloat16)
+            v_ex_raw = torch.randn((b, h_kv, t_ex, d), device=dev, dtype=torch.bfloat16)
+            k_ex = torch.empty_like(k_ex_raw)
+            v_ex = torch.empty_like(v_ex_raw)
+            pt = torch.arange(b * num_pages_req, device=dev, dtype=torch.int32).view(
+                b, num_pages_req
+            )
+            out_vref = torch.zeros((b, h_kv), device=dev, dtype=torch.float32)
+
+            if mode == "accurate":
+                # Wrong 3D w_d must be rejected; kernel indexes 1D shared (D,) coordinate weights
+                with pytest.raises(ValueError, match="w_d must have shape"):
+                    isocast.bisect_and_pack_paged(
+                        p,
+                        k_far_raw=k_far,
+                        v_far_raw=v_far,
+                        pool=pool,
+                        page_table=pt,
+                        signs=signs,
+                        out_vref_sum=out_vref,
+                        phase_cluster=True,
+                        w_d=torch.ones((b, h_kv, d), device=dev, dtype=torch.float32),
+                    )
+                # Empty batch b=0 must be rejected in transform_exact and bisect_and_pack_paged
+                with pytest.raises(ValueError):
+                    isocast.transform_exact(
+                        p,
+                        k_in=k_ex_raw[:0],
+                        v_in=v_ex_raw[:0],
+                        k_out=k_ex[:0],
+                        v_out=v_ex[:0],
+                        signs=signs,
+                    )
+                with pytest.raises(ValueError):
+                    isocast.bisect_and_pack_paged(
+                        p,
+                        k_far_raw=k_far[:0],
+                        v_far_raw=v_far[:0],
+                        pool=pool,
+                        page_table=pt[:0],
+                        signs=signs,
+                        out_vref_sum=out_vref[:0],
+                    )
+
+            # 1D (D,) w_d with phase_cluster=True and b*h_kv = 8 > 1
+            w_d_1d = torch.linspace(0.5, 1.5, d, device=dev, dtype=torch.float32)
+            isocast.bisect_and_pack_paged(
+                p,
+                k_far_raw=k_far,
+                v_far_raw=v_far,
+                pool=pool,
+                page_table=pt,
+                signs=signs,
+                out_vref_sum=out_vref,
+                phase_cluster=(mode == "accurate"),
+                w_d=w_d_1d if mode == "accurate" else None,
+            )
+            isocast.transform_exact(
+                p, k_in=k_ex_raw, v_in=v_ex_raw, k_out=k_ex, v_out=v_ex, signs=signs
+            )
+            q = torch.randn((b, h_q, 1, d), device=dev, dtype=torch.bfloat16)
+            out = torch.full(
+                (b, 1, h_q, d), float("nan"), device=dev, dtype=torch.bfloat16
+            )
+            binding = isocast.bind(
+                p,
+                q=q,
+                k_exact=k_ex,
+                v_exact=v_ex,
+                pool=pool,
+                page_table=pt,
+                num_cells_per_req=torch.full(
+                    (b,), far_tokens // 32, device=dev, dtype=torch.int32
+                ),
+                t_ex_per_req=torch.full((b,), t_ex, device=dev, dtype=torch.int32),
+                max_cells=far_tokens // 32,
+                signs=signs,
+                output=out,
+            )
+            isocast.run(binding)
+            torch.cuda.synchronize(dev)
+
+            ref = exact_gqa_decode_reference(
+                q,
+                torch.cat((k_far, k_ex_raw), dim=2),
+                torch.cat((v_far, v_ex_raw), dim=2),
+            )
+            got = out[:, 0, :, :].float()
+            ref_f = ref[:, 0, :, :].float()
+            assert torch.isfinite(got).all()
+            cos = torch.nn.functional.cosine_similarity(
+                got.reshape(-1), ref_f.reshape(-1), dim=0
+            ).item()
+            assert cos >= 0.97, f"mode={mode} stride_m={stride_m} cos={cos:.4f}"

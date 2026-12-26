@@ -105,35 +105,21 @@ def bytes_per_page(num_kv_heads: int, head_dim: int) -> int:
 
 
 def _device_sm_count(device) -> int | None:
-    """Resolve SM count from a DetectedDevice/DeviceIdentity/torch.device, or None if unavailable."""
+    """Resolve SM count from DetectedDevice/DeviceIdentity or active CUDA device, else None."""
     if device is None:
         return None
-    for attr in ("sm_count", "multi_processor_count"):
-        sm = getattr(device, attr, None)
-        if sm is not None and int(sm) > 0:
-            return int(sm)
-    ident = getattr(device, "identity", None)
-    if ident is not None:
-        for attr in ("sm_count", "multi_processor_count"):
-            sm = getattr(ident, attr, None)
-            if sm is not None and int(sm) > 0:
-                return int(sm)
+    sm = getattr(device, "sm_count", None)
+    if sm is None:
+        ident = getattr(device, "identity", None)
+        sm = getattr(ident, "sm_count", None) if ident is not None else None
+    if sm is not None and int(sm) > 0:
+        return int(sm)
     try:
         from b12x.preparation import get_active_sm_count
 
         sm = int(get_active_sm_count(device))
         if sm > 0:
             return sm
-    except Exception:
-        pass
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            props = torch.cuda.get_device_properties(device)
-            sm = int(props.multi_processor_count)
-            if sm > 0:
-                return sm
     except Exception:
         pass
     return None
@@ -368,6 +354,7 @@ def resolve_pass2_grid(
 
 def default_config(query: IsoCastQuery, device=None) -> IsoCastConfig:
     validate_query(query)
+    # 48-SM fallback is CPU/offline-only when no device identity or CUDA runtime is available.
     sms = _device_sm_count(device) or 48
     m1, _, _, _, decoupled = _baseline_splits(
         query.max_bh,

@@ -44,6 +44,9 @@ from ._tuning import (
     validate_config,
     validate_query,
 )
+import b12x._lib.utils.device as _device_utils
+import b12x.preparation as _b12x_prep
+
 from .reference import bisect_axis_raw_cpu, make_rademacher_signs
 
 _DECODE_PASS1_ID = "attention.isocast.pass1"
@@ -126,13 +129,12 @@ class PagedIsoCastPool:
                     f"contiguous={t.is_contiguous()}, expected "
                     f"shape={expected_shape} dtype={expected_dtype} device={dev}"
                 )
-            if (
-                name in ("plane_p1", "cell_stats", "plane_mo", "s_V")
-                and t.numel() > 0
-                and (t.data_ptr() % 8 != 0)
-            ):
+            req_align = (
+                8 if name in ("plane_p1", "cell_stats", "plane_mo", "s_V") else 4
+            )
+            if t.numel() > 0 and (t.data_ptr() % req_align != 0):
                 raise ValueError(
-                    f"PagedIsoCastPool plane {name!r} must be 8-byte aligned "
+                    f"PagedIsoCastPool plane {name!r} must be {req_align}-byte aligned "
                     f"(got data_ptr={t.data_ptr():#x})"
                 )
         self.num_pages = num_pages
@@ -813,6 +815,10 @@ class Binding:
     omega_rms: torch.Tensor | None = None
     k_ex_slot_ids: torch.Tensor | None = None
     record_tiers: bool = False
+    pass1_args: tuple | None = None
+    reduce_p1_args: tuple | None = None
+    pass2_args: tuple | None = None
+    merge_args: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -1054,7 +1060,7 @@ class PreparedIsoCast:
         scale = (
             (query.head_dim**-0.5) if softmax_scale is None else float(softmax_scale)
         )
-        return Binding(
+        base = Binding(
             plan=plan,
             q=q,
             k_exact=k_exact,
@@ -1077,8 +1083,38 @@ class PreparedIsoCast:
             k_ex_slot_ids=k_ex_slot_ids,
             record_tiers=bool(record_tiers),
         )
+        p1_args, red_args, p2_args, m_args = self._build_launch_args(base)
+        return Binding(
+            plan=base.plan,
+            q=base.q,
+            k_exact=base.k_exact,
+            v_exact=base.v_exact,
+            pool=base.pool,
+            page_table=base.page_table,
+            num_cells_per_req=base.num_cells_per_req,
+            t_ex_per_req=base.t_ex_per_req,
+            max_cells=base.max_cells,
+            signs=base.signs,
+            output=base.output,
+            output_lse=base.output_lse,
+            ws=base.ws,
+            softmax_scale=base.softmax_scale,
+            k_new=base.k_new,
+            v_new=base.v_new,
+            signs_q=base.signs_q,
+            signs_k=base.signs_k,
+            omega_rms=base.omega_rms,
+            k_ex_slot_ids=base.k_ex_slot_ids,
+            record_tiers=base.record_tiers,
+            pass1_args=p1_args,
+            reduce_p1_args=red_args,
+            pass2_args=p2_args,
+            merge_args=m_args,
+        )
 
-    def run(self, binding: Binding) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    def _build_launch_args(
+        self, binding: Binding, *, stream=None
+    ) -> tuple[tuple, tuple, tuple, tuple]:
         from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint8
 
         from ._kernels import tensor_ptr
@@ -1096,192 +1132,199 @@ class PreparedIsoCast:
         k_ex_tok_stride = int(binding.k_exact.stride(1) // d)
         num_ex_slots = int(binding.k_exact.shape[0])
 
-        from b12x.preparation import get_active_sm_count
-
         ws = binding.ws
         m_cap_ws = int(ws["isocast.m_chunk"].shape[2])
         k_cap_ws = int(ws["isocast.m_ex"].shape[1])
 
-        with torch.cuda.device(self.device):
-            from b12x._lib.utils.device import current_cuda_stream
-
-            stream = current_cuda_stream()
-            active_sms = max(1, int(get_active_sm_count(self.device, stream=stream)))
-            m1, m_far, ex_start_split, k_loc = resolve_splits(
-                bh=bh,
-                cells=c_ws,
-                t_ex=t_ex_cap,
-                head_dim=d,
-                num_sms=active_sms,
-                config=cfg,
+        if stream is None:
+            with torch.cuda.device(self.device):
+                st = _device_utils.current_cuda_stream()
+                active_sms = max(
+                    1, int(_b12x_prep.get_active_sm_count(self.device, stream=st))
+                )
+        else:
+            active_sms = max(
+                1, int(_b12x_prep.get_active_sm_count(self.device, stream=stream))
             )
-            if k_loc > k_cap_ws:
-                k_loc = k_cap_ws
-            if cfg.decouple_exact and k_loc > 0:
+
+        m1, m_far, ex_start_split, k_loc = resolve_splits(
+            bh=bh,
+            cells=c_ws,
+            t_ex=t_ex_cap,
+            head_dim=d,
+            num_sms=active_sms,
+            config=cfg,
+        )
+        if k_loc > k_cap_ws:
+            k_loc = k_cap_ws
+        if cfg.decouple_exact and k_loc > 0:
+            if m_far + k_loc > m_cap_ws:
+                m_far = max(1, m_cap_ws - k_loc)
                 if m_far + k_loc > m_cap_ws:
-                    m_far = max(1, m_cap_ws - k_loc)
-                    if m_far + k_loc > m_cap_ws:
-                        k_loc = max(1, m_cap_ws - m_far)
-                m1 = m_far + k_loc
-                ex_start_split = m_far
+                    k_loc = max(1, m_cap_ws - m_far)
+            m1 = m_far + k_loc
+            ex_start_split = m_far
+        else:
+            if m_far > m_cap_ws:
+                m_far = m_cap_ws
+            m1 = max(m_far, k_loc)
+            ex_start_split = m1 - k_loc
+        m2, m2_far, ex_start_p2, p2_step = resolve_pass2_grid(
+            bh=bh,
+            cells=c_ws,
+            head_dim=d,
+            num_sms=active_sms,
+            k_loc=k_loc,
+            page_tiled=cfg.page_tiled,
+        )
+        eps, kappa_t2, alpha_mo, eps_mo_mult = mode_routing_params(query.mode)
+
+        k_ex_t = binding.k_exact if binding.k_exact.numel() > 0 else self.dummy_buf
+        v_ex_t = binding.v_exact if binding.v_exact.numel() > 0 else self.dummy_buf
+        p1_ptrs = (
+            tensor_ptr(binding.q, BFloat16),
+            tensor_ptr(k_ex_t, BFloat16),
+            tensor_ptr(v_ex_t, BFloat16),
+            tensor_ptr(binding.pool.plane_p1, Uint8),
+            tensor_ptr(binding.signs, Float32),
+            self._opt_ptr(binding.signs_q, Float32),
+            self._opt_ptr(binding.signs_k, Float32),
+            self._opt_ptr(binding.k_new, BFloat16),
+            self._opt_ptr(binding.v_new, BFloat16),
+            tensor_ptr(binding.t_ex_per_req, Int32),
+            tensor_ptr(binding.page_table, Int32),
+            tensor_ptr(binding.num_cells_per_req, Int32),
+            self._opt_ptr(binding.k_ex_slot_ids, Int32),
+            tensor_ptr(ws["isocast.q_g"], Float16),
+            tensor_ptr(ws["isocast.q_norm"], Float32),
+            tensor_ptr(ws["isocast.m_chunk"], Float32),
+            tensor_ptr(ws["isocast.l_chunk"], Float32),
+            tensor_ptr(ws["isocast.u_chunk"], Float32),
+            tensor_ptr(ws["isocast.m_ex"], Float32),
+            tensor_ptr(ws["isocast.l_ex"], Float32),
+            tensor_ptr(ws["isocast.o_ex"], Float32),
+            tensor_ptr(ws["isocast.meta"], Float32),
+            tensor_ptr(ws["isocast.q_u8"], Uint8),
+            tensor_ptr(ws["isocast.l_acc"], Float32),
+            tensor_ptr(ws["isocast.o_acc"], Float32),
+        )
+        p1_args = (
+            p1_ptrs,
+            Int32(bh),
+            Int32(h_kv),
+            Int32(g),
+            Int32(binding.max_cells),
+            Int32(max_pages),
+            Int32(t_ex_cap),
+            Int32(k_ex_tok_stride),
+            Int32(num_ex_slots),
+            Int32(m1),
+            Int32(m_far),
+            Int32(ex_start_split),
+            Int32(k_loc),
+            Int32(query.stride_m),
+            Int32(1 if binding.signs_q is not None else 0),
+            Int32(1 if binding.signs_k is not None else 0),
+            Int32(1 if binding.k_new is not None else 0),
+            Int32(1),
+            Int32(1 if binding.k_ex_slot_ids is not None else 0),
+            Float32(binding.softmax_scale),
+        )
+
+        red_ptrs = (
+            tensor_ptr(ws["isocast.m_chunk"], Float32),
+            tensor_ptr(ws["isocast.l_chunk"], Float32),
+            tensor_ptr(ws["isocast.u_chunk"], Float32),
+            tensor_ptr(ws["isocast.q_norm"], Float32),
+            self._opt_ptr(binding.omega_rms, Float32),
+            tensor_ptr(ws["isocast.head_stats"], Float32),
+            tensor_ptr(ws["isocast.head_om"], Float32),
+        )
+        red_args = (
+            red_ptrs,
+            Int32(bh),
+            Int32(h_kv),
+            Int32(g),
+            Int32(m1),
+            Int32(1 if binding.omega_rms is not None else 0),
+        )
+
+        p2_ptrs = (
+            tensor_ptr(binding.pool.plane_p1, Uint8),
+            tensor_ptr(binding.pool.cell_stats, Float16),
+            tensor_ptr(binding.pool.plane_mo, BFloat16),
+            tensor_ptr(binding.pool.plane_v, Int32),
+            tensor_ptr(binding.pool.s_V, Float16),
+            tensor_ptr(binding.pool.plane_k_lsb, Int32),
+            tensor_ptr(binding.page_table, Int32),
+            tensor_ptr(binding.num_cells_per_req, Int32),
+            tensor_ptr(ws["isocast.q_g"], Float16),
+            tensor_ptr(ws["isocast.head_stats"], Float32),
+            tensor_ptr(ws["isocast.head_om"], Float32),
+            tensor_ptr(ws["isocast.m_ex"], Float32),
+            tensor_ptr(ws["isocast.l_ex"], Float32),
+            tensor_ptr(ws["isocast.o_ex"], Float32),
+            tensor_ptr(ws["isocast.meta"], Float32),
+            tensor_ptr(ws["isocast.q_u8"], Uint8),
+            tensor_ptr(ws["isocast.l_acc"], Float32),
+            tensor_ptr(ws["isocast.o_acc"], Float32),
+            tensor_ptr(ws["isocast.tier_cnt"], Int64),
+        )
+        p2_args = (
+            p2_ptrs,
+            Int32(bh),
+            Int32(h_kv),
+            Int32(g),
+            Int32(binding.max_cells),
+            Int32(max_pages),
+            Int32(m2),
+            Int32(m2_far),
+            Int32(ex_start_p2),
+            Int32(k_loc),
+            Int32(p2_step),
+            Float32(eps),
+            Float32(kappa_t2),
+            Float32(alpha_mo),
+            Float32(eps_mo_mult),
+            Int32(1 if binding.record_tiers else 0),
+        )
+
+        m_ptrs = (
+            tensor_ptr(ws["isocast.l_acc"], Float32),
+            tensor_ptr(ws["isocast.o_acc"], Float32),
+            tensor_ptr(ws["isocast.head_stats"], Float32),
+            tensor_ptr(binding.signs, Float32),
+            tensor_ptr(binding.output, BFloat16),
+            self._opt_ptr(binding.output_lse, Float32),
+        )
+        m_args = (
+            m_ptrs,
+            Int32(bh),
+            Int32(g),
+            Int32(query.stride_m),
+            Int32(1 if binding.output_lse is not None else 0),
+        )
+        return p1_args, red_args, p2_args, m_args
+
+    def run(self, binding: Binding) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        progs = self.decode_programs
+        with torch.cuda.device(self.device):
+            stream = _device_utils.current_cuda_stream()
+            if binding.pass1_args is None:
+                p1_args, red_args, p2_args, m_args = self._build_launch_args(
+                    binding, stream=stream
+                )
             else:
-                if m_far > m_cap_ws:
-                    m_far = m_cap_ws
-                m1 = max(m_far, k_loc)
-                ex_start_split = m1 - k_loc
-            m2, m2_far, ex_start_p2, p2_step = resolve_pass2_grid(
-                bh=bh,
-                cells=c_ws,
-                head_dim=d,
-                num_sms=active_sms,
-                k_loc=k_loc,
-                page_tiled=cfg.page_tiled,
-            )
-            eps, kappa_t2, alpha_mo, eps_mo_mult = mode_routing_params(query.mode)
+                p1_args = binding.pass1_args
+                red_args = binding.reduce_p1_args
+                p2_args = binding.pass2_args
+                m_args = binding.merge_args
             if binding.record_tiers:
-                ws["isocast.tier_cnt"].zero_()
-
-            k_ex_t = binding.k_exact if binding.k_exact.numel() > 0 else self.dummy_buf
-            v_ex_t = binding.v_exact if binding.v_exact.numel() > 0 else self.dummy_buf
-            p1_ptrs = (
-                tensor_ptr(binding.q, BFloat16),
-                tensor_ptr(k_ex_t, BFloat16),
-                tensor_ptr(v_ex_t, BFloat16),
-                tensor_ptr(binding.pool.plane_p1, Uint8),
-                tensor_ptr(binding.signs, Float32),
-                self._opt_ptr(binding.signs_q, Float32),
-                self._opt_ptr(binding.signs_k, Float32),
-                self._opt_ptr(binding.k_new, BFloat16),
-                self._opt_ptr(binding.v_new, BFloat16),
-                tensor_ptr(binding.t_ex_per_req, Int32),
-                tensor_ptr(binding.page_table, Int32),
-                tensor_ptr(binding.num_cells_per_req, Int32),
-                self._opt_ptr(binding.k_ex_slot_ids, Int32),
-                tensor_ptr(ws["isocast.q_g"], Float16),
-                tensor_ptr(ws["isocast.q_norm"], Float32),
-                tensor_ptr(ws["isocast.m_chunk"], Float32),
-                tensor_ptr(ws["isocast.l_chunk"], Float32),
-                tensor_ptr(ws["isocast.u_chunk"], Float32),
-                tensor_ptr(ws["isocast.m_ex"], Float32),
-                tensor_ptr(ws["isocast.l_ex"], Float32),
-                tensor_ptr(ws["isocast.o_ex"], Float32),
-                tensor_ptr(ws["isocast.meta"], Float32),
-                tensor_ptr(ws["isocast.q_u8"], Uint8),
-                tensor_ptr(ws["isocast.l_acc"], Float32),
-                tensor_ptr(ws["isocast.o_acc"], Float32),
-            )
-            run_compiled(
-                self.decode_programs["pass1"],
-                (
-                    p1_ptrs,
-                    Int32(bh),
-                    Int32(h_kv),
-                    Int32(g),
-                    Int32(binding.max_cells),
-                    Int32(max_pages),
-                    Int32(t_ex_cap),
-                    Int32(k_ex_tok_stride),
-                    Int32(num_ex_slots),
-                    Int32(m1),
-                    Int32(m_far),
-                    Int32(ex_start_split),
-                    Int32(k_loc),
-                    Int32(query.stride_m),
-                    Int32(1 if binding.signs_q is not None else 0),
-                    Int32(1 if binding.signs_k is not None else 0),
-                    Int32(1 if binding.k_new is not None else 0),
-                    Int32(1),
-                    Int32(1 if binding.k_ex_slot_ids is not None else 0),
-                    Float32(binding.softmax_scale),
-                    stream,
-                ),
-            )
-
-            red_ptrs = (
-                tensor_ptr(ws["isocast.m_chunk"], Float32),
-                tensor_ptr(ws["isocast.l_chunk"], Float32),
-                tensor_ptr(ws["isocast.u_chunk"], Float32),
-                tensor_ptr(ws["isocast.q_norm"], Float32),
-                self._opt_ptr(binding.omega_rms, Float32),
-                tensor_ptr(ws["isocast.head_stats"], Float32),
-                tensor_ptr(ws["isocast.head_om"], Float32),
-            )
-            run_compiled(
-                self.decode_programs["reduce_p1"],
-                (
-                    red_ptrs,
-                    Int32(bh),
-                    Int32(h_kv),
-                    Int32(g),
-                    Int32(m1),
-                    Int32(1 if binding.omega_rms is not None else 0),
-                    stream,
-                ),
-            )
-
-            p2_ptrs = (
-                tensor_ptr(binding.pool.plane_p1, Uint8),
-                tensor_ptr(binding.pool.cell_stats, Float16),
-                tensor_ptr(binding.pool.plane_mo, BFloat16),
-                tensor_ptr(binding.pool.plane_v, Int32),
-                tensor_ptr(binding.pool.s_V, Float16),
-                tensor_ptr(binding.pool.plane_k_lsb, Int32),
-                tensor_ptr(binding.page_table, Int32),
-                tensor_ptr(binding.num_cells_per_req, Int32),
-                tensor_ptr(ws["isocast.q_g"], Float16),
-                tensor_ptr(ws["isocast.head_stats"], Float32),
-                tensor_ptr(ws["isocast.head_om"], Float32),
-                tensor_ptr(ws["isocast.m_ex"], Float32),
-                tensor_ptr(ws["isocast.l_ex"], Float32),
-                tensor_ptr(ws["isocast.o_ex"], Float32),
-                tensor_ptr(ws["isocast.meta"], Float32),
-                tensor_ptr(ws["isocast.q_u8"], Uint8),
-                tensor_ptr(ws["isocast.l_acc"], Float32),
-                tensor_ptr(ws["isocast.o_acc"], Float32),
-                tensor_ptr(ws["isocast.tier_cnt"], Int64),
-            )
-            run_compiled(
-                self.decode_programs["pass2"],
-                (
-                    p2_ptrs,
-                    Int32(bh),
-                    Int32(h_kv),
-                    Int32(g),
-                    Int32(binding.max_cells),
-                    Int32(max_pages),
-                    Int32(m2),
-                    Int32(m2_far),
-                    Int32(ex_start_p2),
-                    Int32(k_loc),
-                    Int32(p2_step),
-                    Float32(eps),
-                    Float32(kappa_t2),
-                    Float32(alpha_mo),
-                    Float32(eps_mo_mult),
-                    Int32(1 if binding.record_tiers else 0),
-                    stream,
-                ),
-            )
-
-            m_ptrs = (
-                tensor_ptr(ws["isocast.l_acc"], Float32),
-                tensor_ptr(ws["isocast.o_acc"], Float32),
-                tensor_ptr(ws["isocast.head_stats"], Float32),
-                tensor_ptr(binding.signs, Float32),
-                tensor_ptr(binding.output, BFloat16),
-                self._opt_ptr(binding.output_lse, Float32),
-            )
-            run_compiled(
-                self.decode_programs["merge"],
-                (
-                    m_ptrs,
-                    Int32(bh),
-                    Int32(g),
-                    Int32(query.stride_m),
-                    Int32(1 if binding.output_lse is not None else 0),
-                    stream,
-                ),
-            )
+                binding.ws["isocast.tier_cnt"].zero_()
+            run_compiled(progs["pass1"], (*p1_args, stream))
+            run_compiled(progs["reduce_p1"], (*red_args, stream))
+            run_compiled(progs["pass2"], (*p2_args, stream))
+            run_compiled(progs["merge"], (*m_args, stream))
         if binding.output_lse is not None:
             return binding.output, binding.output_lse
         return binding.output
@@ -1458,7 +1501,12 @@ class PreparedIsoCast:
         if k_in.ndim != 4 or v_in.ndim != 4:
             raise ValueError("k_in and v_in must be 4D")
         b, h_kv, t_ex, d_in = k_in.shape
-        if v_in.shape != k_in.shape or h_kv != query.num_kv_heads or d_in != d:
+        if (
+            b <= 0
+            or v_in.shape != k_in.shape
+            or h_kv != query.num_kv_heads
+            or d_in != d
+        ):
             raise ValueError("k_in/v_in shape mismatch")
         for nm, tin in (("k_in", k_in), ("v_in", v_in)):
             if (
@@ -1685,8 +1733,8 @@ class PreparedIsoCast:
             ):
                 raise ValueError(f"{nm} stride layout violates IsoCast v3 ABI")
         num_sb = far_span // PAGE_TOKENS
-        if b > query.max_batch or num_sb > query.max_pages_per_req:
-            raise ValueError("bisect_and_pack_paged exceeds plan batch/pages capacity")
+        if b <= 0 or b > query.max_batch or num_sb > query.max_pages_per_req:
+            raise ValueError("bisect_and_pack_paged batch/pages out of plan capacity")
         if int(prev_vref_count) < 0:
             raise ValueError(
                 f"prev_vref_count must be nonnegative, got {prev_vref_count}"
@@ -1733,10 +1781,8 @@ class PreparedIsoCast:
                 )
         if w_d is not None:
             _check_device_dtype("w_d", w_d, device=dev, dtype=torch.float32)
-            if w_d.shape not in ((b, h_kv, d), (b * h_kv, d)):
-                raise ValueError(
-                    f"w_d must have shape ({b}, {h_kv}, {d}) or ({b * h_kv}, {d})"
-                )
+            if w_d.shape != (d,):
+                raise ValueError(f"w_d must have shape ({d},), got {tuple(w_d.shape)}")
 
         if not scratch:
             pack_specs = tuple(

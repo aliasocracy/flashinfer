@@ -32,8 +32,9 @@ def _bench_case(
     mode: str,
     warmup: int,
     iters: int,
+    device: str = "cuda:0",
 ) -> tuple[float, float, float, float, float]:
-    dev = torch.device("cuda:0")
+    dev = torch.device(device)
     torch.manual_seed(42)
     far_tokens = num_pages * PAGE_TOKENS
     total_tokens = far_tokens + t_ex
@@ -198,11 +199,13 @@ def _bench_case(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark b12x.attention.isocast")
+    parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=20)
     args = parser.parse_args()
 
-    props = torch.cuda.get_device_properties(0)
+    dev = torch.device(args.device)
+    props = torch.cuda.get_device_properties(dev)
     print(
         f"Device: {props.name} (SM{props.major}{props.minor}, "
         f"{props.multi_processor_count} SMs)"
@@ -230,6 +233,7 @@ def main() -> None:
             mode=mode,
             warmup=args.warmup,
             iters=args.iters,
+            device=args.device,
         )
         seqlen = pages * PAGE_TOKENS + t_ex
         print(

@@ -70,7 +70,6 @@ def bisect_axis_raw_cpu(
     lam_v: float = 0.75,
     phase_cluster: bool = False,
     use_stride: bool = False,
-    signs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return the 1D FP32 CPU bisection axis (zero CUDA allocations for materialize)."""
     if head_dim not in (64, 128, 256):
@@ -80,11 +79,7 @@ def bisect_axis_raw_cpu(
     base = F.normalize(
         torch.randn(d_full, 1, generator=gen, dtype=torch.float32), dim=-2
     ).squeeze(-1)
-    rad_signs = (
-        _make_rademacher_signs_cpu(head_dim)
-        if signs is None
-        else signs.detach().to(device="cpu", dtype=torch.float32)
-    )
+    rad_signs = _make_rademacher_signs_cpu(head_dim)
 
     def _rot_inv(vec: torch.Tensor) -> torch.Tensor:
         y = fwht_block64(vec.view(1, 1, 1, head_dim)) * rad_signs
@@ -99,26 +94,6 @@ def bisect_axis_raw_cpu(
     else:
         out = ax_k
     return out.to(dtype=torch.float32).contiguous()
-
-
-def bisect_axis_raw(
-    head_dim: int,
-    *,
-    lam_v: float = 0.75,
-    phase_cluster: bool = False,
-    use_stride: bool = False,
-    device: torch.device | str = "cpu",
-    signs: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Return the 1D FP32 bisection axis matching ``repne/isocast`` ``_get_bisect_ax_raw``."""
-    out = bisect_axis_raw_cpu(
-        head_dim,
-        lam_v=lam_v,
-        phase_cluster=phase_cluster,
-        use_stride=use_stride,
-        signs=signs,
-    )
-    return out.to(device=device, dtype=torch.float32).contiguous()
 
 
 def exact_gqa_decode_reference(
@@ -159,7 +134,6 @@ def exact_gqa_decode_reference(
 
 
 __all__ = [
-    "bisect_axis_raw",
     "bisect_axis_raw_cpu",
     "exact_gqa_decode_reference",
     "fwht_block64",
