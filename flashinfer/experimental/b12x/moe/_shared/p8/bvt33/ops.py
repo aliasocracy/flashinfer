@@ -6,6 +6,7 @@ Single-plane circular tail-biting trellis rates {1=R200, 3=R250, 5=R300, 6=R350,
 bit-identical superblock byte sizes (512, 640, 768, 896, 1024 B/SB) to BVT v3.2.
 ZERO .cu / .so / nvcc / ctypes dependencies!
 """
+
 from __future__ import annotations
 
 from typing import Tuple
@@ -89,7 +90,10 @@ def b33_ld_na_evict_u32(addr: Int64, policy: Uint64, *, loc=None, ip=None) -> Ui
     return Uint32(
         llvm.inline_asm(
             T.i32(),
-            [Int64(addr).ir_value(loc=loc, ip=ip), Uint64(policy).ir_value(loc=loc, ip=ip)],
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint64(policy).ir_value(loc=loc, ip=ip),
+            ],
             "ld.global.nc.L1::no_allocate.L2::cache_hint.b32 $0, [$1], $2;",
             "=r,l,l",
             has_side_effects=True,
@@ -106,7 +110,10 @@ def b33_ld_na_evict_u16(addr: Int64, policy: Uint64, *, loc=None, ip=None) -> Ui
     return Uint32(
         llvm.inline_asm(
             T.i32(),
-            [Int64(addr).ir_value(loc=loc, ip=ip), Uint64(policy).ir_value(loc=loc, ip=ip)],
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint64(policy).ir_value(loc=loc, ip=ip),
+            ],
             "{ .reg .u16 t; ld.global.nc.L1::no_allocate.L2::cache_hint.u16 t, [$1], $2; cvt.u32.u16 $0, t; }",
             "=r,l,l",
             has_side_effects=True,
@@ -136,7 +143,9 @@ def b33_ld_shared_u16(addr: Uint32, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
-def b33_st_shared_v2_u32(addr: Uint32, v0: Uint32, v1: Uint32, *, loc=None, ip=None) -> None:
+def b33_st_shared_v2_u32(
+    addr: Uint32, v0: Uint32, v1: Uint32, *, loc=None, ip=None
+) -> None:
     llvm.inline_asm(
         None,
         [
@@ -155,7 +164,9 @@ def b33_st_shared_v2_u32(addr: Uint32, v0: Uint32, v1: Uint32, *, loc=None, ip=N
 
 
 @dsl_user_op
-def b33_ld_nc_v4_u32(addr: Int64, *, loc=None, ip=None) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+def b33_ld_nc_v4_u32(
+    addr: Int64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [Int64(addr).ir_value(loc=loc, ip=ip)],
@@ -294,7 +305,10 @@ def b33_e4m3x8_to_h2x4_unscaled(
     """Convert 8 unscaled E4M3 activations (2x u32) -> 4x half2 (4 native F2FP ops, 0 hmul2!)."""
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
-        [Uint32(u4_lo).ir_value(loc=loc, ip=ip), Uint32(u4_hi).ir_value(loc=loc, ip=ip)],
+        [
+            Uint32(u4_lo).ir_value(loc=loc, ip=ip),
+            Uint32(u4_hi).ir_value(loc=loc, ip=ip),
+        ],
         """
         {
             .reg .b16 a0, a1, a2, a3;
@@ -323,15 +337,26 @@ def b33_e4m3x8_to_h2x4_unscaled(
 
 @dsl_user_op
 def b33_e4m3x2x4_dot_h2x4_f32(
-    p0: Uint32, p1: Uint32, p2: Uint32, p3: Uint32,
-    x0: Uint32, x1: Uint32, x2: Uint32, x3: Uint32,
-    *, loc=None, ip=None,
+    p0: Uint32,
+    p1: Uint32,
+    p2: Uint32,
+    p3: Uint32,
+    x0: Uint32,
+    x1: Uint32,
+    x2: Uint32,
+    x3: Uint32,
+    *,
+    loc=None,
+    ip=None,
 ) -> Float32:
     """Blackwell native cvt.rn.f16x2.e4m3x2 x 4 directly from 4x u16 pairs + half2 FMA dot -> FP32."""
     return Float32(
         llvm.inline_asm(
             T.f32(),
-            [Uint32(v).ir_value(loc=loc, ip=ip) for v in (p0, p1, p2, p3, x0, x1, x2, x3)],
+            [
+                Uint32(v).ir_value(loc=loc, ip=ip)
+                for v in (p0, p1, p2, p3, x0, x1, x2, x3)
+            ],
             """
             {
                 .reg .b16 q0, q1, q2, q3;
@@ -368,15 +393,34 @@ def b33_e4m3x2x4_dot_h2x4_f32(
 
 @dsl_user_op
 def b33_mma_4x_e4m3_sfb127(
-    d00: Float32, d01: Float32, d02: Float32, d03: Float32,
-    d10: Float32, d11: Float32, d12: Float32, d13: Float32,
-    d20: Float32, d21: Float32, d22: Float32, d23: Float32,
-    d30: Float32, d31: Float32, d32: Float32, d33: Float32,
-    a0: Uint32, a1: Uint32, a2: Uint32, a3: Uint32,
-    b00: Uint32, b01: Uint32,
-    b10: Uint32, b11: Uint32,
-    b20: Uint32, b21: Uint32,
-    b30: Uint32, b31: Uint32,
+    d00: Float32,
+    d01: Float32,
+    d02: Float32,
+    d03: Float32,
+    d10: Float32,
+    d11: Float32,
+    d12: Float32,
+    d13: Float32,
+    d20: Float32,
+    d21: Float32,
+    d22: Float32,
+    d23: Float32,
+    d30: Float32,
+    d31: Float32,
+    d32: Float32,
+    d33: Float32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b00: Uint32,
+    b01: Uint32,
+    b10: Uint32,
+    b11: Uint32,
+    b20: Uint32,
+    b21: Uint32,
+    b30: Uint32,
+    b31: Uint32,
     sfa: Uint32,
     *,
     loc=None,
@@ -407,15 +451,39 @@ def b33_mma_4x_e4m3_sfb127(
         for v in (a0, a1, a2, a3, b00, b01, b10, b11, b20, b21, b30, b31, sfa)
     ] + [
         Float32(v).ir_value(loc=loc, ip=ip)
-        for v in (d00, d01, d02, d03, d10, d11, d12, d13, d20, d21, d22, d23, d30, d31, d32, d33)
+        for v in (
+            d00,
+            d01,
+            d02,
+            d03,
+            d10,
+            d11,
+            d12,
+            d13,
+            d20,
+            d21,
+            d22,
+            d23,
+            d30,
+            d31,
+            d32,
+            d33,
+        )
     ]
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.f32()] * 16),
-        operands, asm, constraints,
-        has_side_effects=True, is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+        operands,
+        asm,
+        constraints,
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
-    return tuple(Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(16))
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(16)
+    )
 
 
 # =============================================================================
@@ -443,16 +511,22 @@ def bvt33_load_raw_const(
             return px, py, pz, pw, e
         elif cutlass.const_expr(r == RATE_300):
             px, py, pz, pw = b33_ld_na_evict_v4_u32(sbp + (l64 << Int64(4)), l2_policy)
-            ex, ey = b33_ld_na_evict_v2_u32(sbp + Int64(512) + (l64 << Int64(3)), l2_policy)
+            ex, ey = b33_ld_na_evict_v2_u32(
+                sbp + Int64(512) + (l64 << Int64(3)), l2_policy
+            )
             return px, py, pz, pw, ex, ey
         elif cutlass.const_expr(r == RATE_350):
             px, py, pz, pw = b33_ld_na_evict_v4_u32(sbp + (l64 << Int64(4)), l2_policy)
-            ex, ey = b33_ld_na_evict_v2_u32(sbp + Int64(512) + (l64 << Int64(3)), l2_policy)
+            ex, ey = b33_ld_na_evict_v2_u32(
+                sbp + Int64(512) + (l64 << Int64(3)), l2_policy
+            )
             h = b33_ld_na_evict_u32(sbp + Int64(768) + (l64 << Int64(2)), l2_policy)
             return px, py, pz, pw, ex, ey, h
         else:
             px, py, pz, pw = b33_ld_na_evict_v4_u32(sbp + (l64 << Int64(4)), l2_policy)
-            qx, qy, qz, qw = b33_ld_na_evict_v4_u32(sbp + Int64(512) + (l64 << Int64(4)), l2_policy)
+            qx, qy, qz, qw = b33_ld_na_evict_v4_u32(
+                sbp + Int64(512) + (l64 << Int64(4)), l2_policy
+            )
             return px, py, pz, pw, qx, qy, qz, qw
     else:
         if cutlass.const_expr(r == RATE_200):
@@ -491,23 +565,43 @@ def bvt33_load_raw_half_const(
     h64 = Int64(half)
     if cutlass.const_expr(use_noalloc):
         if cutlass.const_expr(r == RATE_200):
-            return b33_ld_na_evict_v2_u32(sbp + (l64 << Int64(4)) + (h64 << Int64(3)), l2_policy)
+            return b33_ld_na_evict_v2_u32(
+                sbp + (l64 << Int64(4)) + (h64 << Int64(3)), l2_policy
+            )
         elif cutlass.const_expr(r == RATE_250):
-            p0, p1 = b33_ld_na_evict_v2_u32(sbp + (l64 << Int64(4)) + (h64 << Int64(3)), l2_policy)
-            e = b33_ld_na_evict_u16(sbp + Int64(512) + (l64 << Int64(2)) + (h64 << Int64(1)), l2_policy)
+            p0, p1 = b33_ld_na_evict_v2_u32(
+                sbp + (l64 << Int64(4)) + (h64 << Int64(3)), l2_policy
+            )
+            e = b33_ld_na_evict_u16(
+                sbp + Int64(512) + (l64 << Int64(2)) + (h64 << Int64(1)), l2_policy
+            )
             return p0, p1, e
         elif cutlass.const_expr(r == RATE_300):
-            p0, p1 = b33_ld_na_evict_v2_u32(sbp + (l64 << Int64(4)) + (h64 << Int64(3)), l2_policy)
-            e = b33_ld_na_evict_u32(sbp + Int64(512) + (l64 << Int64(3)) + (h64 << Int64(2)), l2_policy)
+            p0, p1 = b33_ld_na_evict_v2_u32(
+                sbp + (l64 << Int64(4)) + (h64 << Int64(3)), l2_policy
+            )
+            e = b33_ld_na_evict_u32(
+                sbp + Int64(512) + (l64 << Int64(3)) + (h64 << Int64(2)), l2_policy
+            )
             return p0, p1, e
         elif cutlass.const_expr(r == RATE_350):
-            p0, p1 = b33_ld_na_evict_v2_u32(sbp + (l64 << Int64(4)) + (h64 << Int64(3)), l2_policy)
-            e = b33_ld_na_evict_u32(sbp + Int64(512) + (l64 << Int64(3)) + (h64 << Int64(2)), l2_policy)
-            h = b33_ld_na_evict_u16(sbp + Int64(768) + (l64 << Int64(2)) + (h64 << Int64(1)), l2_policy)
+            p0, p1 = b33_ld_na_evict_v2_u32(
+                sbp + (l64 << Int64(4)) + (h64 << Int64(3)), l2_policy
+            )
+            e = b33_ld_na_evict_u32(
+                sbp + Int64(512) + (l64 << Int64(3)) + (h64 << Int64(2)), l2_policy
+            )
+            h = b33_ld_na_evict_u16(
+                sbp + Int64(768) + (l64 << Int64(2)) + (h64 << Int64(1)), l2_policy
+            )
             return p0, p1, e, h
         else:
-            p0, p1 = b33_ld_na_evict_v2_u32(sbp + (l64 << Int64(4)) + (h64 << Int64(3)), l2_policy)
-            q0, q1 = b33_ld_na_evict_v2_u32(sbp + Int64(512) + (l64 << Int64(4)) + (h64 << Int64(3)), l2_policy)
+            p0, p1 = b33_ld_na_evict_v2_u32(
+                sbp + (l64 << Int64(4)) + (h64 << Int64(3)), l2_policy
+            )
+            q0, q1 = b33_ld_na_evict_v2_u32(
+                sbp + Int64(512) + (l64 << Int64(4)) + (h64 << Int64(3)), l2_policy
+            )
             return p0, p1, q0, q1
     else:
         if cutlass.const_expr(r == RATE_200):
@@ -527,7 +621,9 @@ def bvt33_load_raw_half_const(
             return p0, p1, e, h
         else:
             p0, p1 = b3_ld_cs_v2_u32(sbp + (l64 << Int64(4)) + (h64 << Int64(3)))
-            q0, q1 = b3_ld_cs_v2_u32(sbp + Int64(512) + (l64 << Int64(4)) + (h64 << Int64(3)))
+            q0, q1 = b3_ld_cs_v2_u32(
+                sbp + Int64(512) + (l64 << Int64(4)) + (h64 << Int64(3))
+            )
             return p0, p1, q0, q1
 
 
@@ -538,8 +634,12 @@ def bvt33_load_raw_half_const(
 
 @cute.jit
 def _p8k_extract_one_row(
-    a0: Uint32, a1: Uint32, a2: Uint32, a3: Uint32,
-    ks: cutlass.Constexpr[int], rate: cutlass.Constexpr[int],
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    ks: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
 ):
     """Return (w_lo, w_step3) for one row's 4 steps in chunk ks (bit-exact circular across all 5 rates)."""
     r_i = int(rate)
@@ -583,7 +683,9 @@ def _p8k_extract_one_row(
             return b3_shf_r(a1, a2, 24), a2 >> Uint32(13)
         else:
             w_lo = (a2 >> Uint32(20)) | (a3 << Uint32(12))
-            w_s3 = ((a3 >> Uint32(9)) & Uint32(0x7F)) | ((a0 & Uint32(0x7F)) << Uint32(7))
+            w_s3 = ((a3 >> Uint32(9)) & Uint32(0x7F)) | (
+                (a0 & Uint32(0x7F)) << Uint32(7)
+            )
             return w_lo, w_s3
     else:
         if cutlass.const_expr(k_i == 0):
@@ -597,35 +699,49 @@ def _p8k_extract_one_row(
 
 
 @cute.jit
-def bvt33_extract_ks_pair8k_const(raw, ks: cutlass.Constexpr[int], rate: cutlass.Constexpr[int]):
+def bvt33_extract_ks_pair8k_const(
+    raw, ks: cutlass.Constexpr[int], rate: cutlass.Constexpr[int]
+):
     """Extract ((w0_lo, w0_s3), (w1_lo, w1_s3)) for both n8 halves."""
     r_i = int(rate)
     if cutlass.const_expr(r_i == RATE_200):
         a0, a1, b0, b1 = raw
         z = Uint32(0)
-        return _p8k_extract_one_row(a0, a1, z, z, ks, rate), _p8k_extract_one_row(b0, b1, z, z, ks, rate)
+        return _p8k_extract_one_row(a0, a1, z, z, ks, rate), _p8k_extract_one_row(
+            b0, b1, z, z, ks, rate
+        )
     elif cutlass.const_expr(r_i == RATE_250):
         a0, a1, b0, b1, e16 = raw
         a2 = e16 & Uint32(0xFFFF)
         b2 = e16 >> Uint32(16)
         z = Uint32(0)
-        return _p8k_extract_one_row(a0, a1, a2, z, ks, rate), _p8k_extract_one_row(b0, b1, b2, z, ks, rate)
+        return _p8k_extract_one_row(a0, a1, a2, z, ks, rate), _p8k_extract_one_row(
+            b0, b1, b2, z, ks, rate
+        )
     elif cutlass.const_expr(r_i == RATE_300):
         a0, a1, b0, b1, a2, b2 = raw
         z = Uint32(0)
-        return _p8k_extract_one_row(a0, a1, a2, z, ks, rate), _p8k_extract_one_row(b0, b1, b2, z, ks, rate)
+        return _p8k_extract_one_row(a0, a1, a2, z, ks, rate), _p8k_extract_one_row(
+            b0, b1, b2, z, ks, rate
+        )
     elif cutlass.const_expr(r_i == RATE_350):
         a0, a1, b0, b1, a2, b2, h16 = raw
         a3 = h16 & Uint32(0xFFFF)
         b3 = h16 >> Uint32(16)
-        return _p8k_extract_one_row(a0, a1, a2, a3, ks, rate), _p8k_extract_one_row(b0, b1, b2, b3, ks, rate)
+        return _p8k_extract_one_row(a0, a1, a2, a3, ks, rate), _p8k_extract_one_row(
+            b0, b1, b2, b3, ks, rate
+        )
     else:
         a0, a1, b0, b1, a2, a3, b2, b3 = raw
-        return _p8k_extract_one_row(a0, a1, a2, a3, ks, rate), _p8k_extract_one_row(b0, b1, b2, b3, ks, rate)
+        return _p8k_extract_one_row(a0, a1, a2, a3, ks, rate), _p8k_extract_one_row(
+            b0, b1, b2, b3, ks, rate
+        )
 
 
 @cute.jit
-def bvt33_extract_ks_half_pair8k_const(raw, ks: cutlass.Constexpr[int], rate: cutlass.Constexpr[int]):
+def bvt33_extract_ks_half_pair8k_const(
+    raw, ks: cutlass.Constexpr[int], rate: cutlass.Constexpr[int]
+):
     """Extract (w_lo, w_s3) for a single n8 half."""
     r_i = int(rate)
     z = Uint32(0)
@@ -647,7 +763,9 @@ def bvt33_extract_ks_half_pair8k_const(raw, ks: cutlass.Constexpr[int], rate: cu
 
 
 @cute.jit
-def _p8k_unpack_4pairs(w_lo: Uint32, w_s3: Uint32, s_pair: Uint32, rate: cutlass.Constexpr[int]):
+def _p8k_unpack_4pairs(
+    w_lo: Uint32, w_s3: Uint32, s_pair: Uint32, rate: cutlass.Constexpr[int]
+):
     """Unpack 4 x e4m3x2 u16 pairs from (w_lo, w_s3) via 8 KiB SMEM table + fast LOP3 sign XOR."""
     k_step = P8K_RATE_KSTEP[int(rate)]
     l_bits = P8K_RATE_LBITS[int(rate)]
@@ -681,8 +799,12 @@ def bvt33_unpack_qmma_pair8k(w_pair, s_pair: Uint32, rate: cutlass.Constexpr[int
 
 @cute.jit
 def bvt33_dot_h2x4_pair8k(
-    w_pair, s_pair: Uint32,
-    x0: Uint32, x1: Uint32, x2: Uint32, x3: Uint32,
+    w_pair,
+    s_pair: Uint32,
+    x0: Uint32,
+    x1: Uint32,
+    x2: Uint32,
+    x3: Uint32,
     rate: cutlass.Constexpr[int],
 ) -> Float32:
     """Direct 4x LDS.U16 -> 4x cvt.rn.f16x2.e4m3x2 -> 4x fma.rn.f16x2 -> FP32 (0 IMAD, 0 PRMT!)."""

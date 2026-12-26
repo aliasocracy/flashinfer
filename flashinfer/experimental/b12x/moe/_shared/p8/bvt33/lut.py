@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 """Self-contained canonical 8 KiB (4096 x uint16) E4M3xE4M3 PAIR8K lookup table builder."""
+
 from __future__ import annotations
 
 import functools
@@ -20,7 +21,11 @@ def build_canonical_pair8k_u16() -> np.ndarray:
     for code in range(127):
         exp = (code >> 3) & 0xF
         man = code & 0x7
-        v = (man / 8.0) * (2.0 ** -6) if exp == 0 else (1.0 + man / 8.0) * (2.0 ** (exp - 7))
+        v = (
+            (man / 8.0) * (2.0**-6)
+            if exp == 0
+            else (1.0 + man / 8.0) * (2.0 ** (exp - 7))
+        )
         vals.append(v)
         codes.append(code)
     e4m3_vals = np.array(vals, dtype=np.float64)
@@ -29,7 +34,7 @@ def build_canonical_pair8k_u16() -> np.ndarray:
     i = np.arange(128, dtype=np.float64)
     u = (i + 0.5) / 128.0
     q = (math.sqrt(2.0) * torch.erfinv(torch.tensor(u, dtype=torch.float64))).numpy()
-    q = q / np.sqrt(np.mean(q ** 2)) * 2.2
+    q = q / np.sqrt(np.mean(q**2)) * 2.2
     idx = np.argmin(np.abs(e4m3_vals[None, :] - q[:, None]), axis=1)
     pal_u8 = e4m3_codes[idx].astype(np.uint8)
 
