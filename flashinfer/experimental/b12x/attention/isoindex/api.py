@@ -137,7 +137,7 @@ def pack_groups(
 
 
 def is_supported(device: torch.device | str | None = None) -> bool:
-    return default_is_supported(META, device)
+    return default_is_supported(device, requires=META.requires)
 
 
 def supports(caps: Caps) -> bool:

@@ -326,16 +326,21 @@ class IsoIndexPackKernel:
 
     @cute.jit
     def __call__(
-        self, ptrs: tuple, n_groups: Int32, rms_eps: Float32, stream: cuda.CUstream
+        self,
+        ptrs: tuple,
+        n_groups: Int32,
+        num_slots: Int64,
+        rms_eps: Float32,
+        stream: cuda.CUstream,
     ):
         # 1 warp (32 threads) per group, 4 warps (128 threads) per CTA!
         blocks = (n_groups + Int32(3)) // Int32(4)
-        self.kernel(ptrs, n_groups, rms_eps).launch(
+        self.kernel(ptrs, n_groups, num_slots, rms_eps).launch(
             grid=(blocks, 1, 1), block=(128, 1, 1), stream=stream
         )
 
     @cute.kernel
-    def kernel(self, ptrs: tuple, n_groups: Int32, rms_eps: Float32):
+    def kernel(self, ptrs: tuple, n_groups: Int32, num_slots: Int64, rms_eps: Float32):
         (
             k_in,  # BF16: [n_groups, 4, 128] if from_raw else [n_groups, 128]
             group_pos,  # [n_groups] i64 (token start pos g*4 for RoPE; unused if not from_raw)
@@ -534,7 +539,7 @@ class IsoIndexPackKernel:
             )
             slot = Int64(slot_mapping[g_idx.to(Int64)])
 
-            if slot >= Int64(0):
+            if (slot >= Int64(0)) & (slot < num_slots):
                 if lane == Int32(0):
                     scale_s2[slot] = s2_f16
 
@@ -576,323 +581,79 @@ class IsoIndexPackKernel:
 
 
 # =============================================================================
-# Shared Mixin for Prep + Online Decode Ring Commit & Closing-Group Pack
-# Single source of truth shared by IsoIndexCommitAndPackKernel, IsoIndexPrepKernel,
-# and horizontally fused IsoIndexCommitAndPrepKernel (eliminates kernel duplication).
+# Kernel 0: IsoIndexPrepKernel (1 CTA/req, 128 threads = 4 warps = 1 warp/head)
+# Fuses: optional Gemma (1+w) q_layernorm + partial RoPE -> bias_h -> Centered Bures GQ + H128
+#        -> FP8 E4M3 quant -> 4x4 Gram -> zeroes hist_L, hist_U, counters!
 # =============================================================================
 
 
-class _IsoIndexCommitPrepMixin:
+class IsoIndexPrepKernel:
+    def __init__(self, apply_norm_rope: bool = True):
+        self.apply_norm_rope = bool(apply_norm_rope)
+
     @cute.jit
-    def _run_commit_pack_cta(
-        self,
-        raw_index_key,  # [B, 128] BF16
-        request_ids,  # [B] i64
-        query_positions,  # [B] i64
-        raw_state_slot_ids,  # [num_reqs] i64
-        raw_k_ring,  # [max_slots, ring_cap, 128] BF16
-        raw_logical_positions,  # [max_slots, ring_cap] i64
-        raw_rope_positions,  # [max_slots, ring_cap] i64
-        comp_block_table,  # [num_reqs, table_stride] i32
-        k_norm_w,  # [128] f32
-        rope_cos,  # [max_seq, 32] f32
-        rope_sin,  # [max_seq, 32] f32
-        mu_k_nope,  # [64] f32
-        gk_rope,  # [64] f32
-        gk_nope,  # [64, 64] f32 (strictly symmetric, 16B-aligned)
-        rad128,  # [128] f32
-        sub_thresh,  # [4, (1<<lsb_bits)-1] f32
-        msb_u8,  # [num_pages, 32, 32] u8
-        lsb_u8,  # [num_pages, 32, 32 or 64] u8
-        scale_s2,  # [num_pages, 32] f16
-        cp_bid,
-        tid,
-        warp,
-        lane,
-        B,
-        ring_cap,
-        table_stride,
-        rms_eps,
-        g_sm,
-        k_sm,
-        sh_t,
-        sh_close,
-    ):
-        b = cp_bid * Int32(4) + warp
-        n_sub_t = 4 * ((1 << self.lsb_bits) - 1)
-
-        # Phase 1: Commit raw_index_key into raw_k_ring and determine exact per-warp closing status.
-        req_id = Int64(-1)
-        pos = Int64(-1)
-        state_slot = Int64(-1)
-        page = Int64(-1)
-        g_id = Int64(0)
-        g_first = Int64(0)
-        k0_bf = BFloat16(0.0)
-        k1_bf = BFloat16(0.0)
-        k2_bf = BFloat16(0.0)
-        k3_bf = BFloat16(0.0)
-        is_closing = Int32(0)
-
-        if b < B:
-            req_id = Int64(request_ids[b.to(Int64)])
-            pos = Int64(query_positions[b.to(Int64)])
-            if (req_id >= Int64(0)) & (pos >= Int64(0)):
-                state_slot = Int64(raw_state_slot_ids[req_id])
-                if state_slot >= Int64(0):
-                    rk_base = b.to(Int64) * Int64(128)
-                    k0_bf = BFloat16(raw_index_key[rk_base + lane.to(Int64)])
-                    k1_bf = BFloat16(
-                        raw_index_key[rk_base + (lane + Int32(32)).to(Int64)]
-                    )
-                    k2_bf = BFloat16(
-                        raw_index_key[rk_base + (lane + Int32(64)).to(Int64)]
-                    )
-                    k3_bf = BFloat16(
-                        raw_index_key[rk_base + (lane + Int32(96)).to(Int64)]
-                    )
-
-                    cur_ring_slot = pos % ring_cap
-                    ring_entry = state_slot * ring_cap + cur_ring_slot
-                    ring_k_base = ring_entry * Int64(128)
-                    raw_k_ring[ring_k_base + lane.to(Int64)] = k0_bf
-                    raw_k_ring[ring_k_base + (lane + Int32(32)).to(Int64)] = k1_bf
-                    raw_k_ring[ring_k_base + (lane + Int32(64)).to(Int64)] = k2_bf
-                    raw_k_ring[ring_k_base + (lane + Int32(96)).to(Int64)] = k3_bf
-                    if lane == Int32(0):
-                        raw_logical_positions[ring_entry] = pos
-                        raw_rope_positions[ring_entry] = pos
-
-                    if ((pos + Int64(1)) & Int64(3)) == Int64(0):
-                        g_id = pos // Int64(4)
-                        g_first = pos - Int64(3)
-                        page = Int64(
-                            comp_block_table[
-                                req_id * table_stride + (g_id // Int64(32))
-                            ]
-                        )
-                        if page >= Int64(0):
-                            is_closing = Int32(1)
-
-        # Race-free per-warp closing reduction (1 writer per slot sh_close[0..3], single barrier).
-        if lane == Int32(0):
-            sh_close[warp] = is_closing
-        cute.arch.sync_threads()
-
-        any_closing = (
-            Int32(sh_close[0])
-            | Int32(sh_close[1])
-            | Int32(sh_close[2])
-            | Int32(sh_close[3])
+    def __call__(self, ptrs: tuple, B: Int32, rms_eps: Float32, stream: cuda.CUstream):
+        self.kernel(ptrs, rms_eps).launch(
+            grid=(B, 1, 1), block=(128, 1, 1), stream=stream
         )
 
-        # Phase 2: Only if >=1 warp in CTA closes a valid paged group, cooperatively load
-        # GK_nope (16KB) & sub_thresh OVERLAPPED with closing warp's 3 prior ring entries + vectors!
-        if any_closing != Int32(0):
-            g_sm_addr = smem_ptr_to_u32(g_sm.iterator)
-            gk_base_ptr = gk_nope.toint()
-            for wave in cutlass.range_constexpr(2):
-                off0 = Int32((wave * 4 + 0) * 512) + tid * Int32(4)
-                off1 = Int32((wave * 4 + 1) * 512) + tid * Int32(4)
-                off2 = Int32((wave * 4 + 2) * 512) + tid * Int32(4)
-                off3 = Int32((wave * 4 + 3) * 512) + tid * Int32(4)
-                a0, a1, a2, a3 = ld_global_nc_v4_f32(
-                    gk_base_ptr + off0.to(Int64) * Int64(4)
-                )
-                b0, b1, b2, b3 = ld_global_nc_v4_f32(
-                    gk_base_ptr + off1.to(Int64) * Int64(4)
-                )
-                c0, c1, c2, c3 = ld_global_nc_v4_f32(
-                    gk_base_ptr + off2.to(Int64) * Int64(4)
-                )
-                d0, d1, d2, d3 = ld_global_nc_v4_f32(
-                    gk_base_ptr + off3.to(Int64) * Int64(4)
-                )
-                st_shared_v4_f32(g_sm_addr + off0 * Int32(4), a0, a1, a2, a3)
-                st_shared_v4_f32(g_sm_addr + off1 * Int32(4), b0, b1, b2, b3)
-                st_shared_v4_f32(g_sm_addr + off2 * Int32(4), c0, c1, c2, c3)
-                st_shared_v4_f32(g_sm_addr + off3 * Int32(4), d0, d1, d2, d3)
-            if tid < Int32(n_sub_t):
-                sh_t[tid] = Float32(sub_thresh[tid.to(Int64)])
+    @cute.kernel
+    def kernel(self, ptrs: tuple, rms_eps: Float32):
+        (
+            q_in,
+            q_positions,
+            q_norm_w,
+            rope_cos,
+            rope_sin,
+            mu_k_nope,
+            gq_rope,
+            gq_nope,
+            rad128,
+            q_tilde_out,
+            q_fp8_out,
+            q_meta_out,
+            hist_L,
+            hist_U,
+            counters,
+        ) = ptrs
 
-            # Overlap closing warp's ring + vector loads BEFORE sync_threads!
-            v0, v1, v2, v3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-            knw0, knw1, knw2, knw3 = (
-                Float32(0.0),
-                Float32(0.0),
-                Float32(0.0),
-                Float32(0.0),
-            )
-            c_r, s_r = Float32(0.0), Float32(0.0)
-            mu0, mu1 = Float32(0.0), Float32(0.0)
-            gkr0, gkr1 = Float32(0.0), Float32(0.0)
-            rad0, rad1, rad2, rad3 = (
-                Float32(0.0),
-                Float32(0.0),
-                Float32(0.0),
-                Float32(0.0),
-            )
-            if is_closing != Int32(0):
-                knw0 = Float32(1.0) + Float32(k_norm_w[lane.to(Int64)])
-                knw1 = Float32(1.0) + Float32(k_norm_w[(lane + Int32(32)).to(Int64)])
-                knw2 = Float32(1.0) + Float32(k_norm_w[(lane + Int32(64)).to(Int64)])
-                knw3 = Float32(1.0) + Float32(k_norm_w[(lane + Int32(96)).to(Int64)])
-                c_r = Float32(rope_cos[g_first * Int64(32) + lane.to(Int64)])
-                s_r = Float32(rope_sin[g_first * Int64(32) + lane.to(Int64)])
-                mu0 = Float32(mu_k_nope[lane.to(Int64)])
-                mu1 = Float32(mu_k_nope[(lane + Int32(32)).to(Int64)])
-                gkr0 = Float32(gk_rope[lane.to(Int64)])
-                gkr1 = Float32(gk_rope[(lane + Int32(32)).to(Int64)])
-                rad0 = Float32(rad128[lane.to(Int64)])
-                rad1 = Float32(rad128[(lane + Int32(32)).to(Int64)])
-                rad2 = Float32(rad128[(lane + Int32(64)).to(Int64)])
-                rad3 = Float32(rad128[(lane + Int32(96)).to(Int64)])
+        b, _, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        h = tid // Int32(32)
+        lane = tid % Int32(32)
 
-                v0 = Float32(k0_bf)
-                v1 = Float32(k1_bf)
-                v2 = Float32(k2_bf)
-                v3 = Float32(k3_bf)
-                for r in cutlass.range_constexpr(3):
-                    p_slot = (g_first + Int64(r)) % ring_cap
-                    rb = (state_slot * ring_cap + p_slot) * Int64(128)
-                    v0 = v0 + Float32(raw_k_ring[rb + lane.to(Int64)])
-                    v1 = v1 + Float32(raw_k_ring[rb + (lane + Int32(32)).to(Int64)])
-                    v2 = v2 + Float32(raw_k_ring[rb + (lane + Int32(64)).to(Int64)])
-                    v3 = v3 + Float32(raw_k_ring[rb + (lane + Int32(96)).to(Int64)])
-                v0 = v0 * Float32(0.25)
-                v1 = v1 * Float32(0.25)
-                v2 = v2 * Float32(0.25)
-                v3 = v3 * Float32(0.25)
+        alloc = cutlass.memory.SmemAllocator()
+        g_sm = alloc.allocate_tensor(
+            Float32, cute.make_layout((4096,)), byte_alignment=16
+        )
+        q_sm = alloc.allocate_tensor(
+            Float32, cute.make_layout((512,)), byte_alignment=16
+        )
 
-                ss = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3
-                for sh in cutlass.range_constexpr(5):
-                    ss = ss + cute.arch.shuffle_sync_bfly(ss, offset=16 >> sh)
-                inv_rms = rsqrt_approx_ftz(ss * Float32(1.0 / 128.0) + rms_eps)
-                v0 = v0 * inv_rms * knw0
-                v1 = v1 * inv_rms * knw1
-                v2 = v2 * inv_rms * knw2
-                v3 = v3 * inv_rms * knw3
-
-                rv0 = v0 * c_r - v1 * s_r
-                rv1 = v1 * c_r + v0 * s_r
-                v0, v1 = rv0, rv1
-
-                w_off = warp * Int32(128)
-                v2 = v2 - mu0
-                v3 = v3 - mu1
-                k_sm[w_off + Int32(64) + lane] = v2
-                k_sm[w_off + Int32(96) + lane] = v3
-
-            cute.arch.sync_threads()
-
-            if is_closing != Int32(0):
-                w_off = warp * Int32(128)
-                r0 = v0 * gkr0
-                r1 = v1 * gkr1
-                n0, n1 = Float32(0.0), Float32(0.0)
-                for k0 in cutlass.range_constexpr(16):
-                    k_base = k0 * 4
-                    kv0 = Float32(k_sm[w_off + Int32(64 + k_base + 0)])
-                    kv1 = Float32(k_sm[w_off + Int32(64 + k_base + 1)])
-                    kv2 = Float32(k_sm[w_off + Int32(64 + k_base + 2)])
-                    kv3 = Float32(k_sm[w_off + Int32(64 + k_base + 3)])
-                    n0 = (
-                        n0
-                        + kv0 * Float32(g_sm[Int32((k_base + 0) * 64) + lane])
-                        + kv1 * Float32(g_sm[Int32((k_base + 1) * 64) + lane])
-                        + kv2 * Float32(g_sm[Int32((k_base + 2) * 64) + lane])
-                        + kv3 * Float32(g_sm[Int32((k_base + 3) * 64) + lane])
-                    )
-                    n1 = (
-                        n1
-                        + kv0 * Float32(g_sm[Int32((k_base + 0) * 64 + 32) + lane])
-                        + kv1 * Float32(g_sm[Int32((k_base + 1) * 64 + 32) + lane])
-                        + kv2 * Float32(g_sm[Int32((k_base + 2) * 64 + 32) + lane])
-                        + kv3 * Float32(g_sm[Int32((k_base + 3) * 64 + 32) + lane])
-                    )
-
-                r0 = r0 * rad0
-                r1 = r1 * rad1
-                n0 = n0 * rad2
-                n1 = n1 * rad3
-
-                for sh in cutlass.range_constexpr(5):
-                    off = 1 << sh
-                    p0 = cute.arch.shuffle_sync_bfly(r0, offset=off)
-                    p1 = cute.arch.shuffle_sync_bfly(r1, offset=off)
-                    p2 = cute.arch.shuffle_sync_bfly(n0, offset=off)
-                    p3 = cute.arch.shuffle_sync_bfly(n1, offset=off)
-                    r0 = p0 + r0 if ((lane & Int32(off)) == Int32(0)) else p0 - r0
-                    r1 = p1 + r1 if ((lane & Int32(off)) == Int32(0)) else p1 - r1
-                    n0 = p2 + n0 if ((lane & Int32(off)) == Int32(0)) else p2 - n0
-                    n1 = p3 + n1 if ((lane & Int32(off)) == Int32(0)) else p3 - n1
-                a0, a1 = r0 + r1, r0 - r1
-                a2, a3 = n0 + n1, n0 - n1
-                y0 = (a0 + a2) * Float32(INV_SQRT_128)
-                y1 = (a1 + a3) * Float32(INV_SQRT_128)
-                y2 = (a0 - a2) * Float32(INV_SQRT_128)
-                y3 = (a1 - a3) * Float32(INV_SQRT_128)
-
-                ss2 = y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3
-                for sh in cutlass.range_constexpr(5):
-                    ss2 = ss2 + cute.arch.shuffle_sync_bfly(ss2, offset=16 >> sh)
-                s2_f32 = fmin_f32(
-                    fmax_f32(
-                        sqrt_approx_ftz(ss2 * Float32(1.0 / 128.0)), Float32(1e-6)
-                    ),
-                    Float32(65504.0),
-                )
-                s2_f16 = s2_f32.to(Float16)
-                inv_s2 = rcp_approx_ftz(s2_f16.to(Float32))
-
-                k_sm[w_off + lane] = y0 * inv_s2
-                k_sm[w_off + lane + Int32(32)] = y1 * inv_s2
-                k_sm[w_off + lane + Int32(64)] = y2 * inv_s2
-                k_sm[w_off + lane + Int32(96)] = y3 * inv_s2
-                cute.arch.sync_warp()
-
-                d_base = (
-                    (lane & Int32(3)) * Int32(32)
-                    + ((lane >> Int32(4)) & Int32(1)) * Int32(16)
-                    + ((lane >> Int32(2)) & Int32(3)) * Int32(4)
-                )
-                slot = page * Int64(32) + (g_id & Int64(31))
-                if lane == Int32(0):
-                    scale_s2[slot] = s2_f16
-
-                msb_byte = Uint32(0)
-                lsb_pack = Uint32(0)
-                n_t = (1 << self.lsb_bits) - 1
-                for q_i in cutlass.range_constexpr(4):
-                    xv = Float32(k_sm[w_off + d_base + Int32(q_i)])
-                    cb = Int32(0)
-                    if xv >= Float32(-COARSE_EDGE):
-                        cb = cb + Int32(1)
-                    if xv >= Float32(0.0):
-                        cb = cb + Int32(1)
-                    if xv >= Float32(COARSE_EDGE):
-                        cb = cb + Int32(1)
-                    msb_byte = msb_byte | (cb.to(Uint32) << Uint32(q_i * 2))
-
-                    fb = Int32(0)
-                    t_off = cb * Int32(n_t)
-                    for tj in cutlass.range_constexpr(n_t):
-                        if xv >= Float32(sh_t[t_off + Int32(tj)]):
-                            fb = fb + Int32(1)
-                    lsb_pack = lsb_pack | (fb.to(Uint32) << Uint32(q_i * self.lsb_bits))
-
-                msb_u8[slot * Int64(32) + lane.to(Int64)] = msb_byte.to(Uint8)
-                if cutlass.const_expr(self.lsb_bits == 4):
-                    lsb_u8[slot * Int64(64) + (lane * Int32(2)).to(Int64)] = (
-                        lsb_pack & Uint32(0xFF)
-                    ).to(Uint8)
-                    lsb_u8[
-                        slot * Int64(64) + (lane * Int32(2) + Int32(1)).to(Int64)
-                    ] = ((lsb_pack >> Uint32(8)) & Uint32(0xFF)).to(Uint8)
-                else:
-                    lsb_u8[slot * Int64(32) + lane.to(Int64)] = (
-                        lsb_pack & Uint32(0xFF)
-                    ).to(Uint8)
+        self._run_prep_cta(
+            q_in,
+            q_positions,
+            q_norm_w,
+            rope_cos,
+            rope_sin,
+            mu_k_nope,
+            gq_rope,
+            gq_nope,
+            rad128,
+            q_tilde_out,
+            q_fp8_out,
+            q_meta_out,
+            hist_L,
+            hist_U,
+            counters,
+            b,
+            tid,
+            h,
+            lane,
+            rms_eps,
+            g_sm,
+            q_sm,
+        )
 
     @cute.jit
     def _run_prep_cta(
@@ -1097,350 +858,6 @@ class _IsoIndexCommitPrepMixin:
 
 
 # =============================================================================
-# Kernel A2: IsoIndexCommitAndPackKernel (Drop-in Online Decode Ring Commit + Closing-Group Pack)
-# Exact API & raw-ring layout match to `b12x.attention.qsa` (`commit_raw_ring` + `compress_completed_groups`):
-#   1. Commits `raw_index_key[b]` into `raw_k_ring[state_slot, pos % ring_cap]` + position tags.
-#   2. For any request where `(pos + 1) % 4 == 0`, reads the 3 prior keys from `raw_k_ring`,
-#      computes mean-4 -> Gemma RMSNorm -> partial RoPE -> center -> Bures GK + H128 -> MMA-lane
-#      2+4b/2+2b pack, and writes via `comp_block_table[req_id, group_id // 32]`!
-# =============================================================================
-
-
-class IsoIndexCommitAndPackKernel(_IsoIndexCommitPrepMixin):
-    def __init__(self, lsb_bits: int = 4):
-        assert lsb_bits in (2, 4)
-        self.lsb_bits = int(lsb_bits)
-
-    @cute.jit
-    def __call__(
-        self,
-        ptrs: tuple,
-        B: Int32,
-        ring_cap: Int64,
-        table_stride: Int64,
-        rms_eps: Float32,
-        stream: cuda.CUstream,
-    ):
-        blocks = (B + Int32(3)) // Int32(4)
-        self.kernel(ptrs, B, ring_cap, table_stride, rms_eps).launch(
-            grid=(blocks, 1, 1), block=(128, 1, 1), stream=stream
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        ptrs: tuple,
-        B: Int32,
-        ring_cap: Int64,
-        table_stride: Int64,
-        rms_eps: Float32,
-    ):
-        (
-            raw_index_key,
-            request_ids,
-            query_positions,
-            raw_state_slot_ids,
-            raw_k_ring,
-            raw_logical_positions,
-            raw_rope_positions,
-            comp_block_table,
-            k_norm_w,
-            rope_cos,
-            rope_sin,
-            mu_k_nope,
-            gk_rope,
-            gk_nope,
-            rad128,
-            sub_thresh,
-            msb_u8,
-            lsb_u8,
-            scale_s2,
-        ) = ptrs
-
-        bid, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        warp = tid // Int32(32)
-        lane = tid % Int32(32)
-
-        alloc = cutlass.memory.SmemAllocator()
-        g_sm = alloc.allocate_tensor(
-            Float32, cute.make_layout((4096,)), byte_alignment=16
-        )
-        k_sm = alloc.allocate_tensor(
-            Float32, cute.make_layout((512,)), byte_alignment=16
-        )
-        sh_t = alloc.allocate_tensor(
-            Float32, cute.make_layout((64,)), byte_alignment=16
-        )
-        sh_close = alloc.allocate_tensor(
-            Int32, cute.make_layout((4,)), byte_alignment=16
-        )
-
-        self._run_commit_pack_cta(
-            raw_index_key,
-            request_ids,
-            query_positions,
-            raw_state_slot_ids,
-            raw_k_ring,
-            raw_logical_positions,
-            raw_rope_positions,
-            comp_block_table,
-            k_norm_w,
-            rope_cos,
-            rope_sin,
-            mu_k_nope,
-            gk_rope,
-            gk_nope,
-            rad128,
-            sub_thresh,
-            msb_u8,
-            lsb_u8,
-            scale_s2,
-            bid,
-            tid,
-            warp,
-            lane,
-            B,
-            ring_cap,
-            table_stride,
-            rms_eps,
-            g_sm,
-            k_sm,
-            sh_t,
-            sh_close,
-        )
-
-
-# =============================================================================
-# Kernel 0: IsoIndexPrepKernel (1 CTA/req, 128 threads = 4 warps = 1 warp/head)
-# Fuses: optional Gemma (1+w) q_layernorm + partial RoPE -> bias_h -> Centered Bures GQ + H128
-#        -> FP8 E4M3 quant -> 4x4 Gram -> zeroes hist_L, hist_U, counters!
-# =============================================================================
-
-
-class IsoIndexPrepKernel(_IsoIndexCommitPrepMixin):
-    def __init__(self, apply_norm_rope: bool = True):
-        self.apply_norm_rope = bool(apply_norm_rope)
-
-    @cute.jit
-    def __call__(self, ptrs: tuple, B: Int32, rms_eps: Float32, stream: cuda.CUstream):
-        self.kernel(ptrs, rms_eps).launch(
-            grid=(B, 1, 1), block=(128, 1, 1), stream=stream
-        )
-
-    @cute.kernel
-    def kernel(self, ptrs: tuple, rms_eps: Float32):
-        (
-            q_in,
-            q_positions,
-            q_norm_w,
-            rope_cos,
-            rope_sin,
-            mu_k_nope,
-            gq_rope,
-            gq_nope,
-            rad128,
-            q_tilde_out,
-            q_fp8_out,
-            q_meta_out,
-            hist_L,
-            hist_U,
-            counters,
-        ) = ptrs
-
-        b, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        h = tid // Int32(32)
-        lane = tid % Int32(32)
-
-        alloc = cutlass.memory.SmemAllocator()
-        g_sm = alloc.allocate_tensor(
-            Float32, cute.make_layout((4096,)), byte_alignment=16
-        )
-        q_sm = alloc.allocate_tensor(
-            Float32, cute.make_layout((512,)), byte_alignment=16
-        )
-
-        self._run_prep_cta(
-            q_in,
-            q_positions,
-            q_norm_w,
-            rope_cos,
-            rope_sin,
-            mu_k_nope,
-            gq_rope,
-            gq_nope,
-            rad128,
-            q_tilde_out,
-            q_fp8_out,
-            q_meta_out,
-            hist_L,
-            hist_U,
-            counters,
-            b,
-            tid,
-            h,
-            lane,
-            rms_eps,
-            g_sm,
-            q_sm,
-        )
-
-
-# =============================================================================
-# Kernel 0B: IsoIndexCommitAndPrepKernel (Horizontal CTA Fusion of Prep + CommitAndPack)
-# Runs Prep on CTAs [0 .. B-1] and CommitAndPack on CTAs [B .. B + (B+3)//4 - 1]
-# 100% CONCURRENTLY on separate SMs in 1 single launch (zero data dependency between them)!
-# =============================================================================
-
-
-class IsoIndexCommitAndPrepKernel(_IsoIndexCommitPrepMixin):
-    def __init__(self, lsb_bits: int = 4, apply_norm_rope: bool = True):
-        assert lsb_bits in (2, 4)
-        self.lsb_bits = int(lsb_bits)
-        self.apply_norm_rope = bool(apply_norm_rope)
-
-    @cute.jit
-    def __call__(
-        self,
-        prep_ptrs: tuple,
-        cp_ptrs: tuple,
-        B: Int32,
-        ring_cap: Int64,
-        table_stride: Int64,
-        rms_eps: Float32,
-        stream: cuda.CUstream,
-    ):
-        total_blocks = B + (B + Int32(3)) // Int32(4)
-        self.kernel(prep_ptrs, cp_ptrs, B, ring_cap, table_stride, rms_eps).launch(
-            grid=(total_blocks, 1, 1), block=(128, 1, 1), stream=stream
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        prep_ptrs: tuple,
-        cp_ptrs: tuple,
-        B: Int32,
-        ring_cap: Int64,
-        table_stride: Int64,
-        rms_eps: Float32,
-    ):
-        (
-            q_in,
-            q_positions,
-            q_norm_w,
-            rope_cos,
-            rope_sin,
-            mu_k_nope,
-            gq_rope,
-            gq_nope,
-            rad128,
-            q_tilde_out,
-            q_fp8_out,
-            q_meta_out,
-            hist_L,
-            hist_U,
-            counters,
-        ) = prep_ptrs
-        (
-            raw_index_key,
-            request_ids,
-            raw_state_slot_ids,
-            raw_k_ring,
-            raw_logical_positions,
-            raw_rope_positions,
-            comp_block_table,
-            k_norm_w,
-            gk_rope,
-            gk_nope,
-            sub_thresh,
-            msb_u8,
-            lsb_u8,
-            scale_s2,
-        ) = cp_ptrs
-
-        bid, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        warp = tid // Int32(32)
-        lane = tid % Int32(32)
-
-        alloc = cutlass.memory.SmemAllocator()
-        g_sm = alloc.allocate_tensor(
-            Float32, cute.make_layout((4096,)), byte_alignment=16
-        )
-        k_sm = alloc.allocate_tensor(
-            Float32, cute.make_layout((512,)), byte_alignment=16
-        )
-        sh_t = alloc.allocate_tensor(
-            Float32, cute.make_layout((64,)), byte_alignment=16
-        )
-        sh_close = alloc.allocate_tensor(
-            Int32, cute.make_layout((4,)), byte_alignment=16
-        )
-
-        if bid < B:
-            self._run_prep_cta(
-                q_in,
-                q_positions,
-                q_norm_w,
-                rope_cos,
-                rope_sin,
-                mu_k_nope,
-                gq_rope,
-                gq_nope,
-                rad128,
-                q_tilde_out,
-                q_fp8_out,
-                q_meta_out,
-                hist_L,
-                hist_U,
-                counters,
-                bid,
-                tid,
-                warp,
-                lane,
-                rms_eps,
-                g_sm,
-                k_sm,
-            )
-        else:
-            self._run_commit_pack_cta(
-                raw_index_key,
-                request_ids,
-                q_positions,
-                raw_state_slot_ids,
-                raw_k_ring,
-                raw_logical_positions,
-                raw_rope_positions,
-                comp_block_table,
-                k_norm_w,
-                rope_cos,
-                rope_sin,
-                mu_k_nope,
-                gk_rope,
-                gk_nope,
-                rad128,
-                sub_thresh,
-                msb_u8,
-                lsb_u8,
-                scale_s2,
-                bid - B,
-                tid,
-                warp,
-                lane,
-                B,
-                ring_cap,
-                table_stride,
-                rms_eps,
-                g_sm,
-                k_sm,
-                sh_t,
-                sh_close,
-            )
-
-
-# =============================================================================
 # Kernel 1: IsoIndexPass1Kernel (Ragged-Aware Paged 2-bit FP8-MMA + Bachelier-Stein + Histogram)
 # =============================================================================
 
@@ -1573,7 +990,12 @@ class IsoIndexPass1Kernel:
                 g0 = base_g + t_row
                 g1 = g0 + Int32(8)
 
-                page = Int64(comp_bt[bt_row + (base_g // Int32(32)).to(Int64)])
+                pg_idx = (base_g // Int32(32)).to(Int64)
+                page = (
+                    Int64(comp_bt[bt_row + pg_idx])
+                    if pg_idx < table_stride
+                    else Int64(-1)
+                )
                 p_off0 = (g0 & Int32(31)).to(Int64)
                 p_off1 = (g1 & Int32(31)).to(Int64)
                 p_base = page * Int64(32)
@@ -2179,7 +1601,12 @@ class IsoIndexPass1QuadKernel:
                         g0 = base_g + t_row
                         g1 = g0 + Int32(8)
 
-                        page = Int64(comp_bt[bt_row + (base_g // Int32(32)).to(Int64)])
+                        pg_idx = (base_g // Int32(32)).to(Int64)
+                        page = (
+                            Int64(comp_bt[bt_row + pg_idx])
+                            if pg_idx < table_stride
+                            else Int64(-1)
+                        )
                         p_off0 = (g0 & Int32(31)).to(Int64)
                         p_off1 = (g1 & Int32(31)).to(Int64)
                         p_base = page * Int64(32)
@@ -2884,7 +2311,12 @@ class IsoIndexBalancedRefineKernel:
 
                 if s_idx < n_surv:
                     g_s = Int32(surv_ids[cand_row + s_idx.to(Int64)])
-                    page = Int64(comp_bt[bt_row + (g_s // Int32(32)).to(Int64)])
+                    pg_idx = (g_s // Int32(32)).to(Int64)
+                    page = (
+                        Int64(comp_bt[bt_row + pg_idx])
+                        if pg_idx < table_stride
+                        else Int64(-1)
+                    )
                     if page >= Int64(0):
                         p_idx = page * Int64(32) + (g_s & Int32(31)).to(Int64)
                         if sub_lane == Int32(0):
@@ -3398,11 +2830,3 @@ class IsoIndexTopK512ExpandKernel:
 
                     gt_before = gt_before + popc_u32(mg)
                     eq_before = eq_before + popc_u32(me)
-
-
-# =============================================================================
-# Kernel Compilation Cache & Clean Python Runtime Wrapper
-# =============================================================================
-
-_COMPILED_CACHE: dict[tuple, object] = {}
-_SM_COUNT_CACHE: dict[int, int] = {}

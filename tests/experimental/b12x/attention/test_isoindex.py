@@ -13,7 +13,7 @@ import sys
 import pytest
 import torch
 
-from b12x.attention.isoindex._preparation import IsoIndexPagedPool, _select_compile_key
+from b12x.attention.isoindex._preparation import IsoIndexPagedPool
 from b12x.attention.isoindex._tuning import (
     D_IDX,
     ISOINDEX_TUNING,
@@ -103,6 +103,7 @@ def test_isoindex_tuning_contract_invariants(
     signed: bool,
 ):
     dev = _fake_device(sm_count, cc=(12, 1) if sm_count <= 48 else (12, 0))
+    choices_by_effort: dict[str, set[IsoIndexConfig]] = {}
     for effort in ("off", "default", "audit"):
         query = IsoIndexQuery(
             variant=variant,
@@ -119,6 +120,7 @@ def test_isoindex_tuning_contract_invariants(
         dcfg = default_config(query, dev)
         validate_config(query, dcfg, dev)
         choices = tuple(cfg for _, cfg in ISOINDEX_TUNING.choices(query, dev))
+        choices_by_effort[effort] = set(choices)
         assert dcfg in choices
         if effort == "off":
             assert choices == (dcfg,)
@@ -133,8 +135,15 @@ def test_isoindex_tuning_contract_invariants(
                 max_groups=query.max_groups,
                 num_sms=sm_count,
                 config=cfg,
+                num_index_heads=heads,
+                lsb_bits=lsb_bits,
             )
             assert p1 >= 1 and flt >= 1 and ref >= 1
+    assert (
+        choices_by_effort["off"]
+        <= choices_by_effort["default"]
+        <= choices_by_effort["audit"]
+    )
 
 
 def test_isoindex_plane_specs_and_pool_views():
@@ -149,17 +158,134 @@ def test_isoindex_plane_specs_and_pool_views():
         assert alias.msb_u8.data_ptr() == pool.msb_u8.data_ptr()
 
 
-def test_isoindex_compile_keys_distinguish_qsa_variants():
-    q = IsoIndexQuery(variant="qsa", max_batch=8)
+def test_isoindex_compile_jobs_distinguish_qsa_knobs():
+    from b12x.attention import isoindex
+
+    caps = isoindex.Caps(
+        device="cuda:0",
+        variant="qsa",
+        num_index_heads=4,
+        group_size=4,
+        budget_groups=512,
+        lsb_bits=2,
+        max_batch=8,
+        max_groups=16384,
+    )
+    p = isoindex.plan(caps)
     c_base = IsoIndexConfig()
     c_wave_only = IsoIndexConfig(p1_wave_mult=2, flt_wave_mult=4, ref_wave_mult=12)
     c_quad = IsoIndexConfig(pass1_quad=True)
     c_vec4 = IsoIndexConfig(filter_vec4=True)
     c_nc = IsoIndexConfig(refine_cache_nc=True)
-    assert _select_compile_key(q, c_base) == _select_compile_key(q, c_wave_only)
-    assert _select_compile_key(q, c_base) != _select_compile_key(q, c_quad)
-    assert _select_compile_key(q, c_base) != _select_compile_key(q, c_vec4)
-    assert _select_compile_key(q, c_base) != _select_compile_key(q, c_nc)
+    dev = _fake_device(48, cc=(12, 1))
+    keys = lambda cfg: p._compile_jobs(cfg, dev)
+    k_base = keys(c_base)
+    assert k_base == keys(c_wave_only)
+    assert k_base != keys(c_quad)
+    assert k_base != keys(c_vec4)
+    assert k_base != keys(c_nc)
+
+
+def test_isoindex_is_supported_and_supports_contracts(monkeypatch):
+    import b12x._lib.gating as gating
+    from b12x.attention import isoindex
+
+    monkeypatch.setattr(gating, "has_cutlass_dsl", lambda *_a, **_kw: True)
+    for cc, expected in (
+        ((12, 0), True),
+        ((12, 1), True),
+        ((10, 3), False),
+        ((9, 0), False),
+    ):
+        monkeypatch.setattr(
+            gating, "get_compute_capability", lambda _dev=None, _cc=cc: _cc
+        )
+        assert isoindex.is_supported("cuda:0") is expected
+        dsa_caps = isoindex.Caps(
+            device="cuda:0",
+            variant="dsa",
+            num_index_heads=64,
+            group_size=1,
+            budget_groups=2048,
+            lsb_bits=4,
+            max_batch=1,
+            max_groups=8192,
+            signed_weights=True,
+        )
+        assert isoindex.supports(dsa_caps) is expected
+
+    monkeypatch.setattr(gating, "get_compute_capability", lambda _dev=None: (12, 1))
+    monkeypatch.setattr(gating, "has_cutlass_dsl", lambda *_a, **_kw: False)
+    assert not isoindex.is_supported("cuda:0")
+
+    with pytest.raises(ValueError, match="num_index_heads"):
+        validate_query(
+            IsoIndexQuery(
+                variant="dsa", num_index_heads=8, group_size=1, budget_groups=2048
+            )
+        )
+    with pytest.raises(ValueError, match="budget_groups"):
+        validate_query(
+            IsoIndexQuery(
+                variant="dsa", num_index_heads=64, group_size=1, budget_groups=1024
+            )
+        )
+
+
+def test_isoindex_resolve_ctas_sizing_and_caps():
+    p1_std, flt_std, ref_qsa = resolve_ctas(
+        variant="qsa",
+        batch=1,
+        max_groups=1024,
+        num_sms=188,
+        config=IsoIndexConfig(
+            pass1_quad=False,
+            filter_vec4=False,
+            p1_wave_mult=4,
+            flt_wave_mult=4,
+            ref_wave_mult=12,
+        ),
+        num_index_heads=4,
+        lsb_bits=2,
+    )
+    p1_quad, flt_v4, _ = resolve_ctas(
+        variant="qsa",
+        batch=1,
+        max_groups=1024,
+        num_sms=188,
+        config=IsoIndexConfig(
+            pass1_quad=True,
+            filter_vec4=True,
+            p1_wave_mult=4,
+            flt_wave_mult=4,
+            ref_wave_mult=12,
+        ),
+        num_index_heads=4,
+        lsb_bits=2,
+    )
+    assert p1_std == 16 and p1_quad == 8
+    assert flt_std == 4 and flt_v4 == 1
+    assert ref_qsa == 32
+
+    _, _, ref_dsa_lsb2 = resolve_ctas(
+        variant="dsa",
+        batch=1,
+        max_groups=256,
+        num_sms=188,
+        config=IsoIndexConfig(ref_wave_mult=12),
+        num_index_heads=64,
+        lsb_bits=2,
+    )
+    _, _, ref_dsa_lsb4 = resolve_ctas(
+        variant="dsa",
+        batch=1,
+        max_groups=256,
+        num_sms=188,
+        config=IsoIndexConfig(ref_wave_mult=12),
+        num_index_heads=64,
+        lsb_bits=4,
+    )
+    assert ref_dsa_lsb2 == 4 and ref_dsa_lsb4 == 16
 
 
 def test_isoindex_gauge_and_reference_math():
@@ -443,24 +569,6 @@ def test_isoindex_benchmark_call_refcount_and_no_owner_leak_cuda():
         c2.close()
 
 
-def test_isoindex_compile_key_distinct_by_config():
-    from b12x.attention.isoindex._preparation import _select_compile_key
-    from b12x.attention.isoindex._tuning import IsoIndexConfig, IsoIndexQuery
-
-    q = IsoIndexQuery(
-        variant="qsa",
-        num_index_heads=4,
-        group_size=4,
-        budget_groups=512,
-        lsb_bits=2,
-        max_batch=4,
-        max_groups=4096,
-    )
-    c0 = IsoIndexConfig(pass1_quad=False, filter_vec4=False, refine_cache_nc=False)
-    c1 = IsoIndexConfig(pass1_quad=True, filter_vec4=True, refine_cache_nc=True)
-    assert _select_compile_key(q, c0) != _select_compile_key(q, c1)
-
-
 def test_isoindex_multigpu_launch_device_and_stream_isolation(monkeypatch):
     import collections
     import contextlib
@@ -507,7 +615,15 @@ def test_isoindex_multigpu_launch_device_and_stream_isolation(monkeypatch):
     )
     monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
     monkeypatch.setattr(device_utils, "current_cuda_stream", fake_current_stream)
-    monkeypatch.setattr("b12x.preparation.get_active_sm_count", lambda _dev: 48)
+    observed_sm_calls = []
+
+    def fake_get_active_sm_count(dev, stream=None):
+        observed_sm_calls.append((str(dev), str(active_dev[0]), stream))
+        return 48
+
+    monkeypatch.setattr(
+        "b12x.preparation.get_active_sm_count", fake_get_active_sm_count
+    )
 
     q = IsoIndexQuery(
         variant="qsa",
@@ -557,3 +673,98 @@ def test_isoindex_multigpu_launch_device_and_stream_isolation(monkeypatch):
     assert all(dev == "cuda:1" and st == "stream_for_cuda:1" for dev, st in observed), (
         f"bad device/stream isolation: {observed}"
     )
+    assert observed_sm_calls == [("cuda:1", "cuda:1", "stream_for_cuda:1")]
+
+
+@pytest.mark.skipif(
+    not _cuda_enabled(),
+    reason="Requires SM120/SM121 CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
+)
+def test_isoindex_dsa_unaligned_max_groups_clamped_gb_and_narrow_block_table_cuda():
+    from b12x.attention import isoindex
+    from b12x.preparation import PreparationSession
+
+    torch.manual_seed(909)
+    dev = torch.device("cuda:0")
+    batch = 2
+    max_groups = 2307  # intentionally unaligned (% 4 != 0, % 64 != 0)
+    n_pages = (max_groups + PAGE_SIZE_GROUPS - 1) // PAGE_SIZE_GROUPS
+
+    caps = isoindex.Caps(
+        device=dev,
+        variant="dsa",
+        num_index_heads=64,
+        group_size=1,
+        budget_groups=2048,
+        lsb_bits=4,
+        max_batch=batch,
+        max_groups=max_groups,
+        signed_weights=True,
+    )
+    p = isoindex.plan(caps)
+    with PreparationSession(device=dev, autotune=False, compile_workers=1) as session:
+        p = session.prepare(
+            (p.request(name="dsa_edge", prepare_call=p._benchmark_call),)
+        ).plans["dsa_edge"]
+
+    k_comp = torch.randn((max_groups, D_IDX), device=dev, dtype=torch.bfloat16)
+    iq = torch.randn((batch, 64, D_IDX), device=dev, dtype=torch.bfloat16)
+    hw = torch.randn((batch, 64), device=dev, dtype=torch.float32) * 0.25 + 0.5
+    gauge = isoindex.IsoIndexGauge.identity(dev)
+    pool = isoindex.IsoIndexPagedPool.allocate(n_pages, 4, dev)
+    # Include an out-of-range slot and a negative slot to verify pack bounds guard
+    slots = torch.cat(
+        [
+            torch.arange(max_groups, device=dev, dtype=torch.int32),
+            torch.tensor(
+                [-1, n_pages * PAGE_SIZE_GROUPS + 7], device=dev, dtype=torch.int32
+            ),
+        ]
+    )
+    k_pack = torch.cat(
+        [k_comp, torch.zeros((2, D_IDX), device=dev, dtype=torch.bfloat16)], dim=0
+    )
+    isoindex.pack_groups(
+        p, pool=pool, gauge=gauge, k_in=k_pack, slot_mapping=slots, from_raw=False
+    )
+
+    # Exact-width block table (n_pages) + batch 1 has sequence_length > max_groups to verify G_b clamp
+    bt = (
+        torch.arange(n_pages, device=dev, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(batch, -1)
+        .contiguous()
+    )
+    qpos = torch.full((batch,), max_groups - 1, device=dev, dtype=torch.int64)
+    seqlens = torch.tensor(
+        [max_groups, max_groups + 50000], device=dev, dtype=torch.int32
+    )
+    out = torch.full((batch, 2048), -999, device=dev, dtype=torch.int32)
+    scratch = tuple(
+        torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        for spec in p.prepared.state.scratch_specs()
+    )
+    b = isoindex.bind(
+        p,
+        scratch=scratch,
+        pool=pool,
+        gauge=gauge,
+        index_query=iq,
+        head_weights=hw,
+        comp_block_table=bt,
+        query_positions=qpos,
+        sequence_lengths=seqlens,
+        selected_positions=out,
+    )
+    isoindex.run(b)
+    torch.cuda.synchronize(dev)
+
+    ref_scores = exact_relu_index_scores(iq, k_comp, head_weights=hw)
+    for row in range(batch):
+        got = out[row].tolist()
+        assert all(0 <= x < max_groups for x in got)
+        ref_top = set(torch.topk(ref_scores[row], 2048).indices.tolist())
+        recall = len(ref_top & set(got)) / 2048.0
+        assert recall >= 0.88, (
+            f"unaligned/clamped DSA64 row={row} Rec@2048={recall:.3f}"
+        )
