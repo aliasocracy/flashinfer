@@ -36,7 +36,7 @@ from ._tuning import (
 )
 from .reference import IsoIndexGauge, compute_nested_tables_cpu
 
-_COMPILE_VERSION = 2
+_COMPILE_VERSION = 3
 _TORCH_DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "uint8": torch.uint8,
     "float16": torch.float16,
@@ -44,7 +44,11 @@ _TORCH_DTYPE_BY_NAME: dict[str, torch.dtype] = {
 
 
 class IsoIndexPagedPool:
-    """Zero-copy paged MMA-lane 2+2b (16.5 B/tok) or 2+4b (24.5 B/tok) indexer pool."""
+    """Zero-copy paged MMA-lane 2+2b (16.5 B/tok) or 2+4b (24.5 B/tok) indexer pool.
+
+    All backing plane views must be contiguous, non-grad, and 8-byte aligned
+    (required by vectorized 64-bit LSB loads in 4-bit refinement).
+    """
 
     PAGE_SIZE_GROUPS = PAGE_SIZE_GROUPS
 
@@ -66,6 +70,10 @@ class IsoIndexPagedPool:
         for name, expected_shape, dt_name in plane_specs(num_pages, lsb_bits):
             t = planes[name]
             expected_dt = _TORCH_DTYPE_BY_NAME[dt_name]
+            if t.requires_grad:
+                raise ValueError(
+                    f"IsoIndexPagedPool plane {name!r} must not require grad"
+                )
             if (
                 t.device != dev
                 or t.dtype != expected_dt
@@ -75,6 +83,11 @@ class IsoIndexPagedPool:
                 raise ValueError(
                     f"IsoIndexPagedPool plane {name!r} mismatch: got "
                     f"shape={tuple(t.shape)} dtype={t.dtype} device={t.device}"
+                )
+            if t.data_ptr() % 8 != 0:
+                raise ValueError(
+                    f"IsoIndexPagedPool plane {name!r} must be 8-byte aligned, "
+                    f"got data_ptr={t.data_ptr()}"
                 )
         self.num_pages = num_pages
         self.lsb_bits = lsb_bits
@@ -165,6 +178,7 @@ def compile_isoindex_select(query_payload, config_payload, ordinal):
                     d_i32,
                 ),
                 Int32(1),
+                Int64(64),
                 Float32(1e-6),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
@@ -194,6 +208,8 @@ def compile_isoindex_select(query_payload, config_payload, ordinal):
                 Int32(4 if config.pass1_quad else 1),
                 Int64(64),
                 Int64(2),
+                Int64(4),
+                Int64(2),
                 Int32(1),
                 Float32(1.0),
                 stream,
@@ -217,6 +233,7 @@ def compile_isoindex_select(query_payload, config_payload, ordinal):
                 (d_u32, d_f32, d_i64, d_i64, d_i32, d_i32, d_i32, d_f32, d_i32),
                 Int32(1),
                 Int64(64),
+                Int64(1),
                 Int32(64),
                 Int32(1),
                 stream,
@@ -246,6 +263,8 @@ def compile_isoindex_select(query_payload, config_payload, ordinal):
                 ),
                 Int32(1),
                 Int64(2),
+                Int64(1),
+                Int64(2),
                 Int32(64),
                 Int32(1),
                 stream,
@@ -260,8 +279,11 @@ def compile_isoindex_select(query_payload, config_payload, ordinal):
             )
             tk = b12x_compile(
                 IsoIndexTopK512ExpandKernel(),
-                (d_i32, d_f32, d_i32, d_i64, d_i64, d_i32, d_i32, d_i32),
+                (d_i32, d_f32, d_i32, d_i32, d_i64, d_i64, d_i32, d_i32),
                 Int32(1),
+                Int64(2),
+                Int64(1),
+                Int64(2),
                 Int32(64),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
@@ -323,7 +345,7 @@ def compile_isoindex_select(query_payload, config_payload, ordinal):
             ),
         )
         p1 = b12x_compile(
-            DSAPass1Kernel(h_idx, gs, sw),
+            DSAPass1Kernel(h_idx, gs, bg, sw),
             (
                 d_u32,
                 d_u32,
@@ -341,13 +363,15 @@ def compile_isoindex_select(query_payload, config_payload, ordinal):
             Int32(1),
             Int64(64),
             Int64(4),
+            Int64(1),
+            Int64(4),
             Int32(1),
             Float32(1.0),
             stream,
             compile_spec=KernelCompileSpec.from_key(
                 "attention.isoindex.dsa.pass1",
                 _COMPILE_VERSION,
-                (("h_idx", h_idx), ("gs", gs), ("sw", sw)),
+                (("h_idx", h_idx), ("gs", gs), ("bg", bg), ("sw", sw)),
             ),
         )
         th = b12x_compile(
@@ -366,6 +390,7 @@ def compile_isoindex_select(query_payload, config_payload, ordinal):
             (d_u32, d_f32, d_i64, d_i64, d_i32, d_i32, d_i32, d_f32, d_i32),
             Int32(1),
             Int64(64),
+            Int64(1),
             Int32(64),
             Int32(1),
             stream,
@@ -394,6 +419,8 @@ def compile_isoindex_select(query_payload, config_payload, ordinal):
             ),
             Int32(1),
             Int64(4),
+            Int64(1),
+            Int64(4),
             Int32(64),
             Int32(1),
             stream,
@@ -405,8 +432,11 @@ def compile_isoindex_select(query_payload, config_payload, ordinal):
         )
         tk = b12x_compile(
             DSATopKExpandKernel(bg, gs, sw),
-            (d_i32, d_f32, d_i32, d_i64, d_i64, d_i32, d_i32, d_i32),
+            (d_i32, d_f32, d_i32, d_i32, d_i64, d_i64, d_i32, d_i32),
             Int32(1),
+            Int64(4),
+            Int64(1),
+            Int64(4),
             Int32(64),
             stream,
             compile_spec=KernelCompileSpec.from_key(
@@ -461,6 +491,7 @@ def compile_isoindex_pack(lsb_bits: int, ordinal: int):
                 ),
                 Int32(1),
                 Int64(PAGE_SIZE_GROUPS),
+                Int64(64),
                 Float32(1e-6),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
@@ -479,7 +510,6 @@ def scratch_specs(
     b = query.max_batch
     g = query.max_groups
     h = query.num_index_heads
-    bg = query.budget_groups
     specs: list[ScratchBufferSpec] = [
         ScratchBufferSpec(
             name="isoindex.q_tilde",
@@ -547,13 +577,6 @@ def scratch_specs(
         ScratchBufferSpec(
             name="isoindex.counters",
             shape=(b, 2),
-            dtype=torch.int32,
-            device=device,
-            alignment=16,
-        ),
-        ScratchBufferSpec(
-            name="isoindex.out_group_ids",
-            shape=(b, bg),
             dtype=torch.int32,
             device=device,
             alignment=16,
@@ -799,9 +822,9 @@ class PreparedIsoIndex:
                 )
             _check_tensor("rope_cos", rope_cos, device=dev, dtype=torch.float32)
             _check_tensor("rope_sin", rope_sin, device=dev, dtype=torch.float32)
-            if rope_cos.ndim != 2 or rope_cos.shape[1] != 32:
+            if rope_cos.ndim != 2 or rope_cos.shape[0] <= 0 or rope_cos.shape[1] != 32:
                 raise ValueError(
-                    f"rope_cos must have shape (max_seq, 32), got {tuple(rope_cos.shape)}"
+                    f"rope_cos must have shape (max_seq > 0, 32), got {tuple(rope_cos.shape)}"
                 )
             if rope_sin.shape != rope_cos.shape:
                 raise ValueError(
@@ -809,22 +832,32 @@ class PreparedIsoIndex:
                 )
 
         ws = _unpack_scratch(scratch, self.scratch_specs())
-        _check_no_alias(
-            "selected_positions",
-            selected_positions,
-            (
-                ("index_query", index_query),
-                ("pool.msb_u8", pool.msb_u8),
-                ("pool.lsb_u8", pool.lsb_u8),
-                ("pool.scale_s2", pool.scale_s2),
-                ("comp_block_table", comp_block_table),
-                ("query_positions", query_positions),
-                ("sequence_lengths", sequence_lengths),
-                ("head_weights", head_weights),
-                ("request_ids", request_ids),
-                *tuple((f"scratch[{k}]", v) for k, v in ws.items()),
-            ),
+        read_operands = (
+            ("index_query", index_query),
+            ("pool.msb_u8", pool.msb_u8),
+            ("pool.lsb_u8", pool.lsb_u8),
+            ("pool.scale_s2", pool.scale_s2),
+            ("comp_block_table", comp_block_table),
+            ("query_positions", query_positions),
+            ("sequence_lengths", sequence_lengths),
+            ("head_weights", head_weights),
+            ("request_ids", request_ids),
+            ("q_norm_w", q_norm_w),
+            ("rope_cos", rope_cos),
+            ("rope_sin", rope_sin),
+            ("gauge.mu_k_nope", gauge.mu_k_nope),
+            ("gauge.gq_rope", gauge.gq_rope),
+            ("gauge.gk_rope", gauge.gk_rope),
+            ("gauge.GQ_nope", gauge.GQ_nope),
+            ("gauge.GK_nope", gauge.GK_nope),
+            ("gauge.rad128", gauge.rad128),
         )
+        writables = (
+            ("selected_positions", selected_positions),
+            *tuple((f"scratch[{k}]", v) for k, v in ws.items()),
+        )
+        for idx, (w_name, w_tensor) in enumerate(writables):
+            _check_no_alias(w_name, w_tensor, read_operands + writables[idx + 1 :])
         return Binding(
             plan=plan,
             pool=pool,
@@ -854,7 +887,9 @@ class PreparedIsoIndex:
         cfg = self.config
         b = int(binding.index_query.shape[0])
         max_g = query.max_groups
+        num_reqs = int(binding.comp_block_table.shape[0])
         table_stride = int(binding.comp_block_table.shape[1])
+        num_pages = int(binding.pool.num_pages)
         req_ids = (
             self.identity_req_ids[:b]
             if binding.request_ids is None
@@ -882,6 +917,9 @@ class PreparedIsoIndex:
                 qw = self.dummy_f32 if binding.q_norm_w is None else binding.q_norm_w
                 rc = self.dummy_f32 if binding.rope_cos is None else binding.rope_cos
                 rs = self.dummy_f32 if binding.rope_sin is None else binding.rope_sin
+                rope_rows = (
+                    0 if binding.rope_cos is None else int(binding.rope_cos.shape[0])
+                )
                 run_compiled(
                     progs["prep"],
                     (
@@ -903,6 +941,7 @@ class PreparedIsoIndex:
                             tensor_ptr(ws["isoindex.counters"], Int32),
                         ),
                         Int32(b),
+                        Int64(rope_rows),
                         Float32(binding.rms_eps),
                         stream,
                     ),
@@ -926,6 +965,8 @@ class PreparedIsoIndex:
                         Int32(b),
                         Int64(max_g),
                         Int64(table_stride),
+                        Int64(num_reqs),
+                        Int64(num_pages),
                         Int32(ctas_p1),
                         Float32(binding.z_param),
                         stream,
@@ -959,6 +1000,7 @@ class PreparedIsoIndex:
                         ),
                         Int32(b),
                         Int64(max_g),
+                        Int64(num_reqs),
                         Int32(max_g),
                         Int32(ctas_flt),
                         stream,
@@ -983,6 +1025,8 @@ class PreparedIsoIndex:
                         ),
                         Int32(b),
                         Int64(table_stride),
+                        Int64(num_reqs),
+                        Int64(num_pages),
                         Int32(max_g),
                         Int32(ctas_ref),
                         stream,
@@ -995,13 +1039,16 @@ class PreparedIsoIndex:
                             tensor_ptr(ws["isoindex.cand_ids"], Int32),
                             tensor_ptr(ws["isoindex.cand_scores"], Float32),
                             tensor_ptr(ws["isoindex.counters"], Int32),
+                            tensor_ptr(binding.comp_block_table, Int32),
                             tensor_ptr(req_ids, Int64),
                             tensor_ptr(binding.query_positions, Int64),
                             tensor_ptr(binding.sequence_lengths, Int32),
-                            tensor_ptr(ws["isoindex.out_group_ids"], Int32),
                             tensor_ptr(binding.selected_positions, Int32),
                         ),
                         Int32(b),
+                        Int64(table_stride),
+                        Int64(num_reqs),
+                        Int64(num_pages),
                         Int32(max_g),
                         stream,
                     ),
@@ -1062,6 +1109,8 @@ class PreparedIsoIndex:
                         Int32(b),
                         Int64(max_g),
                         Int64(table_stride),
+                        Int64(num_reqs),
+                        Int64(num_pages),
                         Int32(ctas_p1),
                         Float32(binding.z_param),
                         stream,
@@ -1095,6 +1144,7 @@ class PreparedIsoIndex:
                         ),
                         Int32(b),
                         Int64(max_g),
+                        Int64(num_reqs),
                         Int32(max_g),
                         Int32(ctas_flt),
                         stream,
@@ -1120,6 +1170,8 @@ class PreparedIsoIndex:
                         ),
                         Int32(b),
                         Int64(table_stride),
+                        Int64(num_reqs),
+                        Int64(num_pages),
                         Int32(max_g),
                         Int32(ctas_ref),
                         stream,
@@ -1132,13 +1184,16 @@ class PreparedIsoIndex:
                             tensor_ptr(ws["isoindex.cand_ids"], Int32),
                             tensor_ptr(ws["isoindex.cand_scores"], Float32),
                             tensor_ptr(ws["isoindex.counters"], Int32),
+                            tensor_ptr(binding.comp_block_table, Int32),
                             tensor_ptr(req_ids, Int64),
                             tensor_ptr(binding.query_positions, Int64),
                             tensor_ptr(binding.sequence_lengths, Int32),
-                            tensor_ptr(ws["isoindex.out_group_ids"], Int32),
                             tensor_ptr(binding.selected_positions, Int32),
                         ),
                         Int32(b),
+                        Int64(table_stride),
+                        Int64(num_reqs),
+                        Int64(num_pages),
                         Int32(max_g),
                         stream,
                     ),
@@ -1178,6 +1233,10 @@ class PreparedIsoIndex:
         _check_tensor("k_in", k_in, device=dev, dtype=torch.bfloat16)
         _check_tensor("slot_mapping", slot_mapping, device=dev, dtype=torch.int32)
         if from_raw:
+            if self.query.group_size != 4:
+                raise ValueError(
+                    f"from_raw=True requires group_size=4, got {self.query.group_size}"
+                )
             if k_in.shape != (n_groups, 4, D_IDX):
                 raise ValueError(f"k_in shape must be ({n_groups}, 4, {D_IDX})")
             if (
@@ -1196,8 +1255,8 @@ class PreparedIsoIndex:
             if k_norm_w.shape != (D_IDX,):
                 raise ValueError(f"k_norm_w shape must be ({D_IDX},)")
             _check_tensor("rope_cos", rope_cos, device=dev, dtype=torch.float32)
-            if rope_cos.ndim != 2 or rope_cos.shape[1] != 32:
-                raise ValueError("rope_cos must have shape (max_seq, 32)")
+            if rope_cos.ndim != 2 or rope_cos.shape[0] <= 0 or rope_cos.shape[1] != 32:
+                raise ValueError("rope_cos must have shape (max_seq > 0, 32)")
             _check_tensor("rope_sin", rope_sin, device=dev, dtype=torch.float32)
             if rope_sin.ndim != 2 or rope_sin.shape[1] != 32:
                 raise ValueError("rope_sin must have shape (max_seq, 32)")
@@ -1211,6 +1270,7 @@ class PreparedIsoIndex:
         rc = self.dummy_f32 if rope_cos is None else rope_cos
         rs = self.dummy_f32 if rope_sin is None else rope_sin
         num_slots = Int64(pool.num_pages * PAGE_SIZE_GROUPS)
+        rope_rows = Int64(0 if rope_cos is None else int(rope_cos.shape[0]))
         with torch.cuda.device(dev):
             from b12x._lib.utils.device import current_cuda_stream
 
@@ -1236,6 +1296,7 @@ class PreparedIsoIndex:
                     ),
                     Int32(n_groups),
                     num_slots,
+                    rope_rows,
                     Float32(float(rms_eps)),
                     stream,
                 ),

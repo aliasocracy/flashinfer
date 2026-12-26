@@ -318,6 +318,11 @@ def fast_phi_Phi(z_in: Float32):
 # =============================================================================
 
 
+_UNMAPPED_LU_SENTINEL = (
+    0xFC00FC00  # FP16 (-inf, -inf); unreachable by finite [-65504, 65504] bounds
+)
+
+
 class IsoIndexPackKernel:
     def __init__(self, lsb_bits: int = 4, from_raw: bool = True):
         assert lsb_bits in (2, 4)
@@ -330,17 +335,25 @@ class IsoIndexPackKernel:
         ptrs: tuple,
         n_groups: Int32,
         num_slots: Int64,
+        rope_rows: Int64,
         rms_eps: Float32,
         stream: cuda.CUstream,
     ):
         # 1 warp (32 threads) per group, 4 warps (128 threads) per CTA!
         blocks = (n_groups + Int32(3)) // Int32(4)
-        self.kernel(ptrs, n_groups, num_slots, rms_eps).launch(
+        self.kernel(ptrs, n_groups, num_slots, rope_rows, rms_eps).launch(
             grid=(blocks, 1, 1), block=(128, 1, 1), stream=stream
         )
 
     @cute.kernel
-    def kernel(self, ptrs: tuple, n_groups: Int32, num_slots: Int64, rms_eps: Float32):
+    def kernel(
+        self,
+        ptrs: tuple,
+        n_groups: Int32,
+        num_slots: Int64,
+        rope_rows: Int64,
+        rms_eps: Float32,
+    ):
         (
             k_in,  # BF16: [n_groups, 4, 128] if from_raw else [n_groups, 128]
             group_pos,  # [n_groups] i64 (token start pos g*4 for RoPE; unused if not from_raw)
@@ -406,8 +419,11 @@ class IsoIndexPackKernel:
             sh_t[tid] = Float32(sub_thresh[tid.to(Int64)])
         cute.arch.sync_threads()
 
-        # Warp-uniform guard (all 32 lanes in warp share g_idx!)
+        # Warp-uniform guard (all 32 lanes in warp share g_idx and slot!)
+        slot = Int64(-1)
         if g_idx < n_groups:
+            slot = Int64(slot_mapping[g_idx.to(Int64)])
+        if (g_idx < n_groups) & (slot >= Int64(0)) & (slot < num_slots):
             w_off = warp * Int32(128)
             # 1. Load & (if from_raw) mean-4 -> Gemma RMSNorm -> partial RoPE
             v0, v1, v2, v3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
@@ -444,10 +460,13 @@ class IsoIndexPackKernel:
                     * inv_rms
                     * (Float32(1.0) + Float32(k_norm_w[(lane + Int32(96)).to(Int64)]))
                 )
-                # Partial RoPE on first 64 dims (pairs: lane, lane+32)
+                # Partial RoPE on first 64 dims (pairs: lane, lane+32); identity if gp OOB
                 gp = Int64(group_pos[g_idx.to(Int64)])
-                c_r = Float32(rope_cos[gp * Int64(32) + lane.to(Int64)])
-                s_r = Float32(rope_sin[gp * Int64(32) + lane.to(Int64)])
+                c_r = Float32(1.0)
+                s_r = Float32(0.0)
+                if (gp >= Int64(0)) & (gp < rope_rows):
+                    c_r = Float32(rope_cos[gp * Int64(32) + lane.to(Int64)])
+                    s_r = Float32(rope_sin[gp * Int64(32) + lane.to(Int64)])
                 rv0 = v0 * c_r - v1 * s_r
                 rv1 = v1 * c_r + v0 * s_r
                 v0, v1 = rv0, rv1
@@ -537,9 +556,7 @@ class IsoIndexPackKernel:
                 + ((lane >> Int32(4)) & Int32(1)) * Int32(16)
                 + ((lane >> Int32(2)) & Int32(3)) * Int32(4)
             )
-            slot = Int64(slot_mapping[g_idx.to(Int64)])
-
-            if (slot >= Int64(0)) & (slot < num_slots):
+            if True:
                 if lane == Int32(0):
                     scale_s2[slot] = s2_f16
 
@@ -592,13 +609,20 @@ class IsoIndexPrepKernel:
         self.apply_norm_rope = bool(apply_norm_rope)
 
     @cute.jit
-    def __call__(self, ptrs: tuple, B: Int32, rms_eps: Float32, stream: cuda.CUstream):
-        self.kernel(ptrs, rms_eps).launch(
+    def __call__(
+        self,
+        ptrs: tuple,
+        B: Int32,
+        rope_rows: Int64,
+        rms_eps: Float32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(ptrs, rope_rows, rms_eps).launch(
             grid=(B, 1, 1), block=(128, 1, 1), stream=stream
         )
 
     @cute.kernel
-    def kernel(self, ptrs: tuple, rms_eps: Float32):
+    def kernel(self, ptrs: tuple, rope_rows: Int64, rms_eps: Float32):
         (
             q_in,
             q_positions,
@@ -650,6 +674,7 @@ class IsoIndexPrepKernel:
             tid,
             h,
             lane,
+            rope_rows,
             rms_eps,
             g_sm,
             q_sm,
@@ -677,6 +702,7 @@ class IsoIndexPrepKernel:
         tid,
         h,
         lane,
+        rope_rows,
         rms_eps,
         g_sm,
         q_sm,
@@ -734,8 +760,11 @@ class IsoIndexPrepKernel:
             qnw2 = Float32(1.0) + Float32(q_norm_w[(lane + Int32(64)).to(Int64)])
             qnw3 = Float32(1.0) + Float32(q_norm_w[(lane + Int32(96)).to(Int64)])
             qp = Int64(q_positions[b.to(Int64)])
-            c_r = Float32(rope_cos[qp * Int64(32) + lane.to(Int64)])
-            s_r = Float32(rope_sin[qp * Int64(32) + lane.to(Int64)])
+            c_r = Float32(1.0)
+            s_r = Float32(0.0)
+            if (qp >= Int64(0)) & (qp < rope_rows):
+                c_r = Float32(rope_cos[qp * Int64(32) + lane.to(Int64)])
+                s_r = Float32(rope_sin[qp * Int64(32) + lane.to(Int64)])
             ss = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3
             for sh in cutlass.range_constexpr(5):
                 ss = ss + cute.arch.shuffle_sync_bfly(ss, offset=16 >> sh)
@@ -870,13 +899,15 @@ class IsoIndexPass1Kernel:
         B: Int32,
         lu_stride: Int64,
         table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
         ctas_per_req: Int32,
         z_param: Float32,
         stream: cuda.CUstream,
     ):
-        self.kernel(ptrs, lu_stride, table_stride, ctas_per_req, z_param).launch(
-            grid=(ctas_per_req, B, 1), block=(128, 1, 1), stream=stream
-        )
+        self.kernel(
+            ptrs, lu_stride, table_stride, num_reqs, num_pages, ctas_per_req, z_param
+        ).launch(grid=(ctas_per_req, B, 1), block=(128, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -884,6 +915,8 @@ class IsoIndexPass1Kernel:
         ptrs: tuple,
         lu_stride: Int64,
         table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
         ctas_per_req: Int32,
         z_param: Float32,
     ):
@@ -906,10 +939,13 @@ class IsoIndexPass1Kernel:
 
         # Per-query row `b` maps to request `req_id = request_ids[b]` (matches b12x Stage-2!)
         req_id = Int64(request_ids[b.to(Int64)])
-        q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
-        s_len = Int64(sequence_lengths[req_id])
-        eff_toks = q_cnt if q_cnt < s_len else s_len
-        G_b = (eff_toks // Int64(GROUP_SIZE)).to(Int32)
+        G_b = Int32(0)
+        if (req_id >= Int64(0)) & (req_id < num_reqs):
+            q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
+            s_len = Int64(sequence_lengths[req_id])
+            eff_toks = q_cnt if q_cnt < s_len else s_len
+            if eff_toks > Int64(0):
+                G_b = (eff_toks // Int64(GROUP_SIZE)).to(Int32)
         lu_cap = lu_stride.to(Int32)
         if G_b > lu_cap:
             G_b = lu_cap
@@ -996,19 +1032,20 @@ class IsoIndexPass1Kernel:
                     if pg_idx < table_stride
                     else Int64(-1)
                 )
+                page_ok = (page >= Int64(0)) & (page < num_pages)
                 p_off0 = (g0 & Int32(31)).to(Int64)
                 p_off1 = (g1 & Int32(31)).to(Int64)
                 p_base = page * Int64(32)
 
                 w0_lo, w0_hi = Uint32(0), Uint32(0)
                 w1_lo, w1_hi = Uint32(0), Uint32(0)
-                if (g0 < G_b) & (page >= Int64(0)):
+                if (g0 < G_b) & page_ok:
                     m0 = (p_base + p_off0) * Int64(8)
                     w0_lo = ld_global_cs_u32(msb_base_ptr + (m0 + t_col64) * Int64(4))
                     w0_hi = ld_global_cs_u32(
                         msb_base_ptr + (m0 + Int64(4) + t_col64) * Int64(4)
                     )
-                if (g1 < G_b) & (page >= Int64(0)):
+                if (g1 < G_b) & page_ok:
                     m1 = (p_base + p_off1) * Int64(8)
                     w1_lo = ld_global_cs_u32(msb_base_ptr + (m1 + t_col64) * Int64(4))
                     w1_hi = ld_global_cs_u32(
@@ -1018,7 +1055,7 @@ class IsoIndexPass1Kernel:
                 # Only t_col < 2 owns a group in the epilogue -> 4x fewer scale_s2 global loads!
                 s_own = Float32(0.0)
                 g_own = g0 if t_col == Int32(0) else g1
-                if (t_col < Int32(2)) & (g_own < G_b) & (page >= Int64(0)):
+                if (t_col < Int32(2)) & (g_own < G_b) & page_ok:
                     p_off_own = p_off0 if t_col == Int32(0) else p_off1
                     s_own = Float32(scale_s2[p_base + p_off_own])
 
@@ -1063,7 +1100,11 @@ class IsoIndexPass1Kernel:
                 p_d3 = cute.arch.shuffle_sync(d3, partner)
 
                 if t_col < Int32(2):
-                    if g_own < G_b:
+                    if (g_own < G_b) & (not page_ok):
+                        lu_scratch[lu_row + g_own.to(Int64)] = Uint32(
+                            _UNMAPPED_LU_SENTINEL
+                        )
+                    elif (g_own < G_b) & page_ok:
                         r_h0 = d0 if t_col == Int32(0) else p_d2
                         r_h1 = d1 if t_col == Int32(0) else p_d3
                         r_h2 = p_d0 if t_col == Int32(0) else d2
@@ -1210,14 +1251,23 @@ class IsoIndexPass1QuadKernel:
         B: Int32,
         lu_stride: Int64,
         table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
         ctas_per_quad: Int32,
         z_param: Float32,
         stream: cuda.CUstream,
     ):
         num_quads = (B + Int32(3)) // Int32(4)
-        self.kernel(ptrs, B, lu_stride, table_stride, ctas_per_quad, z_param).launch(
-            grid=(ctas_per_quad, num_quads, 1), block=(256, 1, 1), stream=stream
-        )
+        self.kernel(
+            ptrs,
+            B,
+            lu_stride,
+            table_stride,
+            num_reqs,
+            num_pages,
+            ctas_per_quad,
+            z_param,
+        ).launch(grid=(ctas_per_quad, num_quads, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def _epilogue_pair(
@@ -1229,6 +1279,7 @@ class IsoIndexPass1QuadKernel:
         s_own,
         g_own,
         G_my,
+        page_ok,
         is_g1,
         lane,
         z_param,
@@ -1248,7 +1299,9 @@ class IsoIndexPass1QuadKernel:
         p_d2 = cute.arch.shuffle_sync(d2, partner)
         p_d3 = cute.arch.shuffle_sync(d3, partner)
 
-        if g_own < G_my:
+        if (g_own < G_my) & (not page_ok):
+            lu_scratch[lu_row_my + g_own.to(Int64)] = Uint32(_UNMAPPED_LU_SENTINEL)
+        elif (g_own < G_my) & page_ok:
             r_h0 = d0 if is_g1 == Int32(0) else p_d2
             r_h1 = d1 if is_g1 == Int32(0) else p_d3
             r_h2 = p_d0 if is_g1 == Int32(0) else d2
@@ -1359,6 +1412,8 @@ class IsoIndexPass1QuadKernel:
         B: Int32,
         lu_stride: Int64,
         table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
         ctas_per_quad: Int32,
         z_param: Float32,
     ):
@@ -1389,37 +1444,49 @@ class IsoIndexPass1QuadKernel:
         r2, G2_all = Int64(-1), Int32(0)
         r3, G3_all = Int64(-1), Int32(0)
         if b0 < B:
-            r0 = Int64(request_ids[b0.to(Int64)])
-            qc = Int64(query_positions[b0.to(Int64)]) + Int64(1)
-            sl = Int64(sequence_lengths[r0])
-            gt = ((qc if qc < sl else sl) // Int64(GROUP_SIZE)).to(Int32)
-            if gt > lu_cap:
-                gt = lu_cap
-            G0_all = gt if gt > Int32(BUDGET_GROUPS) else Int32(0)
+            rt = Int64(request_ids[b0.to(Int64)])
+            if (rt >= Int64(0)) & (rt < num_reqs):
+                r0 = rt
+                qc = Int64(query_positions[b0.to(Int64)]) + Int64(1)
+                sl = Int64(sequence_lengths[r0])
+                et = qc if qc < sl else sl
+                gt = (et // Int64(GROUP_SIZE)).to(Int32) if et > Int64(0) else Int32(0)
+                if gt > lu_cap:
+                    gt = lu_cap
+                G0_all = gt if gt > Int32(BUDGET_GROUPS) else Int32(0)
         if b1 < B:
-            r1 = Int64(request_ids[b1.to(Int64)])
-            qc = Int64(query_positions[b1.to(Int64)]) + Int64(1)
-            sl = Int64(sequence_lengths[r1])
-            gt = ((qc if qc < sl else sl) // Int64(GROUP_SIZE)).to(Int32)
-            if gt > lu_cap:
-                gt = lu_cap
-            G1_all = gt if gt > Int32(BUDGET_GROUPS) else Int32(0)
+            rt = Int64(request_ids[b1.to(Int64)])
+            if (rt >= Int64(0)) & (rt < num_reqs):
+                r1 = rt
+                qc = Int64(query_positions[b1.to(Int64)]) + Int64(1)
+                sl = Int64(sequence_lengths[r1])
+                et = qc if qc < sl else sl
+                gt = (et // Int64(GROUP_SIZE)).to(Int32) if et > Int64(0) else Int32(0)
+                if gt > lu_cap:
+                    gt = lu_cap
+                G1_all = gt if gt > Int32(BUDGET_GROUPS) else Int32(0)
         if b2 < B:
-            r2 = Int64(request_ids[b2.to(Int64)])
-            qc = Int64(query_positions[b2.to(Int64)]) + Int64(1)
-            sl = Int64(sequence_lengths[r2])
-            gt = ((qc if qc < sl else sl) // Int64(GROUP_SIZE)).to(Int32)
-            if gt > lu_cap:
-                gt = lu_cap
-            G2_all = gt if gt > Int32(BUDGET_GROUPS) else Int32(0)
+            rt = Int64(request_ids[b2.to(Int64)])
+            if (rt >= Int64(0)) & (rt < num_reqs):
+                r2 = rt
+                qc = Int64(query_positions[b2.to(Int64)]) + Int64(1)
+                sl = Int64(sequence_lengths[r2])
+                et = qc if qc < sl else sl
+                gt = (et // Int64(GROUP_SIZE)).to(Int32) if et > Int64(0) else Int32(0)
+                if gt > lu_cap:
+                    gt = lu_cap
+                G2_all = gt if gt > Int32(BUDGET_GROUPS) else Int32(0)
         if b3 < B:
-            r3 = Int64(request_ids[b3.to(Int64)])
-            qc = Int64(query_positions[b3.to(Int64)]) + Int64(1)
-            sl = Int64(sequence_lengths[r3])
-            gt = ((qc if qc < sl else sl) // Int64(GROUP_SIZE)).to(Int32)
-            if gt > lu_cap:
-                gt = lu_cap
-            G3_all = gt if gt > Int32(BUDGET_GROUPS) else Int32(0)
+            rt = Int64(request_ids[b3.to(Int64)])
+            if (rt >= Int64(0)) & (rt < num_reqs):
+                r3 = rt
+                qc = Int64(query_positions[b3.to(Int64)]) + Int64(1)
+                sl = Int64(sequence_lengths[r3])
+                et = qc if qc < sl else sl
+                gt = (et // Int64(GROUP_SIZE)).to(Int32) if et > Int64(0) else Int32(0)
+                if gt > lu_cap:
+                    gt = lu_cap
+                G3_all = gt if gt > Int32(BUDGET_GROUPS) else Int32(0)
 
         G_m01 = G0_all if G0_all >= G1_all else G1_all
         G_m23 = G2_all if G2_all >= G3_all else G3_all
@@ -1607,13 +1674,14 @@ class IsoIndexPass1QuadKernel:
                             if pg_idx < table_stride
                             else Int64(-1)
                         )
+                        page_ok = (page >= Int64(0)) & (page < num_pages)
                         p_off0 = (g0 & Int32(31)).to(Int64)
                         p_off1 = (g1 & Int32(31)).to(Int64)
                         p_base = page * Int64(32)
 
                         w0_lo, w0_hi = Uint32(0), Uint32(0)
                         w1_lo, w1_hi = Uint32(0), Uint32(0)
-                        if (g0 < G_eff) & (page >= Int64(0)):
+                        if (g0 < G_eff) & page_ok:
                             m0 = (p_base + p_off0) * Int64(8)
                             w0_lo = ld_global_nc_u32(
                                 msb_base_ptr + (m0 + t_col64) * Int64(4)
@@ -1621,7 +1689,7 @@ class IsoIndexPass1QuadKernel:
                             w0_hi = ld_global_nc_u32(
                                 msb_base_ptr + (m0 + Int64(4) + t_col64) * Int64(4)
                             )
-                        if (g1 < G_eff) & (page >= Int64(0)):
+                        if (g1 < G_eff) & page_ok:
                             m1 = (p_base + p_off1) * Int64(8)
                             w1_lo = ld_global_nc_u32(
                                 msb_base_ptr + (m1 + t_col64) * Int64(4)
@@ -1632,7 +1700,7 @@ class IsoIndexPass1QuadKernel:
 
                         s_own = Float32(0.0)
                         g_own = g0 if is_g1 == Int32(0) else g1
-                        if (t_col < Int32(2)) & (g_own < G_eff) & (page >= Int64(0)):
+                        if (t_col < Int32(2)) & (g_own < G_eff) & page_ok:
                             p_off_own = p_off0 if is_g1 == Int32(0) else p_off1
                             s_own = Float32(scale_s2[p_base + p_off_own])
                         s_own = cute.arch.shuffle_sync(s_own, s_src_lane)
@@ -1704,6 +1772,7 @@ class IsoIndexPass1QuadKernel:
                                 s_own,
                                 g_own,
                                 G_my0,
+                                page_ok,
                                 is_g1,
                                 lane,
                                 z_param,
@@ -1726,6 +1795,7 @@ class IsoIndexPass1QuadKernel:
                                 s_own,
                                 g_own,
                                 G_my1,
+                                page_ok,
                                 is_g1,
                                 lane,
                                 z_param,
@@ -1926,17 +1996,23 @@ class IsoIndexFilterKernel:
         ptrs: tuple,
         B: Int32,
         lu_stride: Int64,
+        num_reqs: Int64,
         max_cands: Int32,
         ctas_per_req: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(ptrs, lu_stride, max_cands, ctas_per_req).launch(
+        self.kernel(ptrs, lu_stride, num_reqs, max_cands, ctas_per_req).launch(
             grid=(ctas_per_req, B, 1), block=(256, 1, 1), stream=stream
         )
 
     @cute.kernel
     def kernel(
-        self, ptrs: tuple, lu_stride: Int64, max_cands: Int32, ctas_per_req: Int32
+        self,
+        ptrs: tuple,
+        lu_stride: Int64,
+        num_reqs: Int64,
+        max_cands: Int32,
+        ctas_per_req: Int32,
     ):
         (
             lu_scratch,
@@ -1954,10 +2030,13 @@ class IsoIndexFilterKernel:
         tid, _, _ = cute.arch.thread_idx()
 
         req_id = Int64(request_ids[b.to(Int64)])
-        q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
-        s_len = Int64(sequence_lengths[req_id])
-        eff_toks = q_cnt if q_cnt < s_len else s_len
-        G_b = (eff_toks // Int64(GROUP_SIZE)).to(Int32)
+        G_b = Int32(0)
+        if (req_id >= Int64(0)) & (req_id < num_reqs):
+            q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
+            s_len = Int64(sequence_lengths[req_id])
+            eff_toks = q_cnt if q_cnt < s_len else s_len
+            if eff_toks > Int64(0):
+                G_b = (eff_toks // Int64(GROUP_SIZE)).to(Int32)
         lu_cap = lu_stride.to(Int32)
         if G_b > lu_cap:
             G_b = lu_cap
@@ -2015,28 +2094,28 @@ class IsoIndexFilterKernel:
                         )
 
                     is_c0, is_s0, L0 = Int32(0), Int32(0), Float32(0.0)
-                    if g0 < G_b:
+                    if (g0 < G_b) & (p0 != Uint32(_UNMAPPED_LU_SENTINEL)):
                         L0, U0 = unpack_half2_to_f32x2(p0)
                         if L0 > tau_hi:
                             is_c0 = Int32(1)
                         elif U0 >= tau_lo:
                             is_s0 = Int32(1)
                     is_c1, is_s1, L1 = Int32(0), Int32(0), Float32(0.0)
-                    if (g0 + Int32(1)) < G_b:
+                    if ((g0 + Int32(1)) < G_b) & (p1 != Uint32(_UNMAPPED_LU_SENTINEL)):
                         L1, U1 = unpack_half2_to_f32x2(p1)
                         if L1 > tau_hi:
                             is_c1 = Int32(1)
                         elif U1 >= tau_lo:
                             is_s1 = Int32(1)
                     is_c2, is_s2, L2 = Int32(0), Int32(0), Float32(0.0)
-                    if (g0 + Int32(2)) < G_b:
+                    if ((g0 + Int32(2)) < G_b) & (p2 != Uint32(_UNMAPPED_LU_SENTINEL)):
                         L2, U2 = unpack_half2_to_f32x2(p2)
                         if L2 > tau_hi:
                             is_c2 = Int32(1)
                         elif U2 >= tau_lo:
                             is_s2 = Int32(1)
                     is_c3, is_s3, L3 = Int32(0), Int32(0), Float32(0.0)
-                    if (g0 + Int32(3)) < G_b:
+                    if ((g0 + Int32(3)) < G_b) & (p3 != Uint32(_UNMAPPED_LU_SENTINEL)):
                         L3, U3 = unpack_half2_to_f32x2(p3)
                         if L3 > tau_hi:
                             is_c3 = Int32(1)
@@ -2138,7 +2217,7 @@ class IsoIndexFilterKernel:
                     )
 
                     is_c0, is_s0, L0 = Int32(0), Int32(0), Float32(0.0)
-                    if g0 < G_b:
+                    if (g0 < G_b) & (p0 != Uint32(_UNMAPPED_LU_SENTINEL)):
                         L0, U0 = unpack_half2_to_f32x2(p0)
                         if L0 > tau_hi:
                             is_c0 = Int32(1)
@@ -2146,7 +2225,7 @@ class IsoIndexFilterKernel:
                             is_s0 = Int32(1)
 
                     is_c1, is_s1, L1 = Int32(0), Int32(0), Float32(0.0)
-                    if g1 < G_b:
+                    if (g1 < G_b) & (p1 != Uint32(_UNMAPPED_LU_SENTINEL)):
                         L1, U1 = unpack_half2_to_f32x2(p1)
                         if L1 > tau_hi:
                             is_c1 = Int32(1)
@@ -2218,17 +2297,25 @@ class IsoIndexBalancedRefineKernel:
         ptrs: tuple,
         B: Int32,
         table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
         max_cands: Int32,
         ctas_per_req: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(ptrs, table_stride, max_cands, ctas_per_req).launch(
-            grid=(ctas_per_req, B, 1), block=(128, 1, 1), stream=stream
-        )
+        self.kernel(
+            ptrs, table_stride, num_reqs, num_pages, max_cands, ctas_per_req
+        ).launch(grid=(ctas_per_req, B, 1), block=(128, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
-        self, ptrs: tuple, table_stride: Int64, max_cands: Int32, ctas_per_req: Int32
+        self,
+        ptrs: tuple,
+        table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
+        max_cands: Int32,
+        ctas_per_req: Int32,
     ):
         (
             surv_ids,
@@ -2249,7 +2336,9 @@ class IsoIndexBalancedRefineKernel:
         tid, _, _ = cute.arch.thread_idx()
 
         req_id = Int64(request_ids[b.to(Int64)])
-        n_surv = Int32(counters[b.to(Int64) * Int64(2) + Int64(0)])
+        n_surv = Int32(0)
+        if (req_id >= Int64(0)) & (req_id < num_reqs):
+            n_surv = Int32(counters[b.to(Int64) * Int64(2) + Int64(0)])
         if n_surv > max_cands:
             n_surv = max_cands
 
@@ -2317,7 +2406,7 @@ class IsoIndexBalancedRefineKernel:
                         if pg_idx < table_stride
                         else Int64(-1)
                     )
-                    if page >= Int64(0):
+                    if (page >= Int64(0)) & (page < num_pages):
                         p_idx = page * Int64(32) + (g_s & Int32(31)).to(Int64)
                         if sub_lane == Int32(0):
                             sc = Float32(scale_s2[p_idx])
@@ -2434,7 +2523,12 @@ class IsoIndexBalancedRefineKernel:
                 # Warp-aggregated global atomic (1 atomic per warp instead of 4!)
                 valid_w = (
                     Int32(1)
-                    if ((s_idx < n_surv) & (sub_lane == Int32(0)) & (page >= Int64(0)))
+                    if (
+                        (s_idx < n_surv)
+                        & (sub_lane == Int32(0))
+                        & (page >= Int64(0))
+                        & (page < num_pages)
+                    )
                     else Int32(0)
                 )
                 m_w = ballot_sync_all(valid_w)
@@ -2467,21 +2561,37 @@ class IsoIndexBalancedRefineKernel:
 
 class IsoIndexTopK512ExpandKernel:
     @cute.jit
-    def __call__(self, ptrs: tuple, B: Int32, max_cands: Int32, stream: cuda.CUstream):
-        self.kernel(ptrs, max_cands).launch(
+    def __call__(
+        self,
+        ptrs: tuple,
+        B: Int32,
+        table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
+        max_cands: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(ptrs, table_stride, num_reqs, num_pages, max_cands).launch(
             grid=(B, 1, 1), block=(256, 1, 1), stream=stream
         )
 
     @cute.kernel
-    def kernel(self, ptrs: tuple, max_cands: Int32):
+    def kernel(
+        self,
+        ptrs: tuple,
+        table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
+        max_cands: Int32,
+    ):
         (
             cand_ids,
             cand_scores,
             counters,
+            comp_bt,
             request_ids,
             query_positions,
             sequence_lengths,
-            out_group_ids,
             selected_positions,
         ) = ptrs
 
@@ -2492,35 +2602,91 @@ class IsoIndexTopK512ExpandKernel:
         lane_mask = (Uint32(1) << lane.to(Uint32)) - Uint32(1)
 
         req_id = Int64(request_ids[b.to(Int64)])
-        q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
-        s_len = Int64(sequence_lengths[req_id])
-        eff_toks = (q_cnt if q_cnt < s_len else s_len).to(Int32)
+        req_valid = (req_id >= Int64(0)) & (req_id < num_reqs)
+        eff_toks = Int32(0)
+        if req_valid:
+            q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
+            s_len = Int64(sequence_lengths[req_id])
+            et64 = q_cnt if q_cnt < s_len else s_len
+            if et64 > Int64(0):
+                eff_toks = et64.to(Int32)
         G_b_raw = eff_toks // Int32(GROUP_SIZE)
         G_b = G_b_raw if G_b_raw <= max_cands else max_cands
+        n_tail = (
+            (eff_toks - G_b_raw * Int32(GROUP_SIZE))
+            if (req_valid & (G_b_raw <= max_cands))
+            else Int32(0)
+        )
+        if n_tail < Int32(0):
+            n_tail = Int32(0)
+        if n_tail >= Int32(GROUP_SIZE):
+            n_tail = Int32(GROUP_SIZE - 1)
 
-        o_grp_row = b.to(Int64) * Int64(BUDGET_GROUPS)
         sel_row = b.to(Int64) * Int64(SELECTION_WIDTH)
 
-        # Unfinished tail tokens [G_b_raw*4 .. eff_toks - 1] (up to 3 slots at [2048..2050])
-        if tid < Int32(3):
-            t_tok = G_b_raw * Int32(GROUP_SIZE) + tid
-            selected_positions[
-                sel_row + Int64(BUDGET_GROUPS * GROUP_SIZE) + tid.to(Int64)
-            ] = t_tok if t_tok < eff_toks else Int32(-1)
+        alloc = cutlass.memory.SmemAllocator()
+        sh_bits = alloc.allocate_tensor(
+            Uint32, cute.make_layout((4096,)), byte_alignment=16
+        )
+        sh_ids = alloc.allocate_tensor(
+            Int32, cute.make_layout((4096,)), byte_alignment=16
+        )
+        sh_hist = alloc.allocate_tensor(
+            Int32, cute.make_layout((256,)), byte_alignment=16
+        )
+        sh_hist_addr = smem_ptr_to_u32(sh_hist.iterator)
+        sh_wsum = alloc.allocate_tensor(
+            Int32, cute.make_layout((8,)), byte_alignment=16
+        )
+        sh_wgt = alloc.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
+        sh_weq = alloc.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
+        sh_state = alloc.allocate_tensor(
+            Int32, cute.make_layout((4,)), byte_alignment=16
+        )
 
-        # Fast-path: G_b <= 512 (short sequences <= 2051 tokens -> select ALL causal groups!)
+        # Fast-path: G_b <= 512 (inactive row -> G_b=0 -> all -1; short row -> compact mapped groups + contiguous tail)
         if G_b <= Int32(BUDGET_GROUPS):
+            bt_row = req_id * table_stride
+            out_base = Int32(0)
             for part in cutlass.range_constexpr(2):
-                pos = tid + Int32(part * 256)
-                gid = pos if pos < G_b else Int32(-1)
-                out_group_ids[o_grp_row + pos.to(Int64)] = gid
-                base_t = pos * Int32(GROUP_SIZE)
-                for r in cutlass.range_constexpr(4):
-                    selected_positions[sel_row + (base_t + Int32(r)).to(Int64)] = (
-                        (gid * Int32(GROUP_SIZE) + Int32(r))
-                        if gid >= Int32(0)
-                        else Int32(-1)
-                    )
+                g = tid + Int32(part * 256)
+                is_mapped = Int32(0)
+                if req_valid & (g < G_b):
+                    pg_idx = (g // Int32(32)).to(Int64)
+                    if pg_idx < table_stride:
+                        pg = Int64(comp_bt[bt_row + pg_idx])
+                        if (pg >= Int64(0)) & (pg < num_pages):
+                            is_mapped = Int32(1)
+                mm = ballot_sync_all(is_mapped)
+                if lane == Int32(0):
+                    sh_wsum[warp] = popc_u32(mm)
+                cute.arch.sync_threads()
+                w_before = Int32(0)
+                part_tot = Int32(0)
+                for w in cutlass.range_constexpr(8):
+                    cw = Int32(sh_wsum[w])
+                    if Int32(w) < warp:
+                        w_before = w_before + cw
+                    part_tot = part_tot + cw
+                if is_mapped != Int32(0):
+                    out_pos = out_base + w_before + popc_u32(mm & lane_mask)
+                    base_t = out_pos * Int32(GROUP_SIZE)
+                    for r in cutlass.range_constexpr(4):
+                        selected_positions[sel_row + (base_t + Int32(r)).to(Int64)] = (
+                            g * Int32(GROUP_SIZE) + Int32(r)
+                        )
+                out_base = out_base + part_tot
+                cute.arch.sync_threads()
+
+            tail_start = out_base * Int32(GROUP_SIZE)
+            if tid < n_tail:
+                selected_positions[sel_row + (tail_start + tid).to(Int64)] = (
+                    G_b_raw * Int32(GROUP_SIZE) + tid
+                )
+            fill_col = tail_start + n_tail + tid
+            while fill_col < Int32(SELECTION_WIDTH):
+                selected_positions[sel_row + fill_col.to(Int64)] = Int32(-1)
+                fill_col = fill_col + Int32(256)
         else:
             N = Int32(counters[b.to(Int64) * Int64(2) + Int64(1)])
             if N > max_cands:
@@ -2528,165 +2694,71 @@ class IsoIndexTopK512ExpandKernel:
             c_row = b.to(Int64) * max_cands.to(Int64)
 
             if N <= Int32(BUDGET_GROUPS):
-                # Defensive fallback: copy all N candidates and pad remaining slots with -1 (Audit C3!)
                 for part in cutlass.range_constexpr(2):
                     pos = tid + Int32(part * 256)
-                    gid = (
-                        Int32(cand_ids[c_row + pos.to(Int64)]) if pos < N else Int32(-1)
+                    if pos < N:
+                        gid = Int32(cand_ids[c_row + pos.to(Int64)])
+                        base_t = pos * Int32(GROUP_SIZE)
+                        for r in cutlass.range_constexpr(4):
+                            selected_positions[
+                                sel_row + (base_t + Int32(r)).to(Int64)
+                            ] = gid * Int32(GROUP_SIZE) + Int32(r)
+                tail_start = N * Int32(GROUP_SIZE)
+                if tid < n_tail:
+                    selected_positions[sel_row + (tail_start + tid).to(Int64)] = (
+                        G_b_raw * Int32(GROUP_SIZE) + tid
                     )
-                    out_group_ids[o_grp_row + pos.to(Int64)] = gid
-                    base_t = pos * Int32(GROUP_SIZE)
-                    for r in cutlass.range_constexpr(4):
-                        selected_positions[sel_row + (base_t + Int32(r)).to(Int64)] = (
-                            (gid * Int32(GROUP_SIZE) + Int32(r))
-                            if gid >= Int32(0)
-                            else Int32(-1)
-                        )
+                fill_col = tail_start + n_tail + tid
+                while fill_col < Int32(SELECTION_WIDTH):
+                    selected_positions[sel_row + fill_col.to(Int64)] = Int32(-1)
+                    fill_col = fill_col + Int32(256)
             else:
-                alloc = cutlass.memory.SmemAllocator()
-                sh_bits = alloc.allocate_tensor(
-                    Uint32, cute.make_layout((4096,)), byte_alignment=16
-                )
-                sh_ids = alloc.allocate_tensor(
-                    Int32, cute.make_layout((4096,)), byte_alignment=16
-                )
-                sh_hist = alloc.allocate_tensor(
-                    Int32, cute.make_layout((256,)), byte_alignment=16
-                )
-                sh_hist_addr = smem_ptr_to_u32(sh_hist.iterator)
-                sh_wsum = alloc.allocate_tensor(
-                    Int32, cute.make_layout((8,)), byte_alignment=16
-                )
-                sh_wgt = alloc.allocate_tensor(
-                    Int32, cute.make_layout((8,)), byte_alignment=16
-                )
-                sh_weq = alloc.allocate_tensor(
-                    Int32, cute.make_layout((8,)), byte_alignment=16
-                )
-                sh_state = alloc.allocate_tensor(
-                    Int32, cute.make_layout((4,)), byte_alignment=16
-                )
-
-                use_smem = Int32(1) if N <= Int32(4096) else Int32(0)
+                if tid < Int32(3):
+                    t_tok = G_b_raw * Int32(GROUP_SIZE) + tid
+                    selected_positions[
+                        sel_row + Int64(BUDGET_GROUPS * GROUP_SIZE) + tid.to(Int64)
+                    ] = t_tok if ((tid < n_tail) & (t_tok < eff_toks)) else Int32(-1)
 
                 sh_hist[tid] = Int32(0)
                 if tid == Int32(0):
                     sh_state[0] = Int32(0)
                     sh_state[1] = Int32(BUDGET_GROUPS)
+                use_smem = Int32(1) if N <= Int32(4096) else Int32(0)
                 cute.arch.sync_threads()
 
-                # Exact 4-pass 8-bit MSB radix select; when N <= 4096, issue 4x-unrolled
-                # overlapped loads of BOTH cand_scores and cand_ids into SMEM on pass 0!
+                if use_smem != Int32(0):
+                    i = tid
+                    while i < N:
+                        sc = Float32(cand_scores[c_row + i.to(Int64)])
+                        bits = f32_to_raw_bits(fmax_f32(sc, Float32(0.0)))
+                        sh_bits[i] = bits
+                        sh_ids[i] = Int32(cand_ids[c_row + i.to(Int64)])
+                        b0_bin = ((bits >> Uint32(24)) & Uint32(0xFF)).to(Int32)
+                        red_add_shared_i32(sh_hist_addr + b0_bin * Int32(4), Int32(1))
+                        i = i + Int32(256)
+                else:
+                    i = tid
+                    while i < N:
+                        sc = Float32(cand_scores[c_row + i.to(Int64)])
+                        bits = f32_to_raw_bits(fmax_f32(sc, Float32(0.0)))
+                        b0_bin = ((bits >> Uint32(24)) & Uint32(0xFF)).to(Int32)
+                        red_add_shared_i32(sh_hist_addr + b0_bin * Int32(4), Int32(1))
+                        i = i + Int32(256)
+
                 for p in cutlass.range_constexpr(4):
-                    shift = Int32(24 - p * 8)
-                    mask_py = (
-                        ((0xFFFFFFFF << (32 - p * 8)) & 0xFFFFFFFF) if p > 0 else 0
-                    )
-                    prefix_mask = Uint32(mask_py)
+                    shift = Int32(24 - 8 * p)
                     prefix_val = Uint32(sh_state[0])
                     rem = Int32(sh_state[1])
-
-                    if cutlass.const_expr(p == 0):
-                        if use_smem != Int32(0):
-                            base_i = Int32(0)
-                            while base_i < N:
-                                i0 = base_i + tid
-                                i1 = i0 + Int32(256)
-                                i2 = i0 + Int32(512)
-                                i3 = i0 + Int32(768)
-                                # Fire 8 independent coalesced loads (4 scores + 4 ids) in flight simultaneously!
-                                sc0 = (
-                                    Float32(cand_scores[c_row + i0.to(Int64)])
-                                    if i0 < N
-                                    else Float32(0.0)
-                                )
-                                sc1 = (
-                                    Float32(cand_scores[c_row + i1.to(Int64)])
-                                    if i1 < N
-                                    else Float32(0.0)
-                                )
-                                sc2 = (
-                                    Float32(cand_scores[c_row + i2.to(Int64)])
-                                    if i2 < N
-                                    else Float32(0.0)
-                                )
-                                sc3 = (
-                                    Float32(cand_scores[c_row + i3.to(Int64)])
-                                    if i3 < N
-                                    else Float32(0.0)
-                                )
-                                id0 = (
-                                    Int32(cand_ids[c_row + i0.to(Int64)])
-                                    if i0 < N
-                                    else Int32(-1)
-                                )
-                                id1 = (
-                                    Int32(cand_ids[c_row + i1.to(Int64)])
-                                    if i1 < N
-                                    else Int32(-1)
-                                )
-                                id2 = (
-                                    Int32(cand_ids[c_row + i2.to(Int64)])
-                                    if i2 < N
-                                    else Int32(-1)
-                                )
-                                id3 = (
-                                    Int32(cand_ids[c_row + i3.to(Int64)])
-                                    if i3 < N
-                                    else Int32(-1)
-                                )
-                                if i0 < N:
-                                    b0 = f32_to_raw_bits(fmax_f32(sc0, Float32(0.0)))
-                                    sh_bits[i0] = b0
-                                    sh_ids[i0] = id0
-                                    red_add_shared_i32(
-                                        sh_hist_addr
-                                        + ((b0 >> Uint32(24)) & Uint32(0xFF)).to(Int32)
-                                        * Int32(4),
-                                        Int32(1),
-                                    )
-                                if i1 < N:
-                                    b1 = f32_to_raw_bits(fmax_f32(sc1, Float32(0.0)))
-                                    sh_bits[i1] = b1
-                                    sh_ids[i1] = id1
-                                    red_add_shared_i32(
-                                        sh_hist_addr
-                                        + ((b1 >> Uint32(24)) & Uint32(0xFF)).to(Int32)
-                                        * Int32(4),
-                                        Int32(1),
-                                    )
-                                if i2 < N:
-                                    b2 = f32_to_raw_bits(fmax_f32(sc2, Float32(0.0)))
-                                    sh_bits[i2] = b2
-                                    sh_ids[i2] = id2
-                                    red_add_shared_i32(
-                                        sh_hist_addr
-                                        + ((b2 >> Uint32(24)) & Uint32(0xFF)).to(Int32)
-                                        * Int32(4),
-                                        Int32(1),
-                                    )
-                                if i3 < N:
-                                    b3 = f32_to_raw_bits(fmax_f32(sc3, Float32(0.0)))
-                                    sh_bits[i3] = b3
-                                    sh_ids[i3] = id3
-                                    red_add_shared_i32(
-                                        sh_hist_addr
-                                        + ((b3 >> Uint32(24)) & Uint32(0xFF)).to(Int32)
-                                        * Int32(4),
-                                        Int32(1),
-                                    )
-                                base_i = base_i + Int32(1024)
-                        else:
-                            i = tid
-                            while i < N:
-                                sc = Float32(cand_scores[c_row + i.to(Int64)])
-                                bits = f32_to_raw_bits(fmax_f32(sc, Float32(0.0)))
-                                bucket = ((bits >> Uint32(24)) & Uint32(0xFF)).to(Int32)
-                                red_add_shared_i32(
-                                    sh_hist_addr + bucket * Int32(4), Int32(1)
-                                )
-                                i = i + Int32(256)
-                    else:
+                    if cutlass.const_expr(p > 0):
+                        prefix_mask = (
+                            Uint32(0xFF000000)
+                            if cutlass.const_expr(p == 1)
+                            else (
+                                Uint32(0xFFFF0000)
+                                if cutlass.const_expr(p == 2)
+                                else Uint32(0xFFFFFF00)
+                            )
+                        )
                         if use_smem != Int32(0):
                             i = tid
                             while i < N:
@@ -2738,8 +2810,7 @@ class IsoIndexTopK512ExpandKernel:
                         sh_state[0] = (
                             prefix_val | (desc_bin.to(Uint32) << shift.to(Uint32))
                         ).to(Int32)
-                    if cutlass.const_expr(p < 3):
-                        sh_hist[tid] = Int32(0)
+                    sh_hist[tid] = Int32(0)
                     cute.arch.sync_threads()
 
                 thresh_bits = Uint32(sh_state[0])
@@ -2776,18 +2847,140 @@ class IsoIndexTopK512ExpandKernel:
                     sh_weq[warp] = nt
                 cute.arch.sync_threads()
 
-                gt_before, eq_before, total_gt = Int32(0), Int32(0), Int32(0)
+                gt_before, eq_before, total_gt, total_eq = (
+                    Int32(0),
+                    Int32(0),
+                    Int32(0),
+                    Int32(0),
+                )
                 for w in cutlass.range_constexpr(8):
                     c_g = Int32(sh_wgt[w])
+                    c_e = Int32(sh_weq[w])
                     total_gt = total_gt + c_g
+                    total_eq = total_eq + c_e
                     if Int32(w) < warp:
                         gt_before = gt_before + c_g
-                        eq_before = eq_before + Int32(sh_weq[w])
+                        eq_before = eq_before + c_e
                 need_eq = Int32(BUDGET_GROUPS) - total_gt
+
+                # Deterministic ascending group-ID tie-breaker when cutoff ties exceed need_eq
+                gid_cutoff = Uint32(0xFFFFFFFF)
+                if (need_eq > Int32(0)) & (total_eq > need_eq):
+                    if tid == Int32(0):
+                        sh_state[0] = Int32(0)
+                        sh_state[1] = need_eq
+                    cute.arch.sync_threads()
+                    for p in cutlass.range_constexpr(4):
+                        shift = Int32(24 - 8 * p)
+                        prefix_val = Uint32(sh_state[0])
+                        rem_g = Int32(sh_state[1])
+                        prefix_mask = (
+                            Uint32(0)
+                            if cutlass.const_expr(p == 0)
+                            else (
+                                Uint32(0xFF000000)
+                                if cutlass.const_expr(p == 1)
+                                else (
+                                    Uint32(0xFFFF0000)
+                                    if cutlass.const_expr(p == 2)
+                                    else Uint32(0xFFFFFF00)
+                                )
+                            )
+                        )
+                        i = tid
+                        while i < N:
+                            bits = (
+                                Uint32(sh_bits[i])
+                                if (use_smem != Int32(0))
+                                else f32_to_raw_bits(
+                                    fmax_f32(
+                                        Float32(cand_scores[c_row + i.to(Int64)]),
+                                        Float32(0.0),
+                                    )
+                                )
+                            )
+                            if bits == thresh_bits:
+                                g_u = (
+                                    Uint32(sh_ids[i])
+                                    if (use_smem != Int32(0))
+                                    else Uint32(cand_ids[c_row + i.to(Int64)])
+                                )
+                                if (g_u & prefix_mask) == prefix_val:
+                                    bucket = (
+                                        (g_u >> shift.to(Uint32)) & Uint32(0xFF)
+                                    ).to(Int32)
+                                    red_add_shared_i32(
+                                        sh_hist_addr + bucket * Int32(4), Int32(1)
+                                    )
+                            i = i + Int32(256)
+                        cute.arch.sync_threads()
+
+                        asc_bin = tid
+                        my_cnt = Int32(sh_hist[asc_bin])
+                        wp = my_cnt
+                        for sh in cutlass.range_constexpr(5):
+                            d = Int32(1 << sh)
+                            src = lane - d if lane >= d else Int32(0)
+                            t = cute.arch.shuffle_sync(wp, src)
+                            if lane >= d:
+                                wp = wp + t
+                        if lane == Int32(31):
+                            sh_wsum[warp] = wp
+                        cute.arch.sync_threads()
+
+                        w_before = Int32(0)
+                        for w in cutlass.range_constexpr(8):
+                            if Int32(w) < warp:
+                                w_before = w_before + Int32(sh_wsum[w])
+                        tot_incl = w_before + wp
+                        tot_excl = tot_incl - my_cnt
+                        if (tot_excl < rem_g) & (tot_incl >= rem_g):
+                            sh_state[1] = rem_g - tot_excl
+                            sh_state[0] = (
+                                prefix_val | (asc_bin.to(Uint32) << shift.to(Uint32))
+                            ).to(Int32)
+                        sh_hist[tid] = Int32(0)
+                        cute.arch.sync_threads()
+
+                    gid_cutoff = Uint32(sh_state[0])
+                    nt_sel = Int32(0)
+                    for t in cutlass.range(tiles):
+                        col = w_start + t * Int32(32) + lane
+                        if col < N:
+                            bits = (
+                                Uint32(sh_bits[col])
+                                if (use_smem != Int32(0))
+                                else f32_to_raw_bits(
+                                    fmax_f32(
+                                        Float32(cand_scores[c_row + col.to(Int64)]),
+                                        Float32(0.0),
+                                    )
+                                )
+                            )
+                            if bits == thresh_bits:
+                                g_u = (
+                                    Uint32(sh_ids[col])
+                                    if (use_smem != Int32(0))
+                                    else Uint32(cand_ids[c_row + col.to(Int64)])
+                                )
+                                if g_u <= gid_cutoff:
+                                    nt_sel = nt_sel + Int32(1)
+                    for sh in cutlass.range_constexpr(5):
+                        nt_sel = nt_sel + cute.arch.shuffle_sync_bfly(
+                            nt_sel, offset=16 >> sh
+                        )
+                    if lane == Int32(0):
+                        sh_weq[warp] = nt_sel
+                    cute.arch.sync_threads()
+                    eq_before = Int32(0)
+                    for w in cutlass.range_constexpr(8):
+                        if Int32(w) < warp:
+                            eq_before = eq_before + Int32(sh_weq[w])
 
                 for t in cutlass.range(tiles):
                     col = w_start + t * Int32(32) + lane
                     is_g, is_e = Int32(0), Int32(0)
+                    gid_cur = Int32(0)
                     if col < N:
                         bits = (
                             Uint32(sh_bits[col])
@@ -2801,8 +2994,19 @@ class IsoIndexTopK512ExpandKernel:
                         )
                         if bits > thresh_bits:
                             is_g = Int32(1)
-                        elif bits == thresh_bits:
-                            is_e = Int32(1)
+                            gid_cur = (
+                                Int32(sh_ids[col])
+                                if (use_smem != Int32(0))
+                                else Int32(cand_ids[c_row + col.to(Int64)])
+                            )
+                        elif (bits == thresh_bits) & (need_eq > Int32(0)):
+                            gid_cur = (
+                                Int32(sh_ids[col])
+                                if (use_smem != Int32(0))
+                                else Int32(cand_ids[c_row + col.to(Int64)])
+                            )
+                            if Uint32(gid_cur) <= gid_cutoff:
+                                is_e = Int32(1)
                     mg = ballot_sync_all(is_g)
                     me = ballot_sync_all(is_e)
                     pos = Int32(-1)
@@ -2816,17 +3020,11 @@ class IsoIndexTopK512ExpandKernel:
                             pos = total_gt + erank
 
                     if pos >= Int32(0):
-                        gid = (
-                            Int32(sh_ids[col])
-                            if (use_smem != Int32(0))
-                            else Int32(cand_ids[c_row + col.to(Int64)])
-                        )
-                        out_group_ids[o_grp_row + pos.to(Int64)] = gid
                         base_t = pos * Int32(GROUP_SIZE)
                         for r in cutlass.range_constexpr(4):
                             selected_positions[
                                 sel_row + (base_t + Int32(r)).to(Int64)
-                            ] = gid * Int32(GROUP_SIZE) + Int32(r)
+                            ] = gid_cur * Int32(GROUP_SIZE) + Int32(r)
 
                     gt_before = gt_before + popc_u32(mg)
                     eq_before = eq_before + popc_u32(me)

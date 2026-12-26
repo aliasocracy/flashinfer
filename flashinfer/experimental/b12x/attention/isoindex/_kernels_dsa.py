@@ -238,6 +238,11 @@ def _unpack_2p2_byte_to_fp8x4(sh_lut_u8, mb: Uint32, lb: Uint32) -> Uint32:
 # =============================================================================
 # Kernel 1a: DSAPrepKernel — Parallel grid=(H_IDX, B, 1) (1 CTA per head -> ~4 us!)
 # =============================================================================
+_UNMAPPED_LU_SENTINEL = (
+    0xFC00FC00  # FP16 (-inf, -inf); unreachable by finite [-65504, 65504] bounds
+)
+
+
 class DSAPrepKernel:
     def __init__(self, H_IDX: int):
         assert H_IDX in (4, 16, 32, 64)
@@ -507,11 +512,15 @@ class DSAPrepFinalizeKernel:
 # Kernel 2: DSAPass1Kernel (Multi-Head FP8-MMA + Zero-ex2 ALU Bachelier + Factored TC Stein)
 # =============================================================================
 class DSAPass1Kernel:
-    def __init__(self, H_IDX: int, GROUP_SIZE: int, signed_weights: bool):
+    def __init__(
+        self, H_IDX: int, GROUP_SIZE: int, BUDGET_GROUPS: int, signed_weights: bool
+    ):
         assert H_IDX in (4, 16, 32, 64)
         assert GROUP_SIZE in (1, 4)
+        assert BUDGET_GROUPS in (512, 1024, 2048)
         self.H_IDX = H_IDX
         self.GROUP_SIZE = GROUP_SIZE
+        self.BUDGET_GROUPS = BUDGET_GROUPS
         self.signed_weights = signed_weights
 
     @cute.jit
@@ -521,13 +530,15 @@ class DSAPass1Kernel:
         B: Int32,
         max_groups: Int64,
         table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
         ctas_per_b: Int32,
         z_param: Float32,
         stream: cuda.CUstream,
     ):
-        self.kernel(ptrs, max_groups, table_stride, ctas_per_b, z_param).launch(
-            grid=(ctas_per_b, B, 1), block=(256, 1, 1), stream=stream
-        )
+        self.kernel(
+            ptrs, max_groups, table_stride, num_reqs, num_pages, ctas_per_b, z_param
+        ).launch(grid=(ctas_per_b, B, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -535,6 +546,8 @@ class DSAPass1Kernel:
         ptrs: tuple,
         max_groups: Int64,
         table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
         ctas_per_b: Int32,
         z_param: Float32,
     ):
@@ -567,10 +580,13 @@ class DSAPass1Kernel:
         qlane = lane % Int32(4)
 
         req_id = Int64(request_ids[b.to(Int64)])
-        q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
-        s_len = Int64(sequence_lengths[req_id])
-        eff_toks = q_cnt if q_cnt < s_len else s_len
-        G_b = (eff_toks // Int64(GS)).to(Int32)
+        G_b = Int32(0)
+        if (req_id >= Int64(0)) & (req_id < num_reqs):
+            q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
+            s_len = Int64(sequence_lengths[req_id])
+            eff_toks = q_cnt if q_cnt < s_len else s_len
+            if eff_toks > Int64(0):
+                G_b = (eff_toks // Int64(GS)).to(Int32)
         if G_b > max_groups.to(Int32):
             G_b = max_groups.to(Int32)
 
@@ -689,8 +705,9 @@ class DSAPass1Kernel:
 
         g_tile = (cta_id * Int32(8) + warp) * Int32(16)
         tile_stride = ctas_per_b * Int32(128)
+        run_pass1 = G_b > Int32(self.BUDGET_GROUPS)
 
-        while g_tile < G_b:
+        while run_pass1 & (g_tile < G_b):
             g0 = g_tile + quad
             g1 = g_tile + Int32(8) + quad
             v0 = g0 < G_b
@@ -710,15 +727,17 @@ class DSAPass1Kernel:
             )
             o0 = g0 % Int32(PAGE_SIZE_GROUPS)
             o1 = g1 % Int32(PAGE_SIZE_GROUPS)
+            p0_ok = v0 & (p0 >= Int32(0)) & (p0.to(Int64) < num_pages)
+            p1_ok = v1 & (p1 >= Int32(0)) & (p1.to(Int64) < num_pages)
 
             s2_0 = (
                 Float32(scale_s2[p0.to(Int64) * Int64(PAGE_SIZE_GROUPS) + o0.to(Int64)])
-                if (v0 & (p0 >= Int32(0)))
+                if p0_ok
                 else Float32(0.0)
             )
             s2_1 = (
                 Float32(scale_s2[p1.to(Int64) * Int64(PAGE_SIZE_GROUPS) + o1.to(Int64)])
-                if (v1 & (p1 >= Int32(0)))
+                if p1_ok
                 else Float32(0.0)
             )
             e2_0 = Float32(DERIVED_E2_RATIO) * s2_0
@@ -739,28 +758,28 @@ class DSAPass1Kernel:
                 ld_global_cs_u32(
                     msb_base_addr + (row0_off + qlane.to(Int64)) * Int64(4)
                 )
-                if (v0 & (p0 >= Int32(0)))
+                if p0_ok
                 else Uint32(0)
             )
             w0_hi = (
                 ld_global_cs_u32(
                     msb_base_addr + (row0_off + (qlane + Int32(4)).to(Int64)) * Int64(4)
                 )
-                if (v0 & (p0 >= Int32(0)))
+                if p0_ok
                 else Uint32(0)
             )
             w1_lo = (
                 ld_global_cs_u32(
                     msb_base_addr + (row1_off + qlane.to(Int64)) * Int64(4)
                 )
-                if (v1 & (p1 >= Int32(0)))
+                if p1_ok
                 else Uint32(0)
             )
             w1_hi = (
                 ld_global_cs_u32(
                     msb_base_addr + (row1_off + (qlane + Int32(4)).to(Int64)) * Int64(4)
                 )
-                if (v1 & (p1 >= Int32(0)))
+                if p1_ok
                 else Uint32(0)
             )
 
@@ -1172,7 +1191,9 @@ class DSAPass1Kernel:
                 gram_r1 = fmax_f32(gram_r1, Float32(0.0)) * e2_1 * e2_1
 
             if qlane == Int32(0):
-                if v0:
+                if v0 & (not p0_ok):
+                    lu_scratch[lu_row + g0.to(Int64)] = Uint32(_UNMAPPED_LU_SENTINEL)
+                elif p0_ok:
                     sig0 = sqrt_approx_ftz(fmax_f32(gram_r0 + beta_r0, Float32(0.0)))
                     if cutlass.const_expr(SIGNED):
                         L0 = fmin_f32(
@@ -1200,7 +1221,9 @@ class DSAPass1Kernel:
                     red_add_shared_i32(sh_hL_addr + bL0 * Int32(4), Int32(1))
                     red_add_shared_i32(sh_hU_addr + bU0 * Int32(4), Int32(1))
             if qlane == Int32(1):
-                if v1:
+                if v1 & (not p1_ok):
+                    lu_scratch[lu_row + g1.to(Int64)] = Uint32(_UNMAPPED_LU_SENTINEL)
+                elif p1_ok:
                     sig1 = sqrt_approx_ftz(fmax_f32(gram_r1 + beta_r1, Float32(0.0)))
                     if cutlass.const_expr(SIGNED):
                         L1 = fmin_f32(
@@ -1362,17 +1385,23 @@ class DSAFilterKernel:
         ptrs: tuple,
         B: Int32,
         max_groups: Int64,
+        num_reqs: Int64,
         max_cands: Int32,
         ctas_per_b: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(ptrs, max_groups, max_cands, ctas_per_b).launch(
+        self.kernel(ptrs, max_groups, num_reqs, max_cands, ctas_per_b).launch(
             grid=(ctas_per_b, B, 1), block=(256, 1, 1), stream=stream
         )
 
     @cute.kernel
     def kernel(
-        self, ptrs: tuple, max_groups: Int64, max_cands: Int32, ctas_per_b: Int32
+        self,
+        ptrs: tuple,
+        max_groups: Int64,
+        num_reqs: Int64,
+        max_cands: Int32,
+        ctas_per_b: Int32,
     ):
         (
             lu_scratch,
@@ -1398,10 +1427,13 @@ class DSAFilterKernel:
         sh_ws = alloc.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
 
         req_id = Int64(request_ids[b.to(Int64)])
-        q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
-        s_len = Int64(sequence_lengths[req_id])
-        eff_toks = q_cnt if q_cnt < s_len else s_len
-        G_b = (eff_toks // Int64(GS)).to(Int32)
+        G_b = Int32(0)
+        if (req_id >= Int64(0)) & (req_id < num_reqs):
+            q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
+            s_len = Int64(sequence_lengths[req_id])
+            eff_toks = q_cnt if q_cnt < s_len else s_len
+            if eff_toks > Int64(0):
+                G_b = (eff_toks // Int64(GS)).to(Int32)
         if G_b > max_groups.to(Int32):
             G_b = max_groups.to(Int32)
 
@@ -1440,14 +1472,18 @@ class DSAFilterKernel:
                 L2, U2 = unpack_half2_to_f32x2(p2)
                 L3, U3 = unpack_half2_to_f32x2(p3)
 
-                c0 = Int32(1) if (in_b & (L0 > tau_U)) else Int32(0)
-                s0 = Int32(1) if (in_b & (c0 == Int32(0)) & (U0 >= tau_L)) else Int32(0)
-                c1 = Int32(1) if (in_b & (L1 > tau_U)) else Int32(0)
-                s1 = Int32(1) if (in_b & (c1 == Int32(0)) & (U1 >= tau_L)) else Int32(0)
-                c2 = Int32(1) if (in_b & (L2 > tau_U)) else Int32(0)
-                s2 = Int32(1) if (in_b & (c2 == Int32(0)) & (U2 >= tau_L)) else Int32(0)
-                c3 = Int32(1) if (in_b & (L3 > tau_U)) else Int32(0)
-                s3 = Int32(1) if (in_b & (c3 == Int32(0)) & (U3 >= tau_L)) else Int32(0)
+                ok0 = in_b & (p0 != Uint32(_UNMAPPED_LU_SENTINEL))
+                ok1 = in_b & (p1 != Uint32(_UNMAPPED_LU_SENTINEL))
+                ok2 = in_b & (p2 != Uint32(_UNMAPPED_LU_SENTINEL))
+                ok3 = in_b & (p3 != Uint32(_UNMAPPED_LU_SENTINEL))
+                c0 = Int32(1) if (ok0 & (L0 > tau_U)) else Int32(0)
+                s0 = Int32(1) if (ok0 & (c0 == Int32(0)) & (U0 >= tau_L)) else Int32(0)
+                c1 = Int32(1) if (ok1 & (L1 > tau_U)) else Int32(0)
+                s1 = Int32(1) if (ok1 & (c1 == Int32(0)) & (U1 >= tau_L)) else Int32(0)
+                c2 = Int32(1) if (ok2 & (L2 > tau_U)) else Int32(0)
+                s2 = Int32(1) if (ok2 & (c2 == Int32(0)) & (U2 >= tau_L)) else Int32(0)
+                c3 = Int32(1) if (ok3 & (L3 > tau_U)) else Int32(0)
+                s3 = Int32(1) if (ok3 & (c3 == Int32(0)) & (U3 >= tau_L)) else Int32(0)
 
                 mc0, mc1, mc2, mc3 = (
                     ballot_sync_all(c0),
@@ -1556,11 +1592,12 @@ class DSAFilterKernel:
                 L_val = Float32(0.0)
                 if g_t < G_b:
                     pk = Uint32(lu_scratch[b.to(Int64) * max_groups + g_t.to(Int64)])
-                    L_val, U_val = unpack_half2_to_f32x2(pk)
-                    if L_val > tau_U:
-                        is_cert = Int32(1)
-                    elif U_val >= tau_L:
-                        is_surv = Int32(1)
+                    if pk != Uint32(_UNMAPPED_LU_SENTINEL):
+                        L_val, U_val = unpack_half2_to_f32x2(pk)
+                        if L_val > tau_U:
+                            is_cert = Int32(1)
+                        elif U_val >= tau_L:
+                            is_surv = Int32(1)
                 mc = ballot_sync_all(is_cert)
                 ms = ballot_sync_all(is_surv)
                 nc = popc_u32(mc)
@@ -1601,17 +1638,25 @@ class DSABalancedRefineKernel:
         ptrs: tuple,
         B: Int32,
         table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
         max_cands: Int32,
         ctas_per_b: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(ptrs, table_stride, max_cands, ctas_per_b).launch(
-            grid=(ctas_per_b, B, 1), block=(128, 1, 1), stream=stream
-        )
+        self.kernel(
+            ptrs, table_stride, num_reqs, num_pages, max_cands, ctas_per_b
+        ).launch(grid=(ctas_per_b, B, 1), block=(128, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
-        self, ptrs: tuple, table_stride: Int64, max_cands: Int32, ctas_per_b: Int32
+        self,
+        ptrs: tuple,
+        table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
+        max_cands: Int32,
+        ctas_per_b: Int32,
     ):
         (
             surv_ids,
@@ -1642,11 +1687,12 @@ class DSABalancedRefineKernel:
         qlane = lane % Int32(4)
         lane_mask = (Uint32(1) << lane.to(Uint32)) - Uint32(1)
 
-        n_surv = Int32(counters[b.to(Int64) * Int64(2)])
+        req_id = Int64(request_ids[b.to(Int64)])
+        n_surv = Int32(0)
+        if (req_id >= Int64(0)) & (req_id < num_reqs):
+            n_surv = Int32(counters[b.to(Int64) * Int64(2)])
         if n_surv > max_cands:
             n_surv = max_cands
-
-        req_id = Int64(request_ids[b.to(Int64)])
         bt_row = req_id * table_stride
         c_row = b.to(Int64) * max_cands.to(Int64)
         cnt_cand_addr = counters.toint() + b.to(Int64) * Int64(8) + Int64(4)
@@ -1720,8 +1766,8 @@ class DSABalancedRefineKernel:
                 )
                 o0 = g0 % Int32(PAGE_SIZE_GROUPS)
                 o1 = g1 % Int32(PAGE_SIZE_GROUPS)
-                ok0 = v0 & (p0 >= Int32(0))
-                ok1 = v1 & (p1 >= Int32(0))
+                ok0 = v0 & (p0 >= Int32(0)) & (p0.to(Int64) < num_pages)
+                ok1 = v1 & (p1 >= Int32(0)) & (p1.to(Int64) < num_pages)
 
                 slot0 = p0.to(Int64) * Int64(PAGE_SIZE_GROUPS) + o0.to(Int64)
                 slot1 = p1.to(Int64) * Int64(PAGE_SIZE_GROUPS) + o1.to(Int64)
@@ -2006,7 +2052,7 @@ class DSABalancedRefineKernel:
                         if pg_idx < table_stride
                         else Int32(-1)
                     )
-                    if pg >= Int32(0):
+                    if (pg >= Int32(0)) & (pg.to(Int64) < num_pages):
                         og = g % Int32(PAGE_SIZE_GROUPS)
                         slot = pg.to(Int64) * Int64(PAGE_SIZE_GROUPS) + og.to(Int64)
                         s2 = Float32(scale_s2[slot])
@@ -2417,7 +2463,12 @@ class DSABalancedRefineKernel:
                             dot + Float32(sh_bh[h]), Float32(0.0)
                         )
 
-                if (s_idx < n_surv) & (pg >= Int32(0)) & (slane == Int32(0)):
+                if (
+                    (s_idx < n_surv)
+                    & (pg >= Int32(0))
+                    & (pg.to(Int64) < num_pages)
+                    & (slane == Int32(0))
+                ):
                     pos_w = atomic_add_global_i32(cnt_cand_addr, Int32(1))
                     if pos_w < max_cands:
                         cand_ids[c_row + pos_w.to(Int64)] = g
@@ -2430,28 +2481,44 @@ class DSABalancedRefineKernel:
 # =============================================================================
 class DSATopKExpandKernel:
     def __init__(self, BUDGET_GROUPS: int, GROUP_SIZE: int, signed_weights: bool):
-        assert BUDGET_GROUPS in (512, 2048)
+        assert BUDGET_GROUPS in (512, 1024, 2048)
         assert GROUP_SIZE in (1, 4)
         self.BUDGET_GROUPS = BUDGET_GROUPS
         self.GROUP_SIZE = GROUP_SIZE
         self.signed_weights = signed_weights
 
     @cute.jit
-    def __call__(self, ptrs: tuple, B: Int32, max_cands: Int32, stream: cuda.CUstream):
-        self.kernel(ptrs, max_cands).launch(
+    def __call__(
+        self,
+        ptrs: tuple,
+        B: Int32,
+        table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
+        max_cands: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(ptrs, table_stride, num_reqs, num_pages, max_cands).launch(
             grid=(B, 1, 1), block=(512, 1, 1), stream=stream
         )
 
     @cute.kernel
-    def kernel(self, ptrs: tuple, max_cands: Int32):
+    def kernel(
+        self,
+        ptrs: tuple,
+        table_stride: Int64,
+        num_reqs: Int64,
+        num_pages: Int64,
+        max_cands: Int32,
+    ):
         (
             cand_ids,
             cand_scores,
             counters,
+            comp_block_table,
             request_ids,
             query_positions,
             sequence_lengths,
-            out_group_ids,
             selected_positions,
         ) = ptrs
 
@@ -2467,33 +2534,93 @@ class DSATopKExpandKernel:
         lane_mask = (Uint32(1) << lane.to(Uint32)) - Uint32(1)
 
         req_id = Int64(request_ids[b.to(Int64)])
-        q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
-        s_len = Int64(sequence_lengths[req_id])
-        eff_toks = (q_cnt if q_cnt < s_len else s_len).to(Int32)
+        req_valid = (req_id >= Int64(0)) & (req_id < num_reqs)
+        eff_toks = Int32(0)
+        if req_valid:
+            q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
+            s_len = Int64(sequence_lengths[req_id])
+            et64 = q_cnt if q_cnt < s_len else s_len
+            if et64 > Int64(0):
+                eff_toks = et64.to(Int32)
         G_b_raw = eff_toks // Int32(GS)
         G_b = G_b_raw if G_b_raw <= max_cands else max_cands
+        n_tail = Int32(0)
+        if cutlass.const_expr(GS > 1):
+            if req_valid & (G_b_raw <= max_cands):
+                n_tail = eff_toks - G_b_raw * Int32(GS)
+                if n_tail < Int32(0):
+                    n_tail = Int32(0)
+                if n_tail >= Int32(GS):
+                    n_tail = Int32(GS - 1)
 
-        o_grp_row = b.to(Int64) * Int64(K)
         sel_row = b.to(Int64) * Int64(SEL_W)
 
-        if cutlass.const_expr(GS > 1):
-            if tid < Int32(GS - 1):
-                t_tok = G_b_raw * Int32(GS) + tid
-                selected_positions[sel_row + Int64(K * GS) + tid.to(Int64)] = (
-                    t_tok if t_tok < eff_toks else Int32(-1)
-                )
+        SMEM_CAP = 23552  # 92 KB u32 ordered-bit cache (fits <99 KB SM120 SMEM; covers 100% of L64K..256K!)
+        alloc = cutlass.memory.SmemAllocator()
+        sh_hist = alloc.allocate_tensor(
+            Int32, cute.make_layout((256,)), byte_alignment=16
+        )
+        sh_hist_addr = smem_ptr_to_u32(sh_hist.iterator)
+        sh_wsum = alloc.allocate_tensor(
+            Int32, cute.make_layout((8,)), byte_alignment=16
+        )
+        sh_wgt = alloc.allocate_tensor(
+            Int32, cute.make_layout((16,)), byte_alignment=16
+        )
+        sh_weq = alloc.allocate_tensor(
+            Int32, cute.make_layout((16,)), byte_alignment=16
+        )
+        sh_state = alloc.allocate_tensor(
+            Int32, cute.make_layout((4,)), byte_alignment=16
+        )
+        sh_bits = alloc.allocate_tensor(
+            Uint32, cute.make_layout((SMEM_CAP,)), byte_alignment=16
+        )
 
         PARTS = K // 512
         if G_b <= Int32(K):
+            bt_row = req_id * table_stride
+            out_base = Int32(0)
             for part in cutlass.range_constexpr(PARTS):
-                pos = tid + Int32(part * 512)
-                gid = pos if pos < G_b else Int32(-1)
-                out_group_ids[o_grp_row + pos.to(Int64)] = gid
-                base_t = pos * Int32(GS)
-                for r in cutlass.range_constexpr(GS):
-                    selected_positions[sel_row + (base_t + Int32(r)).to(Int64)] = (
-                        (gid * Int32(GS) + Int32(r)) if gid >= Int32(0) else Int32(-1)
+                g = tid + Int32(part * 512)
+                is_mapped = Int32(0)
+                if req_valid & (g < G_b):
+                    pg_idx = (g // Int32(PAGE_SIZE_GROUPS)).to(Int64)
+                    if pg_idx < table_stride:
+                        pg = Int64(comp_block_table[bt_row + pg_idx])
+                        if (pg >= Int64(0)) & (pg < num_pages):
+                            is_mapped = Int32(1)
+                mm = ballot_sync_all(is_mapped)
+                if lane == Int32(0):
+                    sh_wgt[warp] = popc_u32(mm)
+                cute.arch.sync_threads()
+                w_before = Int32(0)
+                part_tot = Int32(0)
+                for w in cutlass.range_constexpr(16):
+                    cw = Int32(sh_wgt[w])
+                    if Int32(w) < warp:
+                        w_before = w_before + cw
+                    part_tot = part_tot + cw
+                if is_mapped != Int32(0):
+                    out_pos = out_base + w_before + popc_u32(mm & lane_mask)
+                    base_t = out_pos * Int32(GS)
+                    for r in cutlass.range_constexpr(GS):
+                        selected_positions[sel_row + (base_t + Int32(r)).to(Int64)] = (
+                            g * Int32(GS) + Int32(r)
+                        )
+                out_base = out_base + part_tot
+                cute.arch.sync_threads()
+
+            tail_start = out_base * Int32(GS)
+            if cutlass.const_expr(GS > 1):
+                if tid < n_tail:
+                    selected_positions[sel_row + (tail_start + tid).to(Int64)] = (
+                        G_b_raw * Int32(GS) + tid
                     )
+            fill_col = tail_start + n_tail + tid
+            while fill_col < Int32(SEL_W):
+                selected_positions[sel_row + fill_col.to(Int64)] = Int32(-1)
+                fill_col = fill_col + Int32(512)
         else:
             N = Int32(counters[b.to(Int64) * Int64(2) + Int64(1)])
             if N > max_cands:
@@ -2503,39 +2630,32 @@ class DSATopKExpandKernel:
             if N <= Int32(K):
                 for part in cutlass.range_constexpr(PARTS):
                     pos = tid + Int32(part * 512)
-                    gid = (
-                        Int32(cand_ids[c_row + pos.to(Int64)]) if pos < N else Int32(-1)
-                    )
-                    out_group_ids[o_grp_row + pos.to(Int64)] = gid
-                    base_t = pos * Int32(GS)
-                    for r in cutlass.range_constexpr(GS):
-                        selected_positions[sel_row + (base_t + Int32(r)).to(Int64)] = (
-                            (gid * Int32(GS) + Int32(r))
-                            if gid >= Int32(0)
+                    if pos < N:
+                        gid = Int32(cand_ids[c_row + pos.to(Int64)])
+                        base_t = pos * Int32(GS)
+                        for r in cutlass.range_constexpr(GS):
+                            selected_positions[
+                                sel_row + (base_t + Int32(r)).to(Int64)
+                            ] = gid * Int32(GS) + Int32(r)
+                tail_start = N * Int32(GS)
+                if cutlass.const_expr(GS > 1):
+                    if tid < n_tail:
+                        selected_positions[sel_row + (tail_start + tid).to(Int64)] = (
+                            G_b_raw * Int32(GS) + tid
+                        )
+                fill_col = tail_start + n_tail + tid
+                while fill_col < Int32(SEL_W):
+                    selected_positions[sel_row + fill_col.to(Int64)] = Int32(-1)
+                    fill_col = fill_col + Int32(512)
+            else:
+                if cutlass.const_expr(GS > 1):
+                    if tid < Int32(GS - 1):
+                        t_tok = G_b_raw * Int32(GS) + tid
+                        selected_positions[sel_row + Int64(K * GS) + tid.to(Int64)] = (
+                            t_tok
+                            if ((tid < n_tail) & (t_tok < eff_toks))
                             else Int32(-1)
                         )
-            else:
-                SMEM_CAP = 23552  # 92 KB u32 ordered-bit cache (fits <99 KB SM120 SMEM; covers 100% of L64K..256K!)
-                alloc = cutlass.memory.SmemAllocator()
-                sh_hist = alloc.allocate_tensor(
-                    Int32, cute.make_layout((256,)), byte_alignment=16
-                )
-                sh_hist_addr = smem_ptr_to_u32(sh_hist.iterator)
-                sh_wsum = alloc.allocate_tensor(
-                    Int32, cute.make_layout((8,)), byte_alignment=16
-                )
-                sh_wgt = alloc.allocate_tensor(
-                    Int32, cute.make_layout((16,)), byte_alignment=16
-                )
-                sh_weq = alloc.allocate_tensor(
-                    Int32, cute.make_layout((16,)), byte_alignment=16
-                )
-                sh_state = alloc.allocate_tensor(
-                    Int32, cute.make_layout((4,)), byte_alignment=16
-                )
-                sh_bits = alloc.allocate_tensor(
-                    Uint32, cute.make_layout((SMEM_CAP,)), byte_alignment=16
-                )
 
                 use_smem = N <= Int32(SMEM_CAP)
                 if tid < Int32(256):
@@ -2545,22 +2665,13 @@ class DSATopKExpandKernel:
                     sh_state[1] = Int32(K)
                 cute.arch.sync_threads()
 
-                # Pass 0: 128-bit coalesced vec4 loads when 16B-aligned (2048 floats/CTA iter) -> convert ONCE + cache in sh_bits!
-                cs_row_addr = cand_scores.toint() + c_row * Int64(4)
-                use_v4 = (cs_row_addr & Int64(15)) == Int64(0)
-                n4_end = (N // Int32(4)) * Int32(4) if use_v4 else Int32(0)
                 if use_smem:
-                    i4 = tid * Int32(4)
-                    while i4 < n4_end:
-                        u0, u1, u2, u3 = ld_global_v4_u32(
-                            cs_row_addr + i4.to(Int64) * Int64(4)
-                        )
-                        s0, s1, s2, s3 = (
-                            u32_as_f32(u0),
-                            u32_as_f32(u1),
-                            u32_as_f32(u2),
-                            u32_as_f32(u3),
-                        )
+                    i = tid * Int32(4)
+                    while i + Int32(3) < N:
+                        s0 = Float32(cand_scores[c_row + i.to(Int64)])
+                        s1 = Float32(cand_scores[c_row + (i + Int32(1)).to(Int64)])
+                        s2 = Float32(cand_scores[c_row + (i + Int32(2)).to(Int64)])
+                        s3 = Float32(cand_scores[c_row + (i + Int32(3)).to(Int64)])
                         b0 = (
                             f32_to_ordered_u32(s0)
                             if cutlass.const_expr(SIGNED)
@@ -2581,10 +2692,10 @@ class DSATopKExpandKernel:
                             if cutlass.const_expr(SIGNED)
                             else f32_to_raw_bits(fmax_f32(s3, Float32(0.0)))
                         )
-                        sh_bits[i4] = b0
-                        sh_bits[i4 + Int32(1)] = b1
-                        sh_bits[i4 + Int32(2)] = b2
-                        sh_bits[i4 + Int32(3)] = b3
+                        sh_bits[i] = b0
+                        sh_bits[i + Int32(1)] = b1
+                        sh_bits[i + Int32(2)] = b2
+                        sh_bits[i + Int32(3)] = b3
                         red_add_shared_i32(
                             sh_hist_addr
                             + ((b0 >> Uint32(24)) & Uint32(0xFF)).to(Int32) * Int32(4),
@@ -2605,145 +2716,55 @@ class DSATopKExpandKernel:
                             + ((b3 >> Uint32(24)) & Uint32(0xFF)).to(Int32) * Int32(4),
                             Int32(1),
                         )
-                        i4 = i4 + Int32(2048)
-                    idx_t = n4_end + tid
-                    while idx_t < N:
-                        s0 = Float32(cand_scores[c_row + idx_t.to(Int64)])
-                        b0 = (
-                            f32_to_ordered_u32(s0)
+                        i = i + Int32(2048)
+                    j = (N // Int32(4)) * Int32(4) + tid
+                    if j < N:
+                        sj = Float32(cand_scores[c_row + j.to(Int64)])
+                        bj = (
+                            f32_to_ordered_u32(sj)
                             if cutlass.const_expr(SIGNED)
-                            else f32_to_raw_bits(fmax_f32(s0, Float32(0.0)))
+                            else f32_to_raw_bits(fmax_f32(sj, Float32(0.0)))
                         )
-                        sh_bits[idx_t] = b0
+                        sh_bits[j] = bj
                         red_add_shared_i32(
                             sh_hist_addr
-                            + ((b0 >> Uint32(24)) & Uint32(0xFF)).to(Int32) * Int32(4),
+                            + ((bj >> Uint32(24)) & Uint32(0xFF)).to(Int32) * Int32(4),
                             Int32(1),
                         )
-                        idx_t = idx_t + Int32(512)
                 else:
-                    i4 = tid * Int32(4)
-                    while i4 < n4_end:
-                        u0, u1, u2, u3 = ld_global_v4_u32(
-                            cs_row_addr + i4.to(Int64) * Int64(4)
-                        )
-                        s0, s1, s2, s3 = (
-                            u32_as_f32(u0),
-                            u32_as_f32(u1),
-                            u32_as_f32(u2),
-                            u32_as_f32(u3),
-                        )
-                        b0 = (
-                            f32_to_ordered_u32(s0)
+                    i = tid
+                    while i < N:
+                        sc = Float32(cand_scores[c_row + i.to(Int64)])
+                        bits = (
+                            f32_to_ordered_u32(sc)
                             if cutlass.const_expr(SIGNED)
-                            else f32_to_raw_bits(fmax_f32(s0, Float32(0.0)))
-                        )
-                        b1 = (
-                            f32_to_ordered_u32(s1)
-                            if cutlass.const_expr(SIGNED)
-                            else f32_to_raw_bits(fmax_f32(s1, Float32(0.0)))
-                        )
-                        b2 = (
-                            f32_to_ordered_u32(s2)
-                            if cutlass.const_expr(SIGNED)
-                            else f32_to_raw_bits(fmax_f32(s2, Float32(0.0)))
-                        )
-                        b3 = (
-                            f32_to_ordered_u32(s3)
-                            if cutlass.const_expr(SIGNED)
-                            else f32_to_raw_bits(fmax_f32(s3, Float32(0.0)))
+                            else f32_to_raw_bits(fmax_f32(sc, Float32(0.0)))
                         )
                         red_add_shared_i32(
                             sh_hist_addr
-                            + ((b0 >> Uint32(24)) & Uint32(0xFF)).to(Int32) * Int32(4),
+                            + ((bits >> Uint32(24)) & Uint32(0xFF)).to(Int32)
+                            * Int32(4),
                             Int32(1),
                         )
-                        red_add_shared_i32(
-                            sh_hist_addr
-                            + ((b1 >> Uint32(24)) & Uint32(0xFF)).to(Int32) * Int32(4),
-                            Int32(1),
-                        )
-                        red_add_shared_i32(
-                            sh_hist_addr
-                            + ((b2 >> Uint32(24)) & Uint32(0xFF)).to(Int32) * Int32(4),
-                            Int32(1),
-                        )
-                        red_add_shared_i32(
-                            sh_hist_addr
-                            + ((b3 >> Uint32(24)) & Uint32(0xFF)).to(Int32) * Int32(4),
-                            Int32(1),
-                        )
-                        i4 = i4 + Int32(2048)
-                    idx_t = n4_end + tid
-                    while idx_t < N:
-                        s0 = Float32(cand_scores[c_row + idx_t.to(Int64)])
-                        b0 = (
-                            f32_to_ordered_u32(s0)
-                            if cutlass.const_expr(SIGNED)
-                            else f32_to_raw_bits(fmax_f32(s0, Float32(0.0)))
-                        )
-                        red_add_shared_i32(
-                            sh_hist_addr
-                            + ((b0 >> Uint32(24)) & Uint32(0xFF)).to(Int32) * Int32(4),
-                            Int32(1),
-                        )
-                        idx_t = idx_t + Int32(512)
+                        i = i + Int32(512)
                 cute.arch.sync_threads()
 
                 for p in cutlass.range_constexpr(4):
-                    shift = Int32(24 - p * 8)
-                    mask_py = (
-                        ((0xFFFFFFFF << (32 - p * 8)) & 0xFFFFFFFF) if p > 0 else 0
-                    )
-                    prefix_mask = Uint32(mask_py)
+                    shift = Int32(24 - 8 * p)
                     prefix_val = Uint32(sh_state[0])
                     rem = Int32(sh_state[1])
-
                     if cutlass.const_expr(p > 0):
+                        prefix_mask = (
+                            Uint32(0xFF000000)
+                            if cutlass.const_expr(p == 1)
+                            else (
+                                Uint32(0xFFFF0000)
+                                if cutlass.const_expr(p == 2)
+                                else Uint32(0xFFFFFF00)
+                            )
+                        )
                         if use_smem:
                             i = tid
-                            while i + Int32(1536) < N:
-                                b0 = Uint32(sh_bits[i])
-                                b1 = Uint32(sh_bits[i + Int32(512)])
-                                b2 = Uint32(sh_bits[i + Int32(1024)])
-                                b3 = Uint32(sh_bits[i + Int32(1536)])
-                                if (b0 & prefix_mask) == prefix_val:
-                                    red_add_shared_i32(
-                                        sh_hist_addr
-                                        + ((b0 >> shift.to(Uint32)) & Uint32(0xFF)).to(
-                                            Int32
-                                        )
-                                        * Int32(4),
-                                        Int32(1),
-                                    )
-                                if (b1 & prefix_mask) == prefix_val:
-                                    red_add_shared_i32(
-                                        sh_hist_addr
-                                        + ((b1 >> shift.to(Uint32)) & Uint32(0xFF)).to(
-                                            Int32
-                                        )
-                                        * Int32(4),
-                                        Int32(1),
-                                    )
-                                if (b2 & prefix_mask) == prefix_val:
-                                    red_add_shared_i32(
-                                        sh_hist_addr
-                                        + ((b2 >> shift.to(Uint32)) & Uint32(0xFF)).to(
-                                            Int32
-                                        )
-                                        * Int32(4),
-                                        Int32(1),
-                                    )
-                                if (b3 & prefix_mask) == prefix_val:
-                                    red_add_shared_i32(
-                                        sh_hist_addr
-                                        + ((b3 >> shift.to(Uint32)) & Uint32(0xFF)).to(
-                                            Int32
-                                        )
-                                        * Int32(4),
-                                        Int32(1),
-                                    )
-                                i = i + Int32(2048)
                             while i < N:
                                 b0 = Uint32(sh_bits[i])
                                 if (b0 & prefix_mask) == prefix_val:
@@ -2803,8 +2824,7 @@ class DSATopKExpandKernel:
                             sh_state[0] = (
                                 prefix_val | (desc_bin.to(Uint32) << shift.to(Uint32))
                             ).to(Int32)
-                        if cutlass.const_expr(p < 3):
-                            sh_hist[tid] = Int32(0)
+                        sh_hist[tid] = Int32(0)
                     cute.arch.sync_threads()
 
                 thresh_bits = Uint32(sh_state[0])
@@ -2838,18 +2858,137 @@ class DSATopKExpandKernel:
                     sh_weq[warp] = nt
                 cute.arch.sync_threads()
 
-                gt_before, eq_before, total_gt = Int32(0), Int32(0), Int32(0)
+                gt_before, eq_before, total_gt, total_eq = (
+                    Int32(0),
+                    Int32(0),
+                    Int32(0),
+                    Int32(0),
+                )
                 for w in cutlass.range_constexpr(16):
                     c_g = Int32(sh_wgt[w])
+                    c_e = Int32(sh_weq[w])
                     total_gt = total_gt + c_g
+                    total_eq = total_eq + c_e
                     if Int32(w) < warp:
                         gt_before = gt_before + c_g
-                        eq_before = eq_before + Int32(sh_weq[w])
+                        eq_before = eq_before + c_e
                 need_eq = Int32(K) - total_gt
+
+                # Deterministic ascending group-ID tie-breaker when cutoff ties exceed need_eq
+                gid_cutoff = Uint32(0xFFFFFFFF)
+                if (need_eq > Int32(0)) & (total_eq > need_eq):
+                    if tid == Int32(0):
+                        sh_state[0] = Int32(0)
+                        sh_state[1] = need_eq
+                    cute.arch.sync_threads()
+                    for p in cutlass.range_constexpr(4):
+                        shift = Int32(24 - 8 * p)
+                        prefix_val = Uint32(sh_state[0])
+                        rem_g = Int32(sh_state[1])
+                        prefix_mask = (
+                            Uint32(0)
+                            if cutlass.const_expr(p == 0)
+                            else (
+                                Uint32(0xFF000000)
+                                if cutlass.const_expr(p == 1)
+                                else (
+                                    Uint32(0xFFFF0000)
+                                    if cutlass.const_expr(p == 2)
+                                    else Uint32(0xFFFFFF00)
+                                )
+                            )
+                        )
+                        i = tid
+                        while i < N:
+                            bits = Uint32(0)
+                            if use_smem:
+                                bits = Uint32(sh_bits[i])
+                            else:
+                                sc = Float32(cand_scores[c_row + i.to(Int64)])
+                                bits = (
+                                    f32_to_ordered_u32(sc)
+                                    if cutlass.const_expr(SIGNED)
+                                    else f32_to_raw_bits(fmax_f32(sc, Float32(0.0)))
+                                )
+                            if bits == thresh_bits:
+                                g_u = Uint32(cand_ids[c_row + i.to(Int64)])
+                                if (g_u & prefix_mask) == prefix_val:
+                                    bucket = (
+                                        (g_u >> shift.to(Uint32)) & Uint32(0xFF)
+                                    ).to(Int32)
+                                    red_add_shared_i32(
+                                        sh_hist_addr + bucket * Int32(4), Int32(1)
+                                    )
+                            i = i + Int32(512)
+                        cute.arch.sync_threads()
+
+                        asc_bin = tid
+                        my_cnt = Int32(0)
+                        wp = Int32(0)
+                        if tid < Int32(256):
+                            my_cnt = Int32(sh_hist[asc_bin])
+                            wp = my_cnt
+                            for sh in cutlass.range_constexpr(5):
+                                d = Int32(1 << sh)
+                                src = lane - d if lane >= d else Int32(0)
+                                t = cute.arch.shuffle_sync(wp, src)
+                                if lane >= d:
+                                    wp = wp + t
+                            if lane == Int32(31):
+                                sh_wsum[warp] = wp
+                        cute.arch.sync_threads()
+
+                        if tid < Int32(256):
+                            w_before = Int32(0)
+                            for w in cutlass.range_constexpr(8):
+                                if Int32(w) < warp:
+                                    w_before = w_before + Int32(sh_wsum[w])
+                            tot_incl = w_before + wp
+                            tot_excl = tot_incl - my_cnt
+                            if (tot_excl < rem_g) & (tot_incl >= rem_g):
+                                sh_state[1] = rem_g - tot_excl
+                                sh_state[0] = (
+                                    prefix_val
+                                    | (asc_bin.to(Uint32) << shift.to(Uint32))
+                                ).to(Int32)
+                            sh_hist[tid] = Int32(0)
+                        cute.arch.sync_threads()
+
+                    gid_cutoff = Uint32(sh_state[0])
+                    nt_sel = Int32(0)
+                    for t in cutlass.range(tiles):
+                        col = w_start + t * Int32(32) + lane
+                        if col < N:
+                            bits = Uint32(0)
+                            if use_smem:
+                                bits = Uint32(sh_bits[col])
+                            else:
+                                sc = Float32(cand_scores[c_row + col.to(Int64)])
+                                bits = (
+                                    f32_to_ordered_u32(sc)
+                                    if cutlass.const_expr(SIGNED)
+                                    else f32_to_raw_bits(fmax_f32(sc, Float32(0.0)))
+                                )
+                            if bits == thresh_bits:
+                                g_u = Uint32(cand_ids[c_row + col.to(Int64)])
+                                if g_u <= gid_cutoff:
+                                    nt_sel = nt_sel + Int32(1)
+                    for sh in cutlass.range_constexpr(5):
+                        nt_sel = nt_sel + cute.arch.shuffle_sync_bfly(
+                            nt_sel, offset=16 >> sh
+                        )
+                    if lane == Int32(0):
+                        sh_weq[warp] = nt_sel
+                    cute.arch.sync_threads()
+                    eq_before = Int32(0)
+                    for w in cutlass.range_constexpr(16):
+                        if Int32(w) < warp:
+                            eq_before = eq_before + Int32(sh_weq[w])
 
                 for t in cutlass.range(tiles):
                     col = w_start + t * Int32(32) + lane
                     is_g, is_e = Int32(0), Int32(0)
+                    gid_cur = Int32(0)
                     if col < N:
                         bits = Uint32(0)
                         if use_smem:
@@ -2863,8 +3002,11 @@ class DSATopKExpandKernel:
                             )
                         if bits > thresh_bits:
                             is_g = Int32(1)
-                        elif bits == thresh_bits:
-                            is_e = Int32(1)
+                            gid_cur = Int32(cand_ids[c_row + col.to(Int64)])
+                        elif (bits == thresh_bits) & (need_eq > Int32(0)):
+                            gid_cur = Int32(cand_ids[c_row + col.to(Int64)])
+                            if Uint32(gid_cur) <= gid_cutoff:
+                                is_e = Int32(1)
                     mg = ballot_sync_all(is_g)
                     me = ballot_sync_all(is_e)
                     pos = Int32(-1)
@@ -2878,18 +3020,11 @@ class DSATopKExpandKernel:
                             pos = total_gt + erank
 
                     if pos >= Int32(0):
-                        gid = Int32(cand_ids[c_row + col.to(Int64)])
-                        out_group_ids[o_grp_row + pos.to(Int64)] = gid
                         base_t = pos * Int32(GS)
                         for r in cutlass.range_constexpr(GS):
                             selected_positions[
                                 sel_row + (base_t + Int32(r)).to(Int64)
-                            ] = gid * Int32(GS) + Int32(r)
+                            ] = gid_cur * Int32(GS) + Int32(r)
 
                     gt_before = gt_before + popc_u32(mg)
                     eq_before = eq_before + popc_u32(me)
-
-
-# =============================================================================
-# Runtime Workspace, Kernel Compilation Cache, & Launch API
-# =============================================================================

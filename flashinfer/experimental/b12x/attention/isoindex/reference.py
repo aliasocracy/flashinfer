@@ -82,7 +82,10 @@ def make_rademacher_128(
 ) -> torch.Tensor:
     g = torch.Generator(device="cpu").manual_seed(int(seed))
     return (
-        (torch.randint(0, 2, (128,), generator=g, dtype=torch.int8) * 2 - 1)
+        (
+            torch.randint(0, 2, (128,), generator=g, device="cpu", dtype=torch.int8) * 2
+            - 1
+        )
         .float()
         .to(device)
         .contiguous()

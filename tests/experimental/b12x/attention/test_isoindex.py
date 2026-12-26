@@ -680,15 +680,62 @@ def test_isoindex_multigpu_launch_device_and_stream_isolation(monkeypatch):
     not _cuda_enabled(),
     reason="Requires SM120/SM121 CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
 )
-def test_isoindex_dsa_unaligned_max_groups_clamped_gb_and_narrow_block_table_cuda():
+def test_pool_from_views_alignment_and_grad_guards_cpu():
+    from b12x.attention import isoindex
+
+    n_pages = 2
+    lsb_bits = 4
+    msb_bytes = n_pages * PAGE_SIZE_GROUPS * 32
+    lsb_bytes = n_pages * PAGE_SIZE_GROUPS * 64
+    s2_elems = n_pages * PAGE_SIZE_GROUPS
+
+    # 8-byte offset views via from_views must succeed
+    msb_buf = torch.zeros(msb_bytes + 16, dtype=torch.uint8)
+    lsb_buf = torch.zeros(lsb_bytes + 16, dtype=torch.uint8)
+    s2_buf = torch.zeros(s2_elems + 8, dtype=torch.float16)
+    pool_ok = isoindex.IsoIndexPagedPool.from_views(
+        msb_buf[8 : 8 + msb_bytes].view(n_pages, PAGE_SIZE_GROUPS, 32),
+        lsb_buf[8 : 8 + lsb_bytes].view(n_pages, PAGE_SIZE_GROUPS, 64),
+        s2_buf[4 : 4 + s2_elems].view(n_pages, PAGE_SIZE_GROUPS),
+    )
+    assert pool_ok.num_pages == n_pages
+    assert pool_ok.lsb_bits == 4
+
+    # 4-byte offset on lsb_u8 must be rejected (64-bit ld.global.nc.v2.u32 requires 8-byte alignment)
+    with pytest.raises(ValueError, match="8-byte aligned"):
+        isoindex.IsoIndexPagedPool.from_views(
+            msb_buf[8 : 8 + msb_bytes].view(n_pages, PAGE_SIZE_GROUPS, 32),
+            lsb_buf[4 : 4 + lsb_bytes].view(n_pages, PAGE_SIZE_GROUPS, 64),
+            s2_buf[4 : 4 + s2_elems].view(n_pages, PAGE_SIZE_GROUPS),
+        )
+
+    # requires_grad=True on scale_s2 must be rejected
+    s2_grad = torch.zeros(
+        (n_pages, PAGE_SIZE_GROUPS), dtype=torch.float16, requires_grad=True
+    )
+    with pytest.raises(ValueError, match="grad"):
+        isoindex.IsoIndexPagedPool.from_views(
+            msb_buf[:msb_bytes].view(n_pages, PAGE_SIZE_GROUPS, 32),
+            lsb_buf[:lsb_bytes].view(n_pages, PAGE_SIZE_GROUPS, 64),
+            s2_grad,
+        )
+
+
+def test_dsa64_bounds_unmapped_inactive_and_pack_guards_cuda():
+    """Verify G_b clamp (qpos & seqlen > max_groups), narrow/unmapped/OOB pages, inactive request_ids=-1,
+    from_raw=True rejection for group_size=1, overlapping scratch rejection, and single-arena disjoint slices."""
+    if not _cuda_enabled():
+        pytest.skip("FLARE_RUN_CUDA_TESTS=1 + SM120/SM121 CUDA required")
     from b12x.attention import isoindex
     from b12x.preparation import PreparationSession
 
-    torch.manual_seed(909)
     dev = torch.device("cuda:0")
-    batch = 2
-    max_groups = 2307  # intentionally unaligned (% 4 != 0, % 64 != 0)
-    n_pages = (max_groups + PAGE_SIZE_GROUPS - 1) // PAGE_SIZE_GROUPS
+    torch.manual_seed(2026)
+
+    # Non-4-multiple max_groups (2307 % 4 == 3) forces misaligned lu_scratch rows on odd batch indices
+    batch = 4
+    max_groups = 2307
+    n_pages = (max_groups + PAGE_SIZE_GROUPS - 1) // PAGE_SIZE_GROUPS  # 73 pages
 
     caps = isoindex.Caps(
         device=dev,
@@ -707,64 +754,427 @@ def test_isoindex_dsa_unaligned_max_groups_clamped_gb_and_narrow_block_table_cud
             (p.request(name="dsa_edge", prepare_call=p._benchmark_call),)
         ).plans["dsa_edge"]
 
-    k_comp = torch.randn((max_groups, D_IDX), device=dev, dtype=torch.bfloat16)
-    iq = torch.randn((batch, 64, D_IDX), device=dev, dtype=torch.bfloat16)
-    hw = torch.randn((batch, 64), device=dev, dtype=torch.float32) * 0.25 + 0.5
-    gauge = isoindex.IsoIndexGauge.identity(dev)
-    pool = isoindex.IsoIndexPagedPool.allocate(n_pages, 4, dev)
-    # Include an out-of-range slot and a negative slot to verify pack bounds guard
-    slots = torch.cat(
-        [
-            torch.arange(max_groups, device=dev, dtype=torch.int32),
-            torch.tensor(
-                [-1, n_pages * PAGE_SIZE_GROUPS + 7], device=dev, dtype=torch.int32
-            ),
-        ]
-    )
-    k_pack = torch.cat(
-        [k_comp, torch.zeros((2, D_IDX), device=dev, dtype=torch.bfloat16)], dim=0
-    )
-    isoindex.pack_groups(
-        p, pool=pool, gauge=gauge, k_in=k_pack, slot_mapping=slots, from_raw=False
-    )
+        # Should-Fix 6: IsoIndexGauge.identity works even when default device is CUDA
+        with torch.device(dev):
+            gauge = isoindex.IsoIndexGauge.identity(dev)
 
-    # Exact-width block table (n_pages) + batch 1 has sequence_length > max_groups to verify G_b clamp
-    bt = (
-        torch.arange(n_pages, device=dev, dtype=torch.int32)
-        .unsqueeze(0)
-        .expand(batch, -1)
-        .contiguous()
-    )
-    qpos = torch.full((batch,), max_groups - 1, device=dev, dtype=torch.int64)
-    seqlens = torch.tensor(
-        [max_groups, max_groups + 50000], device=dev, dtype=torch.int32
-    )
-    out = torch.full((batch, 2048), -999, device=dev, dtype=torch.int32)
-    scratch = tuple(
-        torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
-        for spec in p.prepared.state.scratch_specs()
-    )
-    b = isoindex.bind(
-        p,
-        scratch=scratch,
-        pool=pool,
-        gauge=gauge,
-        index_query=iq,
-        head_weights=hw,
-        comp_block_table=bt,
-        query_positions=qpos,
-        sequence_lengths=seqlens,
-        selected_positions=out,
-    )
-    isoindex.run(b)
-    torch.cuda.synchronize(dev)
+        k_comp = torch.randn((max_groups, D_IDX), device=dev, dtype=torch.bfloat16)
+        iq = torch.randn((batch, 64, D_IDX), device=dev, dtype=torch.bfloat16)
+        # Negative head weights on row 1 so mapped groups have negative scores and unmapped groups must NOT outrank them!
+        hw = torch.randn((batch, 64), device=dev, dtype=torch.float32) * 0.25 + 0.5
+        hw[1] = -torch.abs(hw[1]) - 0.5
+        pool = isoindex.IsoIndexPagedPool.allocate(n_pages, 4, dev)
 
-    ref_scores = exact_relu_index_scores(iq, k_comp, head_weights=hw)
-    for row in range(batch):
-        got = out[row].tolist()
-        assert all(0 <= x < max_groups for x in got)
-        ref_top = set(torch.topk(ref_scores[row], 2048).indices.tolist())
-        recall = len(ref_top & set(got)) / 2048.0
-        assert recall >= 0.88, (
-            f"unaligned/clamped DSA64 row={row} Rec@2048={recall:.3f}"
+        # Should-Fix 5: from_raw=True must be rejected when group_size != 4
+        with pytest.raises(ValueError, match="group_size=4"):
+            isoindex.pack_groups(
+                p,
+                pool=pool,
+                gauge=gauge,
+                k_in=torch.zeros((2, 4, D_IDX), device=dev, dtype=torch.bfloat16),
+                slot_mapping=torch.arange(2, device=dev, dtype=torch.int32),
+                from_raw=True,
+                group_pos=torch.zeros(2, device=dev, dtype=torch.int64),
+                k_norm_w=torch.zeros(D_IDX, device=dev, dtype=torch.float32),
+                rope_cos=torch.ones((16, 32), device=dev, dtype=torch.float32),
+                rope_sin=torch.zeros((16, 32), device=dev, dtype=torch.float32),
+            )
+
+        # Include negative and OOB slots to verify pack bounds guard
+        slots = torch.cat(
+            [
+                torch.arange(max_groups, device=dev, dtype=torch.int32),
+                torch.tensor(
+                    [-1, n_pages * PAGE_SIZE_GROUPS + 7], device=dev, dtype=torch.int32
+                ),
+            ]
         )
+        k_pack = torch.cat(
+            [k_comp, torch.zeros((2, D_IDX), device=dev, dtype=torch.bfloat16)], dim=0
+        )
+        isoindex.pack_groups(
+            p, pool=pool, gauge=gauge, k_in=k_pack, slot_mapping=slots, from_raw=False
+        )
+
+        # Should-Fix 7: overlapping scratch buffers (same tensor for hist_L and hist_U) rejected,
+        # while disjoint 16-byte-aligned slices of a single arena succeed!
+        specs = p.prepared.state.scratch_specs()
+        assert all(s.name != "isoindex.out_group_ids" for s in specs)
+        names = [s.name for s in specs]
+        ind_scratch = [
+            torch.empty(s.shape, dtype=s.dtype, device=s.device) for s in specs
+        ]
+        bad_scratch = list(ind_scratch)
+        bad_scratch[names.index("isoindex.hist_U")] = bad_scratch[
+            names.index("isoindex.hist_L")
+        ]
+        bt_full = (
+            torch.arange(n_pages, device=dev, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(batch, -1)
+            .contiguous()
+        )
+        out = torch.full((batch, 2048), -999, device=dev, dtype=torch.int32)
+        with pytest.raises(ValueError, match="alias"):
+            isoindex.bind(
+                p,
+                scratch=tuple(bad_scratch),
+                pool=pool,
+                gauge=gauge,
+                index_query=iq,
+                head_weights=hw,
+                comp_block_table=bt_full,
+                query_positions=torch.full(
+                    (batch,), max_groups - 1, device=dev, dtype=torch.int64
+                ),
+                sequence_lengths=torch.full(
+                    (batch,), max_groups, device=dev, dtype=torch.int32
+                ),
+                selected_positions=out,
+            )
+
+        # Disjoint slices from one shared byte arena
+        offsets = []
+        cursor = 0
+        for s in specs:
+            cursor = (cursor + 15) & ~15
+            offsets.append((cursor, cursor + s.nbytes))
+            cursor += s.nbytes
+        arena = torch.empty(cursor, dtype=torch.uint8, device=dev)
+        arena_scratch = tuple(
+            arena[lo:hi].view(s.dtype).view(s.shape)
+            for (lo, hi), s in zip(offsets, specs, strict=True)
+        )
+
+        # Independent test rows:
+        # Row 0: Clamp row — BOTH qpos and seqlen exceed max_groups!
+        # Row 1: Top-K row with unmapped (-1) and OOB (== n_pages) pages + negative signed weights -> ONLY mapped groups returned!
+        # Row 2: Inactive row (request_ids == -1) -> all -1 output, zero OOB reads!
+        # Row 3: Select-all short row (G_b = 96 <= 2048) with middle page 1 == -1 and page 2 == n_pages -> only page 0 (0..31) emitted!
+        bt = bt_full.clone()
+        # Row 1: unmap pages 5, 10 (-1) and set pages 15, 20 to OOB (n_pages, n_pages + 3)
+        bt[1, 5] = -1
+        bt[1, 10] = -1
+        bt[1, 15] = n_pages
+        bt[1, 20] = n_pages + 3
+        unmapped_row1 = set()
+        for pg in (5, 10, 15, 20):
+            unmapped_row1.update(range(pg * 32, min((pg + 1) * 32, max_groups)))
+        # Row 3: only page 0 mapped; page 1 unmapped (-1), page 2 OOB (n_pages)
+        bt[3, 1] = -1
+        bt[3, 2] = n_pages
+
+        req_ids = torch.tensor([0, 1, -1, 3], device=dev, dtype=torch.int64)
+        qpos = torch.tensor(
+            [max_groups + 1000, max_groups - 1, 100, 95], device=dev, dtype=torch.int64
+        )
+        seqlens = torch.tensor(
+            [max_groups + 50000, max_groups, max_groups, 96],
+            device=dev,
+            dtype=torch.int32,
+        )
+
+        b = isoindex.bind(
+            p,
+            scratch=arena_scratch,
+            pool=pool,
+            gauge=gauge,
+            index_query=iq,
+            head_weights=hw,
+            comp_block_table=bt,
+            query_positions=qpos,
+            sequence_lengths=seqlens,
+            request_ids=req_ids,
+            selected_positions=out,
+        )
+        isoindex.run(b)
+        torch.cuda.synchronize(dev)
+
+        ref_scores = exact_relu_index_scores(iq, k_comp, head_weights=hw)
+
+        # Row 0: clamped cleanly to max_groups
+        got0 = out[0].tolist()
+        assert all(0 <= x < max_groups for x in got0)
+        ref0 = set(torch.topk(ref_scores[0], 2048).indices.tolist())
+        assert len(ref0 & set(got0)) / 2048.0 >= 0.88
+
+        # Row 1: strictly backed mapped groups only (zero unmapped or OOB groups even with negative scores!)
+        got1 = out[1].tolist()
+        assert all(0 <= x < max_groups for x in got1)
+        assert not (set(got1) & unmapped_row1), (
+            "unmapped or OOB page leaked into DSA top-K output!"
+        )
+
+        # Row 2: inactive request_id == -1 -> all -1
+        assert all(x == -1 for x in out[2].tolist())
+
+        # Row 3: select-all compacted mapped groups (only page 0 = 0..31) followed by -1
+        got3 = out[3].tolist()
+        assert got3[:32] == list(range(32))
+        assert all(x == -1 for x in got3[32:])
+
+        # Separate narrow-table check: table_stride (66 pages = 2112 groups) < G_b (max_groups = 2307)
+        narrow_pages = 66
+        bt_narrow = bt_full[:, :narrow_pages].contiguous()
+        out_narrow = torch.full((batch, 2048), -999, device=dev, dtype=torch.int32)
+        b_narrow = isoindex.bind(
+            p,
+            scratch=arena_scratch,
+            pool=pool,
+            gauge=gauge,
+            index_query=iq,
+            head_weights=hw,
+            comp_block_table=bt_narrow,
+            query_positions=torch.full(
+                (batch,), max_groups - 1, device=dev, dtype=torch.int64
+            ),
+            sequence_lengths=torch.full(
+                (batch,), max_groups, device=dev, dtype=torch.int32
+            ),
+            selected_positions=out_narrow,
+        )
+        isoindex.run(b_narrow)
+        torch.cuda.synchronize(dev)
+        backed_limit = narrow_pages * PAGE_SIZE_GROUPS
+        for row in range(batch):
+            got = out_narrow[row].tolist()
+            assert all(0 <= x < backed_limit for x in got), (
+                f"narrow-table row={row} emitted group beyond backed_limit={backed_limit}"
+            )
+
+
+@pytest.mark.parametrize("pass1_quad", [False, True])
+def test_qsa_short_row_tail_inactive_rope_and_tiebreak_cuda(pass1_quad: bool):
+    """Verify QSA short-row contiguous tail layout, inactive request_ids=-1 (both pass1 & pass1_quad),
+    OOB/zero-row RoPE guards in pack & prep, and deterministic ascending-gid tie-breaking across eager & CUDAGraph."""
+    if not _cuda_enabled():
+        pytest.skip("FLARE_RUN_CUDA_TESTS=1 + SM120/SM121 CUDA required")
+    from b12x.attention import isoindex
+    from b12x.preparation import PreparationSession
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(2027)
+
+    max_groups = 1024
+    n_pages = max_groups // PAGE_SIZE_GROUPS
+    batch = 4
+
+    caps = isoindex.Caps(
+        device=dev,
+        variant="qsa",
+        num_index_heads=4,
+        group_size=4,
+        budget_groups=512,
+        lsb_bits=4,
+        max_batch=batch,
+        max_groups=max_groups,
+        apply_norm_rope=True,
+        include_pack=True,
+    )
+    p = isoindex.plan(caps, override=isoindex.IsoIndexConfig(pass1_quad=pass1_quad))
+    with PreparationSession(device=dev, autotune=False, compile_workers=1) as session:
+        p = session.prepare(
+            (p.request(name="qsa_r3", prepare_call=p._benchmark_call),)
+        ).plans["qsa_r3"]
+
+        gauge = isoindex.IsoIndexGauge.identity(dev)
+        pool = isoindex.IsoIndexPagedPool.allocate(n_pages, 4, dev)
+        rope_rows = 64
+        rope_cos = torch.ones((rope_rows, 32), device=dev, dtype=torch.float32)
+        rope_sin = torch.zeros((rope_rows, 32), device=dev, dtype=torch.float32)
+        knw = torch.zeros(D_IDX, device=dev, dtype=torch.float32)
+        qnw = torch.zeros(D_IDX, device=dev, dtype=torch.float32)
+
+        # Blocker 4: zero-row rope tables rejected in both pack_groups and bind
+        with pytest.raises(ValueError, match="rope_cos"):
+            isoindex.pack_groups(
+                p,
+                pool=pool,
+                gauge=gauge,
+                k_in=torch.zeros((1, 4, D_IDX), device=dev, dtype=torch.bfloat16),
+                slot_mapping=torch.zeros(1, device=dev, dtype=torch.int32),
+                from_raw=True,
+                group_pos=torch.zeros(1, device=dev, dtype=torch.int64),
+                k_norm_w=knw,
+                rope_cos=torch.empty((0, 32), device=dev, dtype=torch.float32),
+                rope_sin=torch.empty((0, 32), device=dev, dtype=torch.float32),
+            )
+
+        # Pack all groups + skipped slot (-1) with group_pos=-1 + valid slot with OOB group_pos
+        k_raw = torch.randn(
+            (max_groups + 2, 4, D_IDX), device=dev, dtype=torch.bfloat16
+        )
+        gpos = torch.cat(
+            [
+                torch.arange(max_groups, device=dev, dtype=torch.int64) % rope_rows,
+                torch.tensor([-1, rope_rows + 500], device=dev, dtype=torch.int64),
+            ]
+        )
+        slots = torch.cat(
+            [
+                torch.arange(max_groups, device=dev, dtype=torch.int32),
+                torch.tensor([-1, 0], device=dev, dtype=torch.int32),
+            ]
+        )
+        isoindex.pack_groups(
+            p,
+            pool=pool,
+            gauge=gauge,
+            k_in=k_raw,
+            slot_mapping=slots,
+            from_raw=True,
+            group_pos=gpos,
+            k_norm_w=knw,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+        )
+
+        bt = (
+            torch.arange(n_pages, device=dev, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(batch, -1)
+            .contiguous()
+        )
+        out = torch.full((batch, 2051), -999, device=dev, dtype=torch.int32)
+
+        with pytest.raises(ValueError, match="rope_cos"):
+            isoindex.bind(
+                p,
+                pool=pool,
+                gauge=gauge,
+                index_query=torch.zeros(
+                    (batch, 4, D_IDX), device=dev, dtype=torch.bfloat16
+                ),
+                comp_block_table=bt,
+                query_positions=torch.zeros(batch, device=dev, dtype=torch.int64),
+                sequence_lengths=torch.full(
+                    (batch,), 4096, device=dev, dtype=torch.int32
+                ),
+                selected_positions=out,
+                q_norm_w=qnw,
+                rope_cos=torch.empty((0, 32), device=dev, dtype=torch.float32),
+                rope_sin=torch.empty((0, 32), device=dev, dtype=torch.float32),
+            )
+
+        # Row 0: short row eff_toks=5 -> [0, 1, 2, 3, 4, -1, ...] (Should-Fix 3!)
+        # Row 1: short row eff_toks=7 -> [0, 1, 2, 3, 4, 5, 6, -1, ...]
+        # Row 2: inactive request_ids == -1 with OOB query_position=-1 -> all -1 (Blockers 1 & 4!)
+        # Row 3: exact all-zero tie across 1024 groups (> 512) with OOB query_position -> lowest 512 groups [0..511]! (Should-Fix 4!)
+        iq = torch.zeros((batch, 4, D_IDX), device=dev, dtype=torch.bfloat16)
+        req_ids = torch.tensor([0, 1, -1, 3], device=dev, dtype=torch.int64)
+        qpos = torch.tensor(
+            [4, 6, -1, max_groups * 4 - 1], device=dev, dtype=torch.int64
+        )
+        seqlens = torch.tensor(
+            [5, 7, 4096, max_groups * 4], device=dev, dtype=torch.int32
+        )
+
+        binding = isoindex.bind(
+            p,
+            pool=pool,
+            gauge=gauge,
+            index_query=iq,
+            comp_block_table=bt,
+            query_positions=qpos,
+            sequence_lengths=seqlens,
+            request_ids=req_ids,
+            selected_positions=out,
+            q_norm_w=qnw,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+        )
+        isoindex.run(binding)
+        torch.cuda.synchronize(dev)
+        eager_out = out.clone()
+
+        # Verify short-row contiguous prefix + tail
+        assert eager_out[0].tolist() == [0, 1, 2, 3, 4] + [-1] * (2051 - 5)
+        assert eager_out[1].tolist() == [0, 1, 2, 3, 4, 5, 6] + [-1] * (2051 - 7)
+        # Verify inactive row
+        assert all(x == -1 for x in eager_out[2].tolist())
+        # Verify deterministic ascending group-ID tie-breaking (lowest 512 groups: 0..511 -> tokens 0..2047)
+        row3_groups = sorted({x // 4 for x in eager_out[3, :2048].tolist()})
+        assert row3_groups == list(range(512)), (
+            f"expected lowest 512 groups on zero tie, got min={row3_groups[0]} max={row3_groups[-1]}"
+        )
+        assert eager_out[3, 2048:].tolist() == [-1, -1, -1]
+
+        # Capture CUDAGraph and verify identical tie-break & short-row output on replay!
+        out.fill_(-777)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            isoindex.run(binding)
+        g.replay()
+        torch.cuda.synchronize(dev)
+        assert set(out[3, :2048].tolist()) == set(range(2048))
+        assert out[0].tolist() == eager_out[0].tolist()
+        assert out[2].tolist() == eager_out[2].tolist()
+
+
+def test_dsa_deterministic_tiebreak_eager_and_graph_cuda():
+    """Verify DSA exact-tie deterministic ascending group-ID selection across eager & CUDAGraph replay."""
+    if not _cuda_enabled():
+        pytest.skip("FLARE_RUN_CUDA_TESTS=1 + SM120/SM121 CUDA required")
+    from b12x.attention import isoindex
+    from b12x.preparation import PreparationSession
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(2028)
+
+    max_groups = 2560
+    n_pages = max_groups // PAGE_SIZE_GROUPS
+    caps = isoindex.Caps(
+        device=dev,
+        variant="dsa",
+        num_index_heads=64,
+        group_size=1,
+        budget_groups=2048,
+        lsb_bits=2,
+        max_batch=1,
+        max_groups=max_groups,
+        signed_weights=True,
+    )
+    p = isoindex.plan(caps)
+    with PreparationSession(device=dev, autotune=False, compile_workers=1) as session:
+        p = session.prepare(
+            (p.request(name="dsa_tie", prepare_call=p._benchmark_call),)
+        ).plans["dsa_tie"]
+        gauge = isoindex.IsoIndexGauge.identity(dev)
+        pool = isoindex.IsoIndexPagedPool.allocate(n_pages, 2, dev)
+        k_comp = torch.randn((max_groups, D_IDX), device=dev, dtype=torch.bfloat16)
+        isoindex.pack_groups(
+            p,
+            pool=pool,
+            gauge=gauge,
+            k_in=k_comp,
+            slot_mapping=torch.arange(max_groups, device=dev, dtype=torch.int32),
+            from_raw=False,
+        )
+        bt = torch.arange(n_pages, device=dev, dtype=torch.int32).unsqueeze(0)
+        iq = torch.zeros((1, 64, D_IDX), device=dev, dtype=torch.bfloat16)
+        hw = torch.ones((1, 64), device=dev, dtype=torch.float32)
+        out = torch.full((1, 2048), -999, device=dev, dtype=torch.int32)
+        binding = isoindex.bind(
+            p,
+            pool=pool,
+            gauge=gauge,
+            index_query=iq,
+            head_weights=hw,
+            comp_block_table=bt,
+            query_positions=torch.tensor(
+                [max_groups - 1], device=dev, dtype=torch.int64
+            ),
+            sequence_lengths=torch.tensor([max_groups], device=dev, dtype=torch.int32),
+            selected_positions=out,
+        )
+        isoindex.run(binding)
+        torch.cuda.synchronize(dev)
+        assert sorted(out[0].tolist()) == list(range(2048))
+
+        out.fill_(-777)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            isoindex.run(binding)
+        g.replay()
+        torch.cuda.synchronize(dev)
+        assert sorted(out[0].tolist()) == list(range(2048))
