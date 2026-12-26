@@ -43,7 +43,7 @@ from ._tuning import (
     validate_config,
     validate_query,
 )
-from .reference import bisect_axis_raw, make_rademacher_signs
+from .reference import bisect_axis_raw_cpu, make_rademacher_signs
 
 _DECODE_PASS1_ID = "attention.isocast.pass1"
 _DECODE_REDUCE_ID = "attention.isocast.reduce_p1"
@@ -1806,24 +1806,22 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
                 (2 * query.head_dim,), dtype=torch.float32, device=dev
             )
             ax_plain.copy_(
-                bisect_axis_raw(
+                bisect_axis_raw_cpu(
                     query.head_dim,
                     lam_v=0.75,
                     phase_cluster=False,
                     use_stride=use_stride,
-                    device=dev,
                 )
             )
             ax_phase = allocate_constant(
                 (2 * query.head_dim,), dtype=torch.float32, device=dev
             )
             ax_phase.copy_(
-                bisect_axis_raw(
+                bisect_axis_raw_cpu(
                     query.head_dim,
                     lam_v=0.75,
                     phase_cluster=True,
                     use_stride=use_stride,
-                    device=dev,
                 )
             )
         state = PreparedIsoCast(

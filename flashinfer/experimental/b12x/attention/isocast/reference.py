@@ -12,6 +12,19 @@ import torch
 import torch.nn.functional as F
 
 
+def _make_rademacher_signs_cpu(
+    head_dim: int,
+    *,
+    seed: int = 1337,
+) -> torch.Tensor:
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    signs = (
+        torch.randint(0, 2, (int(head_dim),), generator=gen, dtype=torch.float32) * 2.0
+        - 1.0
+    )
+    return signs.contiguous()
+
+
 def make_rademacher_signs(
     head_dim: int,
     *,
@@ -22,11 +35,7 @@ def make_rademacher_signs(
 
     Uses seed ``1337`` by default, matching ``repne/isocast`` ``get_rademacher``.
     """
-    gen = torch.Generator(device="cpu").manual_seed(int(seed))
-    signs = (
-        torch.randint(0, 2, (int(head_dim),), generator=gen, dtype=torch.float32) * 2.0
-        - 1.0
-    )
+    signs = _make_rademacher_signs_cpu(head_dim, seed=seed)
     return signs.to(device=device, dtype=torch.float32).contiguous()
 
 
@@ -59,6 +68,38 @@ def _inv_fwht_rad(x: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
     return fwht_block64(x) * signs.to(device=x.device, dtype=torch.float32)
 
 
+def bisect_axis_raw_cpu(
+    head_dim: int,
+    *,
+    lam_v: float = 0.75,
+    phase_cluster: bool = False,
+    use_stride: bool = False,
+) -> torch.Tensor:
+    """Return the 1D FP32 CPU bisection axis (zero CUDA allocations for materialize)."""
+    if head_dim not in (64, 128, 256):
+        raise ValueError(f"head_dim must be in (64, 128, 256), got {head_dim}")
+    d_full = (2 * head_dim) if lam_v > 0.0 else head_dim
+    gen = torch.Generator(device="cpu").manual_seed(11)
+    base = F.normalize(
+        torch.randn(d_full, 1, generator=gen, dtype=torch.float32), dim=-2
+    ).squeeze(-1)
+    rad_signs = _make_rademacher_signs_cpu(head_dim)
+
+    def _rot_inv_cpu(vec: torch.Tensor) -> torch.Tensor:
+        y = fwht_block64(vec.view(1, 1, 1, head_dim)) * rad_signs
+        if use_stride:
+            y = _inv_stride_interleave(y)
+        return y.reshape(head_dim)
+
+    ax_k = base[:head_dim] if phase_cluster else _rot_inv_cpu(base[:head_dim])
+    if lam_v > 0.0:
+        ax_v = _rot_inv_cpu(base[head_dim:])
+        out = torch.cat((ax_k, ax_v), dim=0)
+    else:
+        out = ax_k
+    return out.to(dtype=torch.float32).contiguous()
+
+
 def bisect_axis_raw(
     head_dim: int,
     *,
@@ -69,6 +110,14 @@ def bisect_axis_raw(
     signs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return the 1D FP32 bisection axis matching ``repne/isocast`` ``_get_bisect_ax_raw``."""
+    if signs is None:
+        out = bisect_axis_raw_cpu(
+            head_dim,
+            lam_v=lam_v,
+            phase_cluster=phase_cluster,
+            use_stride=use_stride,
+        )
+        return out.to(device=device, dtype=torch.float32).contiguous()
     if head_dim not in (64, 128, 256):
         raise ValueError(f"head_dim must be in (64, 128, 256), got {head_dim}")
     d_full = (2 * head_dim) if lam_v > 0.0 else head_dim
@@ -76,11 +125,7 @@ def bisect_axis_raw(
     base = F.normalize(
         torch.randn(d_full, 1, generator=gen, dtype=torch.float32), dim=-2
     ).squeeze(-1)
-    rad_signs = (
-        make_rademacher_signs(head_dim, device="cpu")
-        if signs is None
-        else signs.detach().to(device="cpu", dtype=torch.float32)
-    )
+    rad_signs = signs.detach().to(device="cpu", dtype=torch.float32)
 
     def _rot_inv(vec: torch.Tensor) -> torch.Tensor:
         y = _inv_fwht_rad(vec.view(1, 1, 1, head_dim), rad_signs)
@@ -136,6 +181,7 @@ def exact_gqa_decode_reference(
 
 __all__ = [
     "bisect_axis_raw",
+    "bisect_axis_raw_cpu",
     "exact_gqa_decode_reference",
     "fwht_block64",
     "make_rademacher_signs",
