@@ -35,7 +35,7 @@ from ._tuning import (
     validate_config,
     validate_query,
 )
-from .reference import IsoIndexGauge, compute_nested_tables
+from .reference import IsoIndexGauge, compute_nested_tables_cpu
 
 _COMPILE_VERSION = 1
 _TORCH_DTYPE_BY_NAME: dict[str, torch.dtype] = {
@@ -1312,7 +1312,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             pack_progs = compile_isoindex_pack(query.lsb_bits, detected.ordinal)
             load_programs(pack_progs)
         dev = torch.device("cuda", detected.ordinal)
-        lut_cpu, sub_cpu = compute_nested_tables(query.lsb_bits, device="cpu")
+        lut_cpu, sub_cpu = compute_nested_tables_cpu(query.lsb_bits)
         lut = allocate_constant(lut_cpu.shape, dtype=torch.float32, device=dev)
         lut.copy_(lut_cpu)
         sub_t = allocate_constant(sub_cpu.shape, dtype=torch.float32, device=dev)

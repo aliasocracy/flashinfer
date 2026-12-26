@@ -14,11 +14,10 @@ import torch
 COARSE_EDGE = 0.981599
 
 
-def compute_nested_tables(
+def compute_nested_tables_cpu(
     lsb_bits: int,
-    device: torch.device | str = "cpu",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute conditional Lloyd-Max centroids and thresholds inside the 4 coarse bins."""
+    """Compute conditional Lloyd-Max centroids and thresholds on CPU (zero CUDA allocs)."""
     if lsb_bits not in (2, 4):
         raise ValueError(f"lsb_bits must be 2 or 4, got {lsb_bits}")
 
@@ -50,16 +49,21 @@ def compute_nested_tables(
             t = 0.5 * (c[:-1] + c[1:])
         all_c.append(c)
         all_t.append(t)
-    lut = (
-        torch.stack(all_c, dim=0)
-        .reshape(-1)
-        .to(device=device, dtype=torch.float32)
-        .contiguous()
-    )
-    sub_t = (
-        torch.stack(all_t, dim=0).to(device=device, dtype=torch.float32).contiguous()
-    )
+    lut = torch.stack(all_c, dim=0).reshape(-1).to(dtype=torch.float32).contiguous()
+    sub_t = torch.stack(all_t, dim=0).to(dtype=torch.float32).contiguous()
     return lut, sub_t
+
+
+def compute_nested_tables(
+    lsb_bits: int,
+    device: torch.device | str = "cpu",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute conditional Lloyd-Max centroids and thresholds inside the 4 coarse bins."""
+    lut, sub_t = compute_nested_tables_cpu(lsb_bits)
+    return (
+        lut.to(device=device, dtype=torch.float32).contiguous(),
+        sub_t.to(device=device, dtype=torch.float32).contiguous(),
+    )
 
 
 def make_rademacher_128(
@@ -241,6 +245,7 @@ __all__ = [
     "COARSE_EDGE",
     "IsoIndexGauge",
     "compute_nested_tables",
+    "compute_nested_tables_cpu",
     "exact_relu_index_scores",
     "fit_centered_bures_gauge",
     "make_rademacher_128",
