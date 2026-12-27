@@ -39,7 +39,6 @@ from b12x._lib.utils.device import (
     effective_cooperative_sms,
     get_active_sm_count,
     get_max_active_clusters,
-    get_num_sm,
 )
 from b12x._lib.utils.pointers import make_ptr
 from cutlass.cutlass_dsl import Int32
@@ -5887,7 +5886,7 @@ def _plan_core_workspace(
             route_blocks_capacity = (
                 route_slots_capacity + block_size_m - 1
             ) // block_size_m
-            sms = max(1, int(get_num_sm(device)))
+            sms = max(1, int(get_active_sm_count(device)))
             fc1_cols = 2 * int(n)
             tensor_specs = (
                 _TensorAllocSpec(
@@ -6089,7 +6088,7 @@ def _plan_core_workspace(
         route_blocks_capacity = 1
         fc1_c_tmp_elements = 1
         fc2_c_tmp_elements = 1
-        sms = max(1, int(get_num_sm(device)))
+        sms = max(1, int(get_active_sm_count(device)))
         topk = max(int(num_topk), 1)
         token_capacity = (routed_capacity + topk - 1) // topk
         direct_route_slots_by_block: dict[int, int] = {}
