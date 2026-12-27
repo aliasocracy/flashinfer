@@ -3027,6 +3027,14 @@ def plan_p8_execution(
                 apply_h128_in=bool(getattr(spec, "apply_h128_in", True)),
                 apply_h128_mid=bool(getattr(spec, "apply_h128_mid", True)),
                 use_pdl=bool(getattr(spec, "use_pdl", True)),
+                dec_w1_pre_expand_x=bool(getattr(spec, "dec_w1_pre_expand_x", False)),
+                regime0_max_r=int(getattr(spec, "regime0_max_r", 48)),
+                regime1_max_m=int(getattr(spec, "regime1_max_m", 1024)),
+                m16_w1_4w_min_m=int(getattr(spec, "m16_w1_4w_min_m", 32)),
+                route_out_fp16=bool(getattr(spec, "route_out_fp16", False)),
+                deterministic_prefill=bool(
+                    getattr(spec, "deterministic_prefill", False)
+                ),
             )
             plan_contract = BVT33_TUNING
         else:

@@ -45,7 +45,11 @@ _SM120_188 = DeviceIdentity(
 
 
 def _query(
-    tokens: int, *, effort: str = AutotuneEffort.DEFAULT.value, top_k: int = 6
+    tokens: int,
+    *,
+    effort: str = AutotuneEffort.DEFAULT.value,
+    top_k: int = 6,
+    deterministic_prefill: bool = False,
 ) -> Bvt33Query:
     return Bvt33Query(
         backend=BVT33_BACKEND,
@@ -57,6 +61,7 @@ def _query(
         top_k=top_k,
         num_tokens=tokens,
         rate_set=("r200", "r250", "r300", "r350", "r400"),
+        deterministic_prefill=deterministic_prefill,
         autotune_effort=effort,
     )
 
@@ -118,13 +123,17 @@ def test_bvt33_tuning_validation_rejects_illegal_configs() -> None:
             _query(64), Bvt33LaunchConfig(arm="dec_n8"), _SM121_48
         )
     with pytest.raises(ValueError, match="m16_w2_schedule"):
-        BVT33_TUNING.validate_config(
-            _query(4096),
-            Bvt33LaunchConfig(arm="ws_fp16", m16_w2_schedule="5c96r"),
-            _SM121_48,
-        )
+        Bvt33LaunchConfig(arm="ws_fp16", m16_w2_schedule="5c96r")
     with pytest.raises(ValueError, match="unsupported BVT33 backend"):
         Bvt33LaunchConfig(backend="wrong")
+    with pytest.raises(TypeError, match="use_noalloc"):
+        Bvt33LaunchConfig.from_config({"use_noalloc": "false"})
+    with pytest.raises(ValueError, match="deterministic_prefill"):
+        BVT33_TUNING.validate_config(
+            _query(4096, deterministic_prefill=True),
+            Bvt33LaunchConfig(arm="ws_f32"),
+            _SM120_188,
+        )
 
 
 def test_bvt33_launch_spec_accepts_legacy_p8_config_gracefully() -> None:
@@ -135,6 +144,10 @@ def test_bvt33_launch_spec_accepts_legacy_p8_config_gracefully() -> None:
     )
     assert bvt33_launch_spec(base, None) is base
     assert bvt33_launch_spec(base, P8LaunchConfig()) is base
+    with pytest.raises(TypeError, match="BVT33 config"):
+        bvt33_launch_spec(base, {"arm": "ws_fp16"})
+    with pytest.raises(TypeError, match="BVT33 config"):
+        bvt33_launch_spec(base, "ws_fp16")
     tuned = bvt33_launch_spec(base, Bvt33LaunchConfig(arm="ws_fp16", use_noalloc=True))
     assert tuned.arm == "ws_fp16"
     assert tuned.route_out_fp16 is True
@@ -381,42 +394,127 @@ def test_bvt33_plan_p8_execution_live_tuning_cuda(tmp_path) -> None:
 
 
 def test_bvt33_tuning_default_in_choices_across_topk_and_efforts() -> None:
-    for dev in (_SM121_40, _SM121_48, _SM120_170, _SM120_188):
-        for top_k in (1, 2, 4, 6, 8, 16):
-            for effort in (
-                AutotuneEffort.OFF.value,
-                AutotuneEffort.DEFAULT.value,
-                AutotuneEffort.AUDIT.value,
-            ):
-                for tokens in (
-                    1,
-                    2,
-                    3,
-                    4,
-                    8,
-                    16,
-                    17,
-                    24,
-                    32,
-                    64,
-                    256,
-                    512,
-                    1024,
-                    2048,
-                    4096,
+    for dev in (None, _SM121_40, _SM121_48, _SM120_170, _SM120_188):
+        for top_k in (1, 2, 4, 6, 8, 16, 20, 32, 64):
+            for deterministic_prefill in (False, True):
+                for effort in (
+                    AutotuneEffort.OFF.value,
+                    AutotuneEffort.DEFAULT.value,
+                    AutotuneEffort.AUDIT.value,
                 ):
-                    q = _query(tokens, effort=effort, top_k=top_k)
-                    default_cfg = BVT33_TUNING.default_config(q, dev)
-                    BVT33_TUNING.validate_config(q, default_cfg, dev)
-                    choices = [cfg for _, cfg in BVT33_TUNING.choices(q, dev)]
-                    assert default_cfg in choices, (
-                        dev,
-                        top_k,
-                        effort,
-                        tokens,
-                        default_cfg,
-                        choices,
-                    )
+                    for tokens in (
+                        1,
+                        2,
+                        3,
+                        4,
+                        8,
+                        16,
+                        17,
+                        24,
+                        32,
+                        64,
+                        256,
+                        512,
+                        1024,
+                        2048,
+                        4096,
+                    ):
+                        q = _query(
+                            tokens,
+                            effort=effort,
+                            top_k=top_k,
+                            deterministic_prefill=deterministic_prefill,
+                        )
+                        default_cfg = BVT33_TUNING.default_config(q, dev)
+                        BVT33_TUNING.validate_config(q, default_cfg, dev)
+                        choices = [cfg for _, cfg in BVT33_TUNING.choices(q, dev)]
+                        assert default_cfg in choices, (
+                            dev,
+                            top_k,
+                            deterministic_prefill,
+                            effort,
+                            tokens,
+                            default_cfg,
+                            choices,
+                        )
+                        if deterministic_prefill:
+                            assert all(c.arm != "ws_f32" for c in choices)
+
+
+def test_bvt33_query_distinguishes_all_compile_and_dispatch_spec_fields() -> None:
+    base = _query(2048)
+    base_enc = BVT33_TUNING.encode_query(base)
+    for field_name, alt_value in (
+        ("dec_w1_pre_expand_x", True),
+        ("regime0_max_r", 32),
+        ("regime1_max_m", 512),
+        ("m16_w1_4w_min_m", 16),
+        ("route_out_fp16", True),
+        ("deterministic_prefill", True),
+    ):
+        alt = Bvt33Query(**{**base_enc, field_name: alt_value})
+        assert BVT33_TUNING.encode_query(alt) != base_enc
+
+
+def test_bvt33_compile_programs_gates_need_prefill_without_cross_spec_bleed(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from b12x.moe._shared.p8.bvt33 import runtime as bvt33_rt
+
+    recorded: list[tuple[str, bool]] = []
+
+    def fake_compile_bundle(*args, need_prefill: bool, **kwargs):
+        del args, kwargs
+        recorded.append(("bundle", bool(need_prefill)))
+        return SimpleNamespace(ws_fc1=(object() if need_prefill else None))
+
+    monkeypatch.setattr(bvt33_rt, "_compile_bvt33_bundle", fake_compile_bundle)
+
+    base = bvt33_rt.Bvt33ProgramSpec(
+        experts=384, hidden=5120, intermediate=1152, topk=6, n_sms=48
+    )
+    # Explicit Regime-1 arm at M=2048 must NOT compile Regime-2 prefill kernels.
+    bvt33_rt.compile_bvt33_programs(
+        bvt33_launch_spec(base, Bvt33LaunchConfig(arm="m16_4w")), 2048
+    )
+    assert recorded[-1] == ("bundle", False)
+    # arm="auto" at M=2048 MUST still compile Regime-2 prefill kernels.
+    bvt33_rt.compile_bvt33_programs(base, 2048)
+    assert recorded[-1] == ("bundle", True)
+
+    # _require_programs must not bleed a prior prefill compile into a later decode-only miss.
+    rt = object.__new__(bvt33_rt.Bvt33Pair8kNativeTPMoE)
+    rt.experts = 384
+    rt.hidden = 5120
+    rt.intermediate = 1152
+    rt.topk = 6
+    rt.n_sms = 48
+    rt.apply_h128_in = True
+    rt.apply_h128_mid = True
+    rt.use_pdl = True
+    rt.use_noalloc = False
+    rt.dec_w1_pre_expand_x = False
+    rt.m16_w2_ctas_per_sm = 6
+    rt.m16_w2_max_regs = 80
+    rt.regime0_max_r = 48
+    rt.regime1_max_m = 1024
+    rt.m16_w1_4w_min_m = 32
+    rt.route_out_fp16 = False
+    rt.deterministic_prefill = False
+    rt.device = torch.device("cpu")
+    rt._compiled_by_spec = {}
+
+    rt._require_programs(
+        4096, spec=bvt33_launch_spec(base, Bvt33LaunchConfig(arm="ws_fp16"))
+    )
+    assert recorded[-1] == ("bundle", True)
+    rt._require_programs(
+        16,
+        spec=bvt33_launch_spec(base, Bvt33LaunchConfig(arm="dec_n8", use_noalloc=True)),
+    )
+    assert recorded[-1] == ("bundle", False)
 
 
 def test_bvt33_tuning_imports_without_cutlass() -> None:

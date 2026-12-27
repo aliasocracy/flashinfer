@@ -80,6 +80,7 @@ class Bvt33ProgramSpec:
     regime1_max_m: int = 1024
     m16_w1_4w_min_m: int = 32
     route_out_fp16: bool = False
+    deterministic_prefill: bool = False
     arm: str = "auto"
     is_v9_e2m1: bool = True
     is_bvt32: bool = True
@@ -494,11 +495,21 @@ def _bvt33_bundle_key(spec: Bvt33ProgramSpec, ordinal: int) -> tuple:
     )
 
 
+def _needs_full_route_out(route_out_fp16: bool, arm: str) -> bool:
+    return bool(route_out_fp16) or (arm in ("m16_8w", "m16_4w"))
+
+
 def compile_bvt33_programs(
-    spec: Bvt33ProgramSpec, tokens: int, ordinal: int = 0
+    spec: Bvt33ProgramSpec,
+    tokens: int,
+    ordinal: int = 0,
+    *,
+    force_prefill: bool = False,
 ) -> Bvt33CompiledPrograms:
-    need_prefill = (int(tokens) > int(spec.regime1_max_m)) or (
-        spec.arm in ("ws_fp16", "ws_f32")
+    need_prefill = (
+        bool(force_prefill)
+        or (spec.arm in ("ws_fp16", "ws_f32"))
+        or (spec.arm == "auto" and int(tokens) > int(spec.regime1_max_m))
     )
     return _compile_bvt33_bundle(
         spec.experts,
@@ -558,7 +569,7 @@ def _bvt33_scratch_layout(
     # Output union: Regime 0/1 (M <= regime1_max_m) uses FP16 per-route buffer,
     # while Regime 2 (M > regime1_max_m) uses L2-resident FP32 fused scatter buffer (M*H*4)
     # instead of 240-480 MiB route_output, saving 160-320 MiB/GPU of retained scratch VRAM.
-    needs_full_route_out = bool(route_out_fp16) or (arm in ("m16_8w", "m16_4w"))
+    needs_full_route_out = _needs_full_route_out(route_out_fp16, arm)
     ro_tokens = M if needs_full_route_out else min(M, max(1, int(regime1_max_m)))
     ro_nb = ro_tokens * topk * H * 2
     acc_nb = M * H * 4
@@ -740,9 +751,7 @@ class Bvt33Pair8kNativeTPMoE:
         self.gate_up_suh = torch.ones((self.hidden,), dtype=torch.float16, device=dev)
         self.down_svh = torch.ones((self.hidden,), dtype=torch.float16, device=dev)
         self.rate_set = ("r200", "r250", "r300", "r350", "r400")
-        self._compiled: Bvt33CompiledPrograms | None = None
         self._compiled_by_spec: dict[tuple, Bvt33CompiledPrograms] = {}
-        self._compiled_max_tokens: int = 0
 
     @property
     def program_spec(self) -> Bvt33ProgramSpec:
@@ -763,6 +772,7 @@ class Bvt33Pair8kNativeTPMoE:
             regime1_max_m=self.regime1_max_m,
             m16_w1_4w_min_m=self.m16_w1_4w_min_m,
             route_out_fp16=self.route_out_fp16,
+            deterministic_prefill=self.deterministic_prefill,
         )
 
     @property
@@ -805,14 +815,13 @@ class Bvt33Pair8kNativeTPMoE:
     def install_compiled_programs(
         self, programs: Bvt33CompiledPrograms, tokens: int = 0, config=None
     ) -> None:
+        del tokens
         eff_spec = self.launch_spec(config)
         ordinal = int(self.device.index) if self.device.index is not None else 0
         key = _bvt33_bundle_key(eff_spec, ordinal)
         prev = self._compiled_by_spec.get(key)
         if prev is None or programs.ws_fc1 is not None or prev.ws_fc1 is None:
             self._compiled_by_spec[key] = programs
-        self._compiled = self._compiled_by_spec[key]
-        self._compiled_max_tokens = max(self._compiled_max_tokens, int(tokens))
 
     def _require_programs(
         self,
@@ -824,22 +833,22 @@ class Bvt33Pair8kNativeTPMoE:
         eff_spec = self.program_spec if spec is None else spec
         need_prefill = (
             bool(force_prefill)
-            or (int(tokens) > self.regime1_max_m)
             or (eff_spec.arm in ("ws_fp16", "ws_f32"))
+            or (eff_spec.arm == "auto" and int(tokens) > self.regime1_max_m)
         )
         ordinal = int(self.device.index) if self.device.index is not None else 0
         key = _bvt33_bundle_key(eff_spec, ordinal)
         progs = self._compiled_by_spec.get(key)
         if progs is None or (need_prefill and progs.ws_fc1 is None):
-            req_toks = max(
-                int(tokens),
-                self._compiled_max_tokens,
-                self.regime1_max_m + 1 if need_prefill else 0,
+            req_toks = (
+                max(int(tokens), self.regime1_max_m + 1)
+                if need_prefill
+                else int(tokens)
             )
-            progs = compile_bvt33_programs(eff_spec, req_toks, ordinal)
+            progs = compile_bvt33_programs(
+                eff_spec, req_toks, ordinal, force_prefill=need_prefill
+            )
             self._compiled_by_spec[key] = progs
-            self._compiled = progs
-            self._compiled_max_tokens = max(self._compiled_max_tokens, req_toks)
         return progs
 
     def scratch_views(
@@ -847,9 +856,7 @@ class Bvt33Pair8kNativeTPMoE:
     ) -> dict[str, torch.Tensor]:
         eff_spec = self.launch_spec(config)
         M = max(1, int(tokens))
-        needs_full_rt = bool(eff_spec.route_out_fp16) or (
-            eff_spec.arm in ("m16_8w", "m16_4w")
-        )
+        needs_full_rt = _needs_full_route_out(eff_spec.route_out_fp16, eff_spec.arm)
         if not needs_full_rt and M > self.regime1_max_m:
             raise ValueError(
                 f"Bvt33 scratch_views route_output requires M <= regime1_max_m ({self.regime1_max_m}), got M={M}"
@@ -905,6 +912,11 @@ class Bvt33Pair8kNativeTPMoE:
         eff_spec = self.launch_spec(config)
         arm = eff_spec.arm
         route_out_fp16 = bool(eff_spec.route_out_fp16)
+        if self.deterministic_prefill and arm == "ws_f32":
+            raise ValueError(
+                "Bvt33 arm 'ws_f32' uses non-deterministic FP32 atomic scatter "
+                "and cannot run when deterministic_prefill=True"
+            )
         M = int(topk_ids.shape[0])
         R = M * self.topk
         regime = int(force_regime)
@@ -925,7 +937,7 @@ class Bvt33Pair8kNativeTPMoE:
             raise ValueError(f"Invalid Bvt33 regime={regime}; expected 0, 1, or 2")
         if regime == 2 and per_route_out:
             raise ValueError("Bvt33 Regime 2 does not support per_route_out=True")
-        needs_full_rt = route_out_fp16 or (arm in ("m16_8w", "m16_4w"))
+        needs_full_rt = _needs_full_route_out(route_out_fp16, arm)
         uses_internal_route_buf = (regime < 2 or route_out_fp16) and not (
             per_route_out and output is not None
         )

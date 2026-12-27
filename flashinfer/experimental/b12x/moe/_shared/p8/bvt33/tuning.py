@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, Mapping
 
+from b12x.moe._shared.p8.launch import P8LaunchConfig
 from b12x.preparation import (
     AutotuneEffort,
     FrozenMapping,
@@ -64,6 +65,12 @@ class Bvt33Query:
     apply_h128_in: bool = True
     apply_h128_mid: bool = True
     use_pdl: bool = True
+    dec_w1_pre_expand_x: bool = False
+    regime0_max_r: int = 48
+    regime1_max_m: int = 1024
+    m16_w1_4w_min_m: int = 32
+    route_out_fp16: bool = False
+    deterministic_prefill: bool = False
     io_dtype: str = "bfloat16"
     activation: str = "silu"
     swiglu_limit: float = 10.0
@@ -96,7 +103,7 @@ class Bvt33LaunchConfig:
     m16_w2_schedule: str = "6c80r"
 
     def __post_init__(self) -> None:
-        if self.backend != BVT33_BACKEND:
+        if type(self.backend) is not str or self.backend != BVT33_BACKEND:
             raise ValueError(f"unsupported BVT33 backend {self.backend!r}")
         if type(self.arm) is not str or self.arm not in BVT33_ARMS:
             raise ValueError(f"BVT33 arm must be one of {BVT33_ARMS}; got {self.arm!r}")
@@ -111,6 +118,14 @@ class Bvt33LaunchConfig:
             raise ValueError(
                 f"BVT33 m16_w2_schedule must be one of {tuple(BVT33_M16_W2_SCHEDULES)}; "
                 f"got {self.m16_w2_schedule!r}"
+            )
+        if (
+            self.arm not in ("auto", "m16_8w", "m16_4w")
+            and self.m16_w2_schedule != "6c80r"
+        ):
+            raise ValueError(
+                f"BVT33 arm {self.arm!r} does not use m16_w2_schedule={self.m16_w2_schedule!r}; "
+                "keep it at 6c80r"
             )
 
     def to_dict(self) -> dict[str, Any]:
@@ -131,22 +146,27 @@ class Bvt33LaunchConfig:
                 f"unexpected BVT33 launch config fields: {sorted(unknown)}"
             )
         return cls(
-            backend=str(payload.get("backend", BVT33_BACKEND)),
-            arm=str(payload.get("arm", "auto")),
-            use_noalloc=bool(payload.get("use_noalloc", False)),
-            m16_w2_schedule=str(payload.get("m16_w2_schedule", "6c80r")),
+            backend=payload.get("backend", BVT33_BACKEND),
+            arm=payload.get("arm", "auto"),
+            use_noalloc=payload.get("use_noalloc", False),
+            m16_w2_schedule=payload.get("m16_w2_schedule", "6c80r"),
         )
 
 
 def bvt33_launch_spec(spec, config: object | None):
     """Apply a ``Bvt33LaunchConfig`` to a ``Bvt33ProgramSpec``.
 
-    Non-``Bvt33LaunchConfig`` inputs (including ``None`` or a legacy
-    ``P8LaunchConfig`` forwarded by persistent-decode callers) return ``spec``
-    unchanged.
+    ``None`` and legacy ``P8LaunchConfig`` inputs (forwarded by persistent-decode
+    callers) return ``spec`` unchanged; any other non-``Bvt33LaunchConfig`` type
+    raises ``TypeError``.
     """
-    if not isinstance(config, Bvt33LaunchConfig):
+    if config is None or isinstance(config, P8LaunchConfig):
         return spec
+    if not isinstance(config, Bvt33LaunchConfig):
+        raise TypeError(
+            f"BVT33 config must be Bvt33LaunchConfig, P8LaunchConfig, or None; "
+            f"got {type(config).__name__}"
+        )
     ctas_per_sm, max_regs = BVT33_M16_W2_SCHEDULES[config.m16_w2_schedule]
     route_out_fp16 = spec.route_out_fp16
     if config.arm == "ws_fp16":
@@ -183,7 +203,7 @@ def _bvt33_default_config(query: Bvt33Query, device) -> Bvt33LaunchConfig:
         min_8w_m = 6 if compact else 16
         arm = "m16_8w" if (min_8w_m <= tokens < 32) else "m16_4w"
         return Bvt33LaunchConfig(arm=arm, use_noalloc=False, m16_w2_schedule="6c80r")
-    arm = "ws_fp16" if compact else "ws_f32"
+    arm = "ws_fp16" if (compact or query.deterministic_prefill) else "ws_f32"
     return Bvt33LaunchConfig(arm=arm, use_noalloc=False, m16_w2_schedule="6c80r")
 
 
@@ -202,7 +222,7 @@ def _bvt33_parameter_space(query: Bvt33Query, device) -> ParameterSpace:
     routed = tokens * int(query.top_k)
     can_dec = (tokens <= 128) and (routed <= _BVT33_DEC_MAX_ROUTES)
 
-    if tokens <= 2 and can_dec:
+    if tokens <= 2 and routed <= 32:
         arms: tuple[str, ...] = ("dec_n8", "dec_n16")
     elif tokens <= _BVT33_DEC_RACE_MAX_TOKENS and can_dec:
         arms = ("dec_n8", "dec_n16", "m16_8w", "m16_4w")
@@ -214,6 +234,8 @@ def _bvt33_parameter_space(query: Bvt33Query, device) -> ParameterSpace:
         arms = ("m16_4w", "ws_fp16", "ws_f32")
     else:
         arms = ("ws_fp16", "ws_f32")
+    if query.deterministic_prefill:
+        arms = tuple(a for a in arms if a != "ws_f32")
 
     has_m16 = any(a in ("m16_8w", "m16_4w") for a in arms)
     schedules = tuple(BVT33_M16_W2_SCHEDULES) if has_m16 else ("6c80r",)
@@ -262,6 +284,12 @@ def _validate_bvt33_query(query, device) -> None:
         or int(query.intermediate_size) <= 0
     ):
         raise ValueError("BVT33 query dimensions must be positive")
+    if (
+        int(query.regime0_max_r) <= 0
+        or int(query.regime1_max_m) <= 0
+        or int(query.m16_w1_4w_min_m) <= 0
+    ):
+        raise ValueError("BVT33 query regime thresholds must be positive")
 
 
 def _validate_bvt33_config(query, config, device) -> None:
@@ -278,6 +306,11 @@ def _validate_bvt33_config(query, config, device) -> None:
                 f"BVT33 arm {config.arm!r} requires tokens <= 128 and routed <= "
                 f"{_BVT33_DEC_MAX_ROUTES}; got tokens={tokens}, routed={routed}"
             )
+    if query.deterministic_prefill and config.arm == "ws_f32":
+        raise ValueError(
+            "BVT33 arm 'ws_f32' uses non-deterministic FP32 atomic scatter and is "
+            "disallowed when deterministic_prefill=True"
+        )
     if (
         config.arm not in ("auto", "m16_8w", "m16_4w")
         and config.m16_w2_schedule != "6c80r"

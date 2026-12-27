@@ -3,7 +3,7 @@
 """100% Pure-CuTeDSL SM120 BVT v3.3 PAIR8K Warp-Specialized Prefill Kernels (Regime 2: M > 128).
 
 Implements:
-  - Bvt33WsFc1M128SiluKernel (12 warps = 4P + 8C, adaptive M64/M128, 41.0 KiB SMEM, 0 spills)
+  - Bvt33WsFc1M128SiluKernel (12 warps = 8P + 4C for M64 / 4P + 8C for M128, 41.0 KiB SMEM, 0 spills)
   - Bvt33WsFc2M128Kernel     (6 warps = 2P + 4C / 4P + 2C, 2 CTAs/SM, 33.0 KiB SMEM, 0 spills)
 
 100% single-plane E4M3xE4M3 across all 5 rates {1=R200, 3=R250, 5=R300, 6=R350, 7=R400}:
@@ -96,7 +96,7 @@ def _load_pair8k_smem_v4_n(
 
 
 # =============================================================================
-# 1. FC1 Warp-Specialized 4P+8C (384T) Adaptive M64/M128 (41.0 KiB SMEM)
+# 1. FC1 Warp-Specialized 8P+4C (M64) / 4P+8C (M128) (384T, 41.0 KiB SMEM)
 # =============================================================================
 
 
