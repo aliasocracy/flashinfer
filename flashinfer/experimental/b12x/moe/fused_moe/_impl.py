@@ -348,6 +348,7 @@ class TPW4A16Workspace:
     planned_pipeline_stages: int | None = None
     planned_small_m_occupancy: int | None = None
     planned_prefill_fused_sum_fp32: bool = False
+    planned_sms: int | None = None
     planned_fused_moe_launches: dict[object, object] = field(default_factory=dict)
     planned_topk_sum_launches: dict[object, object] = field(default_factory=dict)
     # Mapped direct-route launches, keyed by exact live token count. These
@@ -940,6 +941,7 @@ class _TPCoreWorkspacePlan:
     intermediate_hadamard: bool = False
     route_block_size_m: int | None = None
     prefill_fused_sum_fp32: bool = False
+    planned_sms: int | None = None
     tensor_specs: Tuple[_TensorAllocSpec, ...] = ()
 
 
@@ -5980,6 +5982,7 @@ def _plan_core_workspace(
                 trellis_codebook="mcg",
                 intermediate_hadamard=False,
                 route_block_size_m=block_size_m,
+                planned_sms=sms,
                 tensor_specs=tensor_specs,
             )
         if full_rotation and not projection_mixed_trellis:
@@ -6383,6 +6386,7 @@ def _plan_core_workspace(
             intermediate_hadamard=bool(intermediate_hadamard),
             route_block_size_m=w4a16_block_size_m,
             prefill_fused_sum_fp32=use_prefill_fused_sum,
+            planned_sms=sms,
             tensor_specs=tuple(tensor_specs),
         )
 
@@ -6975,6 +6979,7 @@ def _materialize_workspace_from_core_arena(
             intermediate_hadamard=plan.intermediate_hadamard,
             route_block_size_m=plan.route_block_size_m,
             planned_prefill_fused_sum_fp32=plan.prefill_fused_sum_fp32,
+            planned_sms=plan.planned_sms,
             volatile_launch_state=bool(volatile_launch_state),
         )
     if a1_gscale is None or a2_gscale is None:
@@ -11972,10 +11977,24 @@ def _resolve_workspace(
         )
         req_packed_numel = _tensor_numel(req_packed_shape)
         req_scale_numel = _tensor_numel(req_scale_shape)
+    w4a16_sm_too_small = False
+    w4a16_active_sms: int | None = None
+    w4a16_planned_sms: int | None = None
+    if isinstance(resolved, TPW4A16Workspace):
+        w4a16_active_sms = max(1, int(get_active_sm_count(plan.device)))
+        w4a16_planned_sms = getattr(resolved, "planned_sms", None)
+        if w4a16_planned_sms is not None and w4a16_active_sms > w4a16_planned_sms:
+            w4a16_sm_too_small = True
+        elif (
+            resolved.kernel_workspace is not None
+            and resolved.kernel_workspace.numel() < w4a16_active_sms * 4 + 2
+        ):
+            w4a16_sm_too_small = True
     needs_growth = (
         resolved.state_E < plan.state_E
         or resolved.max_rows < plan.max_rows
         or nvfp4_tc_too_small
+        or w4a16_sm_too_small
         or (
             isinstance(resolved, (TPDynamicWorkspace, TPMicroWorkspace))
             and resolved.routed_rows_capacity < plan.routed_rows
@@ -12009,10 +12028,16 @@ def _resolve_workspace(
     )
     if needs_growth:
         if workspace.frozen:
+            sm_detail = (
+                f", active_sms={w4a16_active_sms}, planned_sms={w4a16_planned_sms}"
+                if w4a16_sm_too_small
+                else ""
+            )
             raise RuntimeError(
                 "frozen MoE workspace pool capacity is too small for a requested "
                 f"launch: implementation={plan.implementation!r}, quant_mode={plan.quant_mode!r}, "
                 f"tokens={plan.max_tokens_per_launch}, routed_rows={plan.routed_rows}"
+                f"{sm_detail}"
             )
         if plan.implementation == "w4a16" and torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
@@ -14160,6 +14185,13 @@ def materialize_tp_moe_arena_workspaces(
                     or existing.route_block_size_m != core_plan.route_block_size_m
                     or existing.planned_pipeline_stages != resolved_stages
                     or existing.planned_small_m_occupancy != resolved_occ
+                    or (
+                        core_plan.planned_sms is not None
+                        and (
+                            getattr(existing, "planned_sms", None) is None
+                            or existing.planned_sms < core_plan.planned_sms
+                        )
+                    )
                 ):
                     pass
                 else:

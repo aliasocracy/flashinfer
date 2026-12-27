@@ -91,6 +91,15 @@ def _expected_standard_w4a16_scratch_elements(
     return fc1_elements, fc2_elements
 
 
+def _cuda_active_sm_cap(physical_sms: int) -> int:
+    # For experts=8, hidden=1024, intermediate=512, topk=4, capacity=1024,
+    # packed_gemm_scratch_elements hits its route-slot ceiling (4,710,400)
+    # at 72 SMs. Capping at min(physical_sms // 2, 64) keeps the capped plan
+    # strictly below that ceiling across SM121 (40-48 SMs) and SM120/SM103
+    # (>= 128 SMs).
+    return min(physical_sms // 2, 64)
+
+
 @pytest.mark.parametrize(
     "physical_sms,sm_cap",
     [(48, 24), (188, 94)],
@@ -361,6 +370,220 @@ def test_w4a16_persistent_weight_workspace_stays_physical_sm_count(
     assert ws.numel() == physical_sms * 4 + 2
 
 
+@pytest.mark.parametrize("physical_sms", [40, 44, 48, 128, 170, 188])
+def test_cuda_shape_active_sm_cap_reduces_scratch_across_sm_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    physical_sms: int,
+) -> None:
+    """The CUDA parity test shape and SM cap shrink scratch across SM121 and SM120 SM counts."""
+    monkeypatch.setitem(device_utils._num_sm_cache, 0, physical_sms)
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_args, **_kw: None
+    )
+
+    sm_cap = _cuda_active_sm_cap(physical_sms)
+    experts, hidden, intermediate, topk, capacity = 8, 1024, 512, 4, 1024
+    routed_rows = capacity * topk
+    plan_kwargs = dict(
+        implementation="w4a16",
+        quant_mode="w4a16",
+        state_E=experts,
+        weight_E=experts,
+        k=hidden,
+        n=intermediate,
+        num_topk=topk,
+        device=torch.device("cuda", 0),
+        dtype=torch.bfloat16,
+        routed_rows=routed_rows,
+        max_rows=routed_rows,
+        activation="silu",
+        source_format="modelopt_nvfp4",
+        w4a16_weight_layout="packed",
+    )
+
+    uncapped = _impl._plan_core_workspace(**plan_kwargs)
+    with limit_active_sm_count(sm_cap, device="cuda:0"):
+        capped = _impl._plan_core_workspace(**plan_kwargs)
+
+    exp_fc1_uncapped, exp_fc2_uncapped = _expected_standard_w4a16_scratch_elements(
+        routed_rows=routed_rows,
+        k=hidden,
+        n=intermediate,
+        num_topk=topk,
+        route_E=experts,
+        sms=physical_sms,
+        weight_layout="packed",
+    )
+    exp_fc1_capped, exp_fc2_capped = _expected_standard_w4a16_scratch_elements(
+        routed_rows=routed_rows,
+        k=hidden,
+        n=intermediate,
+        num_topk=topk,
+        route_E=experts,
+        sms=sm_cap,
+        weight_layout="packed",
+    )
+
+    uncapped_specs = _specs_by_name(uncapped)
+    capped_specs = _specs_by_name(capped)
+    assert uncapped_specs["fc1_c_tmp"].shape == (exp_fc1_uncapped,)
+    assert uncapped_specs["fc2_c_tmp"].shape == (exp_fc2_uncapped,)
+    assert capped_specs["fc1_c_tmp"].shape == (exp_fc1_capped,)
+    assert capped_specs["fc2_c_tmp"].shape == (exp_fc2_capped,)
+    assert exp_fc1_capped < exp_fc1_uncapped
+    assert exp_fc2_capped < exp_fc2_uncapped
+
+
+@pytest.mark.parametrize("full_rotation", [False, True])
+def test_resolve_workspace_pool_w4a16_grows_and_fails_closed_across_sm_caps(
+    monkeypatch: pytest.MonkeyPatch,
+    full_rotation: bool,
+) -> None:
+    """_resolve_workspace grows unfrozen pools and fails closed on frozen/capturing pools when active SMs widen."""
+    monkeypatch.setitem(device_utils._num_sm_cache, 0, 48)
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_args, **_kw: None
+    )
+
+    def _cpu_allocate_core_arena(
+        plan: _impl._TPCoreWorkspacePlan,
+    ) -> _impl._TPCoreArena:
+        tensors = {
+            spec.name: torch.empty(spec.shape, dtype=spec.dtype, device="cpu")
+            for spec in plan.tensor_specs
+        }
+        return _impl._TPCoreArena(
+            plan=plan,
+            shared_arena=torch.empty((1,), dtype=torch.uint8, device="cpu"),
+            tensors=tensors,
+        )
+
+    monkeypatch.setattr(_impl, "_allocate_core_arena", _cpu_allocate_core_arena)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (12, 1))
+
+    device = torch.device("cuda", 0)
+    experts, hidden, intermediate, topk, tokens = 8, 1024, 512, 4, 1024
+    routed_rows = tokens * topk
+
+    if full_rotation:
+        weight_plan_impl = _impl.plan_b12x_fp4_moe_weights(
+            quant_modes="w4a16",
+            source_format="exl3",
+            trellis_codebook="mcg",
+            activation="silu",
+            params_dtype=torch.bfloat16,
+            num_experts=experts,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            trellis_bits=3,
+            trellis_tile_config=(64, 256, 64, 256),
+        )
+        weight_layout = "trellis_t256"
+        scale_format = "e4m3_k32"
+    else:
+        weight_plan_impl = fused_moe.plan_weights(
+            source=fused_moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+            activation=fused_moe.ActivationSpec(
+                mode="a16", nonlinearity="silu", io_dtype=torch.bfloat16
+            ),
+            geometry=fused_moe.MoEGeometry(
+                num_experts=experts, hidden_size=hidden, intermediate_size=intermediate
+            ),
+        )._impl
+        weight_layout = "packed"
+        scale_format = "e4m3_k16"
+
+    decode_config = fused_moe.MoeDecodeConfig(
+        "w4a16", "internal", None, w4a16_route_mode="packed"
+    )
+    exec_plan = _impl.plan_tp_moe_execution(
+        num_tokens=tokens,
+        num_topk=topk,
+        device=device,
+        weight_plan=weight_plan_impl,
+        quant_mode="w4a16",
+        decode_config=decode_config,
+    )
+    resolve_kwargs = dict(
+        plan=exec_plan,
+        a1_gscale=torch.ones((), dtype=torch.float32),
+        a2_gscale=torch.ones((), dtype=torch.float32),
+        input_scales_static=True,
+        weight_layout=weight_layout,
+        scale_format=scale_format,
+    )
+
+    exp_fc1_24, exp_fc2_24 = _expected_standard_w4a16_scratch_elements(
+        routed_rows=routed_rows,
+        k=hidden,
+        n=intermediate,
+        num_topk=topk,
+        route_E=experts,
+        sms=24,
+        weight_layout=weight_layout,
+    )
+    exp_fc1_48, exp_fc2_48 = _expected_standard_w4a16_scratch_elements(
+        routed_rows=routed_rows,
+        k=hidden,
+        n=intermediate,
+        num_topk=topk,
+        route_E=experts,
+        sms=48,
+        weight_layout=weight_layout,
+    )
+
+    pool = _impl.TPMoEWorkspacePool()
+    with limit_active_sm_count(24, device="cuda:0"):
+        ws_24 = _impl._resolve_workspace(pool, **resolve_kwargs)
+
+    assert isinstance(ws_24, _impl.TPW4A16Workspace)
+    assert ws_24.planned_sms == 24
+    assert ws_24.fc1_c_tmp.numel() == exp_fc1_24
+    assert ws_24.fc2_c_tmp.numel() == exp_fc2_24
+    if full_rotation:
+        assert ws_24.kernel_workspace is not None
+        assert ws_24.kernel_workspace.numel() == 24 * 4 + 2
+
+    # Reusing the unfrozen pool uncapped (48 SMs) at the same routed_rows must grow.
+    ws_48 = _impl._resolve_workspace(pool, **resolve_kwargs)
+    assert isinstance(ws_48, _impl.TPW4A16Workspace)
+    assert ws_48 is not ws_24
+    assert ws_48.planned_sms == 48
+    assert ws_48.fc1_c_tmp.numel() == exp_fc1_48 > ws_24.fc1_c_tmp.numel()
+    assert ws_48.fc2_c_tmp.numel() == exp_fc2_48 > ws_24.fc2_c_tmp.numel()
+    if full_rotation:
+        assert ws_48.kernel_workspace is not None
+        assert ws_48.kernel_workspace.numel() == 48 * 4 + 2
+
+    # Narrowing back to 24 SMs reuses the grown 48-SM workspace without reallocating.
+    with limit_active_sm_count(24, device="cuda:0"):
+        ws_reused = _impl._resolve_workspace(pool, **resolve_kwargs)
+    assert ws_reused is ws_48
+
+    # A frozen 24-SM pool must fail closed when resolved uncapped at 48 SMs.
+    frozen_pool = _impl.TPMoEWorkspacePool()
+    with limit_active_sm_count(24, device="cuda:0"):
+        _impl._resolve_workspace(frozen_pool, **resolve_kwargs)
+    frozen_pool.frozen = True
+    with pytest.raises(
+        RuntimeError,
+        match="frozen MoE workspace pool capacity is too small.*active_sms=48, planned_sms=24",
+    ):
+        _impl._resolve_workspace(frozen_pool, **resolve_kwargs)
+
+    # An unfrozen 24-SM pool must fail closed under CUDA graph capture at 48 SMs.
+    capture_pool = _impl.TPMoEWorkspacePool()
+    with limit_active_sm_count(24, device="cuda:0"):
+        _impl._resolve_workspace(capture_pool, **resolve_kwargs)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(
+        RuntimeError,
+        match="W4A16 workspace capacity is too small for CUDA graph capture",
+    ):
+        _impl._resolve_workspace(capture_pool, **resolve_kwargs)
+
+
 def _make_modelopt_w4a16_weights(
     *,
     experts: int,
@@ -420,7 +643,7 @@ def test_w4a16_moe_active_sm_cap_scratch_savings_and_parity_cuda() -> None:
     physical_sms = int(get_num_sm(device))
     if physical_sms < 2:
         pytest.skip(f"requires >= 2 physical SMs, got {physical_sms}")
-    sm_cap = physical_sms // 2
+    sm_cap = _cuda_active_sm_cap(physical_sms)
 
     torch.manual_seed(20261227)
     experts, hidden, intermediate, topk, capacity = 8, 1024, 512, 4, 1024
@@ -520,10 +743,33 @@ def test_w4a16_moe_active_sm_cap_scratch_savings_and_parity_cuda() -> None:
         cap_sms=sm_cap
     )
 
+    exp_fc1_uncapped, exp_fc2_uncapped = _expected_standard_w4a16_scratch_elements(
+        routed_rows=capacity * topk,
+        k=hidden,
+        n=intermediate,
+        num_topk=topk,
+        route_E=experts,
+        sms=physical_sms,
+        weight_layout="packed",
+    )
+    exp_fc1_capped, exp_fc2_capped = _expected_standard_w4a16_scratch_elements(
+        routed_rows=capacity * topk,
+        k=hidden,
+        n=intermediate,
+        num_topk=topk,
+        route_E=experts,
+        sms=sm_cap,
+        weight_layout="packed",
+    )
+
     fc1_uncapped_bytes = _spec_nbytes(uncapped_specs["fc1_c_tmp"])
     fc2_uncapped_bytes = _spec_nbytes(uncapped_specs["fc2_c_tmp"])
     fc1_capped_bytes = _spec_nbytes(capped_specs["fc1_c_tmp"])
     fc2_capped_bytes = _spec_nbytes(capped_specs["fc2_c_tmp"])
+    assert fc1_uncapped_bytes == exp_fc1_uncapped * 4
+    assert fc2_uncapped_bytes == exp_fc2_uncapped * 4
+    assert fc1_capped_bytes == exp_fc1_capped * 4
+    assert fc2_capped_bytes == exp_fc2_capped * 4
     expected_delta = (fc1_uncapped_bytes - fc1_capped_bytes) + (
         fc2_uncapped_bytes - fc2_capped_bytes
     )
@@ -614,3 +860,216 @@ def test_w4a16_moe_active_sm_cap_scratch_savings_and_parity_cuda() -> None:
     # Capped eager and captured graph replay match uncapped execution closely.
     torch.testing.assert_close(out_capped_eager, out_uncapped, rtol=1e-2, atol=2e-2)
     torch.testing.assert_close(out_capped_graph, out_capped_eager, rtol=1e-2, atol=2e-2)
+
+
+def test_w4a16_workspace_pool_cross_cap_growth_and_parity_cuda() -> None:
+    """TPMoEWorkspacePool grows cleanly across capped -> uncapped W4A16 execution and fails closed when frozen."""
+    device = require_b12x()
+    physical_sms = int(get_num_sm(device))
+    if physical_sms < 2:
+        pytest.skip(f"requires >= 2 physical SMs, got {physical_sms}")
+    sm_cap = _cuda_active_sm_cap(physical_sms)
+
+    torch.manual_seed(20261228)
+    experts, hidden, intermediate, topk, capacity = 8, 1024, 512, 4, 1024
+    raw = _make_modelopt_w4a16_weights(
+        experts=experts,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        device=device,
+    )
+    weight_plan = fused_moe.plan_weights(
+        source=fused_moe.PackedSource(
+            format=fused_moe.PackedSourceFormat("modelopt_nvfp4")
+        ),
+        activation=fused_moe.ActivationSpec(
+            mode=fused_moe.ActivationMode.A16,
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+        ),
+        geometry=fused_moe.MoEGeometry(
+            num_experts=experts,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+        ),
+    )
+    prepared = fused_moe.prepare_weights(
+        plan=weight_plan,
+        weights=fused_moe.PackedWeights(
+            w13=raw[0].clone(),
+            w13_block_scales=raw[1].clone(),
+            w13_global_scales=raw[2].clone(),
+            w2=raw[3].clone(),
+            w2_block_scales=raw[4].clone(),
+            w2_global_scales=raw[5].clone(),
+        ),
+    )
+
+    x = (torch.randn(capacity, hidden, device=device) * 0.125).to(torch.bfloat16)
+    ids = torch.randint(experts, (capacity, topk), device=device, dtype=torch.int32)
+    weights = torch.softmax(
+        torch.randn(capacity, topk, device=device, dtype=torch.float32), dim=-1
+    )
+    decode_config = fused_moe.MoeDecodeConfig(
+        "w4a16", "internal", None, w4a16_route_mode="packed"
+    )
+
+    exp_fc1_capped, exp_fc2_capped = _expected_standard_w4a16_scratch_elements(
+        routed_rows=capacity * topk,
+        k=hidden,
+        n=intermediate,
+        num_topk=topk,
+        route_E=experts,
+        sms=sm_cap,
+        weight_layout="packed",
+    )
+    exp_fc1_uncapped, exp_fc2_uncapped = _expected_standard_w4a16_scratch_elements(
+        routed_rows=capacity * topk,
+        k=hidden,
+        n=intermediate,
+        num_topk=topk,
+        route_E=experts,
+        sms=physical_sms,
+        weight_layout="packed",
+    )
+
+    pool = _impl.TPMoEWorkspacePool()
+
+    # First populate and execute the pool under the narrower active-SM cap.
+    out_capped = torch.full_like(x, float("nan"))
+    with limit_active_sm_count(sm_cap, device=device):
+        capped_binding = _impl.build_tp_moe_fp4_binding(
+            scratch=pool,
+            a=x,
+            experts=prepared._impl,
+            topk_weights=weights,
+            topk_ids=ids,
+            output=out_capped,
+            quant_mode="w4a16",
+            decode_config=decode_config,
+        )
+        assert len(pool.workspaces) == 1
+        ws_capped = next(iter(pool.workspaces.values()))
+        assert isinstance(ws_capped, _impl.TPW4A16Workspace)
+        assert ws_capped.planned_sms == sm_cap
+        assert capped_binding.fc1_c_tmp is ws_capped.fc1_c_tmp
+        assert capped_binding.fc2_c_tmp is ws_capped.fc2_c_tmp
+        assert ws_capped.fc1_c_tmp.numel() == exp_fc1_capped
+        assert ws_capped.fc2_c_tmp.numel() == exp_fc2_capped
+        _impl.b12x_moe_fp4(binding=capped_binding)
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out_capped).all()
+
+    # Reuse the same unfrozen pool uncapped at the same token count: it must grow
+    # and run cleanly in both eager mode and CUDA graph capture/replay.
+    out_uncapped = torch.full_like(x, float("nan"))
+    uncapped_binding = _impl.build_tp_moe_fp4_binding(
+        scratch=pool,
+        a=x,
+        experts=prepared._impl,
+        topk_weights=weights,
+        topk_ids=ids,
+        output=out_uncapped,
+        quant_mode="w4a16",
+        decode_config=decode_config,
+    )
+    assert len(pool.workspaces) == 1
+    ws_uncapped = next(iter(pool.workspaces.values()))
+    assert isinstance(ws_uncapped, _impl.TPW4A16Workspace)
+    assert ws_uncapped is not ws_capped
+    assert ws_uncapped.planned_sms == physical_sms
+    assert uncapped_binding.fc1_c_tmp is ws_uncapped.fc1_c_tmp
+    assert uncapped_binding.fc2_c_tmp is ws_uncapped.fc2_c_tmp
+    assert (
+        ws_uncapped.fc1_c_tmp.numel() == exp_fc1_uncapped > ws_capped.fc1_c_tmp.numel()
+    )
+    assert (
+        ws_uncapped.fc2_c_tmp.numel() == exp_fc2_uncapped > ws_capped.fc2_c_tmp.numel()
+    )
+    _impl.b12x_moe_fp4(binding=uncapped_binding)
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out_uncapped).all()
+
+    out_uncapped_graph = torch.full_like(x, float("nan"))
+    graph_binding = _impl.build_tp_moe_fp4_binding(
+        scratch=pool,
+        a=x,
+        experts=prepared._impl,
+        topk_weights=weights,
+        topk_ids=ids,
+        output=out_uncapped_graph,
+        quant_mode="w4a16",
+        decode_config=decode_config,
+    )
+    assert graph_binding.fc1_c_tmp is ws_uncapped.fc1_c_tmp
+    assert graph_binding.fc2_c_tmp is ws_uncapped.fc2_c_tmp
+    capture_stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(capture_stream):
+        _impl.b12x_moe_fp4(binding=graph_binding)
+    capture_stream.synchronize()
+
+    out_uncapped_graph.fill_(float("nan"))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=capture_stream):
+        _impl.b12x_moe_fp4(binding=graph_binding)
+    capture_stream.synchronize()
+
+    out_uncapped_graph.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out_uncapped_graph).all()
+
+    ref = moe_reference_w4a16(
+        x,
+        raw[0],
+        raw[1],
+        raw[2],
+        raw[3],
+        raw[4],
+        raw[5],
+        ids,
+        weights,
+        experts,
+        hidden,
+        intermediate,
+        activation="silu",
+    )
+    for label, actual in (
+        ("pool_capped", out_capped),
+        ("pool_uncapped_eager", out_uncapped),
+        ("pool_uncapped_graph", out_uncapped_graph),
+    ):
+        metrics = compare_to_reference(actual, ref)
+        assert metrics.cos >= 0.9975, (label, metrics)
+
+    torch.testing.assert_close(out_uncapped, out_capped, rtol=1e-2, atol=2e-2)
+    torch.testing.assert_close(out_uncapped_graph, out_uncapped, rtol=1e-2, atol=2e-2)
+
+    # Freezing a narrower-cap pool must fail closed when bound uncapped.
+    frozen_pool = _impl.TPMoEWorkspacePool()
+    with limit_active_sm_count(sm_cap, device=device):
+        _impl.build_tp_moe_fp4_binding(
+            scratch=frozen_pool,
+            a=x,
+            experts=prepared._impl,
+            topk_weights=weights,
+            topk_ids=ids,
+            output=torch.empty_like(x),
+            quant_mode="w4a16",
+            decode_config=decode_config,
+        )
+    frozen_pool.frozen = True
+    with pytest.raises(
+        RuntimeError,
+        match=f"frozen MoE workspace pool capacity is too small.*active_sms={physical_sms}, planned_sms={sm_cap}",
+    ):
+        _impl.build_tp_moe_fp4_binding(
+            scratch=frozen_pool,
+            a=x,
+            experts=prepared._impl,
+            topk_weights=weights,
+            topk_ids=ids,
+            output=torch.empty_like(x),
+            quant_mode="w4a16",
+            decode_config=decode_config,
+        )
