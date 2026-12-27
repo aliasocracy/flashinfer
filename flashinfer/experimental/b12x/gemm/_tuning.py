@@ -1396,6 +1396,36 @@ def _parameters(query, device):
             return p["large_m_unroll"] is True
         return True
 
+    def _dense_weight_bytes() -> int:
+        elems = int(query.out_features) * int(query.in_features)
+        if query.recipe == "nvfp4":
+            return (elems * 9) // 16
+        if query.recipe == "mxfp4":
+            return (elems * 17) // 32
+        return (elems * 33) // 32
+
+    dense_weight_bytes = _dense_weight_bytes()
+
+    def sm121_single_m_tile_evict_first(p):
+        # On SM121 (<= 64 SMs, 24 MiB L2), single-M-tile unswapped TMA GEMMs
+        # read every weight block strictly once per call. For weights >= 12 MiB,
+        # leaving evict_first=False in the default race allows L2-warm
+        # microbenchmarks to select non-streaming loads that regress cold-DRAM
+        # latency by 4.5%-20.5% across measured NVFP4/MXFP8 shapes (M=1..128).
+        # Audit effort lifts all efficiency predicates.
+        if (
+            not _is_sm121_device(device)
+            or query.rhs_prefetch_ready
+            or query.max_rows > 128
+            or dense_weight_bytes < (12 << 20)
+            or (effective_sm_count is not None and effective_sm_count > 64)
+            or p["load_path"] != "tma"
+            or p["swap_ab"]
+            or query.max_rows > p["tile_m"]
+        ):
+            return True
+        return p["evict_first"] is True
+
     def sm121_tile_256_efficiency(p):
         if p["tile_n"] != 256 or not _is_sm121_device(device):
             return True
@@ -1468,6 +1498,7 @@ def _parameters(query, device):
             narrow_output_swap,
             reuse_rows,
             bk64_force_unroll,
+            sm121_single_m_tile_evict_first,
             sm121_tile_256_efficiency,
         )
         if constrained
@@ -1507,7 +1538,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=56,
+    candidate_contract_version=57,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

@@ -1223,8 +1223,15 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
             or (
                 sm121_dsmem
                 and sk in (2, 4)
-                and n_blocks <= 1536
-                and n_blocks * sk >= min_ctas
+                and (
+                    (n_blocks <= 1536 and n_blocks * sk >= min_ctas)
+                    or (
+                        query.out_features >= 32768
+                        and active_k >= 4096
+                        and chunks % 24 != 0
+                        and query.num_tokens <= 32
+                    )
+                )
             )
             or (
                 sm121_dsmem
@@ -2681,9 +2688,11 @@ def _tuning_parameters(query, device):
                 )
             ):
                 allowed_warps.append(2)
-            if chunks_per_split % 12 == 0:
+            eff_w12 = effective_mxfp8_tc_gemv_warps(tc_active_k, sk, 12)
+            eff_w24 = effective_mxfp8_tc_gemv_warps(tc_active_k, sk, 24)
+            if eff_w12 > max(eff_w4, eff_w8):
                 allowed_warps.append(12)
-            if query.num_tokens <= 16 and chunks_per_split % 24 == 0:
+            if query.num_tokens <= 32 and eff_w24 > max(eff_w4, eff_w8, eff_w12):
                 allowed_warps.append(24)
             return warps in allowed_warps
         if chunks_per_split % 8 == 0 and (query.num_tokens <= 16 or small_sm):
@@ -3139,7 +3148,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=89,
+    candidate_contract_version=90,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

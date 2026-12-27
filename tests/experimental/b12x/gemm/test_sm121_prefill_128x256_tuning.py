@@ -93,7 +93,7 @@ def _prefill_256_cfg(
 
 
 def test_dense_candidate_contract_version_bumped() -> None:
-    assert DENSE_TUNING.candidate_contract_version == 56
+    assert DENSE_TUNING.candidate_contract_version == 57
 
 
 @pytest.mark.parametrize(
