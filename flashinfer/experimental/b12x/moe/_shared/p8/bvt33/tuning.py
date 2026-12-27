@@ -47,6 +47,7 @@ _BVT33_DEC_MAX_ROUTES = 128
 _BVT33_DEC_RACE_MAX_TOKENS = 16
 _BVT33_WS_RACE_MIN_TOKENS = 512
 _BVT33_M16_RACE_MAX_TOKENS = 2048
+_BVT33_PREFILL_CHUNK_TOKENS = 8192
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -284,12 +285,17 @@ def _validate_bvt33_query(query, device) -> None:
         or int(query.intermediate_size) <= 0
     ):
         raise ValueError("BVT33 query dimensions must be positive")
-    if (
-        int(query.regime0_max_r) <= 0
-        or int(query.regime1_max_m) <= 0
-        or int(query.m16_w1_4w_min_m) <= 0
-    ):
-        raise ValueError("BVT33 query regime thresholds must be positive")
+    if not (0 <= int(query.regime0_max_r) <= _BVT33_DEC_MAX_ROUTES):
+        raise ValueError(
+            f"regime0_max_r must be in [0, {_BVT33_DEC_MAX_ROUTES}]; "
+            f"got {query.regime0_max_r!r}"
+        )
+    if int(query.regime1_max_m) < 128:
+        raise ValueError(f"regime1_max_m must be >= 128; got {query.regime1_max_m!r}")
+    if int(query.m16_w1_4w_min_m) < 0:
+        raise ValueError(
+            f"m16_w1_4w_min_m must be non-negative; got {query.m16_w1_4w_min_m!r}"
+        )
 
 
 def _validate_bvt33_config(query, config, device) -> None:
@@ -321,14 +327,77 @@ def _validate_bvt33_config(query, config, device) -> None:
         )
 
 
+def _bvt33_runtime_auto_arm_for_chunk(
+    query: Bvt33Query, chunk_tokens: int, *, compact_sm: bool, route_out_fp16: bool
+) -> str:
+    """Resolve the concrete arm that Bvt33Pair8kNativeTPMoE._run_chunk launches for arm='auto'."""
+    M = int(chunk_tokens)
+    R = M * int(query.top_k)
+    if M <= 128 and R <= int(query.regime0_max_r):
+        max_n8_r = 32 if compact_sm else 16
+        return "dec_n8" if R <= max_n8_r else "dec_n16"
+    if M <= int(query.regime1_max_m):
+        min_8w_m = 6 if compact_sm else 16
+        use_4w = (M < min_8w_m) or (M >= int(query.m16_w1_4w_min_m))
+        return "m16_4w" if use_4w else "m16_8w"
+    return "ws_fp16" if route_out_fp16 else "ws_f32"
+
+
+def _bvt33_runtime_auto_arms_for_compact(
+    query: Bvt33Query, *, compact_sm: bool
+) -> tuple[str, ...]:
+    """Return the distinct concrete arms launched across runtime chunks for arm='auto'."""
+    tokens = int(query.num_tokens)
+    route_out_fp16 = bool(query.route_out_fp16)
+    chunk_tokens = (
+        min(max(1, int(query.regime1_max_m)), _BVT33_PREFILL_CHUNK_TOKENS)
+        if (query.deterministic_prefill and not route_out_fp16)
+        else _BVT33_PREFILL_CHUNK_TOKENS
+    )
+    if tokens <= chunk_tokens:
+        return (
+            _bvt33_runtime_auto_arm_for_chunk(
+                query, tokens, compact_sm=compact_sm, route_out_fp16=route_out_fp16
+            ),
+        )
+    full_arm = _bvt33_runtime_auto_arm_for_chunk(
+        query, chunk_tokens, compact_sm=compact_sm, route_out_fp16=route_out_fp16
+    )
+    rem = tokens % chunk_tokens
+    if rem == 0:
+        return (full_arm,)
+    rem_arm = _bvt33_runtime_auto_arm_for_chunk(
+        query, rem, compact_sm=compact_sm, route_out_fp16=route_out_fp16
+    )
+    return (full_arm,) if rem_arm == full_arm else (full_arm, rem_arm)
+
+
+def _bvt33_runtime_auto_resolution(query: Bvt33Query, device) -> tuple[str, bool]:
+    """Resolve arm='auto' to (arm, uses_m16_w2) matching Bvt33Pair8kNativeTPMoE dispatch."""
+    if device is None:
+        compact_arms = _bvt33_runtime_auto_arms_for_compact(query, compact_sm=True)
+        large_arms = _bvt33_runtime_auto_arms_for_compact(query, compact_sm=False)
+        all_arms = compact_arms + large_arms
+        uses_m16 = any(a in ("m16_8w", "m16_4w") for a in all_arms)
+        if len(compact_arms) == 1 and compact_arms == large_arms:
+            return compact_arms[0], uses_m16
+        return "auto", uses_m16
+    sm_count = int(getattr(device, "sm_count", 0) or 0)
+    compact_sm = (sm_count <= 64) if sm_count > 0 else _is_compact_sm_device(device)
+    arms = _bvt33_runtime_auto_arms_for_compact(query, compact_sm=compact_sm)
+    uses_m16 = any(a in ("m16_8w", "m16_4w") for a in arms)
+    return (arms[0] if len(arms) == 1 else "auto"), uses_m16
+
+
 def _bvt33_equivalence_key(
     query: Bvt33Query, device, config: Bvt33LaunchConfig
 ) -> FrozenMapping:
     payload = config.to_dict()
+    uses_m16 = payload["arm"] in ("m16_8w", "m16_4w")
     if payload["arm"] == "auto":
-        default_arm = _bvt33_default_config(query, device).arm
-        payload["arm"] = default_arm
-    if payload["arm"] not in ("m16_8w", "m16_4w"):
+        resolved_arm, uses_m16 = _bvt33_runtime_auto_resolution(query, device)
+        payload["arm"] = resolved_arm
+    if not uses_m16:
         payload["m16_w2_schedule"] = "6c80r"
     return FrozenMapping(payload)
 
