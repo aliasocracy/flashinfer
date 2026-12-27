@@ -1179,7 +1179,9 @@ def _tc_gemv_activation_staging_bytes(query) -> int:
     return 0
 
 
-def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
+def mxfp8_a16_tc_gemv_splits(
+    query, n_per_cta: int = 16, device=None, *, include_wide_vocab_search: bool = False
+):
     from ._mxfp8_tc_gemv import (
         mxfp8_tc_gemv_active_k,
         mxfp8_tc_gemv_workspace_bytes,
@@ -1226,7 +1228,8 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
                 and (
                     (n_blocks <= 1536 and n_blocks * sk >= min_ctas)
                     or (
-                        query.out_features >= 32768
+                        include_wide_vocab_search
+                        and query.out_features >= 32768
                         and active_k >= 4096
                         and chunks % 24 != 0
                         and query.num_tokens <= 32
@@ -1968,7 +1971,9 @@ def _tuning_parameters(query, device):
         )
         tc_legal_64 = ()
         tc_legal_128 = ()
-        tc_splits_16 = mxfp8_a16_tc_gemv_splits(query, 16, device=device)
+        tc_splits_16 = mxfp8_a16_tc_gemv_splits(
+            query, 16, device=device, include_wide_vocab_search=True
+        )
         tc_n32_ok = (
             query.num_tokens
             >= (

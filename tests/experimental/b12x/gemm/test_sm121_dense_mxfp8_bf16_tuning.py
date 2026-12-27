@@ -154,6 +154,7 @@ def test_sm121_mxfp8_tc_gemv_wide_head_and_non_multiple24_warps(sm_count: int, m
         workspace_nbytes=64 << 20,
     )
     default = BS_TUNING.default_config(q_head, dev)
+    assert default.split_k == 1
     choices = [c for _, c in BS_TUNING.choices(q_head, dev)]
     assert default in choices
     tc_choices = [c for c in choices if c.mode == "a16" and c.a16_backend == "tc_gemv"]

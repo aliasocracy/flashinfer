@@ -341,19 +341,6 @@ def _sm121_medium_m_torch_preferred(query, sm121: bool, weight_bytes: int) -> bo
     )
 
 
-def _sm121_medium_m_wide_tc_split2(query, sm121: bool) -> bool:
-    """On SM121, 2-CTA DSMEM split-K TC-GEMV beats cuBLAS and split_k=1 across
-    M=9..16, N=2048..8192, K=1024..5120 (K % 128 == 0) in cold DRAM."""
-    return (
-        sm121
-        and _tc_eligible(query)
-        and 9 <= query.max_rows <= 16
-        and 2048 <= query.out_features <= 8192
-        and 1024 <= query.in_features <= 5120
-        and query.in_features % 128 == 0
-    )
-
-
 def _sm121_medium_m_wide_tc_split2_searchable(query, sm121: bool) -> bool:
     """SM121 search-space extension allowing split_k=2 TC-GEMV to race against
     cuBLAS and Bf16PrefillKernel on medium-M shapes up to K=8192 and N>=1024
@@ -365,6 +352,16 @@ def _sm121_medium_m_wide_tc_split2_searchable(query, sm121: bool) -> bool:
         and 1024 <= query.out_features <= 8192
         and 1024 <= query.in_features <= 8192
         and query.in_features % 128 == 0
+    )
+
+
+def _sm121_medium_m_wide_tc_split2(query, sm121: bool) -> bool:
+    """On SM121, 2-CTA DSMEM split-K TC-GEMV beats cuBLAS and split_k=1 across
+    M=9..16, N=2048..8192, K=1024..5120 (K % 128 == 0) in cold DRAM."""
+    return (
+        _sm121_medium_m_wide_tc_split2_searchable(query, sm121)
+        and query.out_features >= 2048
+        and query.in_features <= 5120
     )
 
 
