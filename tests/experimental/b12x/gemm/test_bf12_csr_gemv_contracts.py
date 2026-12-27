@@ -193,16 +193,30 @@ def test_csr_import_and_unpack_reject_malformed_metadata_cpu() -> None:
     # Mark all dense slots as code=15 (0xFF in exp_lh) and sm=0 so dense is all +0.0.
     dense_zeros[:, :, 2048:] = 0xFF
 
-    # 1. row_ptr[-1] != nnz (terminal pointer 1 with 2 stored col_val entries).
+    # 1a. Non-zero trailing entry past row_ptr[-1] (terminal pointer 1 with 2 non-zero col_val entries).
     row_ptr_short = torch.tensor([0] + [1] * n, dtype=torch.int32)
     col_val_two = torch.tensor([0x3F800000, 0x3F800001], dtype=torch.uint32)
-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
+    with pytest.raises(ValueError, match="must be zero-padded"):
         BF12CSRWeight.from_tensors(dense_zeros, row_ptr_short, col_val_two, exp_lut=lut)
     unchecked = BF12CSRWeight.from_tensors(
         dense_zeros, row_ptr_short, col_val_two, exp_lut=lut, validate_csr=False
     )
-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
+    with pytest.raises(ValueError, match="must be zero-padded"):
         unpack_bf12_csr_weight(unchecked)
+
+    # 1b. row_ptr[-1] > csr_col_val length.
+    row_ptr_over = torch.tensor([0] + [3] * n, dtype=torch.int32)
+    with pytest.raises(ValueError, match="csr_col_val length"):
+        BF12CSRWeight.from_tensors(dense_zeros, row_ptr_over, col_val_two, exp_lut=lut)
+
+    # 1c. Zero-padded trailing capacity (e.g. TP > 1 cross-rank shape parity) is accepted.
+    col_val_padded = torch.tensor([0x3F800000, 0], dtype=torch.uint32)
+    padded_w = BF12CSRWeight.from_tensors(
+        dense_zeros, row_ptr_short, col_val_padded, exp_lut=lut
+    )
+    unpacked_padded = unpack_bf12_csr_weight(padded_w)
+    assert unpacked_padded[0, 0].item() == 1.0
+    assert unpacked_padded[0, 1].item() == 0.0
 
     # 2. row_ptr[0] != 0.
     row_ptr_nz0 = torch.tensor([1] + [1] * n, dtype=torch.int32)
@@ -378,9 +392,9 @@ def test_csr_import_and_unpack_reject_malformed_metadata_cpu() -> None:
         128,
     )
     w_cpu_out.csr_row_ptr.numpy()[:] = 0
-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
+    with pytest.raises(ValueError, match="must be zero-padded"):
         w_cpu_out.validate_csr()
-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
+    with pytest.raises(ValueError, match="must be zero-padded"):
         unpack_bf12_csr_weight(w_cpu_out)
 
     # 12. set_() structural corruption is rejected by both validate_csr() and unpack.
@@ -1779,13 +1793,13 @@ def test_cuda_compiled_launcher_and_neg_view_validation(monkeypatch) -> None:
 
         _ = _compiled_mut(x_pos)
         packed_mut.csr_row_ptr.zero_()
-        with pytest.raises(ValueError, match="must equal csr_col_val length"):
+        with pytest.raises(ValueError, match="must be zero-padded"):
             bf12_csr_gemv(x_pos, packed_mut, output_dtype=torch.float32)
-        with pytest.raises(ValueError, match="must equal csr_col_val length"):
+        with pytest.raises(ValueError, match="must be zero-padded"):
             mm(x_pos, packed_mut, plan=decl_mut)
-        with pytest.raises(ValueError, match="must equal csr_col_val length"):
+        with pytest.raises(ValueError, match="must be zero-padded"):
             _compiled_mut(x_pos)
-        with pytest.raises(ValueError, match="must equal csr_col_val length"):
+        with pytest.raises(ValueError, match="must be zero-padded"):
             rt_launcher(
                 x_pos,
                 packed_mut.packed_dense,
@@ -1864,7 +1878,7 @@ def test_cuda_compiled_launcher_and_neg_view_validation(monkeypatch) -> None:
         out_features=16,
         in_features=128,
     )
-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
+    with pytest.raises(ValueError, match="must be zero-padded"):
         bf12_csr_gemv(x_pos, bad_direct, output_dtype=torch.float32)
 
     # pack/unpack/from_tensors(validate_csr=True)/CUDA exp_lut fail clearly inside capture;
@@ -1907,7 +1921,7 @@ def test_cuda_compiled_launcher_and_neg_view_validation(monkeypatch) -> None:
     s_mut.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(s_mut):
         w_stream.csr_row_ptr.zero_()
-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
+    with pytest.raises(ValueError, match="must be zero-padded"):
         bf12_csr_gemv(x_pos, w_stream, output_dtype=torch.float32, cuda_stream=s_mut)
     s_mut.synchronize()
 
@@ -2113,7 +2127,7 @@ def test_cuda_compiled_launcher_and_neg_view_validation(monkeypatch) -> None:
     )
     dl_alias = torch.from_dlpack(w_dlpack.csr_row_ptr)
     dl_alias.zero_()
-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
+    with pytest.raises(ValueError, match="must be zero-padded"):
         w_dlpack.validate_csr()
     assert not weight_mod._is_csr_cached_valid(
         w_dlpack.packed_dense,
@@ -2122,9 +2136,9 @@ def test_cuda_compiled_launcher_and_neg_view_validation(monkeypatch) -> None:
         16,
         128,
     )
-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
+    with pytest.raises(ValueError, match="must be zero-padded"):
         bf12_csr_gemv(x_empty_stream, w_dlpack, output_dtype=torch.float32)
-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
+    with pytest.raises(ValueError, match="must be zero-padded"):
         rt_launcher(
             x_empty_stream,
             w_dlpack.packed_dense,
@@ -2145,7 +2159,7 @@ def test_cuda_compiled_launcher_and_neg_view_validation(monkeypatch) -> None:
         16,
         128,
     )
-    with pytest.raises(ValueError, match="must equal csr_col_val length"):
+    with pytest.raises(ValueError, match="must be zero-padded"):
         bf12_csr_gemv(x_pos, w_gpu_from_cpu, output_dtype=torch.float32)
 
     # Explicit-stream internal output allocation (out=None) executes on the target stream
@@ -2694,7 +2708,7 @@ def test_cuda_autograd_contract_and_version_counter_updates(
             assert out_empty._version == v_e2
 
             packed_ind.csr_row_ptr.zero_()
-            with pytest.raises(ValueError, match="must equal csr_col_val length"):
+            with pytest.raises(ValueError, match="must be zero-padded"):
                 _compiled_out_empty(x_empty_0, out_empty)
             assert out_empty._version == v_e2
 

@@ -260,13 +260,18 @@ def _validate_csr_contents(
     k: int,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Validate CSR row pointers, column bounds/uniqueness, and zeroed dense slots."""
-    nnz = int(csr_col_val.numel())
+    cap_nnz = int(csr_col_val.numel())
     if int(csr_row_ptr[0].item()) != 0:
         raise ValueError(f"csr_row_ptr[0] must be 0, got {int(csr_row_ptr[0].item())}")
-    if int(csr_row_ptr[-1].item()) != nnz:
+    nnz = int(csr_row_ptr[-1].item())
+    if nnz < 0 or nnz > cap_nnz:
         raise ValueError(
-            f"csr_row_ptr[-1] ({int(csr_row_ptr[-1].item())}) must equal "
-            f"csr_col_val length ({nnz})"
+            f"csr_row_ptr[-1] ({nnz}) must be in [0, csr_col_val length ({cap_nnz})]"
+        )
+    if nnz < cap_nnz and bool((csr_col_val[nnz:] != 0).any().item()):
+        raise ValueError(
+            f"csr_col_val trailing entries past csr_row_ptr[-1] ({nnz} < {cap_nnz}) "
+            "must be zero-padded"
         )
     row_counts = csr_row_ptr[1:].to(torch.int64) - csr_row_ptr[:-1].to(torch.int64)
     if bool((row_counts < 0).any().item()):
@@ -274,7 +279,7 @@ def _validate_csr_contents(
     if nnz == 0:
         return None, None
 
-    cv = csr_col_val.to(torch.int64)
+    cv = csr_col_val[:nnz].to(torch.int64)
     out_cols = cv & 0xFFFF
     if bool((out_cols >= k).any().item()):
         raise ValueError(f"csr_col_val contains column index >= in_features ({k})")
@@ -931,8 +936,8 @@ class BF12CSRWeight:
     CSR outlier arrays store elements whose BF16 exponent is not in ``exp_lut[:15]``
     (excluding ``+0.0``, which decodes directly from ``code == 15, sm == 0``):
 
-    - ``csr_row_ptr``: ``int32 [N + 1]`` row offsets
-    - ``csr_col_val``: ``uint32 [nnz]`` packed as ``(bf16_bits << 16) | col_idx``
+    - ``csr_row_ptr``: ``int32 [N + 1]`` row offsets, with ``0 <= csr_row_ptr[-1] <= csr_col_val.numel()``
+    - ``csr_col_val``: ``uint32 [cap_nnz]`` packed as ``(bf16_bits << 16) | col_idx`` in the active prefix ``[:csr_row_ptr[-1]]``; trailing padding ``[csr_row_ptr[-1]:]`` (used for cross-rank TP shape parity) must be all zero
     """
 
     packed_dense: torch.Tensor
@@ -1022,6 +1027,7 @@ class BF12CSRWeight:
 
     @property
     def nnz(self) -> int:
+        """Allocated ``csr_col_val`` entry capacity (``>= csr_row_ptr[-1]`` when zero-padded)."""
         return int(self.csr_col_val.numel())
 
     @property
@@ -1398,7 +1404,7 @@ def unpack_bf12_csr_weight(weight: BF12CSRWeight) -> torch.Tensor:
         u16 = (((sm_i & 0x80) << 8) | (exps << 7) | (sm_i & 0x7F)).to(torch.uint16)
 
         if out_rows is not None and out_cols is not None:
-            cv = weight.csr_col_val.to(torch.int64)
+            cv = weight.csr_col_val[: out_rows.numel()].to(torch.int64)
             out_vals = ((cv >> 16) & 0xFFFF).to(torch.uint16)
             u16.view(torch.int16)[out_rows, out_cols] = out_vals.view(torch.int16)
 
