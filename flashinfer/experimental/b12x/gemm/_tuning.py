@@ -581,7 +581,8 @@ def _sm121_prefill_128x256_streamk_default(query: DenseGemmQuery, device) -> boo
     On GB10 (48 SMs), Prefill128x256 pure data-parallel launches suffer a large
     final-wave bubble whenever ``0 < tiles_256 % sm_count <= sm_count // 2``
     (1..24 orphan tiles leaving at least half of the 48 SMs idle). For
-    ``gemm.mm`` callers that provide transient workspace at ``expected_m >= 1536``
+    ``gemm.mm`` and pre-encoded ``gemm.blockscaled.mm`` callers that provide
+    transient workspace at ``expected_m >= 1536``
     and ``in_features >= 3072`` (>= 48 BK64 iterations to amortize FP32 partial
     reduction), 2-wave Stream-K removes that tail without regressing ``rem > 24``
     or shorter-K shapes.
@@ -589,7 +590,7 @@ def _sm121_prefill_128x256_streamk_default(query: DenseGemmQuery, device) -> boo
     if (
         not _is_sm121_device(device)
         or query.recipe != "mxfp8"
-        or query.entry_point != "gemm.mm"
+        or query.entry_point not in ("gemm.mm", "gemm.blockscaled.mm")
         or query.workspace_form != "provided"
         or query.batch != 1
         or query.output_dtype != "bfloat16"
@@ -1108,7 +1109,11 @@ def default_config(query, device):
             programmatic_serialization=False,
             evict_first=False,
             preserve_raster=query.expected_m >= 3072,
-            prefill_variant=("v15_241_dp" if query.entry_point == "gemm.mm" else None),
+            prefill_variant=(
+                "v15_241_dp"
+                if query.entry_point in ("gemm.mm", "gemm.blockscaled.mm")
+                else None
+            ),
         )
     sm121_mxfp8 = _sm121_midbatch_or_shortk_mxfp8_default(query, device)
     if sm121_mxfp8 is not None:
@@ -1401,7 +1406,10 @@ def _parameters(query, device):
             or p["large_m_unroll"] is not True
         ):
             return False
-        if query.entry_point == "gemm.mm" and p["prefill_variant"] is None:
+        if (
+            query.entry_point in ("gemm.mm", "gemm.blockscaled.mm")
+            and p["prefill_variant"] is None
+        ):
             return False
         return True
 
@@ -1499,7 +1507,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=55,
+    candidate_contract_version=56,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

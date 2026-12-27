@@ -1882,9 +1882,14 @@ def _tuning_parameters(query, device):
         else:
             inner = quantized_query(query, expected_m=quantized_expected_m(query))
             dense_configs += tuple(
-                DENSE_TUNING.config_payload(config)
-                for _, config in DENSE_TUNING.choices(inner, device)
-                if config.prefill_variant is None
+                dict.fromkeys(
+                    DENSE_TUNING.config_payload(
+                        replace(config, prefill_variant=None)
+                        if config.prefill_variant is not None
+                        else config
+                    )
+                    for _, config in DENSE_TUNING.choices(inner, device)
+                )
             )
 
     from b12x._lib.utils.dsmem import (
@@ -2889,6 +2894,8 @@ def _equivalence(query, device, config):
                 and dense.get("tile_k") == 64
             ):
                 pv = "v15_241_dp"
+            elif dense.get("prefill_variant") is not None:
+                pv = dense.get("prefill_variant")
             else:
                 from b12x._lib.dense_gemm._prefill_128x256 import (
                     streamk_should_auto_enable,
