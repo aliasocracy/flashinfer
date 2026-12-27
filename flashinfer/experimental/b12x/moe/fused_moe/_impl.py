@@ -5021,7 +5021,10 @@ def _heuristic_moe_decode_config(
         and (
             query.num_tokens < 4096
             or (
-                capability == (12, 0)
+                (
+                    capability == (12, 0)
+                    or (capability == (12, 1) and dynamic_tile_m == 128)
+                )
                 and query.csf_inline_scales
                 and query.activation != CLAMPED_RELU2
             )
