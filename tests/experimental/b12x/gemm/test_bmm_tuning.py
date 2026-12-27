@@ -339,6 +339,95 @@ def test_sm121_default_config_regimes_and_sm_scaling(
     )
 
 
+def test_wrapped_device_identity_sm_count_resolution_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_device_identity resolves wrapped SM121 active SM counts (40/44/48) and fails closed on invalid sm_count."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(bmm_tuning, "_supports_ptx92_e4m3_to_bf16", lambda: True)
+
+    def _wrap(sm_count: object, cc: tuple[int, int] = (12, 1)) -> object:
+        return SimpleNamespace(
+            identity=SimpleNamespace(
+                compute_capability=cc,
+                sm_count=sm_count,
+            )
+        )
+
+    # Wave-boundary shapes: batch=10, N=512 -> 40 tiles; batch=11, N=512 -> 44 tiles.
+    q_m48_40t = _query(
+        batch=10, max_rows=48, in_features=256, out_features=512, b_major="n"
+    )
+    q_m48_44t = _query(
+        batch=11, max_rows=48, in_features=256, out_features=512, b_major="n"
+    )
+    q_m96_40t = _query(
+        batch=10, max_rows=96, in_features=256, out_features=512, b_major="n"
+    )
+    q_m96_44t = _query(
+        batch=11, max_rows=96, in_features=256, out_features=512, b_major="n"
+    )
+
+    for sms, exp_40t_m48, exp_44t_m48, exp_40t_m96, exp_44t_m96 in (
+        (40, "prefill_64x128", "prefill_64x128", "prefill_128x128", "prefill_128x128"),
+        (44, "tiny", "prefill_64x128", "prefill_64x128", "prefill_128x128"),
+        (48, "tiny", "tiny", "prefill_64x128", "prefill_64x128"),
+    ):
+        wrapped = _wrap(sms)
+        assert bmm_tuning._device_sm_count(wrapped) == sms
+        assert TUNING.default_config(q_m48_40t, wrapped).schedule == exp_40t_m48
+        assert TUNING.default_config(q_m48_44t, wrapped).schedule == exp_44t_m48
+        assert TUNING.default_config(q_m96_40t, wrapped).schedule == exp_40t_m96
+        assert TUNING.default_config(q_m96_44t, wrapped).schedule == exp_44t_m96
+
+    # Missing/non-positive/bool sm_count or identity=None must fail closed to legacy defaults.
+    q_m48_b32 = _query(
+        batch=32, max_rows=48, in_features=512, out_features=256, b_major="k"
+    )
+    q_m96_b32 = _query(
+        batch=32, max_rows=96, in_features=512, out_features=256, b_major="k"
+    )
+    q_m512_b64 = _query(
+        batch=64, max_rows=512, in_features=512, out_features=256, b_major="k"
+    )
+    invalid_wrapped = (
+        _wrap(None),
+        _wrap(0),
+        _wrap(-4),
+        _wrap(True),
+        SimpleNamespace(identity=None),
+    )
+    for bad_dev in invalid_wrapped:
+        assert bmm_tuning._device_sm_count(bad_dev) is None
+        for q, legacy_sched in (
+            (q_m48_b32, "tiny"),
+            (q_m96_b32, "prefill_64x128"),
+            (q_m512_b64, "prefill_128x256"),
+        ):
+            cfg = TUNING.default_config(q, bad_dev)
+            assert cfg.schedule == legacy_sched
+            TUNING.validate_config(q, cfg, bad_dev)
+            assert cfg.schedule in _choice_schedules(q, bad_dev)
+
+    # Wrapped-device SM count also governs half-wave pruning in default-effort choices.
+    q_prune = _query(
+        batch=8,
+        max_rows=96,
+        in_features=512,
+        out_features=256,
+        b_major="k",
+        effort="default",
+    )
+    # 128x128 has 16 tiles (< 24 half-wave on 48 SMs), 128x256 has 8 tiles.
+    assert _choice_schedules(q_prune, _wrap(48)) == ("prefill_64x128",)
+    assert _choice_schedules(q_prune, _wrap(None)) == (
+        "prefill_64x128",
+        "prefill_128x128",
+        "prefill_128x256",
+    )
+
+
 def test_default_effort_unlocks_gb10_prefill_tiles_and_stays_compact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
