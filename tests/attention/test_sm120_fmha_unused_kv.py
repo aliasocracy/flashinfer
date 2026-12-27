@@ -318,7 +318,7 @@ def test_sm120_paged_unused_kv_graph(
             None,
             Int32(q_tile),
             False,
-            gate,
+            *((gate, None) if gate is not None else (None,)),
         )
 
     graph = _capture(run)
