@@ -2053,6 +2053,7 @@ class MXFP4PreparedState:
                         device=self.caps.device,
                         stream=stream,
                         owner="DSAFusedIndexerKernel (MXFP4)",
+                        reserve_sms=getattr(self.caps, "reserve_sms", 0),
                     )
                 if self.programs.reset is not None:
                     run_compiled(

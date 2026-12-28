@@ -18748,6 +18748,7 @@ def _launch_compact_micro_flat(
         w1_prefill_global=w1_prefill_global,
         w2_prefill_global=w2_prefill_global,
         cooperative=True,
+        reserve_sms=reserve_sms,
     )
 
 
