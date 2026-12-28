@@ -413,6 +413,7 @@ def test_gqa_retains_residency_endpoints_and_explicit_controls(device):
                 "apply_chunk_efficiency_policy": True,
                 "extend_bf16_wide_tile": None,
                 "extend_fp8_pv_repack": None,
+                "extend_fp8_kv_repack_d128": None,
             }
         )
     module.TUNING.parameter_space(
@@ -424,6 +425,7 @@ def test_gqa_retains_residency_endpoints_and_explicit_controls(device):
             "apply_chunk_efficiency_policy": True,
             "extend_bf16_wide_tile": None,
             "extend_fp8_pv_repack": None,
+            "extend_fp8_kv_repack_d128": None,
         }
     )
     explicit = replace(query, requested_graph_ctas_per_sm=5, force_split_kv=True)
@@ -437,6 +439,7 @@ def test_gqa_retains_residency_endpoints_and_explicit_controls(device):
             "apply_chunk_efficiency_policy": True,
             "extend_bf16_wide_tile": None,
             "extend_fp8_pv_repack": None,
+            "extend_fp8_kv_repack_d128": None,
         }
     ]
 
