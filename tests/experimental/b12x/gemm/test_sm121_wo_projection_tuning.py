@@ -63,7 +63,39 @@ def _query(
 
 
 def test_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 20
+    assert TUNING.candidate_contract_version == 21
+
+
+def test_sm121_compact_wo_prefill_prunes_large_m_and_preserves_v15_241_sk_and_audit():
+    for max_tokens in (1024, 2048, 4096):
+        q_def = _query(
+            groups=4,
+            group_width=4096,
+            rank=1024,
+            hidden=5120,
+            max_tokens=max_tokens,
+            autotune_effort="default",
+        )
+        q_aud = replace(q_def, autotune_effort="audit")
+        default_cfg = TUNING.default_config(q_def, GB10)
+        def_choices = [c for _, c in TUNING.choices(q_def, GB10)]
+        aud_choices = [c for _, c in TUNING.choices(q_aud, GB10)]
+        assert default_cfg in def_choices
+        assert len(def_choices) < len(aud_choices)
+        assert all(
+            not c.wo_a_swap_ab
+            and not c.wo_b_swap_ab
+            and not c.programmatic_serialization
+            and c.wo_a_prefill_variant != "v15_421_dp"
+            for c in def_choices
+            if c.backend == "mxfp8"
+        )
+        if max_tokens >= 2048:
+            assert any(
+                c.wo_a_prefill_variant == "v15_241_sk"
+                or c.wo_b_prefill_variant == "v15_241_sk"
+                for c in def_choices
+            )
 
 
 @pytest.mark.parametrize(

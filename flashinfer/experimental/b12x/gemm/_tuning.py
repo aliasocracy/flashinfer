@@ -1461,8 +1461,8 @@ def _parameters(query, device):
         return True
 
     def compact_mxfp8_search(p):
-        # Prune dominated high-SM SM120 MXFP8 tile/split-K combinations during
-        # default search; audit effort lifts all efficiency predicates.
+        # Prune dominated high-SM SM120 and SM121 MXFP8 tile/split-K combinations
+        # during default search; audit effort lifts all efficiency predicates.
         if query.recipe != "mxfp8":
             return True
         tm, tn, tk = p["tile_m"], p["tile_n"], p["tile_k"]
@@ -1522,7 +1522,11 @@ def _parameters(query, device):
         else ()
     )
     high_sm = _module__lib_dense_gemm_config._is_high_sm_sm120_device(device)
-    if constrained and high_sm and query.recipe == "mxfp8":
+    if (
+        constrained
+        and (high_sm or _is_sm121_device(device))
+        and query.recipe == "mxfp8"
+    ):
         default_payload = asdict(default_config(query, device))
         if compact_mxfp8_search(default_payload):
             base_eff = (*base_eff, compact_mxfp8_search)
@@ -1555,7 +1559,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=57,
+    candidate_contract_version=58,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

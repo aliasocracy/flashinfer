@@ -1436,7 +1436,11 @@ def _parameters(query, device):
     }
     eff_preds: list = [prefer_a16, compact_a16_dsmem, compact_dense_search]
     high_sm = _is_high_sm_sm120_device(device)
-    if high_sm and dense_geo is not None and query.max_tokens >= 512:
+    if (
+        (high_sm or _is_sm121(device))
+        and dense_geo is not None
+        and query.max_tokens >= 512
+    ):
         compact_a_tiles = tuple(
             t for t in dense_geo["a_tiles"] if t in ((128, 128), (128, 256))
         )
@@ -1654,7 +1658,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=20,
+    candidate_contract_version=21,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
     candidate_score_us=_wo_candidate_score_us,

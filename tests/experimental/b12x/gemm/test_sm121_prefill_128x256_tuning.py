@@ -93,7 +93,47 @@ def _prefill_256_cfg(
 
 
 def test_dense_candidate_contract_version_bumped() -> None:
-    assert DENSE_TUNING.candidate_contract_version == 57
+    assert DENSE_TUNING.candidate_contract_version == 58
+
+
+def test_sm121_compact_mxfp8_search_prunes_default_and_preserves_defaults_and_audit() -> (
+    None
+):
+    from b12x.gemm._tuning import DenseGemmQuery
+
+    for max_rows in (16, 64, 128, 256, 512, 1024, 2048, 4096):
+        for n, k in ((4096, 4096), (12288, 4096), (4096, 12288)):
+            q_def = DenseGemmQuery(
+                recipe="mxfp8",
+                entry_point="gemm.mm",
+                weight_storage="native",
+                output_dtype="bfloat16",
+                batch=1,
+                max_rows=max_rows,
+                in_features=k,
+                out_features=n,
+                expected_m=max_rows,
+                output_mode="provided",
+                alpha_mode="unit",
+                autotune_effort="default",
+            )
+            q_aud = replace(q_def, autotune_effort="audit")
+            default_cfg = DENSE_TUNING.default_config(q_def, GB10)
+            def_choices = [c for _, c in DENSE_TUNING.choices(q_def, GB10)]
+            aud_choices = [c for _, c in DENSE_TUNING.choices(q_aud, GB10)]
+            assert default_cfg in def_choices
+            assert len(def_choices) < len(aud_choices)
+            if max_rows >= 512:
+                assert all(not c.swap_ab for c in def_choices)
+                assert all(c.tile_m >= 64 and c.tile_n >= 64 for c in def_choices)
+                assert all(
+                    (c.tile_m, c.tile_n, c.tile_k)
+                    not in ((128, 128, 128), (128, 64, 64), (64, 64, 128))
+                    for c in def_choices
+                )
+            else:
+                assert all(c.tile_n not in (16, 32) for c in def_choices)
+                assert all(c.split_k_slices not in (4, 8) for c in def_choices)
 
 
 @pytest.mark.parametrize(
