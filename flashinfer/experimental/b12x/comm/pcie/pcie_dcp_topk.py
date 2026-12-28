@@ -168,6 +168,7 @@ class _IPCChannel:
         self._closed = False
         self._ipc_imports_closed = False
         self._ipc_exports_freed = False
+        self._coordinated_close_complete = False
 
     def _bind_stream(self) -> None:
         if not self._stream_affine or self.device.type != "cuda":
@@ -213,6 +214,8 @@ class _IPCChannel:
         self._ipc_exports_freed = True
 
     def close(self) -> None:
+        if getattr(self, "_coordinated_close_complete", False):
+            return
         _coordinated_close_channels(
             (self,),
             exchange_group=self.exchange_group,
@@ -221,6 +224,8 @@ class _IPCChannel:
 
     def close_coordinated(self) -> None:
         """Collectively close peer mappings before freeing exported storage."""
+        if getattr(self, "_coordinated_close_complete", False):
+            return
         _coordinated_close_channels(
             (self,),
             exchange_group=self.exchange_group,
