@@ -147,6 +147,11 @@ TUNING_COMPONENTS = (
         variant="default",
     ),
     KernelTuningRegistration(
+        op_qualname="sequence.gdn_decode",
+        contract_ref="b12x.sequence.gdn_decode._tuning:FUSED_VERIFY_TUNING",
+        variant="fused_verify",
+    ),
+    KernelTuningRegistration(
         op_qualname="sequence.gdp_decode",
         contract_ref="b12x.sequence.gdp_decode._tuning:TUNING",
         variant="default",

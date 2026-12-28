@@ -70,6 +70,7 @@ META = OpMeta(
         "GdnQuery",
         "KdaBinding",
         "KdaCommitBinding",
+        "KdaFusedVerifyConfig",
         "KdaFusedVerifyQuery",
         "Plan",
         "bind",
