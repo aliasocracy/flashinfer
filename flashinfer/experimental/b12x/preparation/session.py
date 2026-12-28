@@ -425,6 +425,7 @@ iter_plans = _plans_of
 
 
 _SPARK_DEFAULT_COMPILE_WORKERS = 4
+_SMALL_INTEGRATED_MEMORY_BYTES = 16 << 30
 _DISCRETE_BASE_COMPILE_WORKERS = 8
 _DISCRETE_MAX_COMPILE_WORKERS = 16
 _HOST_OS_HEADROOM_BYTES = 8 << 30
@@ -744,14 +745,29 @@ def _default_compile_workers(device):
     identity = device.identity
     if identity is None:
         return _DISCRETE_BASE_COMPILE_WORKERS
+    co_tenants = _local_co_tenants()
+    cpus = _per_rank_cpu_count(co_tenants)
+    available_ram = _available_host_memory_bytes()
     spark = identity.vendor == "nvidia" and identity.product_name in {
         "gb10",
         "nvidia gb10",
     }
     if spark or _is_integrated_device(device):
-        return _SPARK_DEFAULT_COMPILE_WORKERS
-    co_tenants = _local_co_tenants()
-    cpus = _per_rank_cpu_count(co_tenants)
+        if available_ram is None or available_ram <= _SMALL_INTEGRATED_MEMORY_BYTES:
+            return max(1, min(cpus, _SPARK_DEFAULT_COMPILE_WORKERS // co_tenants))
+        if cpus >= _SPARK_DEFAULT_COMPILE_WORKERS:
+            cpu_cap = min(
+                _DISCRETE_MAX_COMPILE_WORKERS,
+                max(_SPARK_DEFAULT_COMPILE_WORKERS, cpus - 2),
+            )
+        else:
+            cpu_cap = cpus
+        ram_cap = max(
+            1,
+            (available_ram - _HOST_OS_HEADROOM_BYTES)
+            // (co_tenants * _COMPILE_WORKER_RAM_BYTES),
+        )
+        return max(1, min(cpu_cap, ram_cap))
     if cpus >= _DISCRETE_BASE_COMPILE_WORKERS:
         cpu_cap = min(
             _DISCRETE_MAX_COMPILE_WORKERS,
@@ -759,7 +775,6 @@ def _default_compile_workers(device):
         )
     else:
         cpu_cap = cpus
-    available_ram = _available_host_memory_bytes()
     if available_ram is not None:
         ram_cap = max(
             1,
