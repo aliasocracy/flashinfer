@@ -114,12 +114,22 @@ def _nvfp4_tc_gemv_evict_ck128_applicable(
     tile_n: int,
     split_k: int,
     mma_warps: int,
+    *,
+    device=None,
 ) -> bool:
     """Return True when ``evict_ck128`` changes NVFP4/MXFP4 TC-GEMV codegen."""
+    min_bytes = (
+        12 << 20
+        if (
+            device is not None
+            and getattr(device, "compute_capability", None) == (12, 1)
+        )
+        else (16 << 20)
+    )
     if (
         query.recipe not in ("nvfp4", "mxfp4")
         or tile_n not in (64, 128)
-        or (query.out_features * query.padded_in_features // 2) < (16 << 20)
+        or (query.out_features * query.padded_in_features // 2) < min_bytes
     ):
         return False
     from ._nvfp4_tc_gemv import effective_nvfp4_tc_gemv_chunk_k
@@ -2248,7 +2258,7 @@ def _tuning_parameters(query, device):
                             return False
                     if parameters["tc_gemv_evict_ck128"] is not None:
                         if not _nvfp4_tc_gemv_evict_ck128_applicable(
-                            query, tile_n, sk, warps
+                            query, tile_n, sk, warps, device=device
                         ):
                             return False
                     return True
@@ -2760,11 +2770,11 @@ def _tuning_parameters(query, device):
     )
     evict_ck128_possible = nvfp4_tc_gemv and (
         any(
-            _nvfp4_tc_gemv_evict_ck128_applicable(query, 64, sk, 4)
+            _nvfp4_tc_gemv_evict_ck128_applicable(query, 64, sk, 4, device=device)
             for sk in tc_legal_64
         )
         or any(
-            _nvfp4_tc_gemv_evict_ck128_applicable(query, 128, sk, 8)
+            _nvfp4_tc_gemv_evict_ck128_applicable(query, 128, sk, 8, device=device)
             for sk in tc_legal_128
         )
     )
@@ -3153,7 +3163,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=90,
+    candidate_contract_version=91,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
