@@ -48,7 +48,7 @@ from b12x._lib.intrinsics.atomics import (
 from b12x._lib.intrinsics.memory import get_ptr_as_int64, shared_ptr_to_u32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
@@ -1581,19 +1581,49 @@ def allocate_warp_hist_topk_outputs(
     )
 
 
-def choose_num_splits(batch_size: int, max_seq_len: int) -> int:
-    """Choose optimal SM120 split-N factor (1 = single-launch, >1 = 2-phase split-N)."""
+def _resolve_active_sm_count(device: torch.device) -> int | None:
+    """Return active SM count on CUDA devices, or None when CUDA is unavailable."""
+    try:
+        if not torch.cuda.is_available():
+            return None
+        return int(get_active_sm_count(device))
+    except (AssertionError, RuntimeError):
+        return None
+
+
+def choose_num_splits(
+    batch_size: int,
+    max_seq_len: int,
+    *,
+    sm_count: int | None = None,
+) -> int:
+    """Choose optimal split-N factor (1 = single-launch, >1 = 2-phase split-N).
+
+    When ``sm_count`` is omitted, retains the legacy 128-CTA SM120 target.
+    When ``sm_count`` is provided (e.g. from ``get_active_sm_count(device)``),
+    caps the target CTA count to ``min(128, sm_count)`` so 40/44/48-SM SM121
+    devices and Green Context partitions launch one wave of split CTAs instead
+    of oversplitting into multiple waves.
+    """
     b = int(batch_size)
     n = int(max_seq_len)
     if b < 1:
         raise ValueError(f"batch_size must be >= 1, got {b}")
-    if n <= 32768 or (b >= 32 and n <= 262144):
+    if sm_count is not None:
+        if not isinstance(sm_count, int) or isinstance(sm_count, bool) or sm_count <= 0:
+            raise ValueError(f"sm_count must be a positive int, got {sm_count!r}")
+        target_ctas = min(128, sm_count)
+        single_launch_batch = min(32, sm_count)
+    else:
+        target_ctas = 128
+        single_launch_batch = 32
+    if n <= 32768 or (b >= single_launch_batch and n <= 262144):
         return 1
-    # Target ~128 active CTAs on SM120 (188 SMs) with at least 16k tokens per split.
+    # Target up to min(128, sm_count) active CTAs with at least 16k tokens per split.
     # Keep at least 2 splits for N > 262,144 so large batches retain the 16,384-entry
     # workspace cutoff buffer (_WS_EQ_CAP) instead of overflowing 3,072-entry SMEM.
     max_by_n = max(1, n // 16384)
-    max_by_sms = max(2 if n > 262144 else 1, 128 // b)
+    max_by_sms = max(2 if n > 262144 else 1, target_ctas // b)
     return min(_MAX_SPLITS, 32, max_by_n, max_by_sms)
 
 
@@ -2094,7 +2124,12 @@ class PreparedWarpHistTopk:
                 )
             if num_splits is None:
                 resolved_splits = max(
-                    2, choose_num_splits(int(scores.shape[0]), int(scores.shape[1]))
+                    2,
+                    choose_num_splits(
+                        int(scores.shape[0]),
+                        int(scores.shape[1]),
+                        sm_count=_resolve_active_sm_count(scores.device),
+                    ),
                 )
             else:
                 resolved_splits = int(num_splits)
@@ -2371,7 +2406,11 @@ def _launch_warp_hist_topk_dsa(
     out_sc_arg: torch.Tensor | None = outputs.scores if emit_scores else None
 
     resolved_splits = (
-        choose_num_splits(batch_size, max_seq_len)
+        choose_num_splits(
+            batch_size,
+            max_seq_len,
+            sm_count=_resolve_active_sm_count(device),
+        )
         if num_splits is None
         else int(num_splits)
     )

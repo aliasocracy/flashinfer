@@ -186,6 +186,32 @@ def test_ast_pdl_smem_budget_and_aliasing_cpu() -> None:
     assert 4 <= choose_num_splits(1, 1048576) <= 32
     assert 2 <= choose_num_splits(4, 262144) <= 32
 
+    # Active-SM scaling preserves SM120/SM103 (>= 128 SMs) bit-for-bit while
+    # wave-aligning SM121 (40/44/48 SMs) and smaller Green Context partitions.
+    for sm in (128, 148, 170, 188):
+        for b, n in (
+            (1, 262144),
+            (4, 262144),
+            (8, 131072),
+            (16, 131072),
+            (32, 262144),
+            (32, 1048576),
+            (128, 1048576),
+        ):
+            assert choose_num_splits(b, n, sm_count=sm) == choose_num_splits(b, n)
+    assert choose_num_splits(4, 262144, sm_count=48) == 12
+    assert choose_num_splits(8, 131072, sm_count=48) == 6
+    assert choose_num_splits(16, 131072, sm_count=48) == 3
+    assert choose_num_splits(24, 131072, sm_count=48) == 2
+    assert choose_num_splits(32, 524288, sm_count=48) == 2
+    assert choose_num_splits(8, 131072, sm_count=44) == 5
+    assert choose_num_splits(8, 131072, sm_count=40) == 5
+    assert choose_num_splits(24, 131072, sm_count=24) == 1
+    assert choose_num_splits(24, 524288, sm_count=24) == 2
+    for bad_sm in (0, -1, True, False, 48.0):
+        with pytest.raises(ValueError, match="sm_count"):
+            choose_num_splits(4, 262144, sm_count=bad_sm)  # type: ignore[arg-type]
+
     # Overlap guard catches output-output and output-input aliasing.
     buf = torch.zeros((64,), dtype=torch.int32)
     a, b, c = buf[:32], buf[16:48], buf[32:64]
@@ -194,6 +220,59 @@ def test_ast_pdl_smem_budget_and_aliasing_cpu() -> None:
         _check_no_overlap((("a", a), ("b", b)), ())
     with pytest.raises(ValueError, match="must not overlap input"):
         _check_no_overlap((("a", a),), (("b", b),))
+
+
+def test_prepared_and_launch_forward_active_sm_count_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both PreparedWarpHistTopk.__call__ and _launch_warp_hist_topk_dsa pass get_active_sm_count."""
+    from types import SimpleNamespace
+    from b12x.attention import warp_hist_topk_dsa as mod
+
+    seen: list[tuple[int, int, int | None]] = []
+    orig_choose = mod.choose_num_splits
+
+    def _spy_choose(b: int, n: int, *, sm_count: int | None = None) -> int:
+        seen.append((b, n, sm_count))
+        return orig_choose(b, n, sm_count=sm_count)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(mod, "get_active_sm_count", lambda _dev: 40)
+    monkeypatch.setattr(mod, "choose_num_splits", _spy_choose)
+
+    class _FakeCudaTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, shape, dtype):
+            return torch.empty(shape, dtype=dtype).as_subclass(cls)
+
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+    captured: dict[str, int] = {}
+
+    def _fake_launch(*_args, **kwargs):
+        captured["num_splits"] = kwargs["num_splits"]
+        return SimpleNamespace()
+
+    monkeypatch.setattr(mod, "_launch_warp_hist_topk_dsa", _fake_launch)
+    handle = mod.PreparedWarpHistTopk(
+        ordinal=0,
+        topk=128,
+        score_dtype="float32",
+        has_page_table=False,
+        has_request_ids=False,
+        emit_logical=False,
+        emit_scores=False,
+        split_mode=True,
+        use_pdl=False,
+        _compiled=object(),
+    )
+    scores = _FakeCudaTensor((8, 131072), torch.float32)
+    seq_lens = _FakeCudaTensor((8,), torch.int32)
+    handle.run(scores, seq_lens)
+    assert seen == [(8, 131072, 40)]
+    assert captured["num_splits"] == 5
 
 
 def test_reference_oracle_ties_specials_seq_lens_and_page_gather_cpu() -> None:
