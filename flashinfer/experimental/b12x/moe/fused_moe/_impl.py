@@ -17291,6 +17291,7 @@ def _launch_dynamic_flat(
         compiled,
         max_active_clusters=mac,
         reserve_sms=launch_reserve_sms,
+        reserved_sms=reserve_sms,
         device=a.device,
         stream=launch_stream,
         uses_cooperative_frontend=(
