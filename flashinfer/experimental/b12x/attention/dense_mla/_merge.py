@@ -194,7 +194,7 @@ class DenseMlaMergeKernel:
                 if weight != Float32(0.0):
                     partial_offset = (
                         (Int64(query) * Int64(partial_output.shape[1]) + Int64(head))
-                        * Int64(self.num_splits)
+                        * Int64(partial_output.shape[2])
                         + Int64(split)
                     ) * Int64(self.value_dim) + Int64(dimension)
                     if cutlass.const_expr(self.partial_fp32):

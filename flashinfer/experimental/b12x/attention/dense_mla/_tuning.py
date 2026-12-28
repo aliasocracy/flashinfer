@@ -98,20 +98,33 @@ class DenseMlaQuery:
 @dataclass(frozen=True, kw_only=True)
 class DenseMlaConfig:
     max_splits: int
+    split_kv: bool | None = None
 
     def __post_init__(self) -> None:
         ms = _require_exact_int("max_splits", self.max_splits)
         if not 1 <= ms <= _MAX_GRID_YZ:
             raise ValueError(f"dense MLA max_splits must be in [1, {_MAX_GRID_YZ}]")
+        if self.split_kv is None:
+            split_kv = ms > 1
+        else:
+            split_kv = _require_exact_bool("split_kv", self.split_kv)
+            if split_kv != (ms > 1):
+                raise ValueError(
+                    f"dense MLA split_kv={split_kv} is inconsistent with max_splits={ms}"
+                )
+        object.__setattr__(self, "split_kv", split_kv)
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "DenseMlaConfig":
-        if set(payload) != {"max_splits"}:
-            raise ValueError("dense MLA configs require exactly max_splits")
+        if set(payload) != {"split_kv", "max_splits"}:
+            raise ValueError("dense MLA configs require split_kv and max_splits")
+        split_kv = payload["split_kv"]
         value = payload["max_splits"]
+        if type(split_kv) is not bool:
+            raise TypeError("dense MLA split_kv must be a boolean")
         if not isinstance(value, int) or isinstance(value, bool):
             raise TypeError("dense MLA max_splits must be an integer")
-        return cls(max_splits=value)
+        return cls(split_kv=split_kv, max_splits=value)
 
 
 def _query_tile(query: DenseMlaQuery) -> int:
@@ -516,19 +529,45 @@ def _tuning_parameters(query: DenseMlaQuery, device: DeviceIdentity | None):
         if quotient == 1:
             break
         divisor = (capacity - 1) // (quotient - 1) + 1
+    if getattr(device, "compute_capability", None) == (12, 1):
+        # Expose 48-SM wave-aligned split rungs at zero extra compile cost
+        # because max_splits is runtime-bound under split_kv=True.
+        for rung in (3, 6, 12, 24, 48):
+            if rung <= capacity:
+                splits.add(rung)
     splits.add(_default_config(query, device).max_splits)
+    if capacity <= 1:
+        split_kv_values: tuple[bool, ...] = (False,)
+        max_splits_values: object = (1,)
+    else:
+        split_kv_values = (False, True)
+        max_splits_values = range(2, capacity + 1)
     return ParameterSpace.create(
         TUNING.knobs,
-        values={"max_splits": range(1, capacity + 1)},
+        values={
+            "split_kv": split_kv_values,
+            "max_splits": max_splits_values,
+        },
         autotune_effort=query.autotune_effort,
         efficiency_predicates=(lambda p: p["max_splits"] in splits,),
+    )
+
+
+def _materialize_tuning(
+    _query: DenseMlaQuery,
+    _device: DeviceIdentity | None,
+    choice: FrozenMapping,
+) -> DenseMlaConfig:
+    return DenseMlaConfig(
+        split_kv=bool(choice["split_kv"]),
+        max_splits=int(choice["max_splits"]),
     )
 
 
 TUNING = TuningContract(
     component_id="attention.mla",
     query_schema_version=24,
-    config_schema_version=23,
+    config_schema_version=24,
     query_fields=frozenset(
         {
             "mode",
@@ -554,16 +593,26 @@ TUNING = TuningContract(
             "autotune_effort",
         }
     ),
-    config_fields=frozenset({"max_splits"}),
+    config_fields=frozenset({"split_kv", "max_splits"}),
     encode_query=DenseMlaQuery.to_dict,
     encode_config=asdict,
     decode_config=DenseMlaConfig.from_config,
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    knobs=(Knob(name="max_splits", values=None, binding=ParameterBinding.COMPILE),),
-    candidate_contract_version=5,
+    knobs=(
+        Knob(name="split_kv", values=None, binding=ParameterBinding.COMPILE),
+        Knob(
+            name="max_splits",
+            values=None,
+            binding=ParameterBinding.RUNTIME,
+            when=FrozenMapping({"split_kv": True}),
+            otherwise=1,
+        ),
+    ),
+    candidate_contract_version=6,
     parameters=_tuning_parameters,
+    materialize=_materialize_tuning,
 )
 
 

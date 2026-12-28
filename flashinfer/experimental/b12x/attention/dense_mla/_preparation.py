@@ -391,6 +391,11 @@ def _caps(query: DenseMlaQuery, config: DenseMlaConfig, device: torch.device) ->
     )
 
 
+def _compile_config(config: DenseMlaConfig) -> DenseMlaConfig:
+    """Canonicalize runtime-only split count to one binary per split_kv mode."""
+    return DenseMlaConfig(max_splits=2 if config.max_splits > 1 else 1)
+
+
 @program_cache(scope="preparation")
 def compile_dense_mla(query_payload, config_payload, ordinal):
     """Compile selected forward/merge/quantizer entries from FakeTensor metadata."""
@@ -404,9 +409,18 @@ def compile_dense_mla(query_payload, config_payload, ordinal):
     config = DenseMlaConfig.from_config(FrozenMapping(config_payload))
     TUNING.validate_query(query, None)
     TUNING.validate_config(query, config, None)
-    caps = _caps(query, config, torch.device("cuda", idx))
+    compile_cfg = _compile_config(config)
+    # Preserve the query's caller split budget on caps so merge_weight_capacity
+    # matches runtime materialization across all max_splits choices.
+    caps = replace(
+        _caps(query, compile_cfg, torch.device("cuda", idx)),
+        budget=Budget(
+            max_splits=query.max_splits,
+            max_partial_rows=query.max_partial_rows,
+        ),
+    )
     with torch.cuda.device(idx):
-        layout = _dense_mla_scratch_layout(caps, num_splits=config.max_splits)
+        layout = _dense_mla_scratch_layout(caps, num_splits=compile_cfg.max_splits)
         abi = query.abi
         with FakeTensorMode(), compile_only_launches():
 
@@ -640,7 +654,7 @@ def plan(
             with torch.cuda.device(idx):
                 compiled = compile_dense_mla(
                     TUNING.encode_query(replace(query, autotune_effort="default")),
-                    TUNING.encode_config(selection.config),
+                    TUNING.encode_config(_compile_config(selection.config)),
                     idx,
                 )
                 load_programs(compiled)
@@ -659,7 +673,7 @@ def plan(
             CompileJob.create(
                 "b12x.attention.dense_mla._preparation:compile_dense_mla",
                 TUNING.encode_query(replace(query, autotune_effort="default")),
-                TUNING.encode_config(config),
+                TUNING.encode_config(_compile_config(config)),
                 CompileJob.DEVICE_ORDINAL,
             ),
         ),

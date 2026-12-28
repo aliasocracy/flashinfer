@@ -315,13 +315,17 @@ def test_mla_keeps_quotients_and_explicit_split_caps(device):
         config = module.DenseMlaConfig(
             max_splits=next(x for x in range(1, capacity + 1) if x not in splits)
         )
+        assignment = {
+            "split_kv": config.max_splits > 1,
+            "max_splits": config.max_splits,
+        }
         with pytest.raises(ValueError, match="efficiency predicates"):
-            space.validate(asdict(config))
+            space.validate(assignment)
         assert (
             module.TUNING.configure(query, device=device, override=config).pinned
             == config
         )
-        assert module.TUNING.lower(audit, device, asdict(config)) == config
+        assert module.TUNING.lower(audit, device, assignment) == config
         with pytest.raises(ValueError, match="cannot exceed"):
             module.TUNING.configure(
                 audit,
