@@ -737,7 +737,21 @@ def test_mxfp8_tc_gemv_evict_ptx_and_dense_split_k_underoccupied_m():
         for cfg in choices
         if cfg.tile_m == 64 and cfg.tile_n == 64 and not cfg.swap_ab
     }
-    assert m64_n64_splits == {1, 2, 4, 5, 8}
+    # Compact SM121 MXFP8 default search keeps split_k in {1, 2} plus the
+    # heuristic default (5); audit lifts efficiency predicates to reach {4, 8}.
+    assert m64_n64_splits == {1, 2, 5}
+    audit_choices = [
+        cfg
+        for _, cfg in DENSE_TUNING.choices(
+            replace(underoccupied, autotune_effort="audit"), GB10
+        )
+    ]
+    audit_m64_n64_splits = {
+        cfg.split_k_slices
+        for cfg in audit_choices
+        if cfg.tile_m == 64 and cfg.tile_n == 64 and not cfg.swap_ab
+    }
+    assert audit_m64_n64_splits == {1, 2, 4, 5, 8}
 
     # M > tile_m still rejects split_k_slices > 1.
     too_tall = DenseGemmConfig(

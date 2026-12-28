@@ -579,7 +579,13 @@ def test_sm121_dense_prefill_tuning_defaults_reachability_and_non_sm121_invarian
         TUNING.validate_config(q_big, cfg_big, gb10)
         def_big = {c for _, c in TUNING.choices(q_big, gb10)}
         assert cfg_big in def_big
-        assert any(c.wo_a_mma_tiler_mn == (64, 128) for c in def_big)
+        # Compact SM121 prefill default search focuses on (128, 128)/(128, 256)
+        # while audit lifts efficiency predicates so (64, 128) remains reachable.
+        assert all(c.wo_a_mma_tiler_mn in ((128, 128), (128, 256)) for c in def_big)
+        audit_big = {
+            c for _, c in TUNING.choices(replace(q_big, autotune_effort="audit"), gb10)
+        }
+        assert any(c.wo_a_mma_tiler_mn == (64, 128) for c in audit_big)
 
     # TP4 M=4096 (groups=2, rank=1024 -> K_b=2048, >= 4 waves on WO-A and WO-B)
     # promotes to (128, 256)/k64 with Stream-K on WO-A (K_a=4096, rem=16) and
