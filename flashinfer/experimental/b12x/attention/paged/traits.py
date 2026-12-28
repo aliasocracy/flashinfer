@@ -396,11 +396,12 @@ def select_paged_forward_traits_from_plan(
 ) -> PagedForwardTraits:
     resolved_o_dtype = plan.dtype if o_dtype is None else o_dtype
     device_capability = tuple(torch.cuda.get_device_capability(plan.device))
-    # Laguna's production decode graph uses one BF16 query row, 36 query heads,
-    # four FP8 KV heads, and physical 128-token pages.  Select exactly two KV
-    # MMAs per KV warp for that static family so each CTA consumes one physical
-    # page per loop iteration.  This is plan/capacity metadata only: no live
-    # sequence length participates in the choice.
+    # Select exactly two KV MMAs per KV warp (N32 cooperative FP8->BF16 repack,
+    # 2 CTAs/SM) for Laguna's 36Q/4KV SWA-511 default family when
+    # extend_fp8_kv_repack_d128 is None, or for general SM12x D=128,
+    # page_size=128, cta_tile_q=128 graph-extend shapes when explicitly
+    # requested via extend_fp8_kv_repack_d128=True.  This is plan/capacity
+    # metadata only: no live sequence length participates in the choice.
     exact_num_mma_kv: int | None = None
     minimum_shared_storage_bytes = 0
     compact_sync_rows = 0

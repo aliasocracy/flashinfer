@@ -321,7 +321,7 @@ def _extend_total_q(query: GqaQuery) -> int:
     return max(int(query.query_len), max(int(query.batch_size), 1))
 
 
-def _extend_cta_tile_q_is_64(query: GqaQuery) -> bool:
+def _extend_cta_tile_q_equals(query: GqaQuery, tile_q: int) -> bool:
     import torch
 
     from .planner import _extend_cta_tile_q
@@ -340,7 +340,7 @@ def _extend_cta_tile_q_is_64(query: GqaQuery) -> bool:
             max_effective_kv_pages=pages,
             enable_cuda_graph=bool(query.use_cuda_graph),
         )
-        == 64
+        == tile_q
     )
 
 
@@ -380,7 +380,7 @@ def _extend_bf16_wide_tile_shape_eligible(query: GqaQuery) -> bool:
         and query.head_dim_qk == 256
         and query.head_dim_vo == 256
         and query.abi.get("q2k_indices") is None
-        and _extend_cta_tile_q_is_64(query)
+        and _extend_cta_tile_q_equals(query, 64)
     )
 
 
@@ -410,7 +410,7 @@ def _extend_fp8_pv_repack_shape_eligible(query: GqaQuery) -> bool:
         and query.abi.get("relative_bias_factors") is None
         and query.controls.get("B12X_PAGED_EXTEND_QWEN_FP8_QK_QUARTER_REPACK") != "0"
         and query.controls.get("B12X_TURBO_ATTN") != "1"
-        and _extend_cta_tile_q_is_64(query)
+        and _extend_cta_tile_q_equals(query, 64)
     )
 
 
@@ -425,30 +425,16 @@ def _extend_fp8_pv_repack_eligible(
     )
 
 
-def _extend_cta_tile_q_is_128(query: GqaQuery) -> bool:
-    import torch
-
-    from .planner import _extend_cta_tile_q
-
-    pages = max(
-        (int(query.cache_tokens) + int(query.page_size) - 1) // int(query.page_size), 1
-    )
-    return (
-        _extend_cta_tile_q(
-            total_q=_extend_total_q(query),
-            batch=query.batch_size,
-            gqa_group_size=query.q_heads // query.kv_heads,
-            head_dim_qk=query.head_dim_qk,
-            kv_dtype=getattr(torch, query.kv_dtype),
-            page_size=query.page_size,
-            max_effective_kv_pages=pages,
-            enable_cuda_graph=bool(query.use_cuda_graph),
-        )
-        == 128
-    )
-
-
 def _extend_fp8_kv_repack_d128_shape_eligible(query: GqaQuery) -> bool:
+    # planner.py overrides Laguna's 24Q/4KV full-attention prefill graph
+    # (1 <= batch <= 8, window_left < 0) from cta_tile_q=128 down to 64, which
+    # routes to the cta_tile_q=64 FP16-repack branch and ignores this knob.
+    is_laguna_gqa6_full_prefill = (
+        query.q_heads == 24
+        and query.kv_heads == 4
+        and 1 <= query.batch_size <= 8
+        and query.window_left < 0
+    )
     return (
         query.mode == "extend"
         and bool(query.use_cuda_graph)
@@ -462,7 +448,8 @@ def _extend_fp8_kv_repack_d128_shape_eligible(query: GqaQuery) -> bool:
         and query.abi.get("relative_attention_bias") is None
         and query.abi.get("relative_bias_factors") is None
         and query.controls.get("B12X_TURBO_ATTN") != "1"
-        and _extend_cta_tile_q_is_128(query)
+        and not is_laguna_gqa6_full_prefill
+        and _extend_cta_tile_q_equals(query, 128)
     )
 
 

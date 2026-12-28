@@ -51,6 +51,7 @@ def _extend_d128_query(
     *,
     q_heads: int = 16,
     kv_heads: int = 1,
+    batch_size: int = 1,
     window_left: int = -1,
     query_len: int = 4096,
     cache_tokens: int = 32768,
@@ -68,7 +69,7 @@ def _extend_d128_query(
         head_dim_qk=128,
         head_dim_vo=128,
         page_size=128,
-        batch_size=1,
+        batch_size=batch_size,
         query_len=query_len,
         cache_tokens=cache_tokens,
         window_left=window_left,
@@ -160,6 +161,50 @@ def test_extend_fp8_kv_repack_d128_rejects_ineligible_abi_and_non_sm121_validate
     with pytest.raises(ValueError, match="extend_fp8_kv_repack_d128"):
         _tuning.TUNING.validate_config(
             q_muse, replace(cfg_sm120, extend_fp8_kv_repack_d128=True), SM120_170
+        )
+
+    # Laguna GQA6 full-attention prefill (24Q/4KV, 1 <= batch <= 8, window_left < 0)
+    # overrides cta_tile_q to 64 in planner.py, so extend_fp8_kv_repack_d128 is ineligible.
+    _mock_cuda_device(monkeypatch, SM121_48)
+    for batch_size in (1, 8):
+        q_laguna_gqa6 = _extend_d128_query(
+            q_heads=24, kv_heads=4, batch_size=batch_size, window_left=-1
+        )
+        cfg_gqa6 = _tuning.TUNING.default_config(q_laguna_gqa6, SM121_48)
+        assert cfg_gqa6.extend_fp8_kv_repack_d128 is None
+        assert {
+            cfg.extend_fp8_kv_repack_d128
+            for _, cfg in _tuning.TUNING.choices(q_laguna_gqa6, SM121_48)
+        } == {None}
+        with pytest.raises(ValueError, match="extend_fp8_kv_repack_d128"):
+            _tuning.TUNING.validate_config(
+                q_laguna_gqa6,
+                replace(cfg_gqa6, extend_fp8_kv_repack_d128=True),
+                SM121_48,
+            )
+
+    # Outside that override (SWA window_left >= 0 or batch > 8), 24Q/4KV remains eligible.
+    for q_elig in (
+        _extend_d128_query(q_heads=24, kv_heads=4, batch_size=1, window_left=511),
+        _extend_d128_query(q_heads=24, kv_heads=4, batch_size=9, window_left=-1),
+    ):
+        assert {
+            cfg.extend_fp8_kv_repack_d128
+            for _, cfg in _tuning.TUNING.choices(q_elig, SM121_48)
+        } == {False, True}
+
+    # GqaConfig.from_config preserves legacy omission as None and rejects non-bool values.
+    base_dict = dict(_tuning.TUNING.config_payload(cfg_gqa6))
+    base_dict.pop("extend_fp8_kv_repack_d128")
+    assert (
+        _tuning.GqaConfig.from_config(
+            FrozenMapping(base_dict)
+        ).extend_fp8_kv_repack_d128
+        is None
+    )
+    with pytest.raises(TypeError, match="extend_fp8_kv_repack_d128"):
+        _tuning.GqaConfig.from_config(
+            FrozenMapping({**base_dict, "extend_fp8_kv_repack_d128": 1})
         )
 
 
