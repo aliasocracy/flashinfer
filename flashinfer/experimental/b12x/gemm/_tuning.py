@@ -1522,11 +1522,10 @@ def _parameters(query, device):
         else ()
     )
     high_sm = _module__lib_dense_gemm_config._is_high_sm_sm120_device(device)
-    if (
-        constrained
-        and (high_sm or _is_sm121_device(device))
-        and query.recipe == "mxfp8"
-    ):
+    sm121_compact = (
+        _is_sm121_device(device) and query.max_rows >= 64 and query.out_features >= 4096
+    )
+    if constrained and (high_sm or sm121_compact) and query.recipe == "mxfp8":
         default_payload = asdict(default_config(query, device))
         if compact_mxfp8_search(default_payload):
             base_eff = (*base_eff, compact_mxfp8_search)

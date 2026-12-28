@@ -101,7 +101,7 @@ def test_sm121_compact_mxfp8_search_prunes_default_and_preserves_defaults_and_au
 ):
     from b12x.gemm._tuning import DenseGemmQuery
 
-    for max_rows in (16, 64, 128, 256, 512, 1024, 2048, 4096):
+    for max_rows in (64, 128, 256, 512, 1024, 2048, 4096):
         for n, k in ((4096, 4096), (12288, 4096), (4096, 12288)):
             q_def = DenseGemmQuery(
                 recipe="mxfp8",
@@ -134,6 +134,47 @@ def test_sm121_compact_mxfp8_search_prunes_default_and_preserves_defaults_and_au
             else:
                 assert all(c.tile_n not in (16, 32) for c in def_choices)
                 assert all(c.split_k_slices not in (4, 8) for c in def_choices)
+
+    # Unmeasured SM121 decode (max_rows < 64) and narrow-N (out_features < 4096)
+    # stay uncompacted so small tiles and split_k_slices in (4, 8) stay reachable.
+    for max_rows, n in ((16, 4096), (32, 2112), (63, 2112)):
+        q_keep = DenseGemmQuery(
+            recipe="mxfp8",
+            entry_point="gemm.mm",
+            weight_storage="native",
+            output_dtype="bfloat16",
+            batch=1,
+            max_rows=max_rows,
+            in_features=4096,
+            out_features=n,
+            expected_m=max_rows,
+            output_mode="provided",
+            alpha_mode="unit",
+            workspace_form="provided",
+            workspace_nbytes=8 * max_rows * n * 4,
+            autotune_effort="default",
+        )
+        keep_def = [c for _, c in DENSE_TUNING.choices(q_keep, GB10)]
+        assert DENSE_TUNING.default_config(q_keep, GB10) in keep_def
+        assert any(c.split_k_slices in (4, 8) for c in keep_def)
+
+    q_narrow_prefill = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=512,
+        in_features=4096,
+        out_features=3072,
+        expected_m=512,
+        output_mode="provided",
+        alpha_mode="unit",
+        autotune_effort="default",
+    )
+    narrow_def = [c for _, c in DENSE_TUNING.choices(q_narrow_prefill, GB10)]
+    assert DENSE_TUNING.default_config(q_narrow_prefill, GB10) in narrow_def
+    assert any((c.tile_m, c.tile_n, c.tile_k) == (64, 64, 128) for c in narrow_def)
 
 
 @pytest.mark.parametrize(
