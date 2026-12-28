@@ -392,6 +392,7 @@ def select_paged_forward_traits_from_plan(
     *,
     o_dtype: torch.dtype | None = None,
     extend_bf16_wide_tile: bool | None = None,
+    extend_fp8_kv_repack_d128: bool | None = None,
 ) -> PagedForwardTraits:
     resolved_o_dtype = plan.dtype if o_dtype is None else o_dtype
     device_capability = tuple(torch.cuda.get_device_capability(plan.device))
@@ -408,17 +409,23 @@ def select_paged_forward_traits_from_plan(
         and _is_sm12x_capability(device_capability)
         and plan.enable_cuda_graph
         and not plan.msa_block_sparse
-        and plan.window_left == 511
         and plan.page_size == 128
         and plan.cta_tile_q == 128
         and plan.head_dim_qk == 128
         and plan.head_dim_vo == 128
-        and plan.num_q_heads == 36
-        and plan.num_kv_heads == 4
-        and plan.gqa_group_size == 9
         and plan.dtype == torch.bfloat16
         and plan.kv_dtype == _FP8_KV_DTYPE
         and resolved_o_dtype == torch.bfloat16
+        and (
+            extend_fp8_kv_repack_d128 is True
+            or (
+                extend_fp8_kv_repack_d128 is None
+                and plan.window_left == 511
+                and plan.num_q_heads == 36
+                and plan.num_kv_heads == 4
+                and plan.gqa_group_size == 9
+            )
+        )
     ):
         # Match the instruction-efficient verifier pipeline: one cooperative
         # FP8->BF16 widening pass per CTA, then reuse the widened N32 tile

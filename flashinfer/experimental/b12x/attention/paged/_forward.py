@@ -602,6 +602,7 @@ def _build_extend_forward_kernel(
     has_factored_relative_bias: bool = False,
     gqa_group_size: int = 1,
     split_kv: bool = False,
+    use_fp8_kv_repack_bf16: bool | None = None,
 ) -> object:
     return build_extend_forward_kernel(
         traits,
@@ -616,6 +617,7 @@ def _build_extend_forward_kernel(
         msa_union_tile=msa_union_tile,
         page_size=page_size,
         use_fp8_pv_repack=use_fp8_pv_repack,
+        use_fp8_kv_repack_bf16=use_fp8_kv_repack_bf16,
         split_kv=split_kv,
     )
 
@@ -1171,9 +1173,13 @@ def paged_attention_forward(
             config = getattr(getattr(binding.plan, "selection", None), "config", None)
         extend_bf16_wide_tile = None if config is None else config.extend_bf16_wide_tile
         extend_fp8_pv_repack = None if config is None else config.extend_fp8_pv_repack
+        extend_fp8_kv_repack_d128 = (
+            None if config is None else config.extend_fp8_kv_repack_d128
+        )
         traits = select_paged_forward_traits_from_plan(
             plan,
             extend_bf16_wide_tile=extend_bf16_wide_tile,
+            extend_fp8_kv_repack_d128=extend_fp8_kv_repack_d128,
         )
         use_native_fp8_qk, use_native_fp8_pv, decode_native_fp8_runtime_chunk_guard = (
             _resolve_native_fp8_attention_mma_flags(plan=plan)
@@ -1247,6 +1253,7 @@ def paged_attention_forward(
                 has_factored_relative_bias=has_factored_relative_bias,
                 gqa_group_size=int(plan.gqa_group_size),
                 split_kv=bool(plan.split_kv),
+                use_fp8_kv_repack_bf16=extend_fp8_kv_repack_d128,
             )
         elif use_laguna_verify_kernel:
             forward_kernel = _build_laguna_verify_forward_kernel(
@@ -1601,6 +1608,7 @@ def paged_attention_forward(
             bool(laguna_verify_use_tma),
             int(page_size),
             int(page_tiles_per_entry),
+            bool(getattr(forward_kernel, "use_kv_repack_bf16", False)),
         ),
         _tensor_meta_key(q_cache_tensor, dynamic_dims=dynamic_first_dim),
         _paged_kv_cache_meta_key(k_cache),
