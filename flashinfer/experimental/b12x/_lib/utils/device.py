@@ -974,6 +974,110 @@ def cuda_stream_from_int_or_current(stream_int: int | None) -> cuda.CUstream:
     return cuda.CUstream(int(stream_int))
 
 
+def is_cuda_stream_capturing(
+    device: torch.device | int | str | None = None,
+    stream: object | None = None,
+) -> bool:
+    """Return whether ``device``'s current stream or ``stream`` is capturing a CUDA graph.
+
+    Scoping the capture query inside ``torch.cuda.device(device)`` avoids reading
+    another GPU's capture state in multi-device setups.  For real driver stream
+    handles (excluding small synthetic integer test stubs), also probes
+    ``cuStreamIsCapturing`` directly without switching Torch's active stream or
+    constructing ``ExternalStream``.
+    """
+    if device is None and isinstance(stream, torch.cuda.Stream):
+        dev: torch.device | None = stream.device
+    else:
+        dev = None if device is None else torch.device(device)
+    if dev is not None and dev.type != "cuda":
+        return False
+    if not torch.cuda.is_available():
+        return False
+
+    def _probe() -> bool:
+        if torch.cuda.is_current_stream_capturing():
+            return True
+        if stream is None:
+            return False
+        if not (
+            (isinstance(stream, (int, cuda.CUstream)) and not isinstance(stream, bool))
+            or getattr(stream, "cuda_stream", None) is not None
+        ):
+            return False
+        raw = cuda_stream_to_int(stream)
+        if raw is None:
+            return False
+        raw_int = int(raw)
+        # Skip small synthetic integer handles used by unit tests; permit real
+        # driver handles (>= 0x10000) and standard driver stream sentinels
+        # (0 default, 1 CU_STREAM_LEGACY, 2 CU_STREAM_PER_THREAD).
+        if raw_int not in (0, 1, _CU_STREAM_PER_THREAD) and raw_int < 0x10000:
+            return False
+        if not torch.cuda.is_initialized():
+            return False
+        try:
+            ctx_err, ctx = cuda.cuCtxGetCurrent()
+            if ctx_err != cuda.CUresult.CUDA_SUCCESS or ctx is None or int(ctx) == 0:
+                return False
+        except Exception:
+            return False
+        result, status = cuda.cuStreamIsCapturing(cuda.CUstream(raw_int))
+        if result == cuda.CUresult.CUDA_ERROR_STREAM_CAPTURE_IMPLICIT:
+            return True
+        return result == cuda.CUresult.CUDA_SUCCESS and int(status) != 0
+
+    if dev is not None:
+        with torch.cuda.device(dev):
+            return _probe()
+    return _probe()
+
+
+def record_stream_tensors(
+    tensors: tuple[torch.Tensor | None, ...] | list[torch.Tensor | None],
+    stream: object | None,
+    *,
+    device: torch.device | int | str | None = None,
+    caller_capturing: bool = False,
+    deduplicate_storage: bool = False,
+) -> None:
+    """Record ``tensors`` on ``stream`` unless the caller or target stream is capturing.
+
+    Does not skip when ``stream`` matches ``current_stream``: PyTorch's caching
+    allocator tracks each block's allocation stream and already no-ops in C++
+    when ``stream == block->stream``, whereas skipping on ``stream == current``
+    drops lifetime tracking for tensors allocated on another stream and launched
+    inside ``with torch.cuda.stream(side):``.
+    """
+    if stream is None or caller_capturing:
+        return
+    dev = None if device is None else torch.device(device)
+    if is_cuda_stream_capturing(dev, stream):
+        return
+    if isinstance(stream, int) and not isinstance(stream, bool):
+        if dev is None or dev.type != "cuda":
+            return
+        target_stream: object = (
+            torch.cuda.default_stream(dev)
+            if int(stream) == 0
+            else torch.cuda.ExternalStream(int(stream), device=dev)
+        )
+    else:
+        target_stream = stream
+    seen_storages: set[int] | None = set() if deduplicate_storage else None
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        if seen_storages is not None:
+            if not tensor.is_cuda:
+                continue
+            storage_ptr = int(tensor.untyped_storage().data_ptr())
+            if storage_ptr in seen_storages:
+                continue
+            seen_storages.add(storage_ptr)
+        tensor.record_stream(target_stream)
+
+
 def zero_u32_async(
     tensor: torch.Tensor,
     stream: cuda.CUstream | int | None = None,
