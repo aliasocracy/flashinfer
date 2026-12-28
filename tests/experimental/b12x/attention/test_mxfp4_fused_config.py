@@ -1269,7 +1269,7 @@ def test_sm121_fused_coop2_defaults_and_invariance():
             active_sm_count=active_sm_count,
         )
 
-    assert TUNING.candidate_contract_version == 20
+    assert TUNING.candidate_contract_version == 21
 
     # Case A: candidate-restricted single-CTA rows (sms < rows <= 2048, width in [1024, 16384]).
     for mc in (1024, 2048, 4096, 8192, 16384):
