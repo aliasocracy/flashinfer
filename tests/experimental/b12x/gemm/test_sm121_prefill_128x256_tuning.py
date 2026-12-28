@@ -93,7 +93,7 @@ def _prefill_256_cfg(
 
 
 def test_dense_candidate_contract_version_bumped() -> None:
-    assert DENSE_TUNING.candidate_contract_version == 58
+    assert DENSE_TUNING.candidate_contract_version == 59
 
 
 def test_sm121_compact_mxfp8_search_prunes_default_and_preserves_defaults_and_audit() -> (

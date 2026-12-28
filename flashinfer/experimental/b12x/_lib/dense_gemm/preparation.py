@@ -337,10 +337,6 @@ def _lower_dense_gemm(
                 "NVFP4 _target_occupancy_override must be 1, 2, 3, or 4, got "
                 f"{_target_occupancy_override}"
             )
-        if out is None:
-            raise ValueError(
-                "NVFP4 _target_occupancy_override requires a caller-owned output"
-            )
     if block_fp8:
         plain_fp8 = True
         expected_sfa_shape = (m, k // 128)

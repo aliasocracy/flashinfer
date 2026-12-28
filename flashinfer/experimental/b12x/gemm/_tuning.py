@@ -538,9 +538,7 @@ def knob_values(query):
         if query.recipe in ("mxfp8", "block_fp8")
         else (None,),
         large_m_unroll=(False, True) if fp8 and query.batch == 1 else (None,),
-        target_occupancy=(1, 2, 3, 4)
-        if fp4 and query.output_mode == "provided"
-        else (None,),
+        target_occupancy=(1, 2, 3, 4) if fp4 else (None,),
         programmatic_serialization=(
             (False, True) if (ready_small_mxfp8 and not query.strided_a) else (False,)
         ),
@@ -1124,7 +1122,7 @@ def default_config(query, device):
     fp4 = query.recipe in ("nvfp4", "mxfp4")
     fp8 = query.recipe in ("mxfp8", "tensor_fp8", "block_fp8")
     occupancy = None
-    if fp4 and query.output_mode == "provided":
+    if fp4:
         occupancy = p.target_occupancy_override
         if occupancy is None:
             occupancy = _module__lib_dense_gemm_compile._dense_gemm_target_occupancy(
@@ -1489,6 +1487,33 @@ def _parameters(query, device):
             return False
         return True
 
+    fp4_smem_capacity = (
+        _module__lib_dense_gemm_kernel.utils.get_smem_capacity_in_bytes("sm_120")
+        if query.recipe in ("nvfp4", "mxfp4")
+        else 0
+    )
+
+    def fp4_smem_feasible_occupancy(p):
+        # Single-stage FP4 CTAs with subtiled epilogue require at least
+        # min_smem bytes; target occupancies exceeding capacity // min_smem
+        # cannot fit concurrently on SM120/SM121 and only clamp ab_stage to 1.
+        # Keep K=1024 compact-scale tiles unconstrained; audit lifts this bound.
+        occ = p["target_occupancy"]
+        if (
+            query.recipe not in ("nvfp4", "mxfp4")
+            or occ is None
+            or occ <= 1
+            or p["tile_k"] == 1024
+        ):
+            return True
+        tm, tn, tk = p["tile_m"], p["tile_n"], p["tile_k"]
+        sf_vec = 16 if query.recipe == "nvfp4" else 32
+        stage_bytes = (tm + tn) * tk // 2 + (max(128, tm) + max(128, tn)) * tk // sf_vec
+        epi_full = tm * tn * 2
+        epi_half = (tm // 2) * (tn // 2) * 4 if (tm >= 32 and tn >= 32) else epi_full
+        min_smem = 1024 + stage_bytes + min(epi_full, epi_half)
+        return occ * min_smem <= fp4_smem_capacity
+
     constrained = not query.overrides and query.batch == 1
     preds = (
         (
@@ -1517,6 +1542,7 @@ def _parameters(query, device):
             bk64_force_unroll,
             sm121_single_m_tile_evict_first,
             sm121_tile_256_efficiency,
+            fp4_smem_feasible_occupancy,
         )
         if constrained
         else ()
@@ -1558,7 +1584,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=58,
+    candidate_contract_version=59,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

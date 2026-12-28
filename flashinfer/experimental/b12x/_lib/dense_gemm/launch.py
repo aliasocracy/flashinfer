@@ -334,6 +334,7 @@ def _dense_gemm_launch_functional_op(
     stream_int: Optional[int],
     swizzle_cap: int = 16,
     split_k_all_m: bool = False,
+    target_occupancy_override: Optional[int] = None,
 ) -> torch.Tensor:
     m = int(a_tensor_gpu.shape[0])
     out = _empty_dense_gemm_output(
@@ -391,7 +392,7 @@ def _dense_gemm_launch_functional_op(
         swap_ab,
         sfb_k_reuse,
         alpha_is_one,
-        None,
+        target_occupancy_override,
         stream_int,
         swizzle_cap,
         split_k_all_m,
@@ -448,6 +449,7 @@ def _dense_gemm_launch_functional_fake(
     stream_int: Optional[int],
     swizzle_cap: int = 16,
     split_k_all_m: bool = False,
+    target_occupancy_override: Optional[int] = None,
 ) -> torch.Tensor:
     del (
         b_tensor_gpu,
@@ -482,6 +484,7 @@ def _dense_gemm_launch_functional_fake(
         stream_int,
         swizzle_cap,
         split_k_all_m,
+        target_occupancy_override,
     )
     return _empty_dense_gemm_output(
         int(a_tensor_gpu.shape[0]),

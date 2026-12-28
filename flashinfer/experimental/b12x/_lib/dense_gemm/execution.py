@@ -518,10 +518,6 @@ def dense_gemm(
                 "NVFP4 _target_occupancy_override must be 1, 2, 3, or 4, got "
                 f"{_target_occupancy_override}"
             )
-        if out is None:
-            raise ValueError(
-                "NVFP4 _target_occupancy_override requires a caller-owned output"
-            )
     if block_fp8:
         plain_fp8 = True
         expected_sfa_shape = (m, k // 128)
@@ -1261,6 +1257,7 @@ def dense_gemm(
             alpha_is_one=alpha_is_one,
             plain_fp8=plain_fp8,
             block_fp8=block_fp8,
+            target_occupancy_override=_target_occupancy_override,
             has_residual=has_residual,
             rope_head_dim=int(rope_head_dim),
             rope_dim=int(rope_dim),
@@ -1327,6 +1324,7 @@ def dense_gemm(
             stream_int,
             swizzle_cap,
             split_k_all_m,
+            _target_occupancy_override,
         )
     split_storage = None
     split_scratch = None

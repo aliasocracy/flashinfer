@@ -230,7 +230,7 @@ def test_dense_efficiency_can_be_lifted_or_pinned(
         load_path=load,
         split_k_slices=1 if recipe == "mxfp8" else None,
         large_m_unroll=False if recipe == "mxfp8" else None,
-        target_occupancy=None,
+        target_occupancy=1 if recipe == "nvfp4" else None,
     )
     audit = replace(query, autotune_effort="audit")
     with pytest.raises(ValueError, match=f"{rule} predicates"):
@@ -279,7 +279,7 @@ def test_dense_retains_bk64_and_gb10_counterexamples(device):
             load_path="tma",
             split_k_slices=1 if fp8 else None,
             large_m_unroll=False if fp8 else None,
-            target_occupancy=None,
+            target_occupancy=1 if recipe == "nvfp4" else None,
         )
         assert TUNING.lower(query, device, asdict(config)) == config
 
