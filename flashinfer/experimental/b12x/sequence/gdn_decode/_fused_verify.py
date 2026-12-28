@@ -2952,11 +2952,35 @@ def plan_kda_fused_verify(
             **_config_kwargs(config),
         )
         load_programs(launch)
+        effective_config: KdaFusedVerifyConfig | None = None
+        if isinstance(config, KdaFusedVerifyConfig):
+            if (
+                decay_mode == "scalar_gdn"
+                and _use_parallel_scalar_gdn(query)
+                and isinstance(launch, _ScalarGdnParallelLaunches)
+            ):
+                eff_block_v = int(launch.block_v)
+                eff_rpt = (
+                    _parallel_scalar_gdn_rows_per_thread(eff_block_v)
+                    if eff_block_v != config.block_v
+                    else config.rows_per_thread
+                )
+                eff_pdl = (
+                    bool(config.use_pdl)
+                    and get_sm_version(detected_device.ordinal) >= 90
+                )
+                effective_config = KdaFusedVerifyConfig(
+                    block_v=eff_block_v,
+                    rows_per_thread=eff_rpt,
+                    use_pdl=eff_pdl,
+                )
+            else:
+                effective_config = config
         state = _PreparedKdaFusedVerifyState(
             query=fused_query,
             launch=launch,
             device=torch.device("cuda", detected_device.ordinal),
-            config=config if isinstance(config, KdaFusedVerifyConfig) else None,
+            config=effective_config,
         )
         return attach_programs(state, launch)
 
@@ -2987,6 +3011,10 @@ def _prepare_scalar_gdn(
 
     if plan is not None:
         if isinstance(plan, _PreparedKdaFusedVerifyState):
+            if plan.device != binding.output.device:
+                raise ValueError(
+                    f"prepared fused verify state device {plan.device} differs from {binding.output.device}"
+                )
             prepared_fused = plan
         else:
             prepared_fused = require_prepared(
@@ -3697,6 +3725,10 @@ def prepare(
 
     if plan is not None:
         if isinstance(plan, _PreparedKdaFusedVerifyState):
+            if plan.device != binding.output.device:
+                raise ValueError(
+                    f"prepared fused verify state device {plan.device} differs from {binding.output.device}"
+                )
             prepared_fused = plan
         else:
             prepared_fused = require_prepared(

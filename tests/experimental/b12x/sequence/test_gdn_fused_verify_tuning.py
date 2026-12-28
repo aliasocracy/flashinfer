@@ -327,6 +327,156 @@ def test_compile_jobs_carry_tuned_config_and_preserve_ordinal_arg() -> None:
     assert kw["use_pdl"] is False
 
 
+def test_query_encoding_and_declaration_key_distinguish_autotune_effort() -> None:
+    from b12x.preparation.session import _declaration_key
+
+    q_off = _make_query(
+        decay_mode="scalar_gdn",
+        key_heads=2,
+        value_heads=6,
+        max_seqs=1,
+        effort=AutotuneEffort.OFF,
+    )
+    q_default = _make_query(
+        decay_mode="scalar_gdn",
+        key_heads=2,
+        value_heads=6,
+        max_seqs=1,
+        effort=AutotuneEffort.DEFAULT,
+    )
+    q_audit = _make_query(
+        decay_mode="scalar_gdn",
+        key_heads=2,
+        value_heads=6,
+        max_seqs=1,
+        effort=AutotuneEffort.AUDIT,
+    )
+    assert "autotune_effort" in FUSED_VERIFY_TUNING.query_fields
+    enc_off = FUSED_VERIFY_TUNING.encode_query(q_off)
+    enc_default = FUSED_VERIFY_TUNING.encode_query(q_default)
+    enc_audit = FUSED_VERIFY_TUNING.encode_query(q_audit)
+    assert enc_off["autotune_effort"] == "off"
+    assert enc_default["autotune_effort"] == "default"
+    assert enc_audit["autotune_effort"] == "audit"
+    assert (
+        len({tuple(sorted(e.items())) for e in (enc_off, enc_default, enc_audit)}) == 3
+    )
+
+    from b12x.preparation import MemoryRequirements, Plan
+
+    plans = [
+        Plan(
+            contract=FUSED_VERIFY_TUNING,
+            query=q,
+            _compile_jobs=lambda c, d: (),
+            _memory_requirements=lambda c, d: MemoryRequirements(),
+            _materialize=lambda s, d: s.config,
+        )
+        for q in (q_off, q_default, q_audit)
+    ]
+    assert len({_declaration_key(p) for p in plans}) == 3
+
+
+def test_prepared_state_fast_path_rejects_mismatched_device() -> None:
+    q = _make_query(decay_mode="scalar_gdn", key_heads=2, value_heads=6, max_seqs=1)
+    state = fused._PreparedKdaFusedVerifyState(
+        query=q,
+        launch=object(),
+        device=torch.device("cuda", 1),
+        config=KdaFusedVerifyConfig(block_v=128, rows_per_thread=4, use_pdl=True),
+    )
+    binding = SimpleNamespace(output=SimpleNamespace(device=torch.device("cuda", 0)))
+    conv = SimpleNamespace()
+    with pytest.raises(ValueError, match="differs from"):
+        fused._prepare_scalar_gdn(binding, conv, plan=state)
+
+
+def test_materialize_records_effective_config_after_cluster_or_pdl_fallback(
+    monkeypatch,
+) -> None:
+    kh, vh, seqs, window = 2, 6, 1, 4
+    tokens = seqs * window
+    slots = seqs + 2
+    channels = (2 * kh + vh) * 128
+    conv_state = torch.empty((slots, channels, 3 + window - 1), dtype=torch.bfloat16)
+    conv_weight = torch.empty((channels, 4), dtype=torch.bfloat16)
+    norm_weight = torch.empty((128,), dtype=torch.bfloat16)
+    conv_plan = short_conv.plan(
+        short_conv.Caps(
+            device=torch.device("cpu"),
+            mode="decode",
+            channels=channels,
+            kernel_size=4,
+            max_tokens=tokens,
+            max_seqs=seqs,
+            max_state_slots=slots,
+            max_speculative_tokens=window - 1,
+        ),
+        invocation=short_conv.invocation_from_tensors(
+            x=torch.empty((tokens, channels), dtype=torch.bfloat16),
+            conv_weight=conv_weight,
+            query_start_loc=torch.zeros((seqs + 1,), dtype=torch.int32),
+            state_slot_ids=torch.zeros((seqs,), dtype=torch.int64),
+            state_is_fresh=torch.zeros((seqs,), dtype=torch.bool),
+            num_accepted_tokens=torch.ones((seqs,), dtype=torch.int32),
+            num_seqs=torch.zeros((1,), dtype=torch.int32),
+            num_tokens=torch.zeros((1,), dtype=torch.int32),
+            conv_state=conv_state,
+            out=torch.empty((tokens, channels), dtype=torch.bfloat16),
+        ),
+    )
+    gdn_q = GdnQuery(
+        gate_activation="silu",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=kh,
+        value_heads=vh,
+        max_seqs=seqs,
+        max_tokens=tokens,
+        state_index_columns=window,
+        max_state_slots=slots,
+        null_state_index=0,
+        a_log_dtype="float32",
+        dt_bias_dtype="float32",
+        norm_weight_dtype="bfloat16",
+        state_indices_dtype="int64",
+    )
+    monkeypatch.setattr(
+        fused,
+        "_compile_fused_verify",
+        lambda *args, **kwargs: fused._ScalarGdnParallelLaunches(
+            qk=object(), v=object(), block_v=128
+        ),
+    )
+    monkeypatch.setattr(fused, "get_sm_version", lambda _ord: 89)
+    monkeypatch.setattr(
+        fused, "_parallel_scalar_gdn_cluster_supported", lambda _ord: False
+    )
+    monkeypatch.setattr(
+        "b12x._lib.compile_plan.load_programs", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        "b12x._lib.compile_plan.attach_programs", lambda obj, *_args: obj
+    )
+    plan = gdn_decode.plan_kda_fused_verify(
+        gdn_q,
+        conv_plan,
+        conv_weight=conv_weight,
+        norm_weight=norm_weight,
+        conv_state=conv_state,
+        decay_mode="scalar_gdn",
+        round_normalized=True,
+        record_width=window,
+    )
+    requested = KdaFusedVerifyConfig(block_v=32, rows_per_thread=1, use_pdl=True)
+    state = plan._materialize(
+        SimpleNamespace(config=requested), DetectedDevice(0, _SM89)
+    )
+    assert state.config == KdaFusedVerifyConfig(
+        block_v=128, rows_per_thread=4, use_pdl=False
+    )
+
+
 def _build_parallel_scalar_gdn_fixture(
     device: torch.device,
     *,

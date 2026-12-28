@@ -557,9 +557,7 @@ _FUSED_VERIFY_KNOBS = (
     Knob(name="rows_per_thread", values=None, binding=ParameterBinding.COMPILE),
     Knob(name="use_pdl", values=None, binding=ParameterBinding.COMPILE),
 )
-_FUSED_VERIFY_KEY_FIELDS = frozenset(KdaFusedVerifyQuery.__dataclass_fields__) - {
-    "autotune_effort"
-}
+_FUSED_VERIFY_KEY_FIELDS = frozenset(KdaFusedVerifyQuery.__dataclass_fields__)
 
 
 def _encode_fused_verify_query(query: KdaFusedVerifyQuery) -> dict[str, object]:
