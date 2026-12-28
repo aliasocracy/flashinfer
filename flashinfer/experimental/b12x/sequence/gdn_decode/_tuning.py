@@ -478,7 +478,7 @@ def _default_fused_verify_config(
 
 def _validate_fused_verify_query(
     query: KdaFusedVerifyQuery,
-    _device: DeviceIdentity | None,
+    device: DeviceIdentity | None,
 ) -> None:
     if not isinstance(query, KdaFusedVerifyQuery):
         raise TypeError("query must be KdaFusedVerifyQuery")
@@ -488,10 +488,22 @@ def _validate_fused_verify_query(
         raise ValueError(
             f"fused verify query block_v must be 16 or 32, got {query.block_v!r}"
         )
-    if query.autotune_effort not in _VALID_AUTOTUNE_EFFORTS:
+    if (
+        not isinstance(query.autotune_effort, str)
+        or query.autotune_effort not in _VALID_AUTOTUNE_EFFORTS
+    ):
         raise ValueError(
             f"unsupported fused verify autotune_effort: {query.autotune_effort!r}"
         )
+    if not _fused_verify_is_parallel(query) and device is not None:
+        if not _supports_cluster_and_pdl(device):
+            raise ValueError(
+                "equal-head scalar-GDN and KDA fused verify require compute capability >= 9.0"
+            )
+        if device.sm_count < 4:
+            raise ValueError(
+                f"equal-head scalar-GDN and KDA fused verify require at least 4 SMs, got {device.sm_count}"
+            )
 
 
 def _parallel_tile_geometry_valid(block_v: int, rows_per_thread: int) -> bool:
@@ -542,10 +554,15 @@ def _validate_fused_verify_config(
             f"fused verify block_v must be 16 or 32 for {query.decay_mode}, got {config.block_v}"
         )
     tiles = 128 // config.block_v
-    if device is not None and device.sm_count < tiles:
-        raise ValueError(
-            f"fused verify cluster size {tiles} exceeds SM count {device.sm_count}"
-        )
+    if device is not None:
+        if not _supports_cluster_and_pdl(device):
+            raise ValueError(
+                f"fused verify cluster size {tiles} requires compute capability >= 9.0"
+            )
+        if device.sm_count < tiles:
+            raise ValueError(
+                f"fused verify cluster size {tiles} exceeds SM count {device.sm_count}"
+            )
     if config.rows_per_thread != 1 or config.use_pdl:
         raise ValueError(
             "equal-head scalar-GDN and KDA fused verify require rows_per_thread=1 and use_pdl=False"
@@ -568,6 +585,7 @@ def _fused_verify_parameters(
     query: KdaFusedVerifyQuery,
     device: DeviceIdentity | None,
 ) -> ParameterSpace:
+    _validate_fused_verify_query(query, device)
     effort = AutotuneEffort(query.autotune_effort)
     default = _default_fused_verify_config(query, device)
     if effort is AutotuneEffort.OFF:
@@ -626,8 +644,6 @@ def _fused_verify_parameters(
         block_vs.append(16)
     if sm_count is None or sm_count >= 4:
         block_vs.append(32)
-    if not block_vs:
-        block_vs.append(default.block_v)
     default_bv = default.block_v
     return ParameterSpace.create(
         _FUSED_VERIFY_KNOBS,

@@ -242,6 +242,43 @@ def test_kda_and_equal_head_scalar_gdn_search_and_validation(decay_mode: str) ->
         KdaFusedVerifyConfig(block_v=32, rows_per_thread=1, use_pdl=False)
     }
 
+    # Query with block_v=16 cleanly falls back to block_v=32 on 4-SM devices.
+    q_bv16 = _make_query(
+        decay_mode=decay_mode, key_heads=4, value_heads=4, max_seqs=2, block_v=16
+    )
+    cfg_4sm = FUSED_VERIFY_TUNING.default_config(q_bv16, _SM121_4SM)
+    assert cfg_4sm == KdaFusedVerifyConfig(block_v=32, rows_per_thread=1, use_pdl=False)
+    FUSED_VERIFY_TUNING.validate_config(q_bv16, cfg_4sm, _SM121_4SM)
+    assert {
+        cfg
+        for _, cfg in FUSED_VERIFY_TUNING.eligible_plan(q_bv16, _SM121_4SM).candidates
+    } == {cfg_4sm}
+
+    # Non-parallel KDA and equal-head scalar-GDN require compute capability >= 9.0
+    # and at least 4 SMs (unconditional 4-CTA / 8-CTA cluster launch).
+    q_off = replace(q, autotune_effort=AutotuneEffort.OFF.value)
+    with pytest.raises(ValueError, match="compute capability >= 9.0"):
+        FUSED_VERIFY_TUNING.configure(q, device=_SM89)
+    with pytest.raises(ValueError, match="compute capability >= 9.0"):
+        FUSED_VERIFY_TUNING.parameter_space(q_off, _SM89)
+    with pytest.raises(ValueError, match="compute capability >= 9.0"):
+        FUSED_VERIFY_TUNING.validate_config(
+            q,
+            KdaFusedVerifyConfig(block_v=32, rows_per_thread=1, use_pdl=False),
+            _SM89,
+        )
+    for low_sm_dev in (_SM121_2SM, _SM121_3SM):
+        with pytest.raises(ValueError, match="at least 4 SMs"):
+            FUSED_VERIFY_TUNING.configure(q, device=low_sm_dev)
+        with pytest.raises(ValueError, match="at least 4 SMs"):
+            FUSED_VERIFY_TUNING.eligible_plan(q, low_sm_dev)
+        with pytest.raises(ValueError, match="at least 4 SMs"):
+            FUSED_VERIFY_TUNING.parameter_space(q_off, low_sm_dev)
+
+    # Unhashable non-string autotune_effort raises ValueError cleanly.
+    with pytest.raises(ValueError, match="autotune_effort"):
+        FUSED_VERIFY_TUNING.validate_query(replace(q, autotune_effort=[]), _SM121)
+
     with pytest.raises(ValueError, match="16 or 32"):
         FUSED_VERIFY_TUNING.validate_config(
             q,
@@ -389,6 +426,115 @@ def test_prepared_state_fast_path_rejects_mismatched_device() -> None:
     conv = SimpleNamespace()
     with pytest.raises(ValueError, match="differs from"):
         fused._prepare_scalar_gdn(binding, conv, plan=state)
+
+
+def test_kda_prepared_state_fast_path_rejects_mismatched_device_and_mode(
+    monkeypatch,
+) -> None:
+    from b12x.preparation import types as prep_types
+
+    kh, seqs, window, slots = 1, 1, 4, 3
+    tokens = seqs * window
+    channels = 3 * kh * 128
+    bf16 = lambda *shape: torch.empty(shape, dtype=torch.bfloat16)
+    binding = SimpleNamespace(
+        plan=object(),
+        mixed_qkv=bf16(tokens, channels),
+        raw_g=bf16(tokens, kh, 128),
+        raw_beta=bf16(tokens, kh),
+        z=bf16(tokens, kh, 128),
+        A_log=torch.zeros(kh),
+        dt_bias=torch.zeros(kh, 128),
+        norm_weight=bf16(128),
+        recurrent_state=torch.zeros(slots, kh, 128, 128),
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        num_accepted_tokens=torch.ones(seqs, dtype=torch.int32),
+        state_indices=torch.ones((seqs, window), dtype=torch.int32),
+        num_seqs=torch.ones(1, dtype=torch.int32),
+        num_tokens=torch.tensor([tokens], dtype=torch.int32),
+        output=bf16(tokens, kh, 128),
+        correction_cache=torch.empty(slots, kh, window, 128),
+        kg_cache=bf16(slots, kh, window, 256),
+    )
+    conv = SimpleNamespace(
+        plan=object(),
+        x=bf16(tokens, channels),
+        conv_weight=bf16(channels, 4),
+        query_start_loc=binding.query_start_loc,
+        state_slot_ids=torch.ones(seqs, dtype=torch.int64),
+        state_is_fresh=torch.zeros(seqs, dtype=torch.bool),
+        num_accepted_tokens=binding.num_accepted_tokens,
+        num_seqs=binding.num_seqs,
+        num_tokens=binding.num_tokens,
+        conv_state=bf16(slots, channels, 6),
+        out=binding.mixed_qkv,
+        conv_bias=None,
+    )
+    from b12x.sequence.gdn_decode._preparation import _kda_strides
+    from b12x.sequence.short_conv._tuning import ShortConvQuery
+
+    gdn_q = GdnQuery(
+        gate_activation="sigmoid",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=kh,
+        value_heads=kh,
+        max_seqs=seqs,
+        max_tokens=tokens,
+        max_state_slots=slots,
+        state_index_columns=window,
+        null_state_index=0,
+        recover_speculative_state=True,
+        kda_strides=_kda_strides(
+            binding.mixed_qkv,
+            binding.raw_g,
+            binding.raw_beta,
+            binding.dt_bias,
+            binding.recurrent_state,
+            binding.output,
+        ),
+    )
+    cq = ShortConvQuery(
+        mode="decode",
+        channels=channels,
+        kernel_size=4,
+        dilation=1,
+        max_tokens=tokens,
+        max_seqs=seqs,
+        max_state_slots=slots,
+        max_speculative_tokens=window - 1,
+    )
+    prepared_map = {
+        id(binding.plan): SimpleNamespace(
+            query=gdn_q, layout=SimpleNamespace(recurrent_block_v=32)
+        ),
+        id(conv.plan): SimpleNamespace(query=cq),
+    }
+    monkeypatch.setattr(
+        prep_types, "require_prepared", lambda plan, *_args: prepared_map[id(plan)]
+    )
+
+    kda_q = _make_query(decay_mode="kda", key_heads=kh, value_heads=kh, max_seqs=seqs)
+    wrong_dev_state = fused._PreparedKdaFusedVerifyState(
+        query=kda_q,
+        launch=object(),
+        device=torch.device("cuda", 1),
+        config=KdaFusedVerifyConfig(block_v=32, rows_per_thread=1, use_pdl=False),
+    )
+    with pytest.raises(ValueError, match="differs from"):
+        fused.prepare(binding, conv, decay_mode="kda", plan=wrong_dev_state)
+
+    wrong_mode_q = _make_query(
+        decay_mode="scalar_gdn", key_heads=kh, value_heads=kh, max_seqs=seqs
+    )
+    wrong_mode_state = fused._PreparedKdaFusedVerifyState(
+        query=wrong_mode_q,
+        launch=object(),
+        device=torch.device("cpu"),
+        config=KdaFusedVerifyConfig(block_v=32, rows_per_thread=1, use_pdl=False),
+    )
+    with pytest.raises(ValueError, match="not kda"):
+        fused.prepare(binding, conv, decay_mode="kda", plan=wrong_mode_state)
 
 
 def test_materialize_records_effective_config_after_cluster_or_pdl_fallback(

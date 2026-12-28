@@ -3734,6 +3734,8 @@ def prepare(
             prepared_fused = require_prepared(
                 plan, "sequence.kda_fused_verify", binding.output.device
             )
+        if prepared_fused.query.decay_mode != "kda":
+            raise ValueError("prepared fused verify plan is not kda")
         expected_weight = str(conv.conv_weight.dtype).removeprefix("torch.")
         expected_norm = str(binding.norm_weight.dtype).removeprefix("torch.")
         if (
