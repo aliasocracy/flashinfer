@@ -426,17 +426,23 @@ def _distinct_split_caps(
     query: QsaQuery,
     default_cap: int,
     sm_count: int,
+    *,
+    is_sm121: bool = False,
 ) -> tuple[int, ...]:
     from ._contract import _qwen_row_splits
 
     max_split_rows = min(query.max_q_rows, split_row_limit(query.kv_heads))
+    one_wave = sm_count
     two_wave = 2 * sm_count
     four_wave = 4 * sm_count
-    ordered_caps = (
-        (default_cap, 0, two_wave, four_wave)
-        if default_cap in (0, two_wave, four_wave)
-        else (default_cap, 0, four_wave)
-    )
+    if is_sm121:
+        ordered_caps = (default_cap, 0, one_wave, two_wave, four_wave)
+    else:
+        ordered_caps = (
+            (default_cap, 0, two_wave, four_wave)
+            if default_cap in (0, two_wave, four_wave)
+            else (default_cap, 0, four_wave)
+        )
     seen_schedules: set[tuple[int, ...]] = set()
     distinct: list[int] = []
     for cap in ordered_caps:
@@ -454,8 +460,11 @@ def _distinct_split_caps(
 def _parameters(query: QsaQuery, device: DeviceIdentity | None) -> ParameterSpace:
     default_cap = _default_config(query, device).sparse_gqa_split_cta_cap
     sm_count = _active_sm_count(device)
+    is_sm121 = getattr(device, "compute_capability", None) == (12, 1)
     if query.attention_splits == 0 and sm_count is not None:
-        cap_values = _distinct_split_caps(query, default_cap, sm_count)
+        cap_values = _distinct_split_caps(
+            query, default_cap, sm_count, is_sm121=is_sm121
+        )
     else:
         cap_values = (default_cap,)
     values = {"sparse_gqa_split_cta_cap": cap_values}
@@ -496,11 +505,11 @@ TUNING = TuningContract(
         Knob(
             name="sparse_gqa_split_cta_cap",
             values=None,
-            binding=ParameterBinding.COMPILE,
+            binding=ParameterBinding.RUNTIME,
         ),
     ),
     parameters=_parameters,
-    candidate_contract_version=10,
+    candidate_contract_version=11,
 )
 
 

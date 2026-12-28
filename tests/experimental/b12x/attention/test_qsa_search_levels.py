@@ -216,22 +216,43 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
         sparse_gqa_split_cta_cap=96,
     )
     assert TUNING.default_config(small_q, rtx_5090) == other_cfg
-    assert TUNING.candidate_contract_version == 10
+    assert TUNING.candidate_contract_version == 11
 
-    # Distinct cap deduplication prevents duplicate-schedule compiles on 48-SM SM121.
+    # sparse_gqa_split_cta_cap is RUNTIME-bound and deduplicates CompileJobs across caps.
+    from b12x.preparation import ParameterBinding
+
+    cap_knob = next(k for k in TUNING.knobs if k.name == "sparse_gqa_split_cta_cap")
+    assert cap_knob.binding is ParameterBinding.RUNTIME
+    caps_q = contract._caps_from_query(base_q, ordinal=0)
+    plan_q = contract.plan(caps_q)
+    compile_dev = SimpleNamespace(ordinal=0)
+    assert plan_q._compile_jobs(
+        QsaConfig(
+            backend="cutedsl", sparse_gqa_direct_kv_warps=4, sparse_gqa_split_cta_cap=0
+        ),
+        compile_dev,
+    ) == plan_q._compile_jobs(
+        QsaConfig(
+            backend="cutedsl", sparse_gqa_direct_kv_warps=4, sparse_gqa_split_cta_cap=96
+        ),
+        compile_dev,
+    )
+
+    # Distinct cap deduplication prevents duplicate-schedule choices on 48-SM SM121
+    # while exposing 1x (48) and 2x (96) wave caps across decode and verify rows.
     for kv_heads, max_q_rows, expected_caps in (
-        (1, 1, {96}),
-        (1, 3, {96}),
-        (1, 4, {0, 96}),
-        (2, 1, {0, 96}),
-        (2, 3, {0, 96}),
-        (2, 4, {0, 96, 192}),
-        (4, 1, {0, 96, 192}),
-        (4, 2, {0, 96, 192}),
-        (4, 3, {0, 96, 192}),
-        (4, 4, {0, 96, 192}),
-        (2, 16, {0, 192, 256}),
-        (4, 8, {0, 192, 256}),
+        (1, 1, {48, 96}),
+        (1, 3, {48, 96}),
+        (1, 4, {0, 48, 96}),
+        (2, 1, {0, 48, 96}),
+        (2, 3, {0, 48, 96}),
+        (2, 4, {0, 48, 96, 192}),
+        (4, 1, {0, 48, 96, 192}),
+        (4, 2, {0, 48, 96, 192}),
+        (4, 3, {0, 48, 96, 192}),
+        (4, 4, {0, 48, 96, 192}),
+        (2, 16, {0, 48, 96, 192, 256}),
+        (4, 8, {0, 48, 96, 192, 256}),
     ):
         q_case = replace(
             base_q,
@@ -283,6 +304,11 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
         )
     for rows, splits in ((1, 32), (2, 16), (3, 16), (4, 8)):
         assert contract._target_splits(caps_kv2, rows, split_cta_cap=96) == (16, splits)
+    # 1x/2x SM-count caps clamp split schedules down to splits=2 without crossing
+    # into the direct kernel (which requires max_q_rows > split_row_limit).
+    assert contract._target_splits(caps_kv2, 32, split_cta_cap=96) == (16, 2)
+    assert contract._target_splits(caps_kv2, 64, split_cta_cap=96) == (16, 2)
+    assert contract._target_splits(caps_kv2, 16, split_cta_cap=48) == (16, 2)
 
     caps_kv1 = contract._caps_from_query(
         replace(base_q, max_q_rows=129, q_heads=12, kv_heads=1), ordinal=0

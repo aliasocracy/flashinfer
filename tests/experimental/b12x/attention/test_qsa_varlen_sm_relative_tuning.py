@@ -159,6 +159,7 @@ def test_qsa_sm121_split_cta_cap_scales_with_active_sm_count(
     assert default_cfg in default_choices
     assert {cfg.sparse_gqa_split_cta_cap for cfg in default_choices} == {
         0,
+        device.sm_count,
         expected_two_wave,
         expected_four_wave,
     }
@@ -168,7 +169,7 @@ def test_qsa_sm121_split_cta_cap_scales_with_active_sm_count(
     assert off_choices == {default_cfg}
 
     # Larger max_q_rows retains the conservative 256 default on SM121 while
-    # racing uncapped (0) and the SM-relative four-wave cap.
+    # racing uncapped (0) and SM-relative 1x/2x/4x wave caps at zero extra compiles.
     prefill_q = _qsa_query(q_heads=24, kv_heads=2, max_q_rows=65)
     prefill_default = QSA_TUNING.default_config(prefill_q, device)
     assert prefill_default.sparse_gqa_split_cta_cap == 256
@@ -176,6 +177,8 @@ def test_qsa_sm121_split_cta_cap_scales_with_active_sm_count(
     assert prefill_default in prefill_choices
     assert {cfg.sparse_gqa_split_cta_cap for cfg in prefill_choices} == {
         0,
+        device.sm_count,
+        expected_two_wave,
         expected_four_wave,
         256,
     }
@@ -243,7 +246,12 @@ def test_qsa_contract_invariants_and_explicit_pins_across_devices() -> None:
                     if effort == "off":
                         assert choices == {default_cfg}
                     caps_seen = {cfg.sparse_gqa_split_cta_cap for cfg in choices}
-                    assert len(caps_seen) <= 3
+                    max_caps = (
+                        5
+                        if (dev is not None and dev.compute_capability == (12, 1))
+                        else 3
+                    )
+                    assert len(caps_seen) <= max_caps
                     for cfg in choices:
                         QSA_TUNING.validate_config(q, cfg, dev)
 
@@ -811,13 +819,13 @@ def test_gpu_varlen_sm_relative_single_wave_parity(
     torch.testing.assert_close(out, ref, atol=1.5e-2, rtol=1.5e-2)
 
 
-def test_gpu_qsa_autotune_session_selects_sm_relative_cap(tmp_path) -> None:
+@pytest.mark.parametrize("rows", [4, 16])
+def test_gpu_qsa_autotune_session_selects_sm_relative_cap(tmp_path, rows: int) -> None:
     from b12x.attention.qsa.reference import sparse_paged_gqa_reference
 
     require_b12x()
     device = torch.device("cuda", torch.cuda.current_device())
     identity = detect_device(device).identity
-    rows = 4
     q_heads = 24
     kv_heads = 2
     page_size = 64
@@ -968,11 +976,16 @@ def test_gpu_qsa_autotune_session_selects_sm_relative_cap(tmp_path) -> None:
             cfg for _, cfg in QSA_TUNING.eligible_plan(plan.query, identity).candidates
         }
         assert plan.selection.config in eligible_configs
-        assert plan.selection.config.sparse_gqa_split_cta_cap in {
+        allowed_caps = {
             0,
             2 * identity.sm_count,
             4 * identity.sm_count,
         }
+        if identity.compute_capability == (12, 1):
+            allowed_caps.add(identity.sm_count)
+            if rows > 4:
+                allowed_caps.add(256)
+        assert plan.selection.config.sparse_gqa_split_cta_cap in allowed_caps
 
         (spec,) = require_prepared(plan, "attention.qsa", device).scratch_specs()
         sc = torch.empty(spec.shape, dtype=spec.dtype, device=device)

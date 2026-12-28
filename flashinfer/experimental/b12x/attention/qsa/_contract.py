@@ -1586,6 +1586,11 @@ def _compile_rows(caps: Caps) -> tuple[int, ...]:
     )
 
 
+def _compile_config(config: QsaConfig) -> QsaConfig:
+    """Canonicalize runtime-only split_cta_cap so caps share one compiled program."""
+    return replace(config, sparse_gqa_split_cta_cap=0)
+
+
 @program_cache(scope="preparation")
 def compile_qsa(
     query_payload: FrozenMapping | Mapping[str, object],
@@ -1607,6 +1612,7 @@ def compile_qsa(
     config = QsaConfig.from_config(FrozenMapping(config_payload))
     TUNING.validate_query(query, None)
     TUNING.validate_config(query, config, None)
+    config = _compile_config(config)
     caps = _caps_from_query(query, ordinal=int(ordinal))
     state = _materialize(caps, query.abi, config)
     layout = state._layout
@@ -1925,12 +1931,13 @@ def plan(
         override=override,
         _device=caps.device,
         shared=False,
-        # Compile metadata retains pool geometry and omits search effort.
+        # Compile metadata retains pool geometry and omits search effort and
+        # runtime-only sparse_gqa_split_cta_cap.
         _compile_jobs=lambda config, device: (
             CompileJob.create(
                 "b12x.attention.qsa._contract:compile_qsa",
                 query.program_payload(),
-                TUNING.encode_config(config),
+                TUNING.encode_config(_compile_config(config)),
                 CompileJob.DEVICE_ORDINAL,
             ),
         ),
@@ -1942,7 +1949,7 @@ def plan(
             programs=load_programs(
                 compile_qsa(
                     query.program_payload(),
-                    TUNING.encode_config(selection.config),
+                    TUNING.encode_config(_compile_config(selection.config)),
                     device.ordinal,
                 )
             ),
