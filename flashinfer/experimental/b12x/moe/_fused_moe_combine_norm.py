@@ -43,6 +43,7 @@ from b12x._lib.utils.pointers import make_ptr
 
 _THREADS = 256
 _WARPS = _THREADS // 32
+VALID_NUM_WARPS = (4, 8, 16, 32)
 _LOCK = RLock()
 _CACHE: dict[tuple[object, ...], object] = {}
 _WARMED: dict[tuple[object, ...], object] = {}
@@ -71,6 +72,7 @@ class _FusedMoeExit:
         norm_dtype: str | None,
         use_pdl: bool,
         fast_math: bool,
+        num_warps: int = _WARPS,
     ) -> None:
         self.hidden_size = hidden_size
         self.top_k = top_k
@@ -79,7 +81,9 @@ class _FusedMoeExit:
         self.norm_dtype = norm_dtype
         self.use_pdl = use_pdl
         self.fast_math = fast_math
-        self.items = (hidden_size + _THREADS - 1) // _THREADS
+        self.num_warps = num_warps
+        self.threads = num_warps * 32
+        self.items = (hidden_size + self.threads - 1) // self.threads
 
     @cute.jit
     def __call__(
@@ -107,7 +111,7 @@ class _FusedMoeExit:
             eps,
         ).launch(
             grid=(rows, 1, 1),
-            block=(_THREADS, 1, 1),
+            block=(self.threads, 1, 1),
             stream=stream,
             use_pdl=self.use_pdl,
         )
@@ -123,7 +127,7 @@ class _FusedMoeExit:
             partials[warp] = value
         cute.arch.sync_threads()
         total = partials[0]
-        for part in cutlass.range_constexpr(1, _WARPS):
+        for part in cutlass.range_constexpr(1, self.num_warps):
             total = total + partials[part]
         return total
 
@@ -159,7 +163,7 @@ class _FusedMoeExit:
         if cutlass.const_expr(self.norm_dtype is not None):
             values = cute.make_rmem_tensor((self.items,), Float32)
         for item in cutlass.range_constexpr(self.items):
-            column = tid + Int32(item * _THREADS)
+            column = tid + Int32(item * self.threads)
             value = Float32(0.0)
             if column < Int32(self.hidden_size):
                 col64 = column.to(Int64)
@@ -190,7 +194,7 @@ class _FusedMoeExit:
                     square_sum += value64 * value64
                 partials = allocator.allocate_tensor(
                     element_type=Float64,
-                    layout=cute.make_layout((_WARPS,)),
+                    layout=cute.make_layout((self.num_warps,)),
                     byte_alignment=16,
                 )
                 total = self._block_sum(square_sum, partials)
@@ -199,7 +203,7 @@ class _FusedMoeExit:
                     fastmath=False,
                 )
                 for item in cutlass.range_constexpr(self.items):
-                    column = tid + Int32(item * _THREADS)
+                    column = tid + Int32(item * self.threads)
                     if column < Int32(self.hidden_size):
                         gain = Float64(norm_weight[column.to(Int64)])
                         normalized = Float64(values[item]) * inverse * gain
@@ -210,7 +214,7 @@ class _FusedMoeExit:
                     square_sum += values[item] * values[item]
                 partials = allocator.allocate_tensor(
                     element_type=Float32,
-                    layout=cute.make_layout((_WARPS,)),
+                    layout=cute.make_layout((self.num_warps,)),
                     byte_alignment=16,
                 )
                 total = self._block_sum(square_sum, partials)
@@ -219,7 +223,7 @@ class _FusedMoeExit:
                     fastmath=self.fast_math,
                 )
                 for item in cutlass.range_constexpr(self.items):
-                    column = tid + Int32(item * _THREADS)
+                    column = tid + Int32(item * self.threads)
                     if column < Int32(self.hidden_size):
                         gain = Float32(norm_weight[column.to(Int64)])
                         normalized = values[item] * inverse * gain
@@ -472,6 +476,7 @@ class FusedMoeCombineResidualNormKernel:
         norm_dtype: str | None = "fp32",
         use_pdl: bool = True,
         fast_math: bool = False,
+        num_warps: int = _WARPS,
     ) -> None:
         if (
             isinstance(hidden_size, bool)
@@ -487,11 +492,18 @@ class FusedMoeCombineResidualNormKernel:
             raise ValueError("top_k must be an int in 2..16")
         if norm_dtype not in (None, "fp32", "fp64"):
             raise ValueError("norm_dtype must be None, 'fp32', or 'fp64'")
+        if (
+            isinstance(num_warps, bool)
+            or not isinstance(num_warps, int)
+            or num_warps not in VALID_NUM_WARPS
+        ):
+            raise ValueError(f"num_warps must be one of {VALID_NUM_WARPS}")
         self.hidden_size = hidden_size
         self.top_k = top_k
         self.norm_dtype = norm_dtype
         self.use_pdl = bool(use_pdl)
         self.fast_math = bool(fast_math)
+        self.num_warps = num_warps
 
     def _compile(self, device: torch.device, norm_weight_dtype: torch.dtype, key):
         ordinal = device.index
@@ -511,6 +523,7 @@ class FusedMoeCombineResidualNormKernel:
             self.norm_dtype,
             self.use_pdl,
             self.fast_math,
+            num_warps=self.num_warps,
         )
         raise_if_kernel_resolution_frozen(
             "cute.compile", target=entry, cache_key=cache_key
@@ -537,7 +550,7 @@ class FusedMoeCombineResidualNormKernel:
                     Float64(1.0e-6),
                     compile_stream,
                     compile_spec=KernelCompileSpec.from_key(
-                        "moe.fused_combine_residual_norm", 1, key
+                        "moe.fused_combine_residual_norm", 2, key
                     ),
                 )
         else:
@@ -559,7 +572,7 @@ class FusedMoeCombineResidualNormKernel:
                 Float64(1.0e-6),
                 cuda.CUstream(0),
                 compile_spec=KernelCompileSpec.from_key(
-                    "moe.fused_combine_residual_norm", 1, key
+                    "moe.fused_combine_residual_norm", 2, key
                 ),
             )
         with _LOCK:
@@ -694,6 +707,7 @@ class FusedMoeCombineResidualNormKernel:
             str(norm_weight_dtype),
             self.use_pdl,
             self.fast_math,
+            self.num_warps,
         )
         ordinal = 0 if device.index is None else int(device.index)
         cache_key = (ordinal, key)
@@ -766,6 +780,7 @@ def fused_moe_combine_residual_norm(
     eps: float = 1.0e-6,
     use_pdl: bool = True,
     fast_math: bool = False,
+    num_warps: int = _WARPS,
 ) -> torch.Tensor:
     """Apply the fused MoE exit to one static top-k and hidden geometry.
 
@@ -794,6 +809,7 @@ def fused_moe_combine_residual_norm(
         norm_dtype=norm_dtype,
         use_pdl=use_pdl,
         fast_math=fast_math,
+        num_warps=num_warps,
     ).run(
         expert_outputs,
         unpermute_indices,

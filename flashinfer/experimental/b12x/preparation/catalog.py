@@ -108,6 +108,11 @@ TUNING_COMPONENTS = (
         variant="default",
     ),
     KernelTuningRegistration(
+        op_qualname="moe.combine_norm",
+        contract_ref="b12x.moe.combine_norm._tuning:TUNING",
+        variant="default",
+    ),
+    KernelTuningRegistration(
         op_qualname="moe.fused_moe",
         contract_ref="b12x.moe.fused_moe._tuning:TUNING",
         variant="default",
