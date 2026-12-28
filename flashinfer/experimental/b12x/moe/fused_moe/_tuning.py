@@ -3278,7 +3278,7 @@ def _tuning_parameters(query, device):
         if compact_w4a8:
             if prequant_triton_lock and p["route_planner"] != "triton":
                 return False
-            if not is_sm121 and query.num_tokens >= 128 and pinned_tile_m is None:
+            if query.num_tokens >= 128 and pinned_tile_m is None:
                 tm = p["dynamic_tile_m"]
                 if (
                     tm in {16, 64}
@@ -3313,7 +3313,7 @@ def _tuning_parameters(query, device):
                     if p["packed_m32"] != packed_m32_band:
                         return False
         if (
-            is_sm120
+            (is_sm120 or (is_sm121 and p["dynamic_tile_m"] == 128))
             and p["route_planner"] == "triton"
             and p["dynamic_route_mode"] == "grouped"
         ):
@@ -3327,8 +3327,9 @@ def _tuning_parameters(query, device):
                 split_phase_pdl=True,
             )
             if _split_phase_pdl_eligible(launch_query, probe_pdl, device):
-                # Default effort locks split_phase_pdl to packed_m32 (True for
-                # packed_m32, False for M128); AUDIT effort explores both.
+                # Default effort locks split_phase_pdl to packed_m32 on SM120
+                # (True for packed_m32, False for M128) and locks M128 to False
+                # on SM121 (leaving SM121 packed_m32 unlocked); AUDIT explores both.
                 if p["split_phase_pdl"] != bool(p["packed_m32"]):
                     return False
         return True
@@ -3951,7 +3952,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=94,
+    candidate_contract_version=95,
     knobs=(
         Knob(
             name="backend",
