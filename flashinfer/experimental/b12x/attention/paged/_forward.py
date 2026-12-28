@@ -1572,8 +1572,26 @@ def paged_attention_forward(
     # Its rank-1 CuTe tensors are marked layout-dynamic below, so the launch
     # wrapper receives the selected bucket's real extent on every invocation.
     grid_worklist_dynamic_first_dim = (0,)
+    # Regular split-KV decode graphs already pass forward_output and forward_lse
+    # with layout-dynamic CuTe shapes and compute max_chunks_per_req at runtime
+    # from mO.shape[0] // mPageTable.shape[0]. Keep partial-row dim-0 dynamic so
+    # residency/chunk-policy tuning shares one compiled forward binary.
+    split_partial_dynamic_first_dim = (
+        (0,)
+        if (
+            plan.split_kv
+            and not use_laguna_decode_analytic_kernel
+            and not use_laguna_verify_kernel
+        )
+        else dynamic_first_dim
+    )
+    forward_output_dynamic_dims = (
+        split_partial_dynamic_first_dim if plan.split_kv else dynamic_first_dim
+    )
     forward_lse_dynamic_dims = (
-        dynamic_first_dim if plan.split_kv else (() if cuda_graph_decode else (1,))
+        split_partial_dynamic_first_dim
+        if plan.split_kv
+        else (() if cuda_graph_decode else (1,))
     )
     forward_lse_dynamic_strides = () if plan.split_kv or cuda_graph_decode else (0,)
     forward_cache_key = [
@@ -1642,7 +1660,7 @@ def paged_attention_forward(
             relative_attention_bias,
             dynamic_dims=dynamic_first_dim,
         ),
-        _tensor_meta_key(output_cache_tensor, dynamic_dims=dynamic_first_dim),
+        _tensor_meta_key(output_cache_tensor, dynamic_dims=forward_output_dynamic_dims),
         _tensor_meta_key(
             forward_lse,
             dynamic_dims=forward_lse_dynamic_dims,
@@ -2015,9 +2033,16 @@ def paged_attention_forward(
                 total_num_rows_arg,
             )
             merge_dynamic_first_dim = () if cuda_graph_decode else (0,)
+            merge_partial_dynamic_first_dim = (
+                merge_dynamic_first_dim if merge_analytic_laguna_decode_graph else (0,)
+            )
             merge_cache_key = (
-                _tensor_meta_key(forward_output, dynamic_dims=merge_dynamic_first_dim),
-                _tensor_meta_key(forward_lse, dynamic_dims=merge_dynamic_first_dim),
+                _tensor_meta_key(
+                    forward_output, dynamic_dims=merge_partial_dynamic_first_dim
+                ),
+                _tensor_meta_key(
+                    forward_lse, dynamic_dims=merge_partial_dynamic_first_dim
+                ),
                 _tensor_meta_key(
                     workspace.merge_indptr, dynamic_dims=merge_dynamic_first_dim
                 ),

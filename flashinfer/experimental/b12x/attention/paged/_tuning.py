@@ -735,6 +735,49 @@ def _validate_query(query: GqaQuery, _device: DeviceIdentity | None) -> None:
         raise ValueError("paged GQA capacities must be positive")
 
 
+def _is_laguna_decode_analytic_query(query: GqaQuery) -> bool:
+    return (
+        query.mode == "decode"
+        and bool(query.use_cuda_graph)
+        and query.kv_dtype == "float8_e4m3fn"
+        and query.q_dtype == "bfloat16"
+        and query.q_heads == 24
+        and query.kv_heads == 4
+        and query.head_dim_qk == 128
+        and query.head_dim_vo == 128
+        and query.page_size == 128
+        and query.window_left < 0
+        and 1 <= query.batch_size <= 8
+    )
+
+
+def _regular_decode_graph_runtime_ctas(query: GqaQuery) -> bool:
+    """Return whether decode-graph residency and chunk policy are runtime-only.
+
+    Regular single-qtile CUDA-graph decode shares identical forward, merge, and
+    regular-metadata compiled binaries across ``graph_ctas_per_sm`` and
+    ``apply_chunk_efficiency_policy`` because partial-row dim-0 and worklist
+    extents are dynamic CuTe arguments. Non-regular decode (multi-qtile or
+    MSA), Laguna analytic decode (which bakes ``total_num_partial_rows`` into
+    the kernel), and turbo-FP8 decode (whose native FP8 MMA flags depend on
+    ``kv_chunk_size``) keep those knobs compile-bound.
+    """
+    if query.mode != "decode" or not query.use_cuda_graph:
+        return False
+    if query.abi.get("q2k_indices") is not None:
+        return False
+    if query.q_heads // query.kv_heads > 16:
+        return False
+    if _is_laguna_decode_analytic_query(query):
+        return False
+    if (
+        query.kv_dtype == "float8_e4m3fn"
+        and query.controls.get("B12X_TURBO_ATTN") == "1"
+    ):
+        return False
+    return True
+
+
 def _tuning_parameters(
     query: GqaQuery,
     device: DeviceIdentity | None,
@@ -813,8 +856,19 @@ def _tuning_parameters(
     extend_fp8_kv_d128_values: tuple[bool | None, ...] = (
         (False, True) if _extend_fp8_kv_repack_d128_eligible(query, device) else (None,)
     )
+    runtime_ctas = _regular_decode_graph_runtime_ctas(query)
+    knobs = (
+        tuple(
+            replace(knob, binding=ParameterBinding.RUNTIME)
+            if knob.name in ("graph_ctas_per_sm", "apply_chunk_efficiency_policy")
+            else knob
+            for knob in TUNING.knobs
+        )
+        if runtime_ctas
+        else TUNING.knobs
+    )
     return ParameterSpace.create(
-        TUNING.knobs,
+        knobs,
         values={
             "graph_ctas_per_sm": graph_options,
             "force_split_kv": (
