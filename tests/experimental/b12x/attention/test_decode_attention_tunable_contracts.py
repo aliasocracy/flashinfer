@@ -93,19 +93,26 @@ def _rd_query(**changes) -> rd_tuning.RelativeDecodeQuery:
 
 
 def test_paged_decode_knob_bindings_and_versions() -> None:
-    assert pd_tuning.TUNING.candidate_contract_version == 12
+    assert pd_tuning.TUNING.candidate_contract_version == 13
     assert pd_tuning.TUNING.query_schema_version == 30
     assert pd_tuning.TUNING.config_schema_version == 22
     assert [(k.name, k.binding) for k in pd_tuning.TUNING.knobs] == [
         ("head_splits", ParameterBinding.COMPILE),
         ("split_kv", ParameterBinding.COMPILE),
         ("max_splits", ParameterBinding.RUNTIME),
+        ("min_tiles_per_split", ParameterBinding.RUNTIME),
         ("stage_rows", ParameterBinding.COMPILE),
         ("num_stages", ParameterBinding.COMPILE),
     ]
     max_splits_knob = next(k for k in pd_tuning.TUNING.knobs if k.name == "max_splits")
     assert max_splits_knob.when == FrozenMapping({"split_kv": True})
     assert max_splits_knob.otherwise == 1
+    min_tiles_knob = next(
+        k for k in pd_tuning.TUNING.knobs if k.name == "min_tiles_per_split"
+    )
+    assert min_tiles_knob.when == FrozenMapping({"split_kv": True})
+    assert min_tiles_knob.otherwise == 4
+    assert min_tiles_knob.values == (1, 2, 4, 8)
 
 
 @pytest.mark.parametrize("device,sm_count", SM_DEVICES)
@@ -269,6 +276,76 @@ def test_paged_decode_runtime_max_splits_preserves_compile_key_and_stage_rows_di
     # stage_rows=16 and stage_rows=32 never alias one cubin.
     assert stage_rows_keys[16] and stage_rows_keys[32]
     assert stage_rows_keys[16].isdisjoint(stage_rows_keys[32])
+
+
+def test_paged_decode_runtime_min_tiles_per_split_arch_isolation_and_zero_extra_compiles() -> (
+    None
+):
+    # SM121 default effort races min_tiles_per_split in (2, 4, 8) on split_kv
+    # candidates with 0 extra compile keys while preserving effort="off" and default_config.
+    for dev, sm_count in SM_DEVICES[:3]:
+        q = _pd_query(
+            kv_dtype="float8_e4m3fn",
+            num_q_heads=16,
+            num_kv_heads=2,
+            max_batch=1,
+            sm_count=sm_count,
+        )
+        base = pd_tuning.default_config(q, dev)
+        assert base.min_tiles_per_split == 4
+        off_cfgs = [
+            cfg
+            for _, cfg in pd_tuning.TUNING.choices(
+                replace(q, autotune_effort="off"), dev
+            )
+        ]
+        assert off_cfgs == [base]
+
+        def_cfgs = [cfg for _, cfg in pd_tuning.TUNING.choices(q, dev)]
+        assert base in def_cfgs
+        unsplit = [cfg for cfg in def_cfgs if not cfg.split_kv or cfg.max_splits == 1]
+        split = [cfg for cfg in def_cfgs if cfg.split_kv and cfg.max_splits >= 2]
+        assert {cfg.min_tiles_per_split for cfg in unsplit} == {4}
+        assert {cfg.min_tiles_per_split for cfg in split} == {2, 4, 8}
+
+        # Every min_tiles_per_split value shares the exact same compile key as min_tiles_per_split=4.
+        split_keys_4 = {
+            pd_prep._compile_key(q, cfg)
+            for cfg in split
+            if cfg.min_tiles_per_split == 4
+        }
+        split_keys_all = {pd_prep._compile_key(q, cfg) for cfg in split}
+        assert split_keys_all == split_keys_4
+
+    # SM120, SM103, and device=None keep min_tiles_per_split=4 at effort="default"
+    # while exposing (1, 2, 4, 8) under effort="audit".
+    for dev, sm_count in (*SM_DEVICES[3:], (SM103_148, 148), (None, 188)):
+        q = _pd_query(
+            kv_dtype="float8_e4m3fn",
+            num_q_heads=16,
+            num_kv_heads=2,
+            max_batch=1,
+            sm_count=sm_count,
+        )
+        base = pd_tuning.default_config(q, dev)
+        assert base.min_tiles_per_split == 4
+        def_cfgs = [cfg for _, cfg in pd_tuning.TUNING.choices(q, dev)]
+        assert {cfg.min_tiles_per_split for cfg in def_cfgs} == {4}
+
+        audit_cfgs = [
+            cfg
+            for _, cfg in pd_tuning.TUNING.choices(
+                replace(q, autotune_effort="audit"), dev
+            )
+        ]
+        audit_split = [
+            cfg for cfg in audit_cfgs if cfg.split_kv and cfg.max_splits >= 2
+        ]
+        audit_unsplit = [
+            cfg for cfg in audit_cfgs if not cfg.split_kv or cfg.max_splits == 1
+        ]
+        assert {cfg.min_tiles_per_split for cfg in audit_split} == {1, 2, 4, 8}
+        assert {cfg.min_tiles_per_split for cfg in audit_unsplit} == {4}
 
 
 def test_paged_decode_msa_caps_audit_max_splits_and_exposes_stage_rows_32() -> None:

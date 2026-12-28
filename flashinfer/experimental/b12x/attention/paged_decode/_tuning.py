@@ -35,6 +35,7 @@ DESCALE_LAYOUTS = ("tensor", "request", "head")
 SINK_LAYOUTS = ("head", "row")
 _SPLIT_SCRATCH_BUDGET_BYTES = 256 << 20
 _AUDIT_SPLIT_GRID = (2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+_MIN_TILES_PER_SPLIT_VALUES = (1, 2, 4, 8)
 
 
 def _consumer_warps(query):
@@ -529,7 +530,9 @@ def _equivalence_key(
         config.max_splits if config.split_kv else 1,
         config.stage_rows,
         config.num_stages,
-        config.min_tiles_per_split if config.split_kv else None,
+        config.min_tiles_per_split
+        if (config.split_kv and config.max_splits > 1)
+        else None,
     )
 
 
@@ -548,13 +551,33 @@ def _parameters(query, device):
         16: frozenset(legal_stages_16),
         32: frozenset(legal_stages_32),
     }
-    all_legal_stages = tuple(sorted(set(legal_stages_16) | set(legal_stages_32)))
+    raw_legal_stages = tuple(sorted(set(legal_stages_16) | set(legal_stages_32)))
     default_stages_16 = frozenset(_stage_choices(query, base, legal_stages_16))
     stage32_base = (
         min(legal_stages_32[-1], max(2, base.num_stages // 2))
         if legal_stages_32
         else None
     )
+    if len(raw_legal_stages) <= 24:
+        all_legal_stages = raw_legal_stages
+    else:
+        # Structured stage rungs for compact NVFP4 rings (>24 SMEM-legal stages)
+        # keep the audit Cartesian product within the 20,000-config ledger limit
+        # while covering 2..16 densely and even/stride-4 rungs up to SMEM max.
+        kept = {
+            s
+            for s in raw_legal_stages
+            if s <= 16 or (s <= 24 and s % 2 == 0) or s % 4 == 0
+        }
+        kept.update(default_stages_16)
+        kept.add(base.num_stages)
+        if stage32_base is not None:
+            kept.add(stage32_base)
+        if legal_stages_16:
+            kept.add(legal_stages_16[-1])
+        if legal_stages_32:
+            kept.add(legal_stages_32[-1])
+        all_legal_stages = tuple(sorted(kept))
     split_cap = _split_kv_max_splits(query, base)
     base_single_split = base.split_kv and base.max_splits == 1
     can_split = split_cap >= 2 or base_single_split
@@ -569,6 +592,15 @@ def _parameters(query, device):
     # unsplit config so SM120/SM103 single-split queries keep stage tuning.
     stage_anchor_split_kv = base.split_kv and not base_single_split
     stage_anchor_max_splits = base.max_splits if stage_anchor_split_kv else 1
+    is_sm121 = _is_sm121(device)
+    base_split_rungs = default_splits_by_hs.get(base.head_splits, frozenset())
+    multi_rungs = tuple(s for s in base_split_rungs if s >= 2)
+    min_tiles_anchor_split = (
+        base.max_splits
+        if (base.split_kv and base.max_splits >= 2)
+        else (max(multi_rungs) if multi_rungs else None)
+    )
+    default_min_tiles = (2, 4, 8)
 
     def _is_legal(p) -> bool:
         if not _rows_fit(query, p["head_splits"]):
@@ -576,6 +608,7 @@ def _parameters(query, device):
         stage_rows = int(p["stage_rows"])
         if int(p["num_stages"]) not in legal_stages_by_rows.get(stage_rows, ()):
             return False
+        min_tiles = int(p["min_tiles_per_split"])
         if p["split_kv"]:
             max_splits = int(p["max_splits"])
             if max_splits == 1:
@@ -584,9 +617,24 @@ def _parameters(query, device):
                     and p["head_splits"] == base.head_splits
                     and stage_rows == base.stage_rows
                     and int(p["num_stages"]) == base.num_stages
+                    and min_tiles == base.min_tiles_per_split
                 )
             return 2 <= max_splits <= split_cap
-        return int(p["max_splits"]) == 1
+        return int(p["max_splits"]) == 1 and min_tiles == base.min_tiles_per_split
+
+    def _min_tiles_allowed_in_default(
+        hs: int, split_kv: bool, max_splits: int, min_tiles: int
+    ) -> bool:
+        if min_tiles == base.min_tiles_per_split:
+            return True
+        return (
+            is_sm121
+            and split_kv
+            and hs == base.head_splits
+            and min_tiles_anchor_split is not None
+            and max_splits == min_tiles_anchor_split
+            and min_tiles in default_min_tiles
+        )
 
     def _default_effort(p) -> bool:
         hs = int(p["head_splits"])
@@ -594,26 +642,34 @@ def _parameters(query, device):
         max_splits = int(p["max_splits"])
         stage_rows = int(p["stage_rows"])
         num_stages = int(p["num_stages"])
+        min_tiles = int(p["min_tiles_per_split"])
         if stage_rows == base.stage_rows:
             if hs not in default_hs:
                 return False
             if split_kv and max_splits not in default_splits_by_hs.get(hs, ()):
                 return False
             if num_stages == base.num_stages:
-                return True
+                return _min_tiles_allowed_in_default(
+                    hs, split_kv, max_splits, min_tiles
+                )
             return (
                 hs == base.head_splits
                 and split_kv == stage_anchor_split_kv
                 and max_splits == stage_anchor_max_splits
                 and num_stages in default_stages_16
+                and min_tiles == base.min_tiles_per_split
             )
         if stage32_base is None or stage_rows != 32:
             return False
         if hs != base.head_splits or num_stages != stage32_base:
             return False
         if not split_kv:
-            return True
-        return max_splits >= 2 and max_splits in default_splits_by_hs.get(hs, ())
+            return min_tiles == base.min_tiles_per_split
+        return (
+            max_splits >= 2
+            and max_splits in default_splits_by_hs.get(hs, ())
+            and _min_tiles_allowed_in_default(hs, split_kv, max_splits, min_tiles)
+        )
 
     # Default effort races a bounded neighborhood around the heuristic base:
     # - stage_rows=16: up to {base, smallest, next} legal head slices across
@@ -621,14 +677,19 @@ def _parameters(query, device):
     #   1-wave floor/ceil, 2-wave, plus the under-subscribed orphan zone), and 1D
     #   num_stages perturbations on the base anchor;
     # - stage_rows=32: matched-capacity num_stages on base.head_splits across
-    #   unsplit and the same runtime-bound split ladder (+1 to +2 compiles).
-    # Audit lifts these efficiency predicates to expose the full legal space.
+    #   unsplit and the same runtime-bound split ladder (+1 to +2 compiles);
+    # - on SM121, runtime-bound min_tiles_per_split in (2, 4, 8) anchored on the
+    #   primary split rung of base.head_splits for stage_rows in (16, 32)
+    #   (0 extra compiles; <= 4 extra runtime trials).
+    # Audit lifts these efficiency predicates to expose the full legal space
+    # including min_tiles_per_split in (1, 2, 4, 8) across all split configs.
     return ParameterSpace.create(
         TUNING.knobs,
         values={
             "head_splits": _head_split_choices(query),
             "split_kv": (False, True) if can_split else (False,),
             "max_splits": split_values,
+            "min_tiles_per_split": _MIN_TILES_PER_SPLIT_VALUES,
             "stage_rows": legal_stage_rows,
             "num_stages": all_legal_stages,
         },
@@ -644,8 +705,11 @@ def _materialize(query, device, choice):
     config = {**base.to_dict(), **choice_map}
     if not config["split_kv"]:
         config["max_splits"] = 1
+        config["min_tiles_per_split"] = base.min_tiles_per_split
     elif "max_splits" not in choice_map or choice_map["max_splits"] is None:
         config["max_splits"] = _split_budget(query, config["head_splits"])
+    if config.get("min_tiles_per_split") is None:
+        config["min_tiles_per_split"] = base.min_tiles_per_split
     return PagedDecodeConfig(**config)
 
 
@@ -671,10 +735,17 @@ TUNING = TuningContract(
             when=FrozenMapping({"split_kv": True}),
             otherwise=1,
         ),
+        Knob(
+            name="min_tiles_per_split",
+            values=_MIN_TILES_PER_SPLIT_VALUES,
+            binding=ParameterBinding.RUNTIME,
+            when=FrozenMapping({"split_kv": True}),
+            otherwise=4,
+        ),
         Knob(name="stage_rows", values=(16, 32), binding=ParameterBinding.COMPILE),
         Knob(name="num_stages", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=12,
+    candidate_contract_version=13,
     parameters=_parameters,
     materialize=_materialize,
     equivalence_key=_equivalence_key,

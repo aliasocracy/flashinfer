@@ -28,7 +28,7 @@ from ._tuning import TUNING, PagedDecodeConfig, PagedDecodeQuery, _consumer_warp
 
 _FORWARD_ID = "attention.paged_decode.forward"
 _MERGE_ID = "attention.paged_decode.merge"
-_COMPILE_VERSION = 12
+_COMPILE_VERSION = 13
 _KV_CUTE_DTYPE = {
     "bfloat16": cutlass.BFloat16,
     "float8_e4m3fn": cutlass.Uint8,
@@ -148,7 +148,7 @@ def _forward_kernel(query: PagedDecodeQuery, config: PagedDecodeConfig):
         split_kv=config.split_kv,
         stage_rows=config.stage_rows,
         num_stages=config.num_stages,
-        min_tiles_per_split=config.min_tiles_per_split,
+        min_tiles_per_split=4,
         num_consumer_warps=_consumer_warps(query),
         head_dim_qk=query.head_dim_qk,
         head_dim_vo=query.head_dim_vo,
@@ -172,7 +172,7 @@ def _merge_kernel(query: PagedDecodeQuery, config: PagedDecodeConfig):
     return PagedDecodeMergeKernel(
         num_q_heads=query.num_q_heads,
         max_q_per_req=query.max_q_per_req,
-        min_tiles_per_split=config.min_tiles_per_split,
+        min_tiles_per_split=4,
         stage_rows=config.stage_rows,
         head_dim_vo=query.head_dim_vo,
         window_left=query.window_left,
@@ -183,10 +183,12 @@ def _merge_kernel(query: PagedDecodeQuery, config: PagedDecodeConfig):
     )
 
 
-# Batch capacity, SM count and the split budget size scratch and the launch
-# grid only (the kernels read the split extent from the partial buffers), so
-# every batch bucket of a layer family shares one pair of programs.
-_LAUNCH_ONLY_FIELDS = frozenset(("max_batch", "sm_count", "max_splits"))
+# Batch capacity, SM count, split budget, and split tile floor size scratch or
+# pass as runtime kernel arguments only, so every batch bucket and runtime split
+# choice of a layer family shares one pair of compiled programs.
+_LAUNCH_ONLY_FIELDS = frozenset(
+    ("max_batch", "sm_count", "max_splits", "min_tiles_per_split")
+)
 
 
 def _compile_key(query: PagedDecodeQuery, config: PagedDecodeConfig) -> tuple:
@@ -228,6 +230,7 @@ def compile_paged_decode(query_payload, config_payload, ordinal):
             q2k_arg,
             tree_mask_arg,
             Float32(1.0),
+            cutlass.Int32(4),
             stream,
             compile_spec=KernelCompileSpec.from_key(_FORWARD_ID, _COMPILE_VERSION, key),
         )
@@ -239,6 +242,7 @@ def compile_paged_decode(query_payload, config_payload, ordinal):
             programs["merge"] = b12x_compile(
                 _merge_kernel(query, config),
                 *merge_args,
+                cutlass.Int32(4),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
                     _MERGE_ID, _COMPILE_VERSION, key
@@ -1025,6 +1029,7 @@ class PreparedPagedDecode:
                     q2k_arg,
                     tree_mask_arg,
                     Float32(binding.softmax_scale),
+                    cutlass.Int32(cfg.min_tiles_per_split),
                     stream,
                 ),
             )
@@ -1036,6 +1041,7 @@ class PreparedPagedDecode:
                             _kernel_operand(tensors[name], dt, align)
                             for name, _, dt, align in _MERGE_OPERANDS
                         ),
+                        cutlass.Int32(cfg.min_tiles_per_split),
                         stream,
                     ),
                 )

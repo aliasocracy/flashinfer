@@ -750,6 +750,7 @@ class PagedDecodeKernel:
         mQ2KIndices: Optional[cute.Tensor],
         mTreeMask: Optional[cute.Tensor],
         sm_scale: Float32,
+        min_tiles_per_split: Int32,
         stream: cuda.CUstream,
     ):
         """FP8 caches arrive as uint8 views with fp32 dequant scales: one value
@@ -857,6 +858,7 @@ class PagedDecodeKernel:
             v_tiles_per_entry,
             Float32(sm_scale * LOG2_E),
             Float32(1.0 / sm_scale),
+            min_tiles_per_split,
         ).launch(**launch_kwargs)
 
     @cute.kernel
@@ -891,6 +893,7 @@ class PagedDecodeKernel:
         v_tiles_per_entry: Int32,
         sm_scale_log2_base: Float32,
         inv_sm_scale_base: Float32,
+        min_tiles_per_split: Int32,
     ):
         STAGE = self.stage_rows
         S = self.num_stages
@@ -1069,8 +1072,8 @@ class PagedDecodeKernel:
             num_tiles = tile_end - tile_begin
             tiles_per_split = (num_tiles + num_splits - 1) // num_splits
             tiles_per_split = cutlass.select_(
-                tiles_per_split < Int32(self.min_tiles_per_split),
-                Int32(self.min_tiles_per_split),
+                tiles_per_split < min_tiles_per_split,
+                min_tiles_per_split,
                 tiles_per_split,
             )
             my_tile_lo = tile_begin + split_idx * tiles_per_split
@@ -2302,9 +2305,12 @@ class PagedDecodeMergeKernel:
         mCuSeqlensQ: cute.Tensor,
         mO: cute.Tensor,  # [T, Hq, Dvo] bf16
         mSinks: cute.Tensor,  # [Hq] fp32 sink logits (read only with has_sinks)
+        min_tiles_per_split: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(mOPart, mLsePart, mSeqLens, mCuSeqlensQ, mO, mSinks).launch(
+        self.kernel(
+            mOPart, mLsePart, mSeqLens, mCuSeqlensQ, mO, mSinks, min_tiles_per_split
+        ).launch(
             grid=(
                 mSeqLens.shape[0],
                 self.max_q_per_req,
@@ -2324,6 +2330,7 @@ class PagedDecodeMergeKernel:
         mCuSeqlensQ: cute.Tensor,
         mO: cute.Tensor,
         mSinks: cute.Tensor,
+        min_tiles_per_split: Int32,
     ):
         STAGE = self.stage_rows
         WPR = self.warps_per_row
@@ -2353,8 +2360,8 @@ class PagedDecodeMergeKernel:
             num_tiles = tile_end - tile_begin
             tiles_per_split = (num_tiles + num_splits - 1) // num_splits
             tiles_per_split = cutlass.select_(
-                tiles_per_split < Int32(self.min_tiles_per_split),
-                Int32(self.min_tiles_per_split),
+                tiles_per_split < min_tiles_per_split,
+                min_tiles_per_split,
                 tiles_per_split,
             )
             active = (num_tiles + tiles_per_split - 1) // tiles_per_split

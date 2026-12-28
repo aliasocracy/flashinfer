@@ -63,12 +63,13 @@ def _query(**changes) -> _tuning.PagedDecodeQuery:
 
 
 def test_paged_decode_contract_version_and_compile_knobs() -> None:
-    assert _tuning.TUNING.candidate_contract_version == 12
+    assert _tuning.TUNING.candidate_contract_version == 13
     assert _tuning.TUNING.config_schema_version == 22
     assert [(k.name, k.binding) for k in _tuning.TUNING.knobs] == [
         ("head_splits", ParameterBinding.COMPILE),
         ("split_kv", ParameterBinding.COMPILE),
         ("max_splits", ParameterBinding.RUNTIME),
+        ("min_tiles_per_split", ParameterBinding.RUNTIME),
         ("stage_rows", ParameterBinding.COMPILE),
         ("num_stages", ParameterBinding.COMPILE),
     ]

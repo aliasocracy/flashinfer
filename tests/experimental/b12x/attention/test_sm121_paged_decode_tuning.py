@@ -188,11 +188,12 @@ def test_sm121_single_split_budget_disables_split_kv(
 
 
 def test_audit_exposes_split_kv_knob_and_preserves_legacy_split_baseline() -> None:
-    assert _tuning.TUNING.candidate_contract_version == 12
+    assert _tuning.TUNING.candidate_contract_version == 13
     assert [k.name for k in _tuning.TUNING.knobs] == [
         "head_splits",
         "split_kv",
         "max_splits",
+        "min_tiles_per_split",
         "stage_rows",
         "num_stages",
     ]

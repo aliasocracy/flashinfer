@@ -609,9 +609,9 @@ def test_paged_nvfp4_and_decode_msa_bind_and_dispatch_cpu(monkeypatch):
         dec_prep, "run_compiled", lambda prog, args: dec_calls.append((prog, len(args)))
     )
     dec_state.run(dec_binding)
-    # forward: 17 operands + q2k_indices + tree_mask + scale + stream = 21
-    # merge: 6 operands + stream = 7
-    assert dec_calls == [("DEC_FWD", 21), ("DEC_MERGE", 7)]
+    # forward: 17 operands + q2k_indices + tree_mask + scale + min_tiles_per_split + stream = 22
+    # merge: 6 operands + min_tiles_per_split + stream = 8
+    assert dec_calls == [("DEC_FWD", 22), ("DEC_MERGE", 8)]
 
 
 def test_reference_msa_attention_cpu_edge_cases():
