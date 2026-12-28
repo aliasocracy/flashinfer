@@ -762,13 +762,7 @@ def _default_compile_workers(device):
             )
         else:
             cpu_cap = cpus
-        ram_cap = max(
-            1,
-            (available_ram - _HOST_OS_HEADROOM_BYTES)
-            // (co_tenants * _COMPILE_WORKER_RAM_BYTES),
-        )
-        return max(1, min(cpu_cap, ram_cap))
-    if cpus >= _DISCRETE_BASE_COMPILE_WORKERS:
+    elif cpus >= _DISCRETE_BASE_COMPILE_WORKERS:
         cpu_cap = min(
             _DISCRETE_MAX_COMPILE_WORKERS,
             max(_DISCRETE_BASE_COMPILE_WORKERS, cpus // 4),
