@@ -2323,11 +2323,29 @@ def test_paged_nvfp4_sm121_d256_split_relbias_default_stages_cpu():
             assert cfg_other in [cfg for _, cfg in TUNING.choices(q, dev)]
 
         # Contract invariants across all autotune efforts.
-        all_pairs = [(stages, split) for stages in (2, 3, 4) for split in (False, True)]
+        from b12x.attention.paged_nvfp4._tuning import (
+            _SM121_DEFAULT_SPLIT_WAVE_FACTORS,
+            _eligible_split_wave_factors,
+        )
+
+        eligible_wfs = _eligible_split_wave_factors(q, sm121)
+        default_wfs = tuple(
+            wf for wf in eligible_wfs if wf in _SM121_DEFAULT_SPLIT_WAVE_FACTORS
+        )
+        default_pairs = [
+            (stages, split)
+            for stages in (2, 3, 4)
+            for split in (False, *((True,) * len(default_wfs)))
+        ]
+        audit_pairs = [
+            (stages, split)
+            for stages in (2, 3, 4)
+            for split in (False, *((True,) * len(eligible_wfs)))
+        ]
         for effort, expected in (
             ("off", [(3, True)]),
-            ("default", all_pairs),
-            ("audit", all_pairs),
+            ("default", default_pairs),
+            ("audit", audit_pairs),
         ):
             eq = _replace(q, autotune_effort=effort)
             cfg_eq = default_config(eq, sm121)
@@ -2682,7 +2700,13 @@ def test_paged_nvfp4_tunable_stages_and_split_kv_parity_and_cuda_graph(tmp_path)
                 override=TUNING.lower(
                     base_plan.query,
                     sess.device.identity,
-                    FrozenMapping({"num_stages": stages, "split_kv": split}),
+                    FrozenMapping(
+                        {
+                            "num_stages": stages,
+                            "split_kv": split,
+                            "split_wave_factor": 2 if split else None,
+                        }
+                    ),
                 ),
             )
             for stages, split in pairs
@@ -2800,7 +2824,10 @@ def test_paged_nvfp4_tunable_stages_and_split_kv_parity_and_cuda_graph(tmp_path)
         device=device, autotune=True, compile_workers=0, cache_dir=tmp_path
     ) as sess:
         eligible = TUNING.eligible_plan(tuned_plan.query, sess.device.identity)
-        assert len(eligible.candidates) == 6
+        expected_candidates = (
+            9 if sess.device.identity.compute_capability == (12, 1) else 6
+        )
+        assert len(eligible.candidates) == expected_candidates
         sess.prepare(
             (
                 tuned_plan.request(
