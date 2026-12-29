@@ -1024,3 +1024,127 @@ def test_non_current_cuda_device_execution(implementation):
                 torch.testing.assert_close(
                     out, gate.reference(x, w, v, streams=4), rtol=0.008, atol=0.002
                 )
+
+
+def test_fused_compile_jobs_and_cache_dedup_across_max_rows(monkeypatch):
+    from contextlib import nullcontext
+
+    import b12x.gemm.hyperconnection_gate._preparation as prep
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    fused_cfg = gate.Config(
+        implementation="fused", tile_m=32, tile_h=32, tile_k=64, num_stages=3
+    )
+    row_buckets = (1, 4, 8, 16, 64, 256, 1024)
+    fused_plans = [
+        prep.plan(
+            gate.Query(max_rows=rows, hidden_size=2560, streams=4, rank=320),
+            override=fused_cfg,
+        )
+        for rows in row_buckets
+    ]
+    fused_jobs = [p._compile_jobs(fused_cfg, sm121) for p in fused_plans]
+    assert len(set(fused_jobs)) == 1
+    assert fused_jobs[0][0].args[0]["max_rows"] == 1
+
+    # Unfused implementations preserve exact max_rows for compile_gemv.
+    for impl in ("simt", "tc", "torch"):
+        sep_cfg = gate.Config(implementation=impl, gate_block=256)
+        sep_jobs = [
+            prep.plan(
+                gate.Query(max_rows=rows, hidden_size=2560, streams=4, rank=320),
+                override=sep_cfg,
+            )._compile_jobs(sep_cfg, sm121)
+            for rows in (4, 64)
+        ]
+        assert len(set(sep_jobs)) == 2
+        assert [jobs[0].args[0]["max_rows"] for jobs in sep_jobs] == [4, 64]
+
+    # Materialize passes canonical max_rows=1 for fused while preserving live query capacity.
+    compile_calls: list[dict] = []
+    fake_progs = {"fused": object()}
+    monkeypatch.setattr(torch.cuda, "device", lambda _target: nullcontext())
+    monkeypatch.setattr(
+        prep,
+        "compile_gate",
+        lambda qp, cp, ordinal: compile_calls.append(dict(qp)) or fake_progs,
+    )
+    monkeypatch.setattr(prep, "load_programs", lambda _progs: None)
+    monkeypatch.setattr(prep, "attach_programs", lambda obj, _progs: obj)
+
+    states = [
+        p._materialize(SimpleNamespace(config=fused_cfg), SimpleNamespace(ordinal=0))
+        for p in (fused_plans[1], fused_plans[4])
+    ]
+    assert [call["max_rows"] for call in compile_calls] == [1, 1]
+    assert [state.query.max_rows for state in states] == [4, 64]
+
+    # Capacity check still uses the original query.max_rows (4, not canonicalized 1).
+    src = torch.empty((5, 320), dtype=torch.bfloat16)
+    weight = torch.empty((4 * 2560, 320), dtype=torch.bfloat16)
+    norm = torch.empty((5, 4 * 2560), dtype=torch.bfloat16)
+    out = torch.empty((5, 2560), dtype=torch.bfloat16)
+    ws = torch.empty((5, 4 * 2560), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="exceed prepared capacity"):
+        states[0].run(src, weight, norm, out, ws)
+
+
+def test_fused_shared_cubin_across_max_rows_matches_reference():
+    from b12x.gemm.hyperconnection_gate import _preparation as prep
+
+    device = require_b12x()
+    row_buckets = (1, 7, 32, 129)
+    cfg = gate.Config(
+        implementation="fused", tile_m=32, tile_h=32, tile_k=64, num_stages=3
+    )
+    x_all, w, v_all, out_all, ws_all = operands(max(row_buckets))
+    plans = [
+        gate.plan(
+            gate.Query(max_rows=rows, hidden_size=2560, streams=4, rank=320),
+            override=cfg,
+        )
+        for rows in row_buckets
+    ]
+    states = []
+
+    def _capture_state(state):
+        states.append(state)
+        return PreparedCall(run=lambda: None)
+
+    prep.compile_gate.cache_clear()
+    with PreparationSession(
+        device=device, autotune=False, prime=False, compile_workers=1
+    ) as session:
+        with session.prepare(
+            tuple(
+                p.request(name=f"hc_dedup_{rows}", prepare_call=_capture_state)
+                for p, rows in zip(plans, row_buckets)
+            )
+        ):
+            session.freeze()
+            assert len(states) == len(row_buckets)
+            first_program = states[0].programs["fused"]
+            assert all(s.programs["fused"] is first_program for s in states)
+
+            for p, rows in zip(plans, row_buckets):
+                x = x_all[:rows]
+                v = v_all[:rows]
+                out = out_all[:rows]
+                out.fill_(float("nan"))
+                gate.run(x, w, v, out=out, workspace=ws_all, plan=p)
+                torch.cuda.synchronize(device)
+                torch.testing.assert_close(
+                    out, gate.reference(x, w, v, streams=4), rtol=0.008, atol=0.002
+                )
+
+            # Plan with max_rows=7 still enforces its declared capacity on shared cubin.
+            with pytest.raises(ValueError, match="exceed prepared capacity"):
+                gate.run(
+                    x_all[:8],
+                    w,
+                    v_all[:8],
+                    out=out_all[:8],
+                    workspace=ws_all,
+                    plan=plans[1],
+                )
