@@ -23,7 +23,7 @@ from b12x.preparation._efficiency import capture_autotune_effort
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 
-@triton.jit(do_not_specialize=["BLOCK_SLOTS"])
+@triton.jit(do_not_specialize=["ROWS", "BLOCK_SLOTS"])
 def _score(
     Q,
     K,
@@ -32,7 +32,7 @@ def _score(
     Cu,
     Positions,
     Scores,
-    ROWS: tl.constexpr,
+    ROWS,
     HEADS: tl.constexpr,
     BLOCKS: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
@@ -84,20 +84,26 @@ def _score(
                 -float("inf"),
             )
             maximum = tl.max(scores, axis=1)
-            tl.store(Scores + (head * ROWS + rows) * BLOCKS + block, maximum, live)
+            tl.store(
+                Scores
+                + (head.to(tl.int64) * ROWS + rows.to(tl.int64)) * BLOCKS
+                + block,
+                maximum,
+                live,
+            )
             block += BLOCK_SLOTS
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS", "BATCH"])
 def _select(
     Scores,
     Positions,
     Cu,
     Output,
-    ROWS: tl.constexpr,
+    ROWS,
     HEADS: tl.constexpr,
     BLOCKS: tl.constexpr,
-    BATCH: tl.constexpr,
+    BATCH,
     WIDTH: tl.constexpr,
 ):
     row, head = tl.program_id(0), tl.program_id(1)
@@ -110,7 +116,7 @@ def _select(
     for begin in range(0, visible, SEGMENT):
         blocks = begin + tl.arange(0, SEGMENT)
         scores = tl.load(
-            Scores + (head * ROWS + row) * BLOCKS + blocks,
+            Scores + (head.to(tl.int64) * ROWS + row.to(tl.int64)) * BLOCKS + blocks,
             blocks < visible,
             other=-float("inf"),
         )
@@ -133,7 +139,7 @@ def _select(
     )
     chosen = tl.sort(chosen, descending=False)
     tl.store(
-        Output + (head * ROWS + row) * 16 + tl.arange(0, 16),
+        Output + (head.to(tl.int64) * ROWS + row.to(tl.int64)) * 16 + tl.arange(0, 16),
         tl.where(chosen == 2147483647, -1, chosen),
     )
 
@@ -457,8 +463,8 @@ def plan_msa(caps, *, query, cache, page_table, cache_lengths, cu_seqlens_q, pos
     compile_payload = FrozenMapping(
         CONTRACT.encode_query(
             Query(
-                q.rows,
-                q.batch,
+                1,
+                1,
                 q.heads,
                 q.pages,
                 q.page_size,
@@ -468,7 +474,7 @@ def plan_msa(caps, *, query, cache, page_table, cache_lengths, cu_seqlens_q, pos
                 q.cu_dtype,
                 q.length_dtype,
                 q.table_dtype,
-                q.max_q_per_request,
+                1,
                 autotune_effort="default",
             )
         )
