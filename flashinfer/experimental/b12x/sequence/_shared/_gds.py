@@ -153,22 +153,24 @@ class GdsRows:
                 self.used = True
             except BaseException as exc:
                 self.closed = True
-                # Include any enqueued descriptor copy or gather before teardown/retry.
+                # Fail closed until either done.record(stream) or stream.synchronize()
+                # proves in-flight GPU work can be drained safely before teardown.
+                self._drain_device = True
                 record_failed = False
                 try:
                     self.done.record(stream)
                     self.used = True
+                    self._drain_device = False
                 except Exception as record_exc:
                     record_failed = True
-                    self.used = True
                     exc.add_note(f"failed to record drain event: {record_exc!r}")
                 skip_close = False
                 if record_failed:
                     try:
                         stream.synchronize()
+                        self._drain_device = False
                         self.used = False
                     except Exception as sync_exc:
-                        self._drain_device = True
                         skip_close = True
                         exc.add_note(f"stream drain failed: {sync_exc!r}")
                 if not skip_close:
@@ -188,8 +190,6 @@ class GdsRows:
                 self._drain_device = False
                 self.used = False
             elif self.used:
-                if self.done is None:
-                    raise RuntimeError("GDS row reader drain event is unavailable")
                 self.done.synchronize()
                 self.used = False
             if self.reader is not None:

@@ -39,13 +39,23 @@ class _FakeEvent:
 
 
 class _FakeStream:
-    def __init__(self, handle: int, log: list[object], *, fail_sync: bool = False):
+    def __init__(
+        self,
+        handle: int,
+        log: list[object],
+        *,
+        fail_sync: bool = False,
+        sync_exc: BaseException | None = None,
+    ):
         self.cuda_stream = handle
         self._log = log
         self._fail_sync = fail_sync
+        self._sync_exc = sync_exc
 
     def synchronize(self) -> None:
         self._log.append(("stream.synchronize", self.cuda_stream))
+        if self._sync_exc is not None:
+            raise self._sync_exc
         if self._fail_sync:
             raise RuntimeError("injected stream synchronize failure")
 
@@ -307,6 +317,36 @@ def test_gds_rows_record_and_stream_sync_failure_forces_device_drain_on_retry(
     assert gds._teardown_complete is True
 
 
+def test_gds_rows_base_exception_during_stream_drain_forces_device_drain_on_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache, log, _, close_calls, _ = _install_gds_stubs(
+        monkeypatch, fail_on_execute=True, fail_event_record=True
+    )
+    gds = _gds.GdsRows(cache, queue_depth=2)
+    stream = _FakeStream(
+        0xDEAD, log, sync_exc=KeyboardInterrupt("interrupted during stream drain")
+    )
+
+    with pytest.raises(KeyboardInterrupt, match="interrupted during stream drain"):
+        gds.read(memoryview(bytearray(32)), 2, stream)
+
+    # Interrupting stream.synchronize() must leave _drain_device=True and used=False
+    # so a subsequent close() drains the full device before freeing native resources.
+    assert gds.closed is True
+    assert gds.used is False
+    assert gds._drain_device is True
+    assert gds._teardown_complete is False
+    assert len(close_calls) == 0
+
+    log.clear()
+    gds.close()
+    assert ("cuda.synchronize", torch.device("cuda", 1)) in log
+    assert len(close_calls) == 1
+    assert gds._drain_device is False
+    assert gds._teardown_complete is True
+
+
 def test_gds_rows_close_does_not_double_close_if_device_restore_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -352,11 +392,12 @@ def test_gds_rows_read_cuda_zero_executes_on_target_stream(
 
         def execute(self, reader, raw_stream):
             observed["execute_stream"] = raw_stream
-            # Write a non-zero sentinel on side_stream AFTER zero_(); if zero_() ran on
-            # side_stream before execute(), this sentinel survives strictly ordered.
+            # Write a non-zero sentinel ONLY to row 0 on side_stream AFTER zero_();
+            # row 1 must become 0 from zero_() on side_stream, and row 0 must survive
+            # without being clobbered by a delayed default-stream zero_().
             with torch.cuda.stream(side_stream):
-                gds.weight[:2].fill_(77)
-                gds.scale[:2].fill_(55)
+                gds.weight[0].fill_(77)
+                gds.scale[0].fill_(55)
 
         def close(self, reader):
             observed["closed"] = True
@@ -400,17 +441,40 @@ def test_gds_rows_read_cuda_zero_executes_on_target_stream(
         gds.scale.fill_(88)
         torch.cuda.synchronize(device)
 
-        # Hold default stream busy while side_stream runs read(); zero_() must NOT
-        # wait for or execute on the default stream.
+        zero_streams: list[int] = []
+        orig_zero_ = torch.Tensor.zero_
+        tracked_storages = {
+            gds.weight.untyped_storage().data_ptr(),
+            gds.scale.untyped_storage().data_ptr(),
+        }
+
+        def _tracked_zero_(self: torch.Tensor):
+            if self.is_cuda and self.untyped_storage().data_ptr() in tracked_storages:
+                zero_streams.append(torch.cuda.current_stream(device).cuda_stream)
+            return orig_zero_(self)
+
+        monkeypatch.setattr(torch.Tensor, "zero_", _tracked_zero_)
+
+        # Hold the default stream busy while side_stream runs read(); zero_() must
+        # execute on side_stream (not wait behind the default stream or clobber row 0).
+        torch.cuda._sleep(50_000_000)
         gds.read(memoryview(bytearray(16)), 2, side_stream)
         side_stream.synchronize()
 
         assert observed["begin_stream"] == side_stream.cuda_stream
         assert observed["execute_stream"] == side_stream.cuda_stream
-        assert torch.all(gds.weight[:2] == 77)
+        assert zero_streams == [side_stream.cuda_stream, side_stream.cuda_stream]
+        assert torch.all(gds.weight[0] == 77)
+        assert torch.all(gds.weight[1] == 0)
         assert torch.all(gds.weight[2:] == 99)
-        assert torch.all(gds.scale[:2] == 55)
+        assert torch.all(gds.scale[0] == 55)
+        assert torch.all(gds.scale[1] == 0)
         assert torch.all(gds.scale[2:] == 88)
+
+        # Drain the delayed default stream and confirm row 0 was not clobbered.
+        torch.cuda.synchronize(device)
+        assert torch.all(gds.weight[0] == 77)
+        assert torch.all(gds.scale[0] == 55)
     finally:
         gds.close()
     assert observed.get("closed") is True
