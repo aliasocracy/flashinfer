@@ -669,6 +669,9 @@ roce_ctx_t* roce_create(int world, int rank, const char* const* hca_names, int n
 // Enable before exchanging blobs; startup allocation, never during replay.
 int roce_enable_ring_open(roce_ctx_t* c);
 int roce_enable_ring(roce_ctx_t* c) {
+  if (c == NULL) {
+    return -1;
+  }
   if ((c->world < 2 || c->world > ROCE_MAX_PEERS) || c->started || c->ring != NULL ||
       c->hairpin_pacing) {
     snprintf(c->err, sizeof(c->err),
@@ -708,7 +711,7 @@ int roce_enable_ring_open(roce_ctx_t* c) {
 }
 
 int roce_local_blob(roce_ctx_t* c, void* out, uint64_t out_len) {
-  if (out_len < sizeof(roce_blob_t)) {
+  if (c == NULL || out == NULL || out_len < sizeof(roce_blob_t)) {
     return -1;
   }
   roce_blob_t blob;
@@ -787,6 +790,9 @@ static int connect_qp(roce_ctx_t* c, int h, int r, int p, int lane, const roce_b
 // entries for this rank are ignored).  Both ends must pass mirrored routes.
 int roce_connect(roce_ctx_t* c, const void* blobs, uint64_t blobs_len, const int32_t* routes,
                  int n_rail) {
+  if (c == NULL || blobs == NULL || routes == NULL) {
+    return -1;
+  }
   if (blobs_len < sizeof(roce_blob_t) * (uint64_t)c->world) {
     snprintf(c->err, sizeof(c->err), "peer blob buffer too small");
     return -1;
@@ -882,6 +888,9 @@ int roce_connect(roce_ctx_t* c, const void* blobs, uint64_t blobs_len, const int
 // none).  Call after roce_connect and before roce_start.  Every rank must pass the plan derived
 // from the same topology: a chunk nobody forwards stops its receiver's kernel at its wait timeout.
 int roce_set_relay(roce_ctx_t* c, const int32_t* plan, int n) {
+  if (c == NULL || plan == NULL) {
+    return -1;
+  }
   if (c->started || c->n_rail == 0 || c->ring != NULL || n != 2 * c->world) {
     snprintf(c->err, sizeof(c->err),
              "all-gather relay needs a connected mesh transport that has not started and a plan "
@@ -2465,9 +2474,19 @@ static void* proxy_main(void* arg) {
   return NULL;
 }
 
+void roce_stop(roce_ctx_t* c);
+
 int roce_start(roce_ctx_t* c) {
+  if (c == NULL) {
+    return -1;
+  }
   if (atomic_load(&c->running)) {
-    return 0;
+    if (!atomic_load(&c->failed)) {
+      return 0;
+    }
+    // proxy_main returned on error while running remained 1; join the exited
+    // thread before spawning a replacement.
+    roce_stop(c);
   }
   if (!c->started) {
     // A restart continues from the last posted sequence so ops that rang
@@ -2476,6 +2495,7 @@ int roce_start(roce_ctx_t* c) {
     c->last_seq = __atomic_load_n(ctrl_u64(ctrl, CTRL_SEQ), __ATOMIC_ACQUIRE);
     c->started = 1;
   }
+  c->err[0] = '\0';
   atomic_store(&c->failed, 0);
   atomic_store(&c->running, 1);
   int rc = pthread_create(&c->thread, NULL, proxy_main, c);
@@ -2488,16 +2508,22 @@ int roce_start(roce_ctx_t* c) {
 }
 
 void roce_stop(roce_ctx_t* c) {
+  if (c == NULL) {
+    return;
+  }
   if (atomic_exchange(&c->running, 0)) {
     pthread_join(c->thread, NULL);
   }
 }
 
-int roce_failed(roce_ctx_t* c) { return atomic_load(&c->failed); }
+int roce_failed(roce_ctx_t* c) { return c == NULL ? 0 : atomic_load(&c->failed); }
 
-const char* roce_error(roce_ctx_t* c) { return c->err; }
+const char* roce_error(roce_ctx_t* c) { return c == NULL ? "" : c->err; }
 
 uint64_t roce_stat(roce_ctx_t* c, int which) {
+  if (c == NULL) {
+    return 0;
+  }
   switch (which) {
     case 0:
       return c->ops_posted;
@@ -2521,8 +2547,8 @@ uint64_t roce_stat(roce_ctx_t* c, int which) {
 }
 
 uint64_t roce_hca_stat(roce_ctx_t* c, int hca, int which) {
-  if (hca < 0 || hca >= c->n_hca) {
-    return -1;
+  if (c == NULL || hca < 0 || hca >= c->n_hca) {
+    return (uint64_t)-1;
   }
   switch (which) {
     case 0:

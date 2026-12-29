@@ -112,12 +112,19 @@ def _build() -> Path:
         "-libverbs",
         "-lpthread",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            "failed to build the b12x RoCE proxy: " + " ".join(cmd) + "\n" + proc.stderr
-        )
-    os.replace(tmp, target)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "failed to build the b12x RoCE proxy: "
+                + " ".join(cmd)
+                + "\n"
+                + proc.stderr
+            )
+        os.replace(tmp, target)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
     return target
 
 
@@ -382,11 +389,18 @@ class Proxy:
         self.gid_indices = gid_indices
         self.lanes = int(lanes)
 
+    def _require_open(self):
+        ctx = self._ctx
+        if ctx is None:
+            raise RuntimeError("RoCE proxy is closed")
+        return ctx
+
     def local_blob(self) -> bytes:
         """Serialized connection record (region address, keys, queue-pair numbers) to send to every peer."""
+        ctx = self._require_open()
         n = int(self._lib.roce_blob_bytes())
         buf = ctypes.create_string_buffer(n)
-        if self._lib.roce_local_blob(self._ctx, buf, n) != 0:
+        if self._lib.roce_local_blob(ctx, buf, n) != 0:
             raise RuntimeError(BLOB_STRUCT_ERR)
         return buf.raw
 
@@ -396,6 +410,7 @@ class Proxy:
         ``routes[peer]`` lists, per rail, the ``(local HCA index, peer HCA index)`` link that carries
         it (see ``_routes.plan_routes``); the entry for this rank is ignored.
         """
+        ctx = self._require_open()
         n = int(self._lib.roce_blob_bytes())
         if len(blobs) != self.world_size or any(len(b) != n for b in blobs):
             raise RuntimeError(BLOB_STRUCT_ERR)
@@ -424,7 +439,7 @@ class Proxy:
         table = (ctypes.c_int32 * len(flat))(*flat)
         joined = b"".join(blobs)
         buf = ctypes.create_string_buffer(joined, len(joined))
-        if self._lib.roce_connect(self._ctx, buf, len(joined), table, rails) != 0:
+        if self._lib.roce_connect(ctx, buf, len(joined), table, rails) != 0:
             raise RuntimeError(f"RoCE queue-pair connect failed: {self.error()}")
 
     def set_relay(self, plan: list[int]) -> None:
@@ -434,44 +449,50 @@ class Proxy:
         ``plan[p]`` is the rank that forwards this rank's chunks to rank ``p`` (-1: sent directly) and
         ``plan[world + s]`` the rank this rank forwards rank ``s``'s chunks to (-1: none).
         """
+        ctx = self._require_open()
         table = (ctypes.c_int32 * len(plan))(*(int(v) for v in plan))
-        if self._lib.roce_set_relay(self._ctx, table, len(plan)) != 0:
+        if self._lib.roce_set_relay(ctx, table, len(plan)) != 0:
             raise RuntimeError(f"RoCE all-gather relay setup failed: {self.error()}")
 
     def start(self) -> None:
         """Start the proxy thread; a restart resumes from the last posted sequence."""
-        if self._lib.roce_start(self._ctx) != 0:
+        ctx = self._require_open()
+        if self._lib.roce_start(ctx) != 0:
             raise RuntimeError(f"RoCE proxy thread failed to start: {self.error()}")
 
     def stop(self) -> None:
         """Stop the proxy thread; ``start`` resumes from the last posted op."""
-        self._lib.roce_stop(self._ctx)
+        ctx = self._require_open()
+        self._lib.roce_stop(ctx)
 
     def failed(self) -> bool:
         """True once the proxy thread has stopped on an error."""
-        return bool(self._lib.roce_failed(self._ctx))
+        ctx = self._require_open()
+        return bool(self._lib.roce_failed(ctx))
 
     def error(self) -> str:
         """The proxy's last error message, empty when none."""
-        raw = self._lib.roce_error(self._ctx)
+        ctx = self._require_open()
+        raw = self._lib.roce_error(ctx)
         return raw.decode(errors="replace") if raw else ""
 
     def stats(self) -> dict[str, int | list[int]]:
         """Counters: ops posted, RDMA writes completed, last posted sequence, relayed chunks."""
+        ctx = self._require_open()
         return {
-            "ops_posted": int(self._lib.roce_stat(self._ctx, 0)),
-            "ring_forwarded": int(self._lib.roce_stat(self._ctx, 3)),
-            "relay": bool(self._lib.roce_stat(self._ctx, 6)),
-            "relay_forwarded": int(self._lib.roce_stat(self._ctx, 5)),
-            "connected_peers": int(self._lib.roce_stat(self._ctx, 4)),
-            "writes_completed": int(self._lib.roce_stat(self._ctx, 1)),
-            "last_seq": int(self._lib.roce_stat(self._ctx, 2)),
+            "ops_posted": int(self._lib.roce_stat(ctx, 0)),
+            "ring_forwarded": int(self._lib.roce_stat(ctx, 3)),
+            "relay": bool(self._lib.roce_stat(ctx, 6)),
+            "relay_forwarded": int(self._lib.roce_stat(ctx, 5)),
+            "connected_peers": int(self._lib.roce_stat(ctx, 4)),
+            "writes_completed": int(self._lib.roce_stat(ctx, 1)),
+            "last_seq": int(self._lib.roce_stat(ctx, 2)),
             "writes_completed_per_hca": [
-                int(self._lib.roce_hca_stat(self._ctx, hca, 0))
+                int(self._lib.roce_hca_stat(ctx, hca, 0))
                 for hca in range(len(self.hca_names))
             ],
             "bytes_posted_per_hca": [
-                int(self._lib.roce_hca_stat(self._ctx, hca, 1))
+                int(self._lib.roce_hca_stat(ctx, hca, 1))
                 for hca in range(len(self.hca_names))
             ],
         }

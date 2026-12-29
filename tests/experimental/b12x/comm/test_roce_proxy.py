@@ -1331,3 +1331,216 @@ int main(void) {
     assert proc.returncode == 0, proc.stderr
     run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
     assert run.stdout.strip() == "OK"
+
+
+def test_roce_build_cleans_up_temp_so_on_failure(tmp_path, monkeypatch):
+    """_build() removes its temporary .so when compilation or atomic replace fails."""
+    import os
+    import subprocess
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from b12x.comm.roce import _proxy
+
+    monkeypatch.setattr(_proxy, "_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(_proxy, "_compiler", lambda: "cc")
+
+    def _run_failing_compiler(cmd, **_kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        out_path.write_bytes(b"partial-elf")
+        return SimpleNamespace(returncode=1, stderr="simulated compile error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", _run_failing_compiler)
+        with pytest.raises(RuntimeError, match="simulated compile error"):
+            _proxy._build()
+    assert list(tmp_path.iterdir()) == []
+
+    def _run_succeeding_compiler(cmd, **_kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        out_path.write_bytes(b"compiled-elf")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    def _fail_replace(_src, _dst):
+        raise OSError("simulated replace error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", _run_succeeding_compiler)
+        patch.setattr(os, "replace", _fail_replace)
+        with pytest.raises(OSError, match="simulated replace error"):
+            _proxy._build()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_roce_proxy_methods_reject_closed_instance():
+    """Calling Proxy methods after close() raises RuntimeError instead of passing NULL."""
+    import ctypes
+    from types import SimpleNamespace
+
+    from b12x.comm.roce import _proxy
+
+    destroyed: list[object] = []
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("C proxy ABI must not be called after close()")
+
+    lib = SimpleNamespace(
+        roce_destroy=lambda ctx: destroyed.append(ctx),
+        roce_blob_bytes=_forbid,
+        roce_local_blob=_forbid,
+        roce_connect=_forbid,
+        roce_set_relay=_forbid,
+        roce_start=_forbid,
+        roce_stop=_forbid,
+        roce_failed=_forbid,
+        roce_error=_forbid,
+        roce_stat=_forbid,
+        roce_hca_stat=_forbid,
+    )
+
+    proxy = _proxy.Proxy.__new__(_proxy.Proxy)
+    proxy._lib = lib
+    sentinel = ctypes.c_void_p(0x1234)
+    proxy._ctx = sentinel
+    proxy.world_size = 2
+    proxy.rank = 0
+    proxy.hca_names = ("mlx5_0",)
+    proxy.gid_indices = (0,)
+    proxy.lanes = 1
+    proxy.ring = False
+    proxy.ring_open = False
+
+    proxy.close()
+    proxy.close()
+    assert destroyed == [sentinel]
+
+    for fn in (
+        proxy.local_blob,
+        lambda: proxy.connect([], []),
+        lambda: proxy.set_relay([-1, -1, -1, -1]),
+        proxy.start,
+        proxy.stop,
+        proxy.failed,
+        proxy.error,
+        proxy.stats,
+    ):
+        with pytest.raises(RuntimeError, match="closed"):
+            fn()
+
+
+def test_roce_start_restarts_after_proxy_main_error_and_null_guards(tmp_path):
+    """roce_start joins a failed proxy_main thread before restarting and C ABI guards NULL."""
+    import subprocess
+    from pathlib import Path
+
+    from b12x.comm.roce import _proxy
+
+    try:
+        compiler = _proxy._compiler()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    proxy_src = Path(_proxy.__file__).with_name("_roce_proxy.c")
+    harness = tmp_path / "check_restart_and_null.c"
+    binary = tmp_path / "check_restart_and_null"
+    harness.write_text(
+        r"""
+#define _GNU_SOURCE
+#include <infiniband/verbs.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include ROCE_PROXY_SOURCE
+#undef NDEBUG
+#include <assert.h>
+
+static int wait_failed(roce_ctx_t* ctx, int timeout_ms) {
+  struct timespec ts = {0, 1000000};  // 1 ms
+  for (int i = 0; i < timeout_ms; i++) {
+    if (roce_failed(ctx)) return 1;
+    nanosleep(&ts, NULL);
+  }
+  return 0;
+}
+
+int main(void) {
+  // 1. Defensive NULL guards across C ABI entry points.
+  uint8_t blob_buf[sizeof(roce_blob_t)] = {0};
+  int32_t dummy_routes[4] = {0};
+  assert(roce_enable_ring(NULL) == -1);
+  assert(roce_enable_ring_open(NULL) == -1);
+  assert(roce_local_blob(NULL, blob_buf, sizeof(blob_buf)) == -1);
+  assert(roce_connect(NULL, blob_buf, sizeof(blob_buf), dummy_routes, 1) == -1);
+  assert(roce_set_relay(NULL, dummy_routes, 4) == -1);
+  assert(roce_start(NULL) == -1);
+  roce_stop(NULL);
+  assert(roce_failed(NULL) == 0);
+  assert(strcmp(roce_error(NULL), "") == 0);
+  assert(roce_stat(NULL, 0) == 0);
+  assert(roce_hca_stat(NULL, 0, 0) == (uint64_t)-1);
+
+  // 2. proxy_main exits on unknown op kind; roce_start must join and respawn.
+  uint8_t region[ROCE_CTRL_BYTES] = {0};
+  roce_ctx_t ctx = {0};
+  ctx.world = 2;
+  ctx.rank = 0;
+  ctx.n_hca = 1;
+  ctx.n_lane = 1;
+  ctx.region = region;
+  ctx.ctrl_off = 0;
+  ctx.slot_bytes = 4096;
+
+  assert(roce_start(&ctx) == 0);
+
+  // Trigger an unknown op kind at seq 1 so proxy_main sets failed=1 and exits.
+  volatile uint8_t* ctrl = region;
+  uint32_t slot = 1u & 1u;
+  *(ctrl_u32(ctrl, CTRL_SLOT_KIND) + slot) = 0xFFu;
+  *(ctrl_u32(ctrl, CTRL_SLOT_NBYTES) + slot) = 64u;
+  __atomic_store_n(ctrl_u64(ctrl, CTRL_SEQ), 1ull, __ATOMIC_RELEASE);
+
+  assert(wait_failed(&ctx, 2000) == 1);
+  assert(strstr(roce_error(&ctx), "unknown op kind") != NULL);
+  // Prior bug: running stayed 1, so roce_start() returned 0 without joining or
+  // respawning a new thread, leaving failed == 1.
+  assert(atomic_load(&ctx.running) == 1);
+
+  // Switch slot 1 to a distinct unknown kind and restart without calling roce_stop.
+  *(ctrl_u32(ctrl, CTRL_SLOT_KIND) + slot) = 0xFEu;
+  assert(roce_start(&ctx) == 0);
+  assert(wait_failed(&ctx, 2000) == 1);
+  assert(strstr(roce_error(&ctx), "unknown op kind 254") != NULL);
+
+  roce_stop(&ctx);
+  assert(atomic_load(&ctx.running) == 0);
+
+  printf("OK\n");
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            compiler,
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            f'-DROCE_PROXY_SOURCE="{proxy_src}"',
+            str(harness),
+            "-libverbs",
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 and "infiniband/verbs.h" in proc.stderr:
+        pytest.skip("libibverbs headers not available")
+    assert proc.returncode == 0, proc.stderr
+    run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+    assert run.stdout.strip() == "OK"
