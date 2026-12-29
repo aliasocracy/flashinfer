@@ -34,10 +34,10 @@ from cutlass.cute.nvgpu import cpasync
 from b12x._lib.intrinsics.memory import (
     create_l2_evict_first_policy,
     get_ptr_as_int64,
+    ld_global_cs_v4_u32,
     ld_global_nc_u16_zext_u32,
     ld_global_nc_u32,
     ld_global_nc_v2_u32,
-    ld_global_v4_f32,
     ld_global_v4_u32,
     ldmatrix_m8n8x4_b16,
     ldmatrix_m16n16x1_trans_b8,
@@ -81,6 +81,12 @@ from ._tuning import (
 
 LOG2_E = 1.4426950408889634
 LN_2 = 0.6931471805599453
+
+
+@cute.jit
+def _ld_global_cs_v4_f32(ptr: Int64):
+    r0, r1, r2, r3 = ld_global_cs_v4_u32(ptr)
+    return u32_as_f32(r0), u32_as_f32(r1), u32_as_f32(r2), u32_as_f32(r3)
 
 
 @cute.jit
@@ -1853,24 +1859,24 @@ class RelativeDecodeMergeKernel:
                     w1 = cute.arch.shuffle_sync(w_lane, sp + Int32(WPR))
                     w2 = cute.arch.shuffle_sync(w_lane, sp + Int32(2 * WPR))
                     w3 = cute.arch.shuffle_sync(w_lane, sp + Int32(3 * WPR))
-                    x0, x1, x2, x3 = ld_global_v4_f32(
+                    x0, x1, x2, x3 = _ld_global_cs_v4_f32(
                         get_ptr_as_int64(
                             mOPartBytes, row_base + Int64(sp) * split_stride_bytes
                         )
                     )
-                    y0, y1, y2, y3 = ld_global_v4_f32(
+                    y0, y1, y2, y3 = _ld_global_cs_v4_f32(
                         get_ptr_as_int64(
                             mOPartBytes,
                             row_base + Int64(sp + Int32(WPR)) * split_stride_bytes,
                         )
                     )
-                    z0, z1, z2, z3 = ld_global_v4_f32(
+                    z0, z1, z2, z3 = _ld_global_cs_v4_f32(
                         get_ptr_as_int64(
                             mOPartBytes,
                             row_base + Int64(sp + Int32(2 * WPR)) * split_stride_bytes,
                         )
                     )
-                    u0, u1, u2, u3 = ld_global_v4_f32(
+                    u0, u1, u2, u3 = _ld_global_cs_v4_f32(
                         get_ptr_as_int64(
                             mOPartBytes,
                             row_base + Int64(sp + Int32(3 * WPR)) * split_stride_bytes,
@@ -1883,7 +1889,7 @@ class RelativeDecodeMergeKernel:
                     sp += Int32(4 * WPR)
                 while sp < active:
                     w = cute.arch.shuffle_sync(w_lane, sp)
-                    o0, o1, o2, o3 = ld_global_v4_f32(
+                    o0, o1, o2, o3 = _ld_global_cs_v4_f32(
                         get_ptr_as_int64(
                             mOPartBytes, row_base + Int64(sp) * split_stride_bytes
                         )
@@ -1919,7 +1925,7 @@ class RelativeDecodeMergeKernel:
                     lv = mLsePart[q_row, head, sp]
                     if lv != -Float32.inf:
                         w = _exp2_approx_ftz_f32((lv - m_row) * log2_e)
-                        o0, o1, o2, o3 = ld_global_v4_f32(
+                        o0, o1, o2, o3 = _ld_global_cs_v4_f32(
                             get_ptr_as_int64(
                                 mOPartBytes, row_base + Int64(sp) * split_stride_bytes
                             )

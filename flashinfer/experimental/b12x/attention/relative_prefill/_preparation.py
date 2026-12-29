@@ -45,7 +45,7 @@ from ._tuning import (
 
 _FORWARD_ID = "attention.relative_prefill.forward"
 _MERGE_ID = "attention.relative_prefill.merge"
-_COMPILE_VERSION = 10
+_COMPILE_VERSION = 11
 _FLOAT32_MAX = 3.4028234663852886e38
 _LOG2_E = 1.4426950408889634
 _FLOAT32_MAX_SM_SCALE = _FLOAT32_MAX / _LOG2_E

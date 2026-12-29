@@ -26,7 +26,7 @@ def test_relative_decode_runtime_min_tiles_deduplicates_compile_keys_and_jobs_cp
 ):
     """min_tiles_per_split is RUNTIME-bound, halving split-KV compiles and deduplicating CompileJobs."""
     assert rd_tuning.TUNING.candidate_contract_version == 4
-    assert rd_prep._COMPILE_VERSION == 10
+    assert rd_prep._COMPILE_VERSION == 11
     by_name = {k.name: k for k in rd_tuning.TUNING.knobs}
     assert by_name["min_tiles_per_split"].binding is ParameterBinding.RUNTIME
 
@@ -81,7 +81,7 @@ def test_relative_prefill_runtime_min_stages_races_default_with_zero_extra_compi
 ):
     """min_stages_per_split is RUNTIME-bound, halves audit compiles, and races (4, 16) in default."""
     assert rp_tuning.TUNING.candidate_contract_version == 4
-    assert rp_prep._COMPILE_VERSION == 10
+    assert rp_prep._COMPILE_VERSION == 11
     by_name = {k.name: k for k in rp_tuning.TUNING.knobs}
     assert by_name["min_stages_per_split"].binding is ParameterBinding.RUNTIME
 

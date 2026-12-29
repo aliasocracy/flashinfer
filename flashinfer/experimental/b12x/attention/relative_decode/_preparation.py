@@ -46,7 +46,7 @@ from ._tuning import (
 _COMPONENT = "attention.relative_decode"
 _FORWARD_ID = "attention.relative_decode.forward"
 _MERGE_ID = "attention.relative_decode.merge"
-_COMPILE_VERSION = 10
+_COMPILE_VERSION = 11
 _TMA_MAX_BYTE_STRIDE = 1 << 40
 _FLOAT32_MAX = float(torch.finfo(torch.float32).max)
 

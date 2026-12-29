@@ -39,10 +39,10 @@ from b12x._lib.intrinsics.memory import (
     create_l2_evict_first_policy,
     create_l2_evict_normal_policy,
     get_ptr_as_int64,
+    ld_global_cs_v4_u32,
     ld_global_nc_u16_zext_u32,
     ld_global_nc_u32,
     ld_global_nc_v2_u32,
-    ld_global_v4_f32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     ldmatrix_m16n16x1_trans_b8,
@@ -1848,10 +1848,15 @@ def _add_partial(
     acc3: Float32,
 ):
     w = cute.arch.shuffle_sync(w_lane, sp)
-    o0, o1, o2, o3 = ld_global_v4_f32(
+    r0, r1, r2, r3 = ld_global_cs_v4_u32(
         get_ptr_as_int64(partials, row_base + Int64(sp) * split_stride)
     )
-    return acc0 + w * o0, acc1 + w * o1, acc2 + w * o2, acc3 + w * o3
+    return (
+        acc0 + w * u32_as_f32(r0),
+        acc1 + w * u32_as_f32(r1),
+        acc2 + w * u32_as_f32(r2),
+        acc3 + w * u32_as_f32(r3),
+    )
 
 
 class RelativePrefillMergeKernel:
