@@ -192,23 +192,28 @@ class ShortConvConfig:
     block_c: int = 128
     token_block: int = 1
     num_warps: int = 4
+    evict_state: bool = False
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "ShortConvConfig":
-        expected = {"backend", "block_c", "token_block", "num_warps"}
+        expected = {"backend", "block_c", "token_block", "num_warps", "evict_state"}
         if set(payload) != expected:
             raise ValueError(
                 "short convolution configs require backend, block_c, "
-                "token_block, and num_warps"
+                "token_block, num_warps, and evict_state"
             )
         backend = payload["backend"]
         if type(backend) is not str:
             raise TypeError("short convolution backend must be a string")
+        evict_state = payload["evict_state"]
+        if type(evict_state) is not bool:
+            raise TypeError("short convolution evict_state must be a boolean")
         return cls(
             backend=backend,
             block_c=_require_int("block_c", payload["block_c"]),
             token_block=_require_int("token_block", payload["token_block"]),
             num_warps=_require_int("num_warps", payload["num_warps"]),
+            evict_state=evict_state,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -217,6 +222,7 @@ class ShortConvConfig:
             "block_c": self.block_c,
             "token_block": self.token_block,
             "num_warps": self.num_warps,
+            "evict_state": self.evict_state,
         }
 
 
@@ -293,6 +299,8 @@ def _validate_config(
     _require_int("block_c", config.block_c)
     _require_int("token_block", config.token_block)
     _require_int("num_warps", config.num_warps)
+    if type(config.evict_state) is not bool:
+        raise TypeError("short convolution evict_state must be a boolean")
     if config.block_c not in _BLOCK_C_VALUES:
         raise ValueError(
             f"short convolution block_c must be one of {_BLOCK_C_VALUES}, "
@@ -319,6 +327,8 @@ def _validate_config(
         return
     if config.backend != "triton":
         raise ValueError(f"unsupported sequence.short_conv backend {config.backend!r}")
+    if config.evict_state:
+        raise ValueError("Triton short convolution requires evict_state=False")
     if config.num_warps not in _TRITON_WARPS:
         raise ValueError(
             f"short convolution Triton num_warps must be one of {_TRITON_WARPS}, "
@@ -366,6 +376,7 @@ def _equivalence_key(
         config.block_c,
         config.token_block,
         0 if config.backend == "cute" else config.num_warps,
+        config.evict_state if config.backend == "cute" else False,
     )
 
 
@@ -416,6 +427,7 @@ def _tuning_parameters(
             and choice["block_c"] == default_payload["block_c"]
             and choice["token_block"] == default_payload["token_block"]
             and choice["num_warps"] == default_payload["num_warps"]
+            and choice["evict_state"] == default_payload["evict_state"]
         ):
             return True
         block_c = choice["block_c"]
@@ -425,8 +437,13 @@ def _tuning_parameters(
             if default.backend == "cute":
                 # CuTe block_c=32 uses warp-only sync without CTA barriers and
                 # avoids cold-DRAM regressions from larger multi-warp tiles;
-                # wider CuTe block_c values and Triton remain reachable in audit.
-                return False
+                # race evict_state=(False, True) at block_c=32 while keeping
+                # wider CuTe block_c values and Triton reachable in audit.
+                return (
+                    choice["backend"] == "cute"
+                    and block_c == default.block_c
+                    and token_block == 1
+                )
             if (block_c, num_warps) not in _DECODE_TRITON_DEFAULT_PAIRS:
                 return False
             return (
@@ -473,7 +490,7 @@ def _tuning_parameters(
 TUNING = TuningContract(
     component_id="sequence.short_conv",
     query_schema_version=23,
-    config_schema_version=23,
+    config_schema_version=24,
     query_fields=frozenset(item.name for item in fields(ShortConvQuery)),
     config_fields=frozenset(item.name for item in fields(ShortConvConfig)),
     encode_query=_encode_query,
@@ -482,7 +499,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=default_config,
-    candidate_contract_version=2,
+    candidate_contract_version=3,
     knobs=(
         Knob(
             name="backend",
@@ -505,6 +522,13 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "triton"}),
             otherwise=0,
+        ),
+        Knob(
+            name="evict_state",
+            values=(False, True),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "cute"}),
+            otherwise=False,
         ),
     ),
     parameters=_tuning_parameters,

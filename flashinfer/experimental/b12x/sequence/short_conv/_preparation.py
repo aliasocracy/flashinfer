@@ -160,7 +160,7 @@ def _speculative_args(q: ShortConvQuery, block_c: int):
 
 
 _CUTE_SPEC_ID = "sequence.short_conv.speculative_decode"
-_CUTE_SPEC_VERSION = 5
+_CUTE_SPEC_VERSION = 6
 
 
 def _cute_spec_ptr_specs(q: ShortConvQuery):
@@ -245,6 +245,7 @@ def compile_pipeline(payload, config_payload, ordinal):
                 w_align16=align_map["conv_weight"] >= 16,
                 qsl_align8=align_map["query_start_loc"] >= 8,
                 block_c=c.block_c,
+                evict_state=c.evict_state,
             )
             fake_ptrs = tuple(
                 make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=align)
@@ -264,6 +265,7 @@ def compile_pipeline(payload, config_payload, ordinal):
                 q.bias_dtype,
                 tuple(align for _, _, align in ptr_specs),
                 c.block_c,
+                c.evict_state,
             )
             compiled = b12x_compile(
                 kernel,

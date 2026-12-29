@@ -163,7 +163,12 @@ def test_speculative_decode_default_keeps_cute32_and_audit_reaches_full_space():
     audit_set = _choices(replace(q, autotune_effort="audit"))
 
     assert default_set == {
-        ShortConvConfig(backend="cute", block_c=32, token_block=1, num_warps=0)
+        ShortConvConfig(
+            backend="cute", block_c=32, token_block=1, num_warps=0, evict_state=False
+        ),
+        ShortConvConfig(
+            backend="cute", block_c=32, token_block=1, num_warps=0, evict_state=True
+        ),
     }
     assert {cfg.block_c for cfg in audit_set if cfg.backend == "cute"} == {
         32,
@@ -171,8 +176,13 @@ def test_speculative_decode_default_keeps_cute32_and_audit_reaches_full_space():
         128,
         256,
     }
+    assert {cfg.evict_state for cfg in audit_set if cfg.backend == "cute"} == {
+        False,
+        True,
+    }
+    assert len([cfg for cfg in audit_set if cfg.backend == "cute"]) == 8
     assert len([cfg for cfg in audit_set if cfg.backend == "triton"]) == 16
-    assert len(audit_set) == 20
+    assert len(audit_set) == 24
 
 
 def test_cute_smem_and_grid_limits_prune_only_infeasible_block_c():
@@ -300,6 +310,7 @@ def test_canonical_str_validation_rejects_enum_subclasses():
                     "block_c": 128,
                     "token_block": 1,
                     "num_warps": 4,
+                    "evict_state": False,
                 }
             )
         )
