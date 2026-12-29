@@ -27,6 +27,8 @@ LSB_BITS = (2, 4)
 P1_WAVE_MULTS = (2, 3, 4, 6)
 FLT_WAVE_MULTS = (2, 4, 6)
 REF_WAVE_MULTS = (4, 8, 12)
+_DEFAULT_P1_WAVE_MULTS = (2, 3, 6)
+_DEFAULT_REF_WAVE_MULTS = (4, 8)
 DSA_HEAD_COUNTS = (4, 16, 32, 64)
 DSA_BUDGET_GROUPS = (512, 2048)
 
@@ -162,20 +164,18 @@ def validate_query(query: IsoIndexQuery) -> None:
             )
 
 
-def resolve_ctas(
+def _stage_bounds(
     *,
     variant: str,
     batch: int,
     max_groups: int,
-    num_sms: int,
     config: IsoIndexConfig,
     num_index_heads: int = 4,
     lsb_bits: int = 4,
-) -> tuple[int, int, int]:
-    """Resolve ``(ctas_p1, ctas_flt, ctas_ref)`` from active SM count and ``config``."""
+) -> tuple[int, int, int, int, int]:
+    """Return ``(p1_cap, p1_batch, flt_cap, ref_cap, batch)`` for one launch."""
     b = max(1, int(batch))
     g = max(1, int(max_groups))
-    sms = max(1, int(num_sms))
     if variant == "qsa":
         if config.pass1_quad:
             p1_cap = max(1, (g + 127) // 128)
@@ -192,6 +192,29 @@ def resolve_ctas(
         flt_cap = max(1, (g + 1023) // 1024)
         ref_span = 64 if (int(num_index_heads) >= 32 and int(lsb_bits) == 2) else 16
     ref_cap = max(1, (g + ref_span - 1) // ref_span)
+    return p1_cap, p1_batch, flt_cap, ref_cap, b
+
+
+def resolve_ctas(
+    *,
+    variant: str,
+    batch: int,
+    max_groups: int,
+    num_sms: int,
+    config: IsoIndexConfig,
+    num_index_heads: int = 4,
+    lsb_bits: int = 4,
+) -> tuple[int, int, int]:
+    """Resolve ``(ctas_p1, ctas_flt, ctas_ref)`` from active SM count and ``config``."""
+    p1_cap, p1_batch, flt_cap, ref_cap, b = _stage_bounds(
+        variant=variant,
+        batch=batch,
+        max_groups=max_groups,
+        config=config,
+        num_index_heads=num_index_heads,
+        lsb_bits=lsb_bits,
+    )
+    sms = max(1, int(num_sms))
     ctas_p1 = min(p1_cap, max(1, (config.p1_wave_mult * sms) // p1_batch))
     ctas_flt = min(flt_cap, max(1, (config.flt_wave_mult * sms) // b))
     ctas_ref = min(ref_cap, max(1, (config.ref_wave_mult * sms) // b))
@@ -253,6 +276,87 @@ def _validate_query(query, device):
     validate_query(query)
 
 
+def _device_sm_count(device) -> int | None:
+    sm_count = getattr(device, "sm_count", None)
+    if sm_count is None:
+        identity = getattr(device, "identity", None)
+        sm_count = getattr(identity, "sm_count", None)
+    if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
+        return None
+    return sm_count
+
+
+def _canonical_wave_mult(
+    wave_mult: int,
+    sms: int,
+    cap_max: int,
+    batch_divisor_max: int,
+) -> int | None:
+    """Collapse wave multipliers that saturate ``cap(g)`` for all legal runtime ``(b, g)``.
+
+    For every ``1 <= b <= max_batch`` and ``1 <= g <= max_groups``,
+    ``cap(g) <= cap_max`` and ``batch_divisor(b) <= batch_divisor_max``.
+    Therefore ``wave_mult * sms >= cap_max * batch_divisor_max`` implies
+    ``(wave_mult * sms) // batch_divisor(b) >= cap(g)`` for every legal runtime
+    launch, so ``resolve_ctas`` always clamps to ``cap(g)``.
+    """
+    if wave_mult * sms >= cap_max * batch_divisor_max:
+        return None
+    return wave_mult
+
+
+def _equivalence_key(
+    query: IsoIndexQuery,
+    device,
+    config: IsoIndexConfig,
+) -> tuple[object, ...]:
+    sms = _device_sm_count(device)
+    if sms is None:
+        p1_key: int | None = config.p1_wave_mult
+        flt_key: int | None = config.flt_wave_mult
+        ref_key: int | None = config.ref_wave_mult
+    else:
+        p1_cap, p1_batch, flt_cap, ref_cap, b = _stage_bounds(
+            variant=query.variant,
+            batch=query.max_batch,
+            max_groups=query.max_groups,
+            config=config,
+            num_index_heads=query.num_index_heads,
+            lsb_bits=query.lsb_bits,
+        )
+        p1_key = _canonical_wave_mult(config.p1_wave_mult, sms, p1_cap, p1_batch)
+        flt_key = _canonical_wave_mult(config.flt_wave_mult, sms, flt_cap, b)
+        ref_key = _canonical_wave_mult(config.ref_wave_mult, sms, ref_cap, b)
+    return (
+        p1_key,
+        flt_key,
+        ref_key,
+        config.pass1_quad,
+        config.filter_vec4,
+        config.refine_cache_nc,
+    )
+
+
+def _prioritized_values(
+    domain: tuple[int, ...],
+    default_value: int,
+    preferred: tuple[int, ...],
+) -> tuple[int, ...]:
+    """Order ``default_value`` first, then default-effort values, then audit-only values.
+
+    Keeping default-effort values ahead of audit-only values ensures every
+    equivalence class reachable under ``default`` effort selects the same
+    canonical representative under both ``default`` and ``audit`` efforts, and
+    that ``default_config`` always represents its own equivalence class.
+    """
+    preferred_set = frozenset(preferred)
+    return (
+        default_value,
+        *(v for v in domain if v != default_value and v in preferred_set),
+        *(v for v in domain if v != default_value and v not in preferred_set),
+    )
+
+
 def _parameters(query: IsoIndexQuery, device):
     validate_query(query)
     default = default_config(query, device)
@@ -260,9 +364,15 @@ def _parameters(query: IsoIndexQuery, device):
     return ParameterSpace.create(
         TUNING.knobs,
         values={
-            "p1_wave_mult": P1_WAVE_MULTS,
-            "flt_wave_mult": FLT_WAVE_MULTS,
-            "ref_wave_mult": REF_WAVE_MULTS,
+            "p1_wave_mult": _prioritized_values(
+                P1_WAVE_MULTS, default.p1_wave_mult, _DEFAULT_P1_WAVE_MULTS
+            ),
+            "flt_wave_mult": _prioritized_values(
+                FLT_WAVE_MULTS, default.flt_wave_mult, (default.flt_wave_mult,)
+            ),
+            "ref_wave_mult": _prioritized_values(
+                REF_WAVE_MULTS, default.ref_wave_mult, _DEFAULT_REF_WAVE_MULTS
+            ),
             "pass1_quad": (False, True),
             "filter_vec4": (False, True),
             "refine_cache_nc": (False, True),
@@ -276,8 +386,8 @@ def _parameters(query: IsoIndexQuery, device):
             # At default effort keep flt_wave_mult pinned to default while racing
             # Pass-1/Refine wave multipliers and QSA kernel variants (quad/vec4/nc).
             lambda p: p["flt_wave_mult"] == default.flt_wave_mult,
-            lambda p: p["p1_wave_mult"] in (2, 3, 6),
-            lambda p: p["ref_wave_mult"] in (4, 8),
+            lambda p: p["p1_wave_mult"] in _DEFAULT_P1_WAVE_MULTS,
+            lambda p: p["ref_wave_mult"] in _DEFAULT_REF_WAVE_MULTS,
         ),
         autotune_effort=query.autotune_effort,
     )
@@ -331,9 +441,10 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=1,
+    candidate_contract_version=2,
     parameters=_parameters,
     materialize=_materialize,
+    equivalence_key=_equivalence_key,
 )
 
 ISOINDEX_TUNING = TUNING
