@@ -267,8 +267,7 @@ class SpeculativeDecodeShortConvKernel:
         self.max_speculative = int(max_speculative)
         self.max_q_len = int(min(max_tokens, max_speculative + 1))
         self.input_row_stride = int(input_row_stride)
-        self.max_seqs = int(max_seqs)
-        self.max_tokens = int(max_tokens)
+        self.single_seq = int(max_seqs) == 1
         self.round_before_silu = bool(round_before_silu)
         self.weight_is_fp32 = bool(weight_is_fp32)
         self.has_bias = bool(has_bias)
@@ -278,7 +277,7 @@ class SpeculativeDecodeShortConvKernel:
         self.num_threads = int(block_c)
         self.channel_blocks = (self.channels + self.block_c - 1) // self.block_c
         self.exact_channels = (self.channels % self.block_c) == 0
-        self.spec_prefetch_x = self.max_seqs == 1 and self.max_q_len > 1
+        self.spec_prefetch_x = self.single_seq and self.max_q_len > 1
         self.direct_cap4 = (
             self.state_capacity == 4
             and self.state_length == 3
@@ -322,6 +321,8 @@ class SpeculativeDecodeShortConvKernel:
         state_ptr: cute.Pointer,
         out_ptr: cute.Pointer,
         bias_ptr: cute.Pointer,
+        max_seqs: Int32,
+        max_tokens: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -336,8 +337,9 @@ class SpeculativeDecodeShortConvKernel:
             state_ptr,
             out_ptr,
             bias_ptr,
+            max_tokens,
         ).launch(
-            grid=(self.channel_blocks, self.max_seqs, 1),
+            grid=(self.channel_blocks, max_seqs, 1),
             block=(self.num_threads, 1, 1),
             stream=stream,
         )
@@ -356,6 +358,7 @@ class SpeculativeDecodeShortConvKernel:
         state_ptr: cute.Pointer,
         out_ptr: cute.Pointer,
         bias_ptr: cute.Pointer,
+        max_tokens: Int32,
     ):
         c_block, request, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -382,10 +385,10 @@ class SpeculativeDecodeShortConvKernel:
         fresh_i = _ld_global_nc_u8(_ptr_to_i64(fresh_ptr) + Int64(request))
         accepted = _ld_global_nc_i32(_ptr_to_i64(acc_ptr) + Int64(request) * Int64(4))
         qsl_addr = _ptr_to_i64(qsl_ptr)
-        if const_expr(self.max_seqs == 1 and self.qsl_align8):
+        if const_expr(self.single_seq and self.qsl_align8):
             query_start, query_end = _ld_global_nc_v2_i32(qsl_addr)
             num_tokens = _ld_global_nc_i32(_ptr_to_i64(num_tokens_ptr))
-        elif const_expr(self.max_seqs == 1):
+        elif const_expr(self.single_seq):
             query_start = _ld_global_nc_i32(qsl_addr)
             query_end = _ld_global_nc_i32(qsl_addr + Int64(4))
             num_tokens = _ld_global_nc_i32(_ptr_to_i64(num_tokens_ptr))
@@ -394,7 +397,7 @@ class SpeculativeDecodeShortConvKernel:
             query_end = _ld_global_nc_i32(
                 qsl_addr + Int64(request + Int32(1)) * Int64(4)
             )
-            num_tokens = Int32(self.max_tokens)
+            num_tokens = max_tokens
             if request == Int32(0):
                 num_tokens = _ld_global_nc_i32(_ptr_to_i64(num_tokens_ptr))
 
@@ -718,9 +721,9 @@ class SpeculativeDecodeShortConvKernel:
                         )
 
         # Request 0 zeroes any padded output rows beyond num_tokens.
-        if request == Int32(0) and num_tokens < Int32(self.max_tokens):
+        if request == Int32(0) and num_tokens < max_tokens:
             tok = num_tokens
-            while tok < Int32(self.max_tokens):
+            while tok < max_tokens:
                 if const_expr(self.exact_channels) or c_ok:
                     st_global_u16(
                         out_base_addr

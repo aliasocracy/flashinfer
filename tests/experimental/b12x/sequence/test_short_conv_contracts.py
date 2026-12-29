@@ -78,7 +78,7 @@ def test_speculative_decode_rejects_grid_x_overflow_max_seqs():
 def test_cute_compile_key_covers_all_alignments_and_ignores_max_state_slots(
     monkeypatch,
 ):
-    assert prep._CUTE_SPEC_VERSION == 4
+    assert prep._CUTE_SPEC_VERSION == 5
 
     base_align = tuple(4 if name in prep.SCALAR_COUNTS else 16 for name in OPERANDS)
     x_idx = OPERANDS.index("x")
@@ -141,7 +141,7 @@ def test_cute_compile_key_covers_all_alignments_and_ignores_max_state_slots(
     assert len(set(json_keys[:3])) == 3
     assert keys[3] == keys[0]
     assert json_keys[3] == json_keys[0]
-    assert all(spec.version == 4 for spec in captured)
+    assert all(spec.version == 5 for spec in captured)
 
 
 def test_plan_materialize_scopes_cuda_device_and_rejects_missing_ordinal(monkeypatch):
