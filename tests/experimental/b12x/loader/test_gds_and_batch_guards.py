@@ -79,8 +79,8 @@ typedef struct {
 #define PyBUF_CONTIG_RO 0
 #define PyBUF_CONTIG 1
 
-static char g_last_py_err[512];
-static PyObject* g_last_py_exc = NULL;
+static __thread char g_last_py_err[512];
+static __thread PyObject* g_last_py_exc = NULL;
 
 static inline PyObject* PyErr_Format(PyObject* exc, const char* fmt, ...) {
   g_last_py_exc = exc;
@@ -606,6 +606,7 @@ static void test_gds_reader_device_restore_and_locking(void) {
 
   /* execute() with a real 1-job plan transitions device 0 -> 1 -> 0. */
   r2->plan.files = calloc(1, sizeof(*r2->plan.files));
+  r2->plan.files[0].fd = -1;
   r2->plan.file_count = 1;
   r2->handles = calloc(1, sizeof(*r2->handles));
   r2->handles[0] = (CUfileHandle_t)(uintptr_t)0x30;
@@ -774,7 +775,19 @@ static void test_gds_owner_concurrent_close_serialization(void) {
   assert(g_buf_deregister_calls == 0);
   g_stream_sync_sleep_us = 0;
   g_stream_sync_rc = cudaSuccess;
-  /* Retain unsafe struct cleanly (owner_destruct retains when unsafe); free test stub wrapper. */
+  /* Retried owner_close() and capsule GC owner_destruct() on an e->unsafe executor
+   * must keep retaining DMA/scatter resources even after stream sync recovers. */
+  assert(owner_close(NULL, cap_fail) == NULL);
+  assert(ef->unsafe);
+  assert(!ef->closed);
+  assert(g_cuda_free_calls == 0);
+  assert(g_buf_deregister_calls == 0);
+  owner_destruct(cap_fail);
+  assert(ef->unsafe);
+  assert(!ef->closed);
+  assert(g_cuda_free_calls == 0);
+  assert(g_buf_deregister_calls == 0);
+  /* Release test stub memory after verifying owner_destruct retained unsafe resources. */
   free(ef->allocation);
   pthread_cond_destroy(&ef->ready);
   pthread_mutex_destroy(&ef->mutex);

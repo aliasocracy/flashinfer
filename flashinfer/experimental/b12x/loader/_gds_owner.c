@@ -122,6 +122,17 @@ static bool owner_release_locked(owner_executor_t* e, failure_t* failure) {
     pthread_mutex_unlock(&e->mutex);
     return true;
   }
+  if (e->unsafe) {
+    if (!failure->message[0]) {
+      if (e->release_failure.message[0])
+        *failure = e->release_failure;
+      else
+        snprintf(failure->message, sizeof(failure->message),
+                 "shared scatter completion is unproven; retain IPC owners until process exit");
+    }
+    pthread_mutex_unlock(&e->mutex);
+    return false;
+  }
   if (waited && e->release_failure.message[0]) {
     if (!failure->message[0]) *failure = e->release_failure;
     pthread_mutex_unlock(&e->mutex);
