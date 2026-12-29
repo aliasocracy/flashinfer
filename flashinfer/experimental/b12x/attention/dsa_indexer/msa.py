@@ -45,7 +45,9 @@ def _score(
     BLOCK_SLOTS,
 ):
     tile, request, hb = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    head, block_slot = hb // BLOCK_SLOTS, hb % BLOCK_SLOTS
+    # Co-schedule all index heads for the same (request, block_slot) in grid.z
+    # so multi-head launches share the single-KV-head paged cache live in L2.
+    block_slot, head = hb // HEADS, hb % HEADS
     begin, end = tl.load(Cu + request), tl.load(Cu + request + 1)
     if begin + tile * BQ < end:
         rows = begin + tile * BQ + tl.arange(0, BQ)
@@ -69,6 +71,9 @@ def _score(
                 other=0,
             )
             valid = (tokens < length) & (pages >= 0)
+            # Single-head MSA reads each K block without cross-head reuse;
+            # streaming K loads preserves caller L2 residency while multi-head
+            # launches keep normal caching for shared K reuse across heads.
             keys = tl.load(
                 K
                 + pages[None, :].to(tl.int64) * K_PAGE
@@ -76,6 +81,7 @@ def _score(
                 + dim[:, None],
                 valid[None, :],
                 other=0.0,
+                eviction_policy="evict_first" if HEADS == 1 else "",
             )
             scores = tl.dot(query, keys, out_dtype=tl.float32)
             scores = tl.where(
