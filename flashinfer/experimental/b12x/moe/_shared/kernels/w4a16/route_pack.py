@@ -189,7 +189,12 @@ def _workspace_slice(
 ) -> torch.Tensor:
     elements = int(elements)
     if tensor is None:
-        if torch.cuda.is_current_stream_capturing():
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                capturing = torch.cuda.is_current_stream_capturing()
+        else:
+            capturing = False
+        if capturing:
             raise RuntimeError(
                 f"{name} is not initialized for CUDA graph capture; "
                 "provide a preallocated W4A16 route-packing workspace"
