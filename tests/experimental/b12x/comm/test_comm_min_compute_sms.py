@@ -2682,7 +2682,6 @@ def test_pcie_collective_contracts_reject_asymmetric_sm_and_override_mismatches(
             "_run_collective_preallocation_setup",
             lambda **kwargs: kwargs["setup"](),
         )
-        monkeypatch.setattr(mod, "_cuda_device_index", lambda _d: 0)
         monkeypatch.setattr(mod, "CudaRTLibrary", _FakeIPC)
 
     monkeypatch.setattr(pcie_wire_mxfp8, "_device_guard", lambda _d: nullcontext())

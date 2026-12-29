@@ -643,7 +643,9 @@ class PCIeTwoShotSP:
                     except Exception as exc:
                         remaining.append(shared)
                         failures.append((f"CUDA IPC export {shared.local_ptr}", exc))
-        self._owned_buffers = remaining
+                self._owned_buffers = remaining
+        else:
+            self._owned_buffers = remaining
         if not remaining:
             self._ipc_exports_freed = True
         if failures:

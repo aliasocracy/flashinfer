@@ -1253,6 +1253,9 @@ class PCIeWireMxfp8RSAG:
                             failures.append(
                                 (f"CUDA IPC export {shared.local_ptr}", exc)
                             )
+                    self._owned_buffers = remaining
+            else:
+                self._owned_buffers = remaining
         elif self._owned_buffers:
             remaining = list(self._owned_buffers)
             failures.append(
@@ -1261,7 +1264,9 @@ class PCIeWireMxfp8RSAG:
                     RuntimeError("CUDA runtime is unavailable for export free"),
                 )
             )
-        self._owned_buffers = remaining
+            self._owned_buffers = remaining
+        else:
+            self._owned_buffers = remaining
         if not remaining:
             self._ipc_exports_freed = True
             self._signal_ptrs = ()
