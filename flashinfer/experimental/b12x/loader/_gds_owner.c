@@ -119,6 +119,8 @@ static bool owner_release(owner_executor_t* e, failure_t* failure) {
   pthread_mutex_unlock(&e->mutex);
   for (unsigned i = 0; i < e->running; i++) pthread_join(e->threads[i].thread, NULL);
   e->running = 0;
+  int previous = -1;
+  bool had_previous = save_cuda_device(&previous);
   bool ok = gpu_ok(cudaSetDevice(e->files.device), "set shared reader cleanup device", failure);
   for (unsigned i = 0; i < OWNER_SLOTS; i++) {
     if (e->slots[i].stream &&
@@ -129,6 +131,7 @@ static bool owner_release(owner_executor_t* e, failure_t* failure) {
   if (!ok) {
     e->poisoned = true;
     e->unsafe = true;
+    restore_cuda_device(had_previous, previous, e->files.device);
     return false;
   }
   ok = owner_unmap_all(e, failure);
@@ -161,6 +164,7 @@ static bool owner_release(owner_executor_t* e, failure_t* failure) {
   e->files.files = NULL;
   e->files.file_count = 0;
   e->closed = ok;
+  restore_cuda_device(had_previous, previous, e->files.device);
   return ok;
 }
 
@@ -208,8 +212,11 @@ static PyObject* owner_create(PyObject* self, PyObject* args) {
     return NULL;
   }
   failure_t failure = {{0}};
-  Py_BEGIN_ALLOW_THREADS if (!gpu_ok(cudaSetDevice(device), "set shared reader device", &failure) ||
-                             !open_driver(&failure, &e->files.version)) goto done;
+  Py_BEGIN_ALLOW_THREADS int previous = -1;
+  bool had_previous = save_cuda_device(&previous);
+  if (!gpu_ok(cudaSetDevice(device), "set shared reader device", &failure) ||
+      !open_driver(&failure, &e->files.version))
+    goto done;
   size_t capacity = OWNER_SLOTS * OWNER_SLOT_BYTES;
   if (!gpu_ok(cudaMalloc(&e->allocation, capacity + OWNER_ALIGNMENT), "allocate shared read arena",
               &failure))
@@ -238,6 +245,7 @@ static PyObject* owner_create(PyObject* self, PyObject* args) {
     e->running++;
   }
 done:;
+  restore_cuda_device(had_previous, previous, device);
   Py_END_ALLOW_THREADS if (failure.message[0]) {
     Py_DECREF(capsule);
     return PyErr_Format(PyExc_RuntimeError, "%s", failure.message);
@@ -346,10 +354,14 @@ static PyObject* owner_execute(PyObject* self, PyObject* args) {
     }
   }
   if (validate_only) goto done;
+  int previous = -1;
+  bool had_previous = save_cuda_device(&previous);
   if (!gpu_ok(cudaSetDevice(e->files.device), "set shared execute device", &failure) ||
       !gpu_ok(cudaStreamSynchronize((cudaStream_t)(uintptr_t)stream),
-              "fence shared destination producers", &failure))
+              "fence shared destination producers", &failure)) {
+    restore_cuda_device(had_previous, previous, e->files.device);
     goto done;
+  }
   for (unsigned i = 0; i < e->workers; i++) {
     total_reads -= e->threads[i].reads;
     total_bytes -= e->threads[i].bytes;
@@ -437,6 +449,7 @@ static PyObject* owner_execute(PyObject* self, PyObject* args) {
     total_bytes += e->threads[i].bytes;
     read_seconds += e->threads[i].read_seconds;
   }
+  restore_cuda_device(had_previous, previous, e->files.device);
 done:
   if (failure.message[0]) e->poisoned = true;
   e->active = false;
@@ -467,20 +480,24 @@ static PyObject* owner_export(PyObject* self, PyObject* args) {
   size_t bytes = 0;
   cudaIpcMemHandle_t handle;
   pthread_mutex_lock(&e->mutex);
-  if (e->active || e->closed || e->poisoned || !extent ||
+  if (e->active || e->closed || e->poisoned || e->stopping || !extent ||
       !device_range(pointer, extent, e->files.device))
     snprintf(failure.message, sizeof(failure.message),
              "shared IPC export needs an idle reader and valid CUDA device range");
-  if (!failure.message[0] &&
-      gpu_ok(cudaSetDevice(e->files.device), "set shared export device", &failure) &&
-      driver_ok(cuMemGetAddressRange(&base, &bytes, pointer), "query shared allocation extent",
-                &failure)) {
-    if (!device_range(base, bytes, e->files.device))
-      snprintf(failure.message, sizeof(failure.message),
-               "IPC allocation extent is outside its CUDA device allocation");
-    else
-      gpu_ok(cudaIpcGetMemHandle(&handle, (void*)(uintptr_t)base),
-             "export shared weight allocation", &failure);
+  if (!failure.message[0]) {
+    int previous = -1;
+    bool had_previous = save_cuda_device(&previous);
+    if (gpu_ok(cudaSetDevice(e->files.device), "set shared export device", &failure) &&
+        driver_ok(cuMemGetAddressRange(&base, &bytes, pointer), "query shared allocation extent",
+                  &failure)) {
+      if (!device_range(base, bytes, e->files.device))
+        snprintf(failure.message, sizeof(failure.message),
+                 "IPC allocation extent is outside its CUDA device allocation");
+      else
+        gpu_ok(cudaIpcGetMemHandle(&handle, (void*)(uintptr_t)base),
+               "export shared weight allocation", &failure);
+    }
+    restore_cuda_device(had_previous, previous, e->files.device);
   }
   pthread_mutex_unlock(&e->mutex);
   if (failure.message[0]) return PyErr_Format(PyExc_RuntimeError, "%s", failure.message);
@@ -509,7 +526,7 @@ static PyObject* owner_import(PyObject* self, PyObject* args) {
   failure_t failure = {{0}};
   void* base = NULL;
   Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&e->mutex);
-  if (e->active || e->closed || e->poisoned)
+  if (e->active || e->closed || e->poisoned || e->stopping)
     snprintf(failure.message, sizeof(failure.message), "shared IPC import needs an idle reader");
   if (!failure.message[0]) {
     owner_import_t* imports = realloc(e->imports, (e->import_count + 1) * sizeof(*imports));
@@ -517,10 +534,13 @@ static PyObject* owner_import(PyObject* self, PyObject* args) {
       snprintf(failure.message, sizeof(failure.message), "shared IPC metadata allocation failed");
     else {
       e->imports = imports;
+      int previous = -1;
+      bool had_previous = save_cuda_device(&previous);
       if (gpu_ok(cudaSetDevice(e->files.device), "set shared import device", &failure) &&
           gpu_ok(cudaIpcOpenMemHandle(&base, handle, cudaIpcMemLazyEnablePeerAccess),
                  "import shared weight allocation", &failure))
         e->imports[e->import_count++] = (owner_import_t){base, bytes};
+      restore_cuda_device(had_previous, previous, e->files.device);
     }
   }
   pthread_mutex_unlock(&e->mutex);
@@ -535,10 +555,15 @@ static PyObject* owner_unmap(PyObject* self, PyObject* capsule) {
   if (!e) return NULL;
   failure_t failure = {{0}};
   Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&e->mutex);
-  if (e->active)
+  if (e->active || e->stopping)
     snprintf(failure.message, sizeof(failure.message), "shared reader is active");
-  else if (gpu_ok(cudaSetDevice(e->files.device), "set shared unmap device", &failure))
-    owner_unmap_all(e, &failure);
+  else {
+    int previous = -1;
+    bool had_previous = save_cuda_device(&previous);
+    if (gpu_ok(cudaSetDevice(e->files.device), "set shared unmap device", &failure))
+      owner_unmap_all(e, &failure);
+    restore_cuda_device(had_previous, previous, e->files.device);
+  }
   pthread_mutex_unlock(&e->mutex);
   Py_END_ALLOW_THREADS if (failure.message[0]) return PyErr_Format(PyExc_RuntimeError, "%s",
                                                                    failure.message);
@@ -552,6 +577,10 @@ static PyObject* owner_close(PyObject* self, PyObject* capsule) {
   failure_t failure = {{0}};
   Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&e->mutex);
   bool active = e->active;
+  if (!active) {
+    e->stopping = true;
+    pthread_cond_broadcast(&e->ready);
+  }
   pthread_mutex_unlock(&e->mutex);
   if (active)
     snprintf(failure.message, sizeof(failure.message), "shared reader is active");

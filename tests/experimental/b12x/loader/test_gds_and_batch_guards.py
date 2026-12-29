@@ -1,0 +1,822 @@
+"""C99 fault-injection tests for b12x loader GDS/batch device restoration and locking."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+_LOADER_DIR = (
+    Path(__file__).resolve().parents[4]
+    / "flashinfer"
+    / "experimental"
+    / "b12x"
+    / "loader"
+)
+
+_FAKE_HEADERS: dict[str, str] = {
+    "Python.h": r"""
+#ifndef FAKE_PYTHON_H
+#define FAKE_PYTHON_H
+#include <limits.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+
+typedef struct _pyobj {
+  void* ptr;
+  const char* name;
+  long long ival;
+} PyObject;
+typedef ssize_t Py_ssize_t;
+#define PY_SSIZE_T_MAX SSIZE_MAX
+#define METH_VARARGS 1
+#define METH_O 2
+#define METH_NOARGS 4
+#define PyModuleDef_HEAD_INIT 0
+#define PyMODINIT_FUNC PyObject*
+
+typedef struct {
+  const char* ml_name;
+  void* ml_meth;
+  int ml_flags;
+  const char* ml_doc;
+} PyMethodDef;
+
+typedef struct {
+  int m_base;
+  const char* m_name;
+  Py_ssize_t m_size;
+  PyMethodDef* m_methods;
+} PyModuleDef;
+
+static PyObject g_none_obj = {NULL, "None", 0};
+static PyObject g_exc_runtime = {NULL, "RuntimeError", 0};
+static PyObject g_exc_value = {NULL, "ValueError", 0};
+#define Py_None (&g_none_obj)
+#define PyExc_RuntimeError (&g_exc_runtime)
+#define PyExc_ValueError (&g_exc_value)
+#define PyExc_OverflowError (&g_exc_value)
+#define Py_RETURN_NONE return Py_None
+#define Py_BEGIN_ALLOW_THREADS {
+#define Py_END_ALLOW_THREADS }
+#define Py_DECREF(o) do { (void)(o); } while (0)
+#define Py_XDECREF(o) do { (void)(o); } while (0)
+
+typedef struct {
+  void* buf;
+  Py_ssize_t len;
+  PyObject* obj;
+} Py_buffer;
+#define PyBUF_CONTIG_RO 0
+#define PyBUF_CONTIG 1
+
+static char g_last_py_err[512];
+static PyObject* g_last_py_exc = NULL;
+
+static inline PyObject* PyErr_Format(PyObject* exc, const char* fmt, ...) {
+  g_last_py_exc = exc;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(g_last_py_err, sizeof(g_last_py_err), fmt, ap);
+  va_end(ap);
+  return NULL;
+}
+static inline PyObject* PyErr_NoMemory(void) {
+  return PyErr_Format(PyExc_RuntimeError, "no memory");
+}
+static inline void PyErr_SetString(PyObject* exc, const char* msg) {
+  g_last_py_exc = exc;
+  snprintf(g_last_py_err, sizeof(g_last_py_err), "%s", msg);
+}
+static inline void PyErr_Clear(void) {
+  g_last_py_exc = NULL;
+  g_last_py_err[0] = 0;
+}
+static inline PyObject* PyCapsule_New(void* ptr, const char* name, void (*destructor)(PyObject*)) {
+  (void)destructor;
+  PyObject* cap = calloc(1, sizeof(*cap));
+  cap->ptr = ptr;
+  cap->name = name;
+  return cap;
+}
+static inline void* PyCapsule_GetPointer(PyObject* cap, const char* name) {
+  (void)name;
+  return cap ? cap->ptr : NULL;
+}
+static inline PyObject* PyLong_FromSize_t(size_t v) {
+  PyObject* o = calloc(1, sizeof(*o));
+  o->ival = (long long)v;
+  return o;
+}
+static inline PyObject* PyLong_FromUnsignedLongLong(unsigned long long v) {
+  PyObject* o = calloc(1, sizeof(*o));
+  o->ival = (long long)v;
+  return o;
+}
+static inline PyObject* Py_BuildValue(const char* fmt, ...) {
+  (void)fmt;
+  return Py_None;
+}
+static inline PyObject* PyModule_Create(PyModuleDef* def) {
+  (void)def;
+  return Py_None;
+}
+static inline int PyObject_GetBuffer(PyObject* obj, Py_buffer* view, int flags) {
+  (void)flags;
+  view->buf = obj ? obj->ptr : NULL;
+  view->len = obj ? (Py_ssize_t)obj->ival : 0;
+  view->obj = obj;
+  return 0;
+}
+static inline void PyBuffer_Release(Py_buffer* view) { (void)view; }
+
+static int g_parse_args_fn(PyObject* args, const char* fmt, va_list ap);
+static int PyArg_ParseTuple(PyObject* args, const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int rc = g_parse_args_fn(args, fmt, ap);
+  va_end(ap);
+  return rc;
+}
+#endif
+""",
+    "cuda_runtime_api.h": r"""
+#ifndef FAKE_CUDA_RUNTIME_API_H
+#define FAKE_CUDA_RUNTIME_API_H
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef int cudaError_t;
+typedef int CUresult;
+typedef int CUmemorytype;
+typedef void* cudaStream_t;
+typedef void* cudaEvent_t;
+typedef void* CUfunction;
+typedef void* CUstream;
+typedef uint64_t CUdeviceptr;
+typedef struct { char reserved[64]; } cudaIpcMemHandle_t;
+
+#define cudaSuccess 0
+#define cudaErrorNotReady 600
+#define cudaErrorInitializationError 3
+#define CUDA_SUCCESS 0
+#define CUDA_ERROR_INVALID_VALUE 1
+#define CU_MEMORYTYPE_DEVICE 2
+#define CU_POINTER_ATTRIBUTE_MEMORY_TYPE 2
+#define CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL 9
+#define cudaMemcpyHostToDevice 1
+#define cudaMemcpyDeviceToDevice 3
+#define cudaStreamNonBlocking 1
+#define cudaEventDisableTiming 2
+#define cudaHostAllocDefault 0
+#define cudaHostRegisterDefault 0
+#define cudaIpcMemLazyEnablePeerAccess 1
+#define cudaMemoryTypeDevice 2
+
+struct cudaPointerAttributes {
+  int type;
+  int device;
+};
+
+static __thread int g_current_device = 0;
+static int g_get_device_rc = cudaSuccess;
+static int g_set_device_rc = cudaSuccess;
+static int g_set_device_calls = 0;
+static int g_set_device_history[64];
+static int g_fail_malloc_at = -1;
+static int g_malloc_calls = 0;
+
+static void cuda_stub_reset(int initial_device) {
+  g_current_device = initial_device;
+  g_get_device_rc = cudaSuccess;
+  g_set_device_rc = cudaSuccess;
+  g_set_device_calls = 0;
+  g_fail_malloc_at = -1;
+  g_malloc_calls = 0;
+}
+
+static inline const char* cudaGetErrorString(cudaError_t s) { return s == 0 ? "ok" : "cuda_err"; }
+static inline CUresult cuGetErrorString(CUresult s, const char** p) {
+  *p = s == 0 ? "ok" : "cu_err";
+  return CUDA_SUCCESS;
+}
+static inline cudaError_t cudaGetDevice(int* dev) {
+  if (g_get_device_rc != cudaSuccess) return g_get_device_rc;
+  *dev = g_current_device;
+  return cudaSuccess;
+}
+static inline cudaError_t cudaSetDevice(int dev) {
+  if (g_set_device_calls < 64) g_set_device_history[g_set_device_calls] = dev;
+  g_set_device_calls++;
+  if (g_set_device_rc != cudaSuccess) return g_set_device_rc;
+  g_current_device = dev;
+  return cudaSuccess;
+}
+static inline cudaError_t cudaMalloc(void** ptr, size_t size) {
+  if (g_fail_malloc_at == g_malloc_calls++) {
+    *ptr = NULL;
+    return cudaErrorInitializationError;
+  }
+  *ptr = calloc(1, size ? size : 1);
+  return *ptr ? cudaSuccess : cudaErrorInitializationError;
+}
+static inline cudaError_t cudaFree(void* ptr) {
+  free(ptr);
+  return cudaSuccess;
+}
+static inline cudaError_t cudaHostAlloc(void** ptr, size_t size, unsigned flags) {
+  (void)flags;
+  *ptr = calloc(1, size ? size : 1);
+  return *ptr ? cudaSuccess : cudaErrorInitializationError;
+}
+static inline cudaError_t cudaFreeHost(void* ptr) {
+  free(ptr);
+  return cudaSuccess;
+}
+static inline cudaError_t cudaHostRegister(void* p, size_t n, unsigned f) {
+  (void)p; (void)n; (void)f; return cudaSuccess;
+}
+static inline cudaError_t cudaHostUnregister(void* p) { (void)p; return cudaSuccess; }
+static inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned f) {
+  (void)f; *s = (cudaStream_t)(uintptr_t)0x10; return cudaSuccess;
+}
+static inline cudaError_t cudaStreamSynchronize(cudaStream_t s) { (void)s; return cudaSuccess; }
+static inline cudaError_t cudaStreamDestroy(cudaStream_t s) { (void)s; return cudaSuccess; }
+static inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned f) {
+  (void)f; *e = (cudaEvent_t)(uintptr_t)0x20; return cudaSuccess;
+}
+static inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) {
+  (void)e; (void)s; return cudaSuccess;
+}
+static inline cudaError_t cudaEventSynchronize(cudaEvent_t e) { (void)e; return cudaSuccess; }
+static inline cudaError_t cudaEventQuery(cudaEvent_t e) { (void)e; return cudaSuccess; }
+static inline cudaError_t cudaEventDestroy(cudaEvent_t e) { (void)e; return cudaSuccess; }
+static inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, int k, cudaStream_t st) {
+  (void)d; (void)s; (void)n; (void)k; (void)st; return cudaSuccess;
+}
+static inline cudaError_t cudaMemcpy2DAsync(void* d, size_t dp, const void* s, size_t sp,
+                                            size_t w, size_t h, int k, cudaStream_t st) {
+  (void)d; (void)dp; (void)s; (void)sp; (void)w; (void)h; (void)k; (void)st; return cudaSuccess;
+}
+static inline cudaError_t cudaPointerGetAttributes(struct cudaPointerAttributes* attr, const void* p) {
+  (void)p;
+  attr->type = cudaMemoryTypeDevice;
+  attr->device = 1;
+  return cudaSuccess;
+}
+static inline CUresult cuPointerGetAttribute(void* data, int attr, CUdeviceptr ptr) {
+  (void)ptr;
+  if (attr == CU_POINTER_ATTRIBUTE_MEMORY_TYPE) {
+    *(CUmemorytype*)data = CU_MEMORYTYPE_DEVICE;
+    return CUDA_SUCCESS;
+  }
+  if (attr == CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL) {
+    *(int*)data = 1;
+    return CUDA_SUCCESS;
+  }
+  return CUDA_ERROR_INVALID_VALUE;
+}
+static inline CUresult cuMemGetAddressRange(CUdeviceptr* base, size_t* size, CUdeviceptr ptr) {
+  *base = ptr;
+  *size = 4096;
+  return CUDA_SUCCESS;
+}
+static inline cudaError_t cudaIpcGetMemHandle(cudaIpcMemHandle_t* h, void* p) {
+  (void)p; memset(h, 0x5A, sizeof(*h)); return cudaSuccess;
+}
+static inline cudaError_t cudaIpcOpenMemHandle(void** p, cudaIpcMemHandle_t h, unsigned f) {
+  (void)h; (void)f; *p = (void*)(uintptr_t)0x80000; return cudaSuccess;
+}
+static inline cudaError_t cudaIpcCloseMemHandle(void* p) { (void)p; return cudaSuccess; }
+static inline CUresult cuFuncGetParamInfo(CUfunction fn, size_t idx, size_t* off, size_t* sz) {
+  (void)fn;
+  if (idx >= 4) return CUDA_ERROR_INVALID_VALUE;
+  *off = idx * sizeof(void*);
+  *sz = sizeof(void*);
+  return CUDA_SUCCESS;
+}
+static inline CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
+                                      unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                                      CUstream st, void** params, void** extra) {
+  (void)f; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
+  (void)smem; (void)st; (void)params; (void)extra;
+  return CUDA_SUCCESS;
+}
+#endif
+""",
+    "cuda.h": "#ifndef FAKE_CUDA_H\n#define FAKE_CUDA_H\n#include <cuda_runtime_api.h>\n#endif\n",
+    "cufile.h": r"""
+#ifndef FAKE_CUFILE_H
+#define FAKE_CUFILE_H
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+#include <time.h>
+
+#define CU_FILE_SUCCESS 0
+#define CU_FILE_DRIVER_ALREADY_OPEN 1
+#define CU_FILE_HANDLE_TYPE_OPAQUE_FD 1
+#define CUFILE_BATCH 1
+#define CUFILE_READ 1
+#define CUFILE_COMPLETE 1
+#define CUFILE_PENDING 2
+#define CUFILE_WAITING 3
+
+typedef void* CUfileHandle_t;
+typedef void* CUfileBatchHandle_t;
+typedef struct { int err; int cu_err; } CUfileError_t;
+typedef struct { unsigned max_batch_io_size; } CUfileDrvProps_t;
+typedef struct { int type; union { int fd; } handle; } CUfileDescr_t;
+typedef struct {
+  int mode;
+  CUfileHandle_t fh;
+  int opcode;
+  void* cookie;
+  union {
+    struct {
+      void* devPtr_base;
+      size_t devPtr_offset;
+      int64_t file_offset;
+      size_t size;
+    } batch;
+  } u;
+} CUfileIOParams_t;
+typedef struct {
+  void* cookie;
+  int status;
+  ssize_t ret;
+} CUfileIOEvents_t;
+
+static inline CUfileError_t cuFileGetVersion(int* v) { *v = 1140; return (CUfileError_t){0, 0}; }
+static inline CUfileError_t cuFileDriverOpen(void) { return (CUfileError_t){0, 0}; }
+static inline CUfileError_t cuFileDriverGetProperties(CUfileDrvProps_t* p) {
+  p->max_batch_io_size = 16;
+  return (CUfileError_t){0, 0};
+}
+static inline CUfileError_t cuFileBufRegister(const void* b, size_t l, int f) {
+  (void)b; (void)l; (void)f; return (CUfileError_t){0, 0};
+}
+static inline CUfileError_t cuFileBufDeregister(const void* b) {
+  (void)b; return (CUfileError_t){0, 0};
+}
+static inline CUfileError_t cuFileHandleRegister(CUfileHandle_t* fh, CUfileDescr_t* d) {
+  (void)d; *fh = (CUfileHandle_t)(uintptr_t)0x30; return (CUfileError_t){0, 0};
+}
+static inline void cuFileHandleDeregister(CUfileHandle_t fh) { (void)fh; }
+static inline CUfileError_t cuFileBatchIOSetUp(CUfileBatchHandle_t* h, unsigned d) {
+  (void)d; *h = (CUfileBatchHandle_t)(uintptr_t)0x40; return (CUfileError_t){0, 0};
+}
+static inline void cuFileBatchIODestroy(CUfileBatchHandle_t h) { (void)h; }
+static inline CUfileError_t cuFileBatchIOCancel(CUfileBatchHandle_t h) {
+  (void)h; return (CUfileError_t){0, 0};
+}
+static inline CUfileError_t cuFileBatchIOSubmit(CUfileBatchHandle_t h, unsigned n,
+                                                CUfileIOParams_t* p, unsigned f) {
+  (void)h; (void)n; (void)p; (void)f; return (CUfileError_t){0, 0};
+}
+static inline CUfileError_t cuFileBatchIOGetStatus(CUfileBatchHandle_t h, unsigned min_nr,
+                                                   unsigned* nr, CUfileIOEvents_t* ev,
+                                                   struct timespec* to) {
+  (void)h; (void)min_nr; (void)ev; (void)to; *nr = 0; return (CUfileError_t){0, 0};
+}
+static inline ssize_t cuFileRead(CUfileHandle_t fh, void* buf, size_t sz, off_t foff, off_t boff) {
+  (void)fh; (void)buf; (void)foff; (void)boff; return (ssize_t)sz;
+}
+#endif
+""",
+}
+
+_GDS_HARNESS_C = r"""
+#define _GNU_SOURCE
+#include <assert.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <Python.h>
+
+static struct {
+  int kind;
+  PyObject* cap;
+  long long l0, l1, l2, l3, l4, l5, l6;
+  int i0, i1;
+  unsigned u0, u1;
+  unsigned long long ull0, ull1, ull2;
+  PyObject* obj0;
+  Py_ssize_t s0;
+  Py_buffer buf0, buf1;
+} g_args;
+
+static int g_parse_args_fn(PyObject* args, const char* fmt, va_list ap) {
+  (void)args;
+  if (strcmp(fmt, "LLLLLLLii") == 0) {
+    *va_arg(ap, long long*) = g_args.l0;
+    *va_arg(ap, long long*) = g_args.l1;
+    *va_arg(ap, long long*) = g_args.l2;
+    *va_arg(ap, long long*) = g_args.l3;
+    *va_arg(ap, long long*) = g_args.l4;
+    *va_arg(ap, long long*) = g_args.l5;
+    *va_arg(ap, long long*) = g_args.l6;
+    *va_arg(ap, int*) = g_args.i0;
+    *va_arg(ap, int*) = g_args.i1;
+    return 1;
+  }
+  if (strcmp(fmt, "OKIIKK") == 0) {
+    *va_arg(ap, PyObject**) = g_args.cap;
+    *va_arg(ap, unsigned long long*) = g_args.ull0;
+    *va_arg(ap, unsigned*) = g_args.u0;
+    *va_arg(ap, unsigned*) = g_args.u1;
+    *va_arg(ap, unsigned long long*) = g_args.ull1;
+    *va_arg(ap, unsigned long long*) = g_args.ull2;
+    return 1;
+  }
+  if (strcmp(fmt, "OK") == 0) {
+    *va_arg(ap, PyObject**) = g_args.cap;
+    *va_arg(ap, unsigned long long*) = g_args.ull0;
+    return 1;
+  }
+  if (strcmp(fmt, "OOnK") == 0) {
+    *va_arg(ap, PyObject**) = g_args.cap;
+    *va_arg(ap, PyObject**) = g_args.obj0;
+    *va_arg(ap, Py_ssize_t*) = g_args.s0;
+    *va_arg(ap, unsigned long long*) = g_args.ull0;
+    return 1;
+  }
+  if (strcmp(fmt, "iIKK") == 0) {
+    *va_arg(ap, int*) = g_args.i0;
+    *va_arg(ap, unsigned*) = g_args.u0;
+    *va_arg(ap, unsigned long long*) = g_args.ull0;
+    *va_arg(ap, unsigned long long*) = g_args.ull1;
+    return 1;
+  }
+  if (strcmp(fmt, "OKK") == 0) {
+    *va_arg(ap, PyObject**) = g_args.cap;
+    *va_arg(ap, unsigned long long*) = g_args.ull0;
+    *va_arg(ap, unsigned long long*) = g_args.ull1;
+    return 1;
+  }
+  if (strcmp(fmt, "Oy*K") == 0) {
+    *va_arg(ap, PyObject**) = g_args.cap;
+    *va_arg(ap, Py_buffer*) = g_args.buf0;
+    *va_arg(ap, unsigned long long*) = g_args.ull0;
+    return 1;
+  }
+  if (strcmp(fmt, "Oy*y*K|p") == 0) {
+    *va_arg(ap, PyObject**) = g_args.cap;
+    *va_arg(ap, Py_buffer*) = g_args.buf0;
+    *va_arg(ap, Py_buffer*) = g_args.buf1;
+    *va_arg(ap, unsigned long long*) = g_args.ull0;
+    *va_arg(ap, int*) = g_args.i0;
+    return 1;
+  }
+  return 0;
+}
+
+#include "_gds_reader.c"
+
+static void* locked_configure_thread(void* arg) {
+  PyObject* cap = arg;
+  g_args.cap = cap;
+  g_args.ull0 = 0x1000;
+  g_args.u0 = 128;
+  g_args.u1 = 0;
+  g_args.ull1 = 0x2000;
+  g_args.ull2 = 0x3000;
+  return configure_gather(NULL, NULL);
+}
+
+static void test_gds_reader_device_restore_and_locking(void) {
+  /* 1. create() on device 1 restores caller's current device 0 (success & failure). */
+  cuda_stub_reset(0);
+  g_args.l0 = 4; g_args.l1 = 8; g_args.l2 = 0; g_args.l3 = 8;
+  g_args.l4 = 64; g_args.l5 = 0; g_args.l6 = 4;
+  g_args.i0 = 2; g_args.i1 = 1;
+  PyObject* cap = create(NULL, NULL);
+  assert(cap != NULL);
+  assert(g_current_device == 0);
+
+  /* Failure path of create() also restores caller device 0. */
+  cuda_stub_reset(0);
+  g_fail_malloc_at = 0;
+  assert(create(NULL, NULL) == NULL);
+  assert(g_current_device == 0);
+
+  /* 2. release() when cudaGetDevice fails MUST NOT call cudaSetDevice on garbage. */
+  gds_reader_t* r = PyCapsule_GetPointer(cap, GDS_CAPSULE);
+  assert(r != NULL);
+  cuda_stub_reset(0);
+  g_get_device_rc = cudaErrorInitializationError;
+  release(r);
+  assert(g_set_device_calls == 1);
+  assert(g_set_device_history[0] == 1);
+  assert(r->closed);
+
+  /* Re-create reader on device 1 to test locked configure_gather/begin/execute & restore. */
+  cuda_stub_reset(0);
+  PyObject* cap2 = create(NULL, NULL);
+  assert(cap2 != NULL);
+  assert(g_current_device == 0);
+  gds_reader_t* r2 = PyCapsule_GetPointer(cap2, GDS_CAPSULE);
+
+  /* execute() without gather configured fails cleanly under lock without clobbering device. */
+  g_args.cap = cap2;
+  g_args.ull0 = 0;
+  assert(execute(NULL, NULL) == NULL);
+  assert(strstr(g_last_py_err, "not configured") != NULL);
+  assert(g_current_device == 0);
+
+  /* Active batch rejects begin() and configure_gather() under lock. */
+  r2->batches[0].active = true;
+  int64_t ids_buf[4] = {0, 1, 2, 3};
+  PyObject ids_obj = {ids_buf, "ids", sizeof(ids_buf)};
+  g_args.cap = cap2;
+  g_args.obj0 = &ids_obj;
+  g_args.s0 = 1;
+  g_args.ull0 = 0;
+  assert(begin(NULL, NULL) == NULL);
+  assert(strstr(g_last_py_err, "still active") != NULL);
+
+  g_args.cap = cap2;
+  g_args.ull0 = 0x1000;
+  g_args.u0 = 128;
+  g_args.u1 = 0;
+  g_args.ull1 = 0x2000;
+  g_args.ull2 = 0x3000;
+  assert(configure_gather(NULL, NULL) == NULL);
+  assert(strstr(g_last_py_err, "still active") != NULL);
+  r2->batches[0].active = false;
+
+  /* Verify configure_gather acquires r2->mutex (blocks while held). */
+  pthread_mutex_lock(&r2->mutex);
+  pthread_t t;
+  assert(pthread_create(&t, NULL, locked_configure_thread, cap2) == 0);
+  usleep(20000);
+  assert(r2->gather == NULL);
+  pthread_mutex_unlock(&r2->mutex);
+  void* res = NULL;
+  assert(pthread_join(t, &res) == 0);
+  assert(res == Py_None);
+  assert(r2->gather == (CUfunction)(uintptr_t)0x1000);
+
+  /* execute() with 0 jobs restores device 0, and close_reader() restores device 0. */
+  g_args.cap = cap2;
+  g_args.ull0 = 0;
+  assert(execute(NULL, NULL) == Py_None);
+  assert(g_current_device == 0);
+
+  assert(close_reader(NULL, cap2) == Py_None);
+  assert(g_current_device == 0);
+  assert(r2->closed);
+
+  /* Closed reader rejects configure_gather, execute, info, stats under lock. */
+  assert(execute(NULL, NULL) == NULL);
+  assert(info(NULL, cap2) == NULL);
+  assert(stats(NULL, cap2) == NULL);
+
+  destroy(cap);
+  destroy(cap2);
+  free(cap);
+  free(cap2);
+}
+
+static void test_gds_owner_device_restore_and_close_toctou(void) {
+  cuda_stub_reset(0);
+  g_args.i0 = 1;
+  g_args.u0 = 4;
+  g_args.ull0 = 0x1000;
+  g_args.ull1 = 0x2000;
+  PyObject* cap = owner_create(NULL, NULL);
+  assert(cap != NULL);
+  assert(g_current_device == 0);
+  owner_executor_t* e = PyCapsule_GetPointer(cap, OWNER_CAPSULE);
+  assert(e != NULL);
+
+  /* owner_export / owner_import / owner_unmap / owner_execute restore device 0. */
+  g_args.cap = cap;
+  g_args.ull0 = 0x40000;
+  g_args.ull1 = 4096;
+  assert(owner_export(NULL, NULL) != NULL);
+  assert(g_current_device == 0);
+
+  cudaIpcMemHandle_t handle = {{0}};
+  g_args.cap = cap;
+  g_args.buf0 = (Py_buffer){&handle, sizeof(handle), NULL};
+  g_args.ull0 = 4096;
+  PyObject* imported = owner_import(NULL, NULL);
+  assert(imported != NULL);
+  free(imported);
+  assert(g_current_device == 0);
+
+  assert(owner_unmap(NULL, cap) == Py_None);
+  assert(g_current_device == 0);
+
+  g_args.cap = cap;
+  g_args.buf0 = (Py_buffer){NULL, 0, NULL};
+  g_args.buf1 = (Py_buffer){NULL, 0, NULL};
+  g_args.ull0 = 0;
+  g_args.i0 = 0;
+  assert(owner_execute(NULL, NULL) != NULL);
+  assert(g_current_device == 0);
+
+  /* While active, owner_close rejects without setting stopping. */
+  pthread_mutex_lock(&e->mutex);
+  e->active = true;
+  pthread_mutex_unlock(&e->mutex);
+  assert(owner_close(NULL, cap) == NULL);
+  assert(!e->stopping);
+
+  /* Once stopping is set, export/import/unmap/execute all reject cleanly. */
+  pthread_mutex_lock(&e->mutex);
+  e->active = false;
+  e->stopping = true;
+  pthread_mutex_unlock(&e->mutex);
+  assert(owner_export(NULL, NULL) == NULL);
+  assert(owner_import(NULL, NULL) == NULL);
+  assert(owner_unmap(NULL, cap) == NULL);
+  assert(owner_execute(NULL, NULL) == NULL);
+
+  /* Reset stopping and run real owner_close: closes & restores device 0. */
+  pthread_mutex_lock(&e->mutex);
+  e->stopping = false;
+  pthread_mutex_unlock(&e->mutex);
+  assert(owner_close(NULL, cap) == Py_None);
+  assert(e->stopping);
+  assert(e->closed);
+  assert(g_current_device == 0);
+
+  owner_destruct(cap);
+  free(cap);
+}
+
+int main(void) {
+  (void)PyInit__b12x_gds_reader;
+  test_gds_reader_device_restore_and_locking();
+  test_gds_owner_device_restore_and_close_toctou();
+  return 0;
+}
+"""
+
+_BATCH_HARNESS_C = r"""
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <Python.h>
+#include <cuda_runtime_api.h>
+
+#define IO_ALIGNMENT 4096
+
+typedef struct {
+  char message[512];
+} failure_t;
+
+static bool cuda_ok(cudaError_t status, const char* operation, failure_t* failure) {
+  if (status == cudaSuccess) return true;
+  snprintf(failure->message, sizeof(failure->message), "%s: %s", operation,
+           cudaGetErrorString(status));
+  return false;
+}
+
+static inline bool validate_direct_range(int fd, int64_t offset, int64_t bytes, failure_t* failure) {
+  (void)fd; (void)offset; (void)bytes; (void)failure; return true;
+}
+
+static struct {
+  PyObject* cap;
+  int i0, i1;
+  Py_buffer buf0;
+  unsigned long long ull0;
+} g_bargs;
+
+static int g_parse_args_fn(PyObject* args, const char* fmt, va_list ap) {
+  (void)args;
+  if (strcmp(fmt, "ii") == 0) {
+    *va_arg(ap, int*) = g_bargs.i0;
+    *va_arg(ap, int*) = g_bargs.i1;
+    return 1;
+  }
+  if (strcmp(fmt, "Oy*K") == 0) {
+    *va_arg(ap, PyObject**) = g_bargs.cap;
+    *va_arg(ap, Py_buffer*) = g_bargs.buf0;
+    *va_arg(ap, unsigned long long*) = g_bargs.ull0;
+    return 1;
+  }
+  return 0;
+}
+
+#include "_batch.c"
+
+int main(void) {
+  (void)py_batch_stats;
+  /* Without liburing, py_batch_executor fails in bounce_create and preserves device 0. */
+  cuda_stub_reset(0);
+  g_bargs.i0 = 1;
+  g_bargs.i1 = 2;
+  assert(py_batch_executor(NULL, NULL) == NULL);
+  assert(g_current_device == 0);
+
+  /* Directly construct a batch_executor targeting device 1 and verify py_batch_execute restores 0. */
+  batch_executor_t* exec = calloc(1, sizeof(*exec));
+  assert(exec != NULL);
+  exec->device = 1;
+  pthread_mutex_init(&exec->mutex, NULL);
+  PyObject* cap = PyCapsule_New(exec, "b12x.batch_executor", NULL);
+
+  cuda_stub_reset(0);
+  g_bargs.cap = cap;
+  g_bargs.buf0 = (Py_buffer){NULL, 0, NULL};
+  g_bargs.ull0 = 0;
+  /* bounce_execute fails without liburing after cudaSetDevice(1), must restore device 0. */
+  assert(py_batch_execute(NULL, NULL) == NULL);
+  assert(g_current_device == 0);
+  assert(g_set_device_calls == 2);
+  assert(g_set_device_history[0] == 1);
+  assert(g_set_device_history[1] == 0);
+
+  /* When cudaGetDevice fails, py_batch_execute must NOT call cudaSetDevice on garbage. */
+  cuda_stub_reset(0);
+  g_get_device_rc = cudaErrorInitializationError;
+  assert(py_batch_execute(NULL, NULL) == NULL);
+  assert(g_set_device_calls == 1);
+  assert(g_set_device_history[0] == 1);
+
+  pthread_mutex_destroy(&exec->mutex);
+  free(exec);
+  free(cap);
+  return 0;
+}
+"""
+
+
+def _find_c99_compiler() -> list[str]:
+    compiler = shlex.split(os.environ.get("CC", "cc"))
+    if not compiler or not shutil.which(compiler[0]):
+        pytest.skip("C99 compiler (CC or cc) is not available")
+    compiler[0] = shutil.which(compiler[0]) or compiler[0]
+    return compiler
+
+
+def _compile_and_run(tmp_path: Path, name: str, source: str) -> None:
+    if os.name == "nt":
+        pytest.skip("GDS and POSIX batch loader C sources are Linux-only")
+    compiler = _find_c99_compiler()
+    stub_dir = tmp_path / "stubs"
+    stub_dir.mkdir(exist_ok=True)
+    for header_name, content in _FAKE_HEADERS.items():
+        (stub_dir / header_name).write_text(content, encoding="utf-8")
+    src_path = tmp_path / f"{name}.c"
+    bin_path = tmp_path / name
+    src_path.write_text(source, encoding="utf-8")
+    cmd = [
+        *compiler,
+        "-O2",
+        "-std=c99",
+        "-pthread",
+        "-D_FILE_OFFSET_BITS=64",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{stub_dir}",
+        f"-I{_LOADER_DIR}",
+        str(src_path),
+        "-o",
+        str(bin_path),
+    ]
+    build = subprocess.run(cmd, capture_output=True, text=True)
+    assert build.returncode == 0, f"failed to build {name}:\n{build.stderr}"
+    run = subprocess.run(
+        [str(bin_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert run.returncode == 0, (
+        f"{name} failed (rc={run.returncode}):\nstdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    )
+
+
+def test_gds_reader_and_owner_device_restore_and_locking(tmp_path: Path) -> None:
+    _compile_and_run(tmp_path, "test_gds_guards", _GDS_HARNESS_C)
+
+
+def test_batch_executor_restores_cuda_device(tmp_path: Path) -> None:
+    _compile_and_run(tmp_path, "test_batch_guards", _BATCH_HARNESS_C)
