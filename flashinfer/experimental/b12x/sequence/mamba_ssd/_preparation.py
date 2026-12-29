@@ -10,13 +10,17 @@ from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.scratch import ScratchBufferSpec
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
-from ._tuning import CHUNK_TOKENS, MambaQuery, TUNING, required_workspace_bytes
+from ._tuning import (
+    CHUNK_TOKENS,
+    MambaQuery,
+    TUNING,
+    canonical_compile_payload,
+    required_workspace_bytes,
+)
 
 
 def _compile_query_payload(query: MambaQuery) -> FrozenMapping:
-    payload = TUNING.encode_query(query)
-    payload.pop("autotune_effort", None)
-    return FrozenMapping(payload)
+    return FrozenMapping(canonical_compile_payload(TUNING.encode_query(query)))
 
 
 @dataclass(frozen=True)
@@ -120,7 +124,7 @@ def compile_pipeline(payload, config_payload, ordinal):
         key: value for key, value in dict(payload).items() if key != "autotune_effort"
     }
     query = MambaQuery(**compile_payload, autotune_effort="default")
-    geometry = tuple(sorted(compile_payload.items()))
+    geometry = tuple(sorted(canonical_compile_payload(compile_payload).items()))
     program = (
         compile_chunked(geometry, tuple(sorted(config_payload.items())), ordinal)
         if query.max_tokens >= CHUNK_TOKENS
@@ -165,6 +169,10 @@ def plan(query: MambaQuery, *, device, invocation=FrozenMapping(), override=None
                 ordinal,
             )
             load_programs(state)
+        if isinstance(state, _State) and state.query != query:
+            return attach_programs(
+                _State(query, state.device, state.program), state.program.raw
+            )
         return state
 
     def memory(config, detected):

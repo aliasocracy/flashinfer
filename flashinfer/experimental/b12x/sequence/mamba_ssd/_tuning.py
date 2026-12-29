@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 
 from b12x.preparation import (
@@ -168,6 +169,31 @@ class MambaConfig:
 
 
 _SCAN_CONFIG = MambaConfig(prepare_warps=4, carry_elements=1, output_rows=16)
+
+
+def canonical_compile_payload(payload: Mapping[str, object]) -> dict[str, object]:
+    """Canonicalize a MambaQuery payload to its compile-specializing fields.
+
+    Both ``_Scan`` and ``_Chunked`` receive ``max_seqs``, ``max_tokens``,
+    ``max_slots``, and the five tensor strides as runtime ``Int32``/``Int64``
+    arguments; only the scan-vs-chunked dispatch threshold (``CHUNK_TOKENS``)
+    and the static head/dtype/softplus geometry affect compiled codegen.
+    """
+    data = {k: v for k, v in dict(payload).items() if k != "autotune_effort"}
+    heads = int(data["heads"])
+    groups = int(data["groups"])
+    head_dim = int(data["head_dim"])
+    dstate = int(data["dstate"])
+    max_tokens = int(data["max_tokens"])
+    data["max_tokens"] = CHUNK_TOKENS if max_tokens >= CHUNK_TOKENS else 1
+    data["max_seqs"] = 1
+    data["max_slots"] = 1
+    data["x_stride"] = heads * head_dim
+    data["b_stride"] = groups * dstate
+    data["c_stride"] = groups * dstate
+    data["dt_stride"] = heads
+    data["state_stride"] = heads * head_dim * dstate
+    return data
 
 
 def _legal_carry_elements(query: MambaQuery) -> tuple[int, ...]:
