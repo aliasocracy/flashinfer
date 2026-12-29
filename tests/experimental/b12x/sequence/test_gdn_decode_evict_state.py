@@ -783,15 +783,20 @@ def test_kda_triton_evict_state_emits_evict_first_ptx(
     inv = gdn.invocation_from_tensors(caps, **t)
     query = gdn.plan(caps, invocation=inv).query
     query_payload = _preparation._compile_query_payload(query)
-    cuobjdump = shutil.which("cuobjdump")
+    cuobjdump = shutil.which("cuobjdump") or (
+        "/usr/local/cuda/bin/cuobjdump"
+        if os.path.exists("/usr/local/cuda/bin/cuobjdump")
+        else None
+    )
 
     ptx_evict_counts: dict[bool, int] = {}
     sass_ef_counts: dict[bool, tuple[int, int]] = {}
     for evict in (False, True):
         cfg = GdnConfig(backend="triton", recurrent_block_v=32, evict_state=evict)
-        compiled, _norm, _commit = _preparation.compile_decode(
-            query_payload, FrozenMapping(cfg.to_dict()), device.index
+        programs = _preparation.compile_decode(
+            query_payload, FrozenMapping(TUNING.encode_config(cfg)), device.index
         )
+        compiled = programs["recurrent"]
         ptx = compiled.asm["ptx"]
         ptx_evict_counts[evict] = ptx.count("L2::evict_first")
         if cuobjdump is not None and "cubin" in compiled.asm:
