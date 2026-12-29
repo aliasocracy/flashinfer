@@ -1,0 +1,740 @@
+"""Fault-injection tests for b12x loader io_uring wait and poisoned-ring handling."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+_LOADER_DIR = (
+    Path(__file__).resolve().parents[4]
+    / "flashinfer"
+    / "experimental"
+    / "b12x"
+    / "loader"
+)
+
+_LIBURING_STUB_H = r"""
+#ifndef FAKE_LIBURING_H
+#define FAKE_LIBURING_H
+
+#include <errno.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <sys/uio.h>
+
+#define IOSQE_FIXED_FILE (1U << 0)
+
+struct io_uring_sq {
+  size_t ring_sz;
+  void* ring_ptr;
+  unsigned ring_entries;
+};
+
+struct io_uring_cq {
+  size_t ring_sz;
+  void* ring_ptr;
+};
+
+struct io_uring {
+  int ring_fd;
+  struct io_uring_sq sq;
+  struct io_uring_cq cq;
+};
+
+struct io_uring_sqe {
+  uint8_t flags;
+  uint64_t user_data;
+  int fd;
+  void* buf;
+  unsigned nbytes;
+  uint64_t offset;
+  int buf_index;
+};
+
+struct io_uring_cqe {
+  uint64_t user_data;
+  int32_t res;
+};
+
+static struct io_uring_sqe g_sqes[64];
+static unsigned g_sqe_alloc = 0;
+static struct io_uring_cqe g_cqes[64];
+static unsigned g_cqe_count = 0;
+static unsigned g_cqe_head = 0;
+
+static int g_wait_results[16];
+static int g_wait_result_count = 0;
+static int g_wait_calls = 0;
+static int g_max_wait_calls = 8;
+static int g_exit_calls = 0;
+static int g_register_files_calls = 0;
+static int g_unregister_files_calls = 0;
+static int g_register_files_rc = 0;
+static int g_unregister_files_rc = 0;
+static int g_cqe_res = 4096;
+
+static void stub_reset(void) {
+  g_sqe_alloc = 0;
+  g_cqe_count = 0;
+  g_cqe_head = 0;
+  g_wait_result_count = 0;
+  g_wait_calls = 0;
+  g_max_wait_calls = 8;
+  g_exit_calls = 0;
+  g_register_files_calls = 0;
+  g_unregister_files_calls = 0;
+  g_register_files_rc = 0;
+  g_unregister_files_rc = 0;
+  g_cqe_res = 4096;
+}
+
+static inline int io_uring_queue_init(unsigned entries, struct io_uring* ring, unsigned flags) {
+  (void)entries;
+  (void)flags;
+  ring->ring_fd = 42;
+  return 0;
+}
+
+static inline void io_uring_queue_exit(struct io_uring* ring) {
+  g_exit_calls++;
+  ring->ring_fd = -1;
+}
+
+static inline int io_uring_register_buffers(struct io_uring* ring, const struct iovec* iovecs,
+                                            unsigned nr_iovecs) {
+  (void)ring;
+  (void)iovecs;
+  (void)nr_iovecs;
+  return 0;
+}
+
+static inline int io_uring_register_files(struct io_uring* ring, const int* files,
+                                          unsigned nr_files) {
+  (void)ring;
+  (void)files;
+  (void)nr_files;
+  g_register_files_calls++;
+  return g_register_files_rc;
+}
+
+static inline int io_uring_unregister_files(struct io_uring* ring) {
+  (void)ring;
+  g_unregister_files_calls++;
+  return g_unregister_files_rc;
+}
+
+static inline struct io_uring_sqe* io_uring_get_sqe(struct io_uring* ring) {
+  (void)ring;
+  if (g_sqe_alloc >= 64) return NULL;
+  struct io_uring_sqe* sqe = &g_sqes[g_sqe_alloc++];
+  sqe->flags = 0;
+  sqe->user_data = 0;
+  return sqe;
+}
+
+static inline void io_uring_prep_read_fixed(struct io_uring_sqe* sqe, int fd, void* buf,
+                                            unsigned nbytes, uint64_t offset, int buf_index) {
+  sqe->fd = fd;
+  sqe->buf = buf;
+  sqe->nbytes = nbytes;
+  sqe->offset = offset;
+  sqe->buf_index = buf_index;
+}
+
+static inline void io_uring_sqe_set_data64(struct io_uring_sqe* sqe, uint64_t data) {
+  sqe->user_data = data;
+}
+
+static inline int io_uring_submit(struct io_uring* ring) {
+  (void)ring;
+  unsigned n = g_sqe_alloc;
+  for (unsigned i = 0; i < n; i++) {
+    g_cqes[g_cqe_count].user_data = g_sqes[i].user_data;
+    g_cqes[g_cqe_count].res = g_cqe_res;
+    g_cqe_count++;
+  }
+  g_sqe_alloc = 0;
+  return (int)n;
+}
+
+static inline int io_uring_wait_cqe(struct io_uring* ring, struct io_uring_cqe** cqe_ptr) {
+  (void)ring;
+  if (g_wait_calls >= g_max_wait_calls) {
+    /* Fail fast if the caller spins indefinitely on a fatal error. */
+    _exit(99);
+  }
+  int idx = g_wait_calls++;
+  if (idx < g_wait_result_count && g_wait_results[idx] < 0) {
+    *cqe_ptr = NULL;
+    return g_wait_results[idx];
+  }
+  if (g_cqe_head >= g_cqe_count) {
+    *cqe_ptr = NULL;
+    return -EIO;
+  }
+  *cqe_ptr = &g_cqes[g_cqe_head];
+  return 0;
+}
+
+static inline uint64_t io_uring_cqe_get_data64(const struct io_uring_cqe* cqe) {
+  return cqe->user_data;
+}
+
+static inline void io_uring_cqe_seen(struct io_uring* ring, struct io_uring_cqe* cqe) {
+  (void)ring;
+  (void)cqe;
+  if (g_cqe_head < g_cqe_count) g_cqe_head++;
+}
+
+static inline void io_uring_cq_advance(struct io_uring* ring, unsigned nr) {
+  (void)ring;
+  g_cqe_head += nr;
+}
+
+#define io_uring_for_each_cqe(ring, head, cqe)                                    \
+  for ((head) = g_cqe_head; (head) < g_cqe_count && (((cqe) = &g_cqes[(head)]), 1); \
+       (head)++)
+
+#endif
+"""
+
+_BOUNCE_HARNESS_C = r"""
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define IO_ALIGNMENT 4096
+
+typedef int cudaError_t;
+typedef void* cudaStream_t;
+#define cudaSuccess 0
+#define cudaMemcpyHostToDevice 1
+#define cudaStreamNonBlocking 1
+#define cudaHostRegisterDefault 0
+
+static const char* cudaGetErrorString(cudaError_t s) {
+  return s == 0 ? "ok" : "err";
+}
+static cudaError_t cudaGetDevice(int* d) {
+  *d = 0;
+  return cudaSuccess;
+}
+static cudaError_t cudaSetDevice(int d) {
+  (void)d;
+  return cudaSuccess;
+}
+static cudaError_t cudaStreamSynchronize(cudaStream_t s) {
+  (void)s;
+  return cudaSuccess;
+}
+static cudaError_t cudaStreamDestroy(cudaStream_t s) {
+  (void)s;
+  return cudaSuccess;
+}
+static cudaError_t cudaHostUnregister(void* p) {
+  (void)p;
+  return cudaSuccess;
+}
+static cudaError_t cudaHostRegister(void* p, size_t n, unsigned f) {
+  (void)p;
+  (void)n;
+  (void)f;
+  return cudaSuccess;
+}
+static cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned f) {
+  (void)f;
+  *s = (cudaStream_t)(uintptr_t)0x1;
+  return cudaSuccess;
+}
+static cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t n, int kind,
+                                   cudaStream_t s) {
+  (void)dst;
+  (void)src;
+  (void)n;
+  (void)kind;
+  (void)s;
+  return cudaSuccess;
+}
+static cudaError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch,
+                                     size_t width, size_t height, int kind, cudaStream_t s) {
+  (void)dst;
+  (void)dpitch;
+  (void)src;
+  (void)spitch;
+  (void)width;
+  (void)height;
+  (void)kind;
+  (void)s;
+  return cudaSuccess;
+}
+
+typedef struct {
+  char message[512];
+} failure_t;
+
+static bool cuda_ok(cudaError_t status, const char* operation, failure_t* failure) {
+  if (status == cudaSuccess) return true;
+  snprintf(failure->message, sizeof(failure->message), "%s: %s", operation,
+           cudaGetErrorString(status));
+  return false;
+}
+
+typedef struct {
+  int fd;
+  int64_t offset, bytes;
+  char* destination;
+  bool expand_bf16;
+  bool host_copy;
+  int64_t rows, source_stride, destination_stride;
+} read_job_t;
+
+static bool validate_direct_range(int fd, int64_t offset, int64_t bytes, failure_t* failure) {
+  (void)fd;
+  (void)offset;
+  (void)bytes;
+  (void)failure;
+  return true;
+}
+
+#include "_bounce.c"
+
+static void run_fatal_case(int err_code) {
+  stub_reset();
+  failure_t failure = {{0}};
+  bounce_ring_t* ring = bounce_create(0, 4, &failure);
+  assert(ring != NULL);
+  assert(ring->ring_ready);
+
+  g_wait_results[0] = err_code;
+  g_wait_result_count = 1;
+  g_max_wait_calls = 3;
+
+  char dst[4096];
+  read_job_t job = {
+      .fd = 3,
+      .offset = 0,
+      .bytes = 4096,
+      .destination = dst,
+      .expand_bf16 = false,
+      .host_copy = false,
+      .rows = 1,
+      .source_stride = 4096,
+      .destination_stride = 4096,
+  };
+  bool ok = bounce_execute(ring, &job, 1, &failure);
+  assert(!ok);
+  assert(g_wait_calls == 1);
+  assert(ring->poisoned);
+  assert(!ring->ring_ready);
+  assert(g_exit_calls == 1);
+  assert(strstr(failure.message, "io_uring bounce wait:") != NULL);
+
+  /* Subsequent execute rejects the poisoned ring cleanly without touching liburing. */
+  failure_t second = {{0}};
+  assert(!bounce_execute(ring, &job, 1, &second));
+  assert(g_wait_calls == 1);
+  assert(g_exit_calls == 1);
+  bounce_release(ring);
+  assert(g_exit_calls == 1);
+}
+
+static void run_retry_then_succeed_case(void) {
+  stub_reset();
+  failure_t failure = {{0}};
+  bounce_ring_t* ring = bounce_create(0, 4, &failure);
+  assert(ring != NULL);
+
+  g_wait_results[0] = -EINTR;
+  g_wait_results[1] = -EAGAIN;
+  g_wait_results[2] = 0;
+  g_wait_result_count = 3;
+  g_max_wait_calls = 5;
+
+  char dst[4096];
+  read_job_t job = {
+      .fd = 3,
+      .offset = 0,
+      .bytes = 4096,
+      .destination = dst,
+      .expand_bf16 = false,
+      .host_copy = false,
+      .rows = 1,
+      .source_stride = 4096,
+      .destination_stride = 4096,
+  };
+  bool ok = bounce_execute(ring, &job, 1, &failure);
+  assert(ok);
+  assert(g_wait_calls == 3);
+  assert(!ring->poisoned);
+  assert(ring->ring_ready);
+  assert(g_exit_calls == 0);
+  bounce_release(ring);
+  assert(g_exit_calls == 1);
+}
+
+int main(void) {
+  run_fatal_case(-EIO);
+  run_fatal_case(-EBADF);
+  run_retry_then_succeed_case();
+  return 0;
+}
+"""
+
+_PLE_HARNESS_C = r"""
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* Minimal CPython API stubs so _ple_reader.c compiles standalone with -Werror. */
+typedef struct _pyobj {
+  void* ptr;
+  const char* name;
+} PyObject;
+typedef ssize_t Py_ssize_t;
+#define PY_SSIZE_T_MAX SSIZE_MAX
+
+static PyObject g_none_obj = {NULL, "None"};
+static PyObject g_exc_runtime = {NULL, "RuntimeError"};
+static PyObject g_exc_value = {NULL, "ValueError"};
+static PyObject g_exc_overflow = {NULL, "OverflowError"};
+#define Py_None (&g_none_obj)
+#define PyExc_RuntimeError (&g_exc_runtime)
+#define PyExc_ValueError (&g_exc_value)
+#define PyExc_OverflowError (&g_exc_overflow)
+#define Py_RETURN_NONE return Py_None
+#define Py_BEGIN_ALLOW_THREADS {
+#define Py_END_ALLOW_THREADS }
+
+typedef struct {
+  void* buf;
+  Py_ssize_t len;
+  PyObject* obj;
+} Py_buffer;
+#define PyBUF_CONTIG_RO 0
+#define PyBUF_CONTIG 1
+
+static char g_last_py_err[512];
+static PyObject* g_last_py_exc = NULL;
+
+static PyObject* PyErr_Format(PyObject* exc, const char* fmt, ...) {
+  g_last_py_exc = exc;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(g_last_py_err, sizeof(g_last_py_err), fmt, ap);
+  va_end(ap);
+  return NULL;
+}
+static PyObject* PyErr_NoMemory(void) {
+  return PyErr_Format(PyExc_RuntimeError, "no memory");
+}
+static void PyErr_SetString(PyObject* exc, const char* msg) {
+  g_last_py_exc = exc;
+  snprintf(g_last_py_err, sizeof(g_last_py_err), "%s", msg);
+}
+static PyObject* PyCapsule_New(void* ptr, const char* name, void (*destructor)(PyObject*)) {
+  (void)destructor;
+  PyObject* cap = calloc(1, sizeof(*cap));
+  cap->ptr = ptr;
+  cap->name = name;
+  return cap;
+}
+static void* PyCapsule_GetPointer(PyObject* cap, const char* name) {
+  (void)name;
+  return cap ? cap->ptr : NULL;
+}
+static int PyObject_GetBuffer(PyObject* obj, Py_buffer* view, int flags) {
+  (void)obj;
+  (void)view;
+  (void)flags;
+  return -1;
+}
+static int PyBuffer_IsContiguous(const Py_buffer* view, char order) {
+  (void)view;
+  (void)order;
+  return 1;
+}
+static void PyBuffer_Release(Py_buffer* view) {
+  (void)view;
+}
+static PyObject* Py_BuildValue(const char* fmt, ...) {
+  (void)fmt;
+  return Py_None;
+}
+
+/* Intercept PyArg_ParseTuple for py_ple_reader_add's exact "OLsLp" format. */
+static struct {
+  PyObject* capsule;
+  long long shard;
+  const char* path;
+  long long offset;
+  int scale;
+} g_add_args;
+
+static int PyArg_ParseTuple(PyObject* args, const char* fmt, ...) {
+  (void)args;
+  va_list ap;
+  va_start(ap, fmt);
+  if (strcmp(fmt, "OLsLp") == 0) {
+    *va_arg(ap, PyObject**) = g_add_args.capsule;
+    *va_arg(ap, long long*) = g_add_args.shard;
+    *va_arg(ap, const char**) = g_add_args.path;
+    *va_arg(ap, long long*) = g_add_args.offset;
+    *va_arg(ap, int*) = g_add_args.scale;
+    va_end(ap);
+    return 1;
+  }
+  va_end(ap);
+  return 0;
+}
+
+typedef struct {
+  char message[512];
+} failure_t;
+
+static void system_error(failure_t* failure, const char* operation) {
+  snprintf(failure->message, sizeof(failure->message), "%s: %s", operation, strerror(errno));
+}
+
+#include <fcntl.h>
+static int harness_open_compat(const char* path, int flags) {
+  int fd = open(path, flags);
+  if (fd < 0 && errno == EINVAL && (flags & O_DIRECT)) {
+    fd = open(path, flags & ~O_DIRECT);
+  }
+  return fd;
+}
+#define open(path, flags) harness_open_compat((path), (flags))
+
+#include "_ple_reader.c"
+#undef open
+
+static ple_reader_t* make_reader(void) {
+  ple_reader_t* reader = calloc(1, sizeof(*reader));
+  assert(reader != NULL);
+  assert(pthread_mutex_init(&reader->api_mutex, NULL) == 0);
+  reader->plan.shard_rows = 4;
+  reader->plan.padded_rows = 8;
+  reader->plan.tp_start = 0;
+  reader->plan.tp_end = 8;
+  reader->plan.weight_bytes = 64;
+  reader->plan.scale_bytes = 0;
+  reader->plan.max_lookups = 4;
+  reader->plan.capacity = 16;
+  reader->slots_count = 4;
+  reader->slots = calloc(4, sizeof(*reader->slots));
+  reader->plan.fragments = calloc(16, sizeof(*reader->plan.fragments));
+  reader->plan.jobs = calloc(16, sizeof(*reader->plan.jobs));
+  assert(posix_memalign((void**)&reader->buffers, PLE_BLOCK, 4 * PLE_READ_MAX) == 0);
+  for (unsigned i = 0; i < 4; i++) reader->slots[i].buffer = reader->buffers + i * PLE_READ_MAX;
+  assert(io_uring_queue_init(4, &reader->ring, 0) == 0);
+  reader->ring_ready = true;
+  reader->iovecs = calloc(4, sizeof(*reader->iovecs));
+  reader->free_slots = calloc(4, sizeof(*reader->free_slots));
+  return reader;
+}
+
+static void setup_one_job(ple_reader_t* reader) {
+  reader->plan.failure.message[0] = 0;
+  reader->plan.fragment_count = 0;
+  reader->plan.job_count = 1;
+  reader->plan.jobs[0] = (ple_job_t){
+      .file = 0,
+      .begin = 0,
+      .end = 0,
+      .offset = 0,
+      .length = 4096,
+      .expected = 4096,
+  };
+}
+
+static void test_fatal_wait_and_post_poison_add(const char* source_path, int err_code) {
+  stub_reset();
+  ple_reader_t* reader = make_reader();
+  PyObject* capsule = PyCapsule_New(reader, PLE_CAPSULE, NULL);
+
+  /* Register initial source shard 0 cleanly. */
+  g_add_args.capsule = capsule;
+  g_add_args.shard = 0;
+  g_add_args.path = source_path;
+  g_add_args.offset = 0;
+  g_add_args.scale = 0;
+  assert(py_ple_reader_add(NULL, NULL) == Py_None);
+  assert(reader->files_registered);
+  assert(g_register_files_calls == 1);
+  assert(g_unregister_files_calls == 0);
+
+  /* Trigger fatal io_uring_wait_cqe error during ple_uring_run. */
+  setup_one_job(reader);
+  g_wait_results[0] = err_code;
+  g_wait_result_count = 1;
+  g_max_wait_calls = 3;
+  ple_uring_run(reader);
+  assert(g_wait_calls == 1);
+  assert(reader->poisoned);
+  assert(!reader->ring_ready);
+  assert(!reader->files_registered);
+  assert(g_exit_calls == 1);
+  assert(strstr(reader->plan.failure.message, "io_uring completion wait:") != NULL);
+
+  /* Subsequent py_ple_reader_add MUST fail closed without touching the exited ring. */
+  int reg_before = g_register_files_calls;
+  int unreg_before = g_unregister_files_calls;
+  g_last_py_exc = NULL;
+  g_last_py_err[0] = 0;
+  g_add_args.shard = 1;
+  assert(py_ple_reader_add(NULL, NULL) == NULL);
+  assert(g_last_py_exc == PyExc_RuntimeError);
+  assert(strstr(g_last_py_err, "unusable") != NULL);
+  assert(g_register_files_calls == reg_before);
+  assert(g_unregister_files_calls == unreg_before);
+  assert(ple_register_files(&reader->plan, reader) == -EIO);
+  assert(g_register_files_calls == reg_before);
+  assert(g_unregister_files_calls == unreg_before);
+
+  ple_release(reader);
+  assert(g_exit_calls == 1);
+  free(capsule);
+}
+
+static void test_register_failure_poisons_subsequent_add(const char* source_path) {
+  stub_reset();
+  ple_reader_t* reader = make_reader();
+  PyObject* capsule = PyCapsule_New(reader, PLE_CAPSULE, NULL);
+
+  g_register_files_rc = -ENOMEM;
+  g_add_args.capsule = capsule;
+  g_add_args.shard = 0;
+  g_add_args.path = source_path;
+  g_add_args.offset = 0;
+  g_add_args.scale = 0;
+  assert(py_ple_reader_add(NULL, NULL) == NULL);
+  assert(reader->poisoned);
+  assert(g_register_files_calls == 1);
+
+  /* A second py_ple_reader_add must NOT retry io_uring_register_files on the poisoned ring. */
+  g_register_files_rc = 0;
+  g_add_args.shard = 1;
+  assert(py_ple_reader_add(NULL, NULL) == NULL);
+  assert(g_register_files_calls == 1);
+  assert(g_unregister_files_calls == 0);
+
+  ple_release(reader);
+  assert(g_exit_calls == 1);
+  free(capsule);
+}
+
+static void test_retry_eintr_eagain_succeeds(void) {
+  stub_reset();
+  ple_reader_t* reader = make_reader();
+  setup_one_job(reader);
+  g_wait_results[0] = -EINTR;
+  g_wait_results[1] = -EAGAIN;
+  g_wait_results[2] = 0;
+  g_wait_result_count = 3;
+  g_max_wait_calls = 5;
+
+  ple_uring_run(reader);
+  assert(g_wait_calls == 3);
+  assert(!reader->poisoned);
+  assert(reader->ring_ready);
+  assert(g_exit_calls == 0);
+  assert(reader->plan.failure.message[0] == 0);
+  ple_release(reader);
+  assert(g_exit_calls == 1);
+}
+
+int main(int argc, char** argv) {
+  (void)py_ple_reader;
+  (void)py_ple_reader_run;
+  (void)py_ple_reader_stats;
+  assert(argc == 2);
+  test_fatal_wait_and_post_poison_add(argv[1], -EIO);
+  test_fatal_wait_and_post_poison_add(argv[1], -EBADF);
+  test_register_failure_poisons_subsequent_add(argv[1]);
+  test_retry_eintr_eagain_succeeds();
+  return 0;
+}
+"""
+
+
+def _find_c99_compiler() -> list[str]:
+    compiler = shlex.split(os.environ.get("CC", "cc"))
+    if not compiler or not shutil.which(compiler[0]):
+        pytest.skip("C99 compiler (CC or cc) is not available")
+    compiler[0] = shutil.which(compiler[0]) or compiler[0]
+    return compiler
+
+
+def _compile_and_run(
+    tmp_path: Path, name: str, source: str, run_args: list[str] | None = None
+) -> None:
+    if os.name == "nt":
+        pytest.skip("io_uring loader C sources are Linux-only")
+    compiler = _find_c99_compiler()
+    stub_dir = tmp_path / "stubs"
+    stub_dir.mkdir(exist_ok=True)
+    (stub_dir / "liburing.h").write_text(_LIBURING_STUB_H, encoding="utf-8")
+    src_path = tmp_path / f"{name}.c"
+    bin_path = tmp_path / name
+    src_path.write_text(source, encoding="utf-8")
+    cmd = [
+        *compiler,
+        "-O2",
+        "-std=c99",
+        "-pthread",
+        "-D_FILE_OFFSET_BITS=64",
+        "-DB12X_HAVE_LIBURING=1",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{stub_dir}",
+        f"-I{_LOADER_DIR}",
+        str(src_path),
+        "-o",
+        str(bin_path),
+    ]
+    build = subprocess.run(cmd, capture_output=True, text=True)
+    assert build.returncode == 0, f"failed to build {name}:\n{build.stderr}"
+    run = subprocess.run(
+        [str(bin_path), *(run_args or [])],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert run.returncode == 0, (
+        f"{name} failed (rc={run.returncode}):\nstdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    )
+
+
+def test_bounce_wait_cqe_fatal_error_breaks_and_poisons(tmp_path: Path) -> None:
+    _compile_and_run(tmp_path, "test_bounce_wait", _BOUNCE_HARNESS_C)
+
+
+def test_ple_reader_wait_cqe_fatal_error_and_poisoned_add(tmp_path: Path) -> None:
+    source_file = tmp_path / "ple_shard.bin"
+    source_file.write_bytes(bytes(8192))
+    _compile_and_run(
+        tmp_path, "test_ple_wait_poison", _PLE_HARNESS_C, [str(source_file)]
+    )

@@ -298,6 +298,7 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
             snprintf(failure->message, sizeof(failure->message), "io_uring bounce wait: %s",
                      strerror(-status));
           ring->poisoned = true;
+          break;
         }
         continue;
       }
@@ -335,7 +336,7 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
   pthread_mutex_unlock(&ring->mutex);
   if (!cuda_ok(cudaStreamSynchronize(ring->stream), "complete checkpoint metadata copies", failure))
     ring->poisoned = true;
-  if (ring->poisoned) {
+  if (ring->poisoned && ring->ring_ready) {
     /* Drain submitted reads above; never submit SQEs left by a failed submit. */
     io_uring_queue_exit(&ring->ring);
     ring->ring_ready = false;
