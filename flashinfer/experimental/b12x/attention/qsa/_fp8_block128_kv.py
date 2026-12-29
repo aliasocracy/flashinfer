@@ -34,7 +34,19 @@ def _max_propagate_nan(a, b):
     return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
 
 
-@triton.jit(do_not_specialize=["page_size", "total_slots", "amax_floor"])
+@triton.jit(
+    do_not_specialize=[
+        "k_scale_page_stride",
+        "k_scale_tok_stride",
+        "k_scale_head_stride",
+        "v_scale_page_stride",
+        "v_scale_tok_stride",
+        "v_scale_head_stride",
+        "page_size",
+        "total_slots",
+        "amax_floor",
+    ]
+)
 def _write_fp8_block128_kv_kernel(
     key_ptr,
     value_ptr,
@@ -78,25 +90,23 @@ def _write_fp8_block128_kv_kernel(
     cols = tl.arange(0, GROUP)
     amax_floor_f32 = amax_floor.to(tl.float32)
 
-    k_src_base = (
-        key_ptr
-        + token * key_tok_stride.to(tl.int64)
-        + kv_head * key_head_stride.to(tl.int64)
-    )
+    k_src_base = key_ptr + token * key_tok_stride + kv_head * key_head_stride
     k_dst_base = (
         key_cache_u8_ptr
-        + page * k_cache_page_stride.to(tl.int64)
-        + page_off * k_cache_tok_stride.to(tl.int64)
-        + kv_head * k_cache_head_stride.to(tl.int64)
+        + page * k_cache_page_stride
+        + page_off * k_cache_tok_stride
+        + kv_head * k_cache_head_stride
     )
     k_scale_base = (
         key_scales_ptr
-        + page * k_scale_page_stride.to(tl.int64)
-        + page_off * k_scale_tok_stride.to(tl.int64)
-        + kv_head * k_scale_head_stride.to(tl.int64)
+        + page * k_scale_page_stride
+        + page_off * k_scale_tok_stride
+        + kv_head * k_scale_head_stride
     )
     for group in tl.static_range(HEAD_DIM // GROUP):
-        x = tl.load(k_src_base + group * GROUP + cols).to(tl.float32)
+        x = tl.load(
+            k_src_base + group * GROUP + cols, eviction_policy="evict_first"
+        ).to(tl.float32)
         amax = tl.maximum(
             tl.reduce(tl.abs(x), axis=0, combine_fn=_max_propagate_nan),
             amax_floor_f32,
@@ -114,28 +124,27 @@ def _write_fp8_block128_kv_kernel(
         tl.store(
             k_dst_base + group * GROUP + cols,
             quant.to(tl.uint8, bitcast=True),
+            eviction_policy="evict_first",
         )
         tl.store(k_scale_base + group, scale)
 
-    v_src_base = (
-        value_ptr
-        + token * value_tok_stride.to(tl.int64)
-        + kv_head * value_head_stride.to(tl.int64)
-    )
+    v_src_base = value_ptr + token * value_tok_stride + kv_head * value_head_stride
     v_dst_base = (
         value_cache_u8_ptr
-        + page * v_cache_page_stride.to(tl.int64)
-        + page_off * v_cache_tok_stride.to(tl.int64)
-        + kv_head * v_cache_head_stride.to(tl.int64)
+        + page * v_cache_page_stride
+        + page_off * v_cache_tok_stride
+        + kv_head * v_cache_head_stride
     )
     v_scale_base = (
         value_scales_ptr
-        + page * v_scale_page_stride.to(tl.int64)
-        + page_off * v_scale_tok_stride.to(tl.int64)
-        + kv_head * v_scale_head_stride.to(tl.int64)
+        + page * v_scale_page_stride
+        + page_off * v_scale_tok_stride
+        + kv_head * v_scale_head_stride
     )
     for group in tl.static_range(HEAD_DIM // GROUP):
-        x = tl.load(v_src_base + group * GROUP + cols).to(tl.float32)
+        x = tl.load(
+            v_src_base + group * GROUP + cols, eviction_policy="evict_first"
+        ).to(tl.float32)
         amax = tl.maximum(
             tl.reduce(tl.abs(x), axis=0, combine_fn=_max_propagate_nan),
             amax_floor_f32,
@@ -153,6 +162,7 @@ def _write_fp8_block128_kv_kernel(
         tl.store(
             v_dst_base + group * GROUP + cols,
             quant.to(tl.uint8, bitcast=True),
+            eviction_policy="evict_first",
         )
         tl.store(v_scale_base + group, scale)
 
