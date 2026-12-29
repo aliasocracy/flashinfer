@@ -123,27 +123,26 @@ def run_window_attention(
         else _fake_pointer(BFloat16)
     )
     target_device = query.device
-    if target_device.type == "cuda":
-        for name, tensor in (
-            ("key", key),
-            ("value", value),
-            ("history_key", history_key),
-            ("history_value", history_value),
-            ("requests", requests),
-            ("positions", positions),
-            ("starts", starts),
-            ("begins", begins),
-            ("states", states),
-            ("output", output),
-            ("output_gate", output_gate),
-            ("descale", descale),
-            ("scratch", scratch),
-        ):
-            if tensor is not None and tensor.device != target_device:
-                raise ValueError(
-                    f"window attention {name} must be on {target_device}, "
-                    f"got {tensor.device}"
-                )
+    for name, tensor in (
+        ("key", key),
+        ("value", value),
+        ("history_key", history_key),
+        ("history_value", history_value),
+        ("requests", requests),
+        ("positions", positions),
+        ("starts", starts),
+        ("begins", begins),
+        ("states", states),
+        ("output", output),
+        ("output_gate", output_gate),
+        ("descale", descale),
+        ("scratch", scratch),
+    ):
+        if tensor is not None and tensor.device != target_device:
+            raise ValueError(
+                f"window attention {name} must be on {target_device}, "
+                f"got {tensor.device}"
+            )
     with cuda_device_context(target_device):
         stream = current_cuda_stream()
         run_compiled(
@@ -275,13 +274,12 @@ def run_window_stage(
     from cutlass.cute.runtime import from_dlpack
 
     target_device = arguments[0].device
-    if target_device.type == "cuda":
-        for idx, tensor in enumerate(arguments[1:], start=1):
-            if tensor.device != target_device:
-                raise ValueError(
-                    f"window stage argument[{idx}] must be on {target_device}, "
-                    f"got {tensor.device}"
-                )
+    for idx, tensor in enumerate(arguments[1:], start=1):
+        if tensor.device != target_device:
+            raise ValueError(
+                f"window stage argument[{idx}] must be on {target_device}, "
+                f"got {tensor.device}"
+            )
     converted = []
     for tensor, (_, dtype) in zip(
         arguments, _window_stage_operands(history_dtype), strict=True

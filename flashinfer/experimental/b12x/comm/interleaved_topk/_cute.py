@@ -1349,17 +1349,16 @@ def compile_interleaved_topk_slots(world: int, device_ordinal: int = 0):
     """Compile the pure CuTeDSL interleaved top-2048 slot selector for ``world``."""
     import torch
 
-    if isinstance(device_ordinal, bool):
+    if (
+        isinstance(device_ordinal, bool)
+        or not isinstance(device_ordinal, int)
+        or device_ordinal < 0
+    ):
         raise ValueError(
             "interleaved_topk_slots requires a non-negative integer device_ordinal, "
             f"got {device_ordinal!r}"
         )
-    ordinal = int(device_ordinal)
-    if ordinal < 0:
-        raise ValueError(
-            "interleaved_topk_slots requires a non-negative integer device_ordinal, "
-            f"got {ordinal}"
-        )
+    ordinal = device_ordinal
     expected_device = torch.device("cuda", ordinal)
     world = int(world)
     launch = InterleavedTopKSlotsLaunch(world)
@@ -1422,7 +1421,7 @@ def compile_interleaved_topk_slots(world: int, device_ordinal: int = 0):
             launch_stream = current_cuda_stream()
             require_min_compute_sms(
                 int(ids.size(0)),
-                device=expected_device if ids.device.type == "cuda" else ids.device,
+                device=ids.device,
                 stream=launch_stream,
                 owner="PCIe interleaved_topk_slots",
             )

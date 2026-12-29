@@ -16,11 +16,12 @@ def _rot_scales_dummy(device: torch.device) -> torch.Tensor:
     const_expr-gated kernel; keeps one compiled signature across all layouts)."""
     from b12x._lib.device_constants import get_device_constant
 
-    return get_device_constant(
-        _ROT_SCALES_DUMMY_CONSTANT,
-        device,
-        lambda dev, alloc: alloc((1,), dtype=torch.float16, device=dev).zero_(),
-    )
+    with cuda_device_context(device):
+        return get_device_constant(
+            _ROT_SCALES_DUMMY_CONSTANT,
+            device,
+            lambda dev, alloc: alloc((1,), dtype=torch.float16, device=dev).zero_(),
+        )
 
 
 def _get_c_tmp(

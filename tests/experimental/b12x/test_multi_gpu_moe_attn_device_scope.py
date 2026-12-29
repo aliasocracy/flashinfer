@@ -198,6 +198,45 @@ def test_w4a16_get_c_tmp_scopes_capture_check_and_allocation(
     assert capture_queries == [1]
     assert active[0] == 0
 
+    # Sibling _rot_scales_dummy also scopes get_device_constant capture checks to device.
+    from b12x._lib.device_constants import clear_device_constants
+
+    sync_events: list[tuple[int, torch.device]] = []
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda dev=None: SimpleNamespace(
+            synchronize=lambda: sync_events.append(
+                (active[0], torch.device(dev) if dev is not None else dev1)
+            )
+        ),
+    )
+
+    clear_device_constants(name=buffers._ROT_SCALES_DUMMY_CONSTANT)
+    try:
+        capturing[0] = True
+        capturing[1] = False
+        capture_queries.clear()
+        rot_dummy = buffers._rot_scales_dummy(dev1)
+        assert rot_dummy.device == dev1
+        assert capture_queries and all(q == 1 for q in capture_queries)
+        assert sync_events == [(1, dev1)]
+        assert active[0] == 0
+
+        clear_device_constants(name=buffers._ROT_SCALES_DUMMY_CONSTANT)
+        capturing[0] = False
+        capturing[1] = True
+        capture_queries.clear()
+        with pytest.raises(
+            RuntimeError, match="not initialized for CUDA graph capture"
+        ):
+            buffers._rot_scales_dummy(dev1)
+        assert capture_queries == [1]
+        assert active[0] == 0
+    finally:
+        clear_device_constants(name=buffers._ROT_SCALES_DUMMY_CONSTANT)
+
 
 def test_isoindex_gauge_scopes_capture_check_and_stays_cutlass_free(
     monkeypatch: pytest.MonkeyPatch,
@@ -347,6 +386,28 @@ def test_window_contract_scopes_attention_and_stage_launches(
             scratch=scratch1,
         )
 
+    # Reject mixed CPU anchor + CUDA operand symmetrically.
+    cpu_q = torch.zeros((2, 4, 64), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="key must be on cpu"):
+        mod.run_window_attention(
+            {"attention": "attn_prog"},
+            splits=1,
+            query=cpu_q,
+            key=k1,
+            value=v1,
+            history_key=hk1,
+            history_value=hv1,
+            requests=req1,
+            positions=pos1,
+            starts=starts1,
+            begins=begins1,
+            states=states1,
+            output=out1,
+            output_gate=None,
+            descale=desc1,
+            scratch=scratch1,
+        )
+
     # run_window_stage scopes to arguments[0].device and rejects cross-device arguments.
     import cutlass.cute.runtime as cute_runtime
 
@@ -381,17 +442,28 @@ def test_window_contract_scopes_attention_and_stage_launches(
     with pytest.raises(ValueError, match="argument\\[10\\] must be on cuda:1"):
         mod.run_window_stage("stage_prog", bad_stage_args, history_dtype="bfloat16")
 
+    cpu_anchor_stage_args = (
+        torch.zeros((4, 8, 2, 64), dtype=torch.bfloat16),
+        *stage_args[1:],
+    )
+    with pytest.raises(ValueError, match="argument\\[1\\] must be on cpu"):
+        mod.run_window_stage(
+            "stage_prog", cpu_anchor_stage_args, history_dtype="bfloat16"
+        )
+
 
 def test_contiguous_attention_scopes_compile_and_forward_launches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from b12x._lib.device_constants import clear_device_constants
     from b12x.attention._shared.contiguous import api
 
-    active, _capturing, streams, _capture_queries = _install_two_ordinal_env(
-        monkeypatch, api
+    active, capturing, streams, capture_queries = _install_two_ordinal_env(
+        monkeypatch, api, capturing_by_ordinal={0: True, 1: False}
     )
     compile_events: list[tuple[int, int]] = []
     launch_events: list[tuple[int, int]] = []
+    sync_events: list[tuple[int, torch.device]] = []
 
     def fake_compile(_launch, *args, **_kwargs):
         compile_events.append((active[0], int(args[-1])))
@@ -401,16 +473,53 @@ def test_contiguous_attention_scopes_compile_and_forward_launches(
 
         return raw
 
+    def fake_empty(shape, *, dtype=torch.float32, device=None):
+        if device is not None and torch.device(device).type == "cuda":
+            return _FakeCudaTensor.from_cpu(
+                torch.zeros(shape, dtype=dtype), torch.device(device)
+            )
+        return torch.zeros(shape, dtype=dtype)
+
     monkeypatch.setattr(api, "b12x_compile", fake_compile)
     monkeypatch.setattr(api, "get_l2_cache_size", lambda _dev=None: 24 << 20)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda dev=None: SimpleNamespace(
+            synchronize=lambda: sync_events.append(
+                (
+                    active[0],
+                    torch.device(dev)
+                    if dev is not None
+                    else torch.device("cuda", active[0]),
+                )
+            )
+        ),
+    )
 
     dev1 = torch.device("cuda", 1)
-    sink1 = _aligned_fake((1,), torch.float32, dev1)
-    monkeypatch.setattr(api, "_attention_sink_placeholder", lambda _idx: sink1)
 
     api.clear_attention_caches()
+    clear_device_constants(name=api._ATTENTION_SINK_PLACEHOLDER_NAME)
     try:
-        # 1. Contiguous forward: _get_attention_plan compiles on GPU 1, forward runs on GPU 1.
+        with pytest.raises(ValueError, match="non-negative integer device_index"):
+            api._compile_attention(
+                (1, 16, 4, 64),
+                (1, 16, 4, 64),
+                (1, 16, 4, 64),
+                torch.bfloat16,
+                False,
+                -1,
+                -1,
+                False,
+                128,
+                128,
+                device_index=1.5,  # type: ignore[arg-type]
+            )
+        # 1. Contiguous forward: _get_attention_plan compiles on GPU 1, forward materializes
+        # real _attention_sink_placeholder(1) and launches on GPU 1 while ambient GPU 0 is capturing.
         plan0 = api._get_attention_plan(
             (1, 16, 4, 64),
             (1, 16, 4, 64),
@@ -489,9 +598,30 @@ def test_contiguous_attention_scopes_compile_and_forward_launches(
             softmax_scale=0.125,
             attention_sink_bias=None,
         )
+        capture_queries.clear()
         api.b12x_attention_forward(binding=binding)
         assert launch_events == [(1, streams[1])]
+        assert capture_queries and all(q == 1 for q in capture_queries)
+        assert sync_events == [(1, dev1)]
         assert active[0] == 0
+
+        # Opposite capture polarity: ambient GPU 0 idle, target GPU 1 capturing -> cold sink raises.
+        clear_device_constants(name=api._ATTENTION_SINK_PLACEHOLDER_NAME)
+        capturing[0] = False
+        capturing[1] = True
+        capture_queries.clear()
+        with pytest.raises(
+            RuntimeError, match="not initialized for CUDA graph capture"
+        ):
+            api.b12x_attention_forward(binding=binding)
+        assert capture_queries == [1]
+        assert active[0] == 0
+
+        # Restore ambient-capturing / GPU-1-idle for varlen forward test.
+        capturing[0] = True
+        capturing[1] = False
+        clear_device_constants(name=api._ATTENTION_SINK_PLACEHOLDER_NAME)
+        sync_events.clear()
 
         # 2. Varlen forward: _get_varlen_attention_plan compiles on GPU 1, forward runs on GPU 1.
         compile_events.clear()
@@ -537,9 +667,11 @@ def test_contiguous_attention_scopes_compile_and_forward_launches(
         )
         api.b12x_varlen_attention_forward(binding=vbinding)
         assert launch_events == [(1, streams[1])]
+        assert sync_events == [(1, dev1)]
         assert active[0] == 0
     finally:
         api.clear_attention_caches()
+        clear_device_constants(name=api._ATTENTION_SINK_PLACEHOLDER_NAME)
 
 
 def test_compressed_sparse_mla_map_indexed_pages_scopes_device_and_stream(
@@ -654,6 +786,8 @@ def test_interleaved_topk_slots_scopes_compile_and_run_to_device_ordinal(
             _cute.compile_interleaved_topk_slots(4, -1)
         with pytest.raises(ValueError, match="non-negative integer device_ordinal"):
             _cute.compile_interleaved_topk_slots(4, True)
+        with pytest.raises(ValueError, match="non-negative integer device_ordinal"):
+            _cute.compile_interleaved_topk_slots(4, 1.5)  # type: ignore[arg-type]
 
         run_gpu1 = _cute.compile_interleaved_topk_slots(4, 1)
         assert compile_events == [(1, streams[1])]

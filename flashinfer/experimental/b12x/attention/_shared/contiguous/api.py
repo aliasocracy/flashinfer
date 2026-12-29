@@ -193,11 +193,12 @@ _ATTENTION_SINK_PLACEHOLDER_NAME = "contiguous_attention.sink_placeholder"
 def _attention_sink_placeholder(device_index: int) -> torch.Tensor:
     from b12x._lib.device_constants import get_device_constant
 
-    return get_device_constant(
-        _ATTENTION_SINK_PLACEHOLDER_NAME,
-        torch.device("cuda", device_index),
-        lambda dev, alloc: alloc((1,), dtype=torch.float32, device=dev).zero_(),
-    )
+    with cuda_device_context(device_index):
+        return get_device_constant(
+            _ATTENTION_SINK_PLACEHOLDER_NAME,
+            torch.device("cuda", device_index),
+            lambda dev, alloc: alloc((1,), dtype=torch.float32, device=dev).zero_(),
+        )
 
 
 def _attention_sink_placeholder_resident(device_index: int) -> torch.Tensor | None:
@@ -1167,9 +1168,9 @@ def _compile_device_context_key(
     **_kwargs,
 ) -> int | None:
     if device_index is not None:
-        if isinstance(device_index, bool):
+        if isinstance(device_index, bool) or not isinstance(device_index, int):
             return None
-        return int(device_index)
+        return device_index
     return int(torch.cuda.current_device()) if torch.cuda.is_available() else None
 
 
@@ -1189,11 +1190,14 @@ def _compile_attention(
     device_index: int | None = None,
 ):
     if device_index is not None:
-        if isinstance(device_index, bool) or int(device_index) < 0:
+        if (
+            isinstance(device_index, bool)
+            or not isinstance(device_index, int)
+            or device_index < 0
+        ):
             raise ValueError(
                 f"expected non-negative integer device_index, got {device_index!r}"
             )
-        device_index = int(device_index)
     cutlass_dtype = _torch_to_cutlass_dtype(dtype)
     launch = _AttentionForwardLaunch(
         q_shape=q_shape,
@@ -1265,11 +1269,14 @@ def _compile_varlen_attention(
     device_index: int | None = None,
 ):
     if device_index is not None:
-        if isinstance(device_index, bool) or int(device_index) < 0:
+        if (
+            isinstance(device_index, bool)
+            or not isinstance(device_index, int)
+            or device_index < 0
+        ):
             raise ValueError(
                 f"expected non-negative integer device_index, got {device_index!r}"
             )
-        device_index = int(device_index)
     if l2_cache_size is None:
         resolved_l2_cache_size = int(get_l2_cache_size(device_index))
     else:
