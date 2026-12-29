@@ -743,7 +743,7 @@ def test_compile_keys_and_lowering_wire_extend_overrides(
     ) = captured_specs
     for _, spec in captured_specs:
         assert spec.kernel_id == "attention.paged.forward"
-        assert spec.version == 34
+        assert spec.version == 35
 
     assert (k_n16.traits.cta_tile_kv, k_n32.traits.cta_tile_kv) == (16, 32)
     assert spec_n16.hash_key != spec_n32.hash_key

@@ -1815,7 +1815,7 @@ def paged_attention_forward(
         forward_args.extend((relative_bias_factors_arg, relative_bias_projection_arg))
     forward_spec = KernelCompileSpec.from_key(
         "attention.paged.forward",
-        34,
+        35,
         tuple(forward_cache_key),
         labels=tuple(cache_key_labels),
     )

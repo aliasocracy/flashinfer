@@ -67,7 +67,7 @@ from b12x._lib.intrinsics.memory import (
 )
 
 from ._selected_forward_config import SELECTION_WIDTH
-from .forward_paged import _max_nan_f32, _pv_bf16_pair_mask
+from .forward_paged import _max_nan_f32, _paged_kv_l2_policy, _pv_bf16_pair_mask
 from .traits import PagedForwardTraits
 from ._controls import paged_control
 
@@ -5279,6 +5279,11 @@ class PagedForwardKernel:
         mKTmaDescFlat = cute.flatten(mKTmaDescPtrs)
         mVTmaDescFlat = cute.flatten(mVTmaDescPtrs)
         if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
+            kv_l2_policy = (
+                _paged_kv_l2_policy(packed_qo_len, Int32(self.traits.cta_tile_q))
+                if const_expr(not self.use_paged_kv_tma_fp8_raw_issue)
+                else Int64(0)
+            )
             mKCacheTHead = (
                 mKCacheT[None, None, kv_head_idx, None]
                 if const_expr(not self.use_paged_kv_tma_fp8_raw_issue)
@@ -5321,21 +5326,41 @@ class PagedForwardKernel:
                     else None
                 )
                 load_K_tma0, _, _ = cute_copy.tma_get_copy_fn(
-                    tma_atom_K, 0, cute.make_layout(1), gKTma0, sKPlane0
+                    tma_atom_K,
+                    0,
+                    cute.make_layout(1),
+                    gKTma0,
+                    sKPlane0,
+                    cache_policy=kv_l2_policy,
                 )
                 load_K_tma1, _, _ = cute_copy.tma_get_copy_fn(
-                    tma_atom_K, 0, cute.make_layout(1), gKTma1, sKPlane1
+                    tma_atom_K,
+                    0,
+                    cute.make_layout(1),
+                    gKTma1,
+                    sKPlane1,
+                    cache_policy=kv_l2_policy,
                 )
                 load_K_tma2, _, _ = (
                     cute_copy.tma_get_copy_fn(
-                        tma_atom_K, 0, cute.make_layout(1), gKTma2, sKPlane2
+                        tma_atom_K,
+                        0,
+                        cute.make_layout(1),
+                        gKTma2,
+                        sKPlane2,
+                        cache_policy=kv_l2_policy,
                     )
                     if const_expr(self.kv_tma_plane_count > 2)
                     else (None, None, None)
                 )
                 load_K_tma3, _, _ = (
                     cute_copy.tma_get_copy_fn(
-                        tma_atom_K, 0, cute.make_layout(1), gKTma3, sKPlane3
+                        tma_atom_K,
+                        0,
+                        cute.make_layout(1),
+                        gKTma3,
+                        sKPlane3,
+                        cache_policy=kv_l2_policy,
                     )
                     if const_expr(self.kv_tma_plane_count > 2)
                     else (None, None, None)
@@ -5391,21 +5416,41 @@ class PagedForwardKernel:
                     else None
                 )
                 load_V_tma0, _, _ = cute_copy.tma_get_copy_fn(
-                    tma_atom_V, 0, cute.make_layout(1), gVTma0, sVPlane0
+                    tma_atom_V,
+                    0,
+                    cute.make_layout(1),
+                    gVTma0,
+                    sVPlane0,
+                    cache_policy=kv_l2_policy,
                 )
                 load_V_tma1, _, _ = cute_copy.tma_get_copy_fn(
-                    tma_atom_V, 0, cute.make_layout(1), gVTma1, sVPlane1
+                    tma_atom_V,
+                    0,
+                    cute.make_layout(1),
+                    gVTma1,
+                    sVPlane1,
+                    cache_policy=kv_l2_policy,
                 )
                 load_V_tma2, _, _ = (
                     cute_copy.tma_get_copy_fn(
-                        tma_atom_V, 0, cute.make_layout(1), gVTma2, sVPlane2
+                        tma_atom_V,
+                        0,
+                        cute.make_layout(1),
+                        gVTma2,
+                        sVPlane2,
+                        cache_policy=kv_l2_policy,
                     )
                     if const_expr(self.kv_tma_plane_count > 2)
                     else (None, None, None)
                 )
                 load_V_tma3, _, _ = (
                     cute_copy.tma_get_copy_fn(
-                        tma_atom_V, 0, cute.make_layout(1), gVTma3, sVPlane3
+                        tma_atom_V,
+                        0,
+                        cute.make_layout(1),
+                        gVTma3,
+                        sVPlane3,
+                        cache_policy=kv_l2_policy,
                     )
                     if const_expr(self.kv_tma_plane_count > 2)
                     else (None, None, None)
