@@ -74,6 +74,15 @@ def _geometry(query):
     return channels, length, length + query.max_speculative_tokens, block_h
 
 
+def _compile_query_payload(query: PleQuery) -> FrozenMapping:
+    """Canonicalize runtime capacity fields ignored by ``compile_layer``."""
+    payload = {name: getattr(query, name) for name in PleQuery.__dataclass_fields__}
+    payload["max_tokens"] = 1
+    payload["max_seqs"] = 1
+    payload["max_state_slots"] = 1
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
 def compile_layer(query_payload, config_payload, ordinal):
     from . import _kernels as kernels
@@ -425,18 +434,17 @@ def make_plan(caps: LayerCaps, *, invocation, override):
         **dict(invocation),
     )
 
-    # The compile factory receives the full declared query; the selection
-    # key omits the pool's state slot count.
-    query_payload = {
-        name: getattr(query, name) for name in PleQuery.__dataclass_fields__
-    }
+    # Canonicalize runtime capacity fields that only affect launch grids and
+    # scratch sizing so capacity buckets share one CompileJob and program cache
+    # entry; _PleState retains the uncanonicalized query for runtime checks.
+    compile_payload = _compile_query_payload(query)
 
     def compile_jobs(config, device):
         return (
             CompileJob.create(
                 "b12x.sequence.ple._preparation:compile_layer",
-                query_payload,
-                config.to_dict(),
+                compile_payload,
+                FrozenMapping(config.to_dict()),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -448,7 +456,7 @@ def make_plan(caps: LayerCaps, *, invocation, override):
 
     def materialize(selection, device):
         programs = compile_layer(
-            query_payload, selection.config.to_dict(), device.ordinal
+            compile_payload, FrozenMapping(selection.config.to_dict()), device.ordinal
         )
         load_programs(programs)
         return _PleState(
