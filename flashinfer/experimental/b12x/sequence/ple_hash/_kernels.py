@@ -62,7 +62,7 @@ def _source_token(
     history_offset = request.to(tl.int64) * (MAX_ORDER - 1) + history_index.to(tl.int64)
     history_value = tl.load(
         committed_history_ptr + history_offset,
-        mask=live & ~from_query & (history_index >= 0),
+        mask=live & ~from_query & (request >= 0) & (history_index >= 0),
         other=eos_token_id,
     ).to(tl.int64)
     return tl.where(from_query, query_value, history_value)

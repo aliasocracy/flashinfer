@@ -1209,7 +1209,12 @@ class _PackedRecurrentQwenKernel:
             start = query_start_loc[request].to(Int32)
             end = query_start_loc[request + Int32(1)].to(Int32)
             if end > start:
-                accepted_column = num_accepted_tokens[request].to(Int32) - Int32(1)
+                accepted_column = cutlass.min(
+                    cutlass.max(
+                        num_accepted_tokens[request].to(Int32) - Int32(1), Int32(0)
+                    ),
+                    Int32(max(self.state_index_columns - 1, 0)),
+                )
                 source_index_offset = (
                     request.to(Int64) * state_index_request_stride
                     + accepted_column.to(Int64) * state_index_column_stride
@@ -1603,7 +1608,7 @@ def _compile(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "sequence.gdn_decode.packed_recurrent_qwen",
-            4,
+            5,
             key[1:],
         ),
     )

@@ -54,7 +54,7 @@ def _hash_vec(
     req = tl.load(request_ids + t, mask=in_bounds, other=-1)
     live = in_bounds & (t < nt) & (req >= 0)
     start = tl.load(starts + req, mask=live, other=0)
-    slot = tl.load(slots + req, mask=live, other=0)
+    slot = tl.load(slots + req, mask=live, other=-1)
     q_rel = t - start
 
     blocked = tl.full((BLOCK_T,), False, tl.int1)

@@ -72,7 +72,10 @@ def _packed_sequential_kda_decode_kernel(
     end = tl.load(query_start_loc + request + 1).to(tl.int32)
     if end <= start:
         return
-    accepted_column = tl.load(num_accepted_tokens + request).to(tl.int32) - 1
+    accepted_column = tl.minimum(
+        tl.maximum(tl.load(num_accepted_tokens + request).to(tl.int32), 1) - 1,
+        tl.maximum(state_index_columns - 1, 0),
+    )
     source_idx = tl.load(
         state_indices
         + request.to(tl.int64) * stride_indices_request
