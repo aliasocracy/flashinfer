@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -20,11 +21,18 @@ def _require_cuda_device() -> torch.device:
 
 
 class _FakeArena:
-    def __init__(self, nbytes: int, *, ptr: int = 0x100000, is_cuda: bool = True):
+    def __init__(
+        self,
+        nbytes: int,
+        *,
+        ptr: int = 0x100000,
+        is_cuda: bool = True,
+        ordinal: int = 0,
+    ):
         self._nbytes = nbytes
         self._ptr = ptr
         self.is_cuda = is_cuda
-        self.device = torch.device("cuda", 0) if is_cuda else torch.device("cpu")
+        self.device = torch.device("cuda", ordinal) if is_cuda else torch.device("cpu")
 
     def numel(self) -> int:
         return self._nbytes
@@ -43,13 +51,18 @@ def _make_fake_cuda(
     max_window: int,
     cur_limit: int = 0,
     has_legacy_stream_attr: bool = False,
+    context_bound: bool = True,
+    fail_push: bool = False,
+    expected_ordinal: int = 0,
 ):
-    calls: dict[str, list[object]] = {"set_limit": [], "set_attr": []}
+    calls: dict[str, list[object]] = {"set_limit": [], "set_attr": [], "ctx_ops": []}
     ctx_limit = [cur_limit]
+    bound = [context_bound]
 
     class _CUresult:
         CUDA_SUCCESS = 0
         CUDA_ERROR_INVALID_VALUE = 1
+        CUDA_ERROR_INVALID_CONTEXT = 201
 
     class _CUlimit:
         CU_LIMIT_PERSISTING_L2_CACHE_SIZE = 7
@@ -64,10 +77,10 @@ def _make_fake_cuda(
         CU_ACCESS_PROPERTY_STREAMING = 2
 
     class _CUstreamAttrID:
-        CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW = 1
+        CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW = 202
 
     if has_legacy_stream_attr:
-        _CUstreamAttrID.CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW = 1  # type: ignore[attr-defined]
+        _CUstreamAttrID.CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW = 101  # type: ignore[attr-defined]
 
     class _Window:
         base_ptr = 0
@@ -81,10 +94,36 @@ def _make_fake_cuda(
             self.accessPolicyWindow = _Window()
 
     def cuCtxGetDevice():
+        if not bound[0]:
+            return (_CUresult.CUDA_ERROR_INVALID_CONTEXT, -1)
+        return (_CUresult.CUDA_SUCCESS, expected_ordinal)
+
+    def cuDeviceGet(ordinal):
+        calls["ctx_ops"].append(("device_get", ordinal))
+        return (_CUresult.CUDA_SUCCESS, ordinal)
+
+    def cuDevicePrimaryCtxRetain(cu_dev):
+        calls["ctx_ops"].append(("retain", cu_dev))
+        return (_CUresult.CUDA_SUCCESS, 0xC700 + int(cu_dev))
+
+    def cuCtxPushCurrent(ctx):
+        calls["ctx_ops"].append(("push", ctx))
+        if fail_push:
+            return (_CUresult.CUDA_ERROR_INVALID_CONTEXT,)
+        bound[0] = True
+        return (_CUresult.CUDA_SUCCESS,)
+
+    def cuCtxPopCurrent():
+        calls["ctx_ops"].append(("pop",))
+        bound[0] = False
         return (_CUresult.CUDA_SUCCESS, 0)
 
+    def cuDevicePrimaryCtxRelease(cu_dev):
+        calls["ctx_ops"].append(("release", cu_dev))
+        return (_CUresult.CUDA_SUCCESS,)
+
     def cuDeviceGetAttribute(attr, dev):
-        assert dev == 0
+        assert dev == expected_ordinal
         if attr == _CUdevice_attribute.CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE:
             return (_CUresult.CUDA_SUCCESS, l2_bytes)
         if attr == _CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE:
@@ -98,10 +137,14 @@ def _make_fake_cuda(
 
     def cuCtxGetLimit(limit):
         assert limit == _CUlimit.CU_LIMIT_PERSISTING_L2_CACHE_SIZE
+        if not bound[0]:
+            return (_CUresult.CUDA_ERROR_INVALID_CONTEXT, 0)
         return (_CUresult.CUDA_SUCCESS, ctx_limit[0])
 
     def cuCtxSetLimit(limit, value):
         assert limit == _CUlimit.CU_LIMIT_PERSISTING_L2_CACHE_SIZE
+        if not bound[0]:
+            return (_CUresult.CUDA_ERROR_INVALID_CONTEXT,)
         if value > max_persist:
             return (_CUresult.CUDA_ERROR_INVALID_VALUE,)
         ctx_limit[0] = int(value)
@@ -109,6 +152,8 @@ def _make_fake_cuda(
         return (_CUresult.CUDA_SUCCESS,)
 
     def cuStreamSetAttribute(stream, attr_id, attr_val):
+        if not bound[0]:
+            return (_CUresult.CUDA_ERROR_INVALID_CONTEXT,)
         win = attr_val.accessPolicyWindow
         if win.num_bytes > max_window:
             return (_CUresult.CUDA_ERROR_INVALID_VALUE,)
@@ -133,6 +178,11 @@ def _make_fake_cuda(
         CUstreamAttrID=_CUstreamAttrID,
         CUstreamAttrValue=_CUstreamAttrValue,
         cuCtxGetDevice=cuCtxGetDevice,
+        cuDeviceGet=cuDeviceGet,
+        cuDevicePrimaryCtxRetain=cuDevicePrimaryCtxRetain,
+        cuCtxPushCurrent=cuCtxPushCurrent,
+        cuCtxPopCurrent=cuCtxPopCurrent,
+        cuDevicePrimaryCtxRelease=cuDevicePrimaryCtxRelease,
         cuDeviceGetAttribute=cuDeviceGetAttribute,
         cuCtxGetLimit=cuCtxGetLimit,
         cuCtxSetLimit=cuCtxSetLimit,
@@ -192,17 +242,81 @@ def test_configure_l2_persistence_clamps_budget_and_uses_launch_attr_cpu(
 
     expected_bytes = expected_mib << 20
     assert calls["set_limit"] == [expected_bytes]
+    assert calls["ctx_ops"] == []
     assert len(calls["set_attr"]) == 1
     stream, attr_id, base_ptr, num_bytes, hit_ratio, hit_prop, miss_prop = calls[
         "set_attr"
     ][0]
     assert stream == 99
-    assert attr_id == fake_cuda.CUstreamAttrID.CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW
+    assert attr_id == 202
     assert base_ptr == 0xBEEF00
     assert num_bytes == expected_bytes
     assert hit_ratio == 1.0
     assert hit_prop == fake_cuda.CUaccessProperty.CU_ACCESS_PROPERTY_PERSISTING
     assert miss_prop == fake_cuda.CUaccessProperty.CU_ACCESS_PROPERTY_STREAMING
+
+
+def test_configure_l2_persistence_prefers_legacy_stream_attr_when_present_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_cuda, calls = _make_fake_cuda(
+        l2_bytes=24 << 20,
+        max_persist=18 << 20,
+        max_window=128 << 20,
+        has_legacy_stream_attr=True,
+    )
+    monkeypatch.setattr(layer_mod, "cuda", fake_cuda)
+    monkeypatch.setattr(layer_mod.torch.cuda, "device", lambda _d: nullcontext())
+    monkeypatch.setattr(
+        layer_mod, "cuda_stream_from_int_or_current", lambda _s, _d=None: 5
+    )
+
+    assert configure_l2_persistence(_FakeArena(12 << 20)) is True  # type: ignore[arg-type]
+    assert calls["set_attr"][0][1] == 101
+
+
+@pytest.mark.parametrize("fail_push", [False, True])
+def test_configure_l2_persistence_binds_and_releases_primary_ctx_on_unbound_thread_cpu(
+    monkeypatch: pytest.MonkeyPatch, fail_push: bool
+) -> None:
+    fake_cuda, calls = _make_fake_cuda(
+        l2_bytes=24 << 20,
+        max_persist=18 << 20,
+        max_window=128 << 20,
+        context_bound=False,
+        fail_push=fail_push,
+        expected_ordinal=2,
+    )
+    monkeypatch.setattr(layer_mod, "cuda", fake_cuda)
+    monkeypatch.setattr(layer_mod.torch.cuda, "device", lambda _d: nullcontext())
+    monkeypatch.setattr(
+        layer_mod, "cuda_stream_from_int_or_current", lambda _s, _d=None: 77
+    )
+
+    arena = _FakeArena(48 << 20, ordinal=2)
+    result = configure_l2_persistence(arena, stream=12345)  # type: ignore[arg-type]
+    if fail_push:
+        assert result is False
+        assert calls["ctx_ops"] == [
+            ("device_get", 2),
+            ("retain", 2),
+            ("push", 0xC702),
+            ("release", 2),
+        ]
+        assert calls["set_limit"] == []
+        assert calls["set_attr"] == []
+    else:
+        assert result is True
+        assert calls["ctx_ops"] == [
+            ("device_get", 2),
+            ("retain", 2),
+            ("push", 0xC702),
+            ("pop",),
+            ("release", 2),
+        ]
+        assert calls["set_limit"] == [6 << 20]
+        assert calls["set_attr"][0][0] == 77
+        assert calls["set_attr"][0][3] == 6 << 20
 
 
 def test_configure_l2_persistence_preserves_higher_context_limit_and_handles_unsupported_cpu(
@@ -225,6 +339,14 @@ def test_configure_l2_persistence_preserves_higher_context_limit_and_handles_uns
     assert calls["set_limit"] == []
     assert calls["set_attr"][0][3] == 4 << 20
 
+    # Cross-device stream must fail before mutating arena.device's context limit.
+    other_stream = SimpleNamespace(device=torch.device("cuda", 1), cuda_stream=88)
+    assert (
+        configure_l2_persistence(_FakeArena(4 << 20, ordinal=0), stream=other_stream)  # type: ignore[arg-type]
+        is False
+    )
+    assert calls["set_limit"] == []
+
     # Unsupported hardware (max_persist == 0) returns False without calling cuCtxSetLimit.
     fake_no_hw, calls_no_hw = _make_fake_cuda(
         l2_bytes=24 << 20, max_persist=0, max_window=128 << 20
@@ -240,7 +362,7 @@ def test_configure_l2_persistence_preserves_higher_context_limit_and_handles_uns
 
 
 def test_configure_l2_persistence_live_cuda_readback_gpu() -> None:
-    """Verify real CUDA driver persistence limit and stream accessPolicyWindow readback."""
+    """Verify live driver limit, stream readback, and fresh-thread primary-context bind."""
     device = _require_cuda_device()
     import cuda.bindings.driver as cuda
 
@@ -267,40 +389,87 @@ def test_configure_l2_persistence_live_cuda_readback_gpu() -> None:
         if max_persist <= 0 or max_window <= 0:
             pytest.skip("GPU reports no persisting L2 cache support")
 
-        # Default call: pins min(arena, 32 MiB, l2 // 4, max_persist, max_window).
-        assert configure_l2_persistence(arena, stream=stream) is True
-        expected_default = min(
-            arena.numel(),
-            layer_mod._L2_PERSIST_DEFAULT_BYTES,
-            l2_bytes // 4,
-            max_persist,
-            max_window,
-        )
-        st_lim, cur_limit = cuda.cuCtxGetLimit(
+        st_orig, orig_limit = cuda.cuCtxGetLimit(
             cuda.CUlimit.CU_LIMIT_PERSISTING_L2_CACHE_SIZE
         )
-        assert st_lim == cuda.CUresult.CUDA_SUCCESS
-        assert int(cur_limit) >= expected_default
-        st_attr, attr_val = cuda.cuStreamGetAttribute(
-            cuda.CUstream(stream.cuda_stream),
-            layer_mod._access_policy_window_attr_id(),
-        )
-        assert st_attr == cuda.CUresult.CUDA_SUCCESS
-        win = attr_val.accessPolicyWindow
-        assert int(win.base_ptr) == int(arena.data_ptr())
-        assert int(win.num_bytes) == expected_default
-        assert win.hitProp == cuda.CUaccessProperty.CU_ACCESS_PROPERTY_PERSISTING
-        assert win.missProp == cuda.CUaccessProperty.CU_ACCESS_PROPERTY_STREAMING
+        assert st_orig == cuda.CUresult.CUDA_SUCCESS
+        try:
+            # Default call: pins min(arena, 32 MiB, l2 // 4, max_persist, max_window).
+            assert configure_l2_persistence(arena, stream=stream) is True
+            expected_default = min(
+                arena.numel(),
+                layer_mod._L2_PERSIST_DEFAULT_BYTES,
+                l2_bytes // 4,
+                max_persist,
+                max_window,
+            )
+            st_lim, cur_limit = cuda.cuCtxGetLimit(
+                cuda.CUlimit.CU_LIMIT_PERSISTING_L2_CACHE_SIZE
+            )
+            assert st_lim == cuda.CUresult.CUDA_SUCCESS
+            assert int(cur_limit) >= expected_default
+            st_attr, attr_val = cuda.cuStreamGetAttribute(
+                cuda.CUstream(stream.cuda_stream),
+                layer_mod._access_policy_window_attr_id(),
+            )
+            assert st_attr == cuda.CUresult.CUDA_SUCCESS
+            win = attr_val.accessPolicyWindow
+            assert int(win.base_ptr) == int(arena.data_ptr())
+            assert int(win.num_bytes) == expected_default
+            assert win.hitProp == cuda.CUaccessProperty.CU_ACCESS_PROPERTY_PERSISTING
+            assert win.missProp == cuda.CUaccessProperty.CU_ACCESS_PROPERTY_STREAMING
 
-        # Explicit 32 MiB call also succeeds on GPUs with max_persist < 32 MiB (e.g. GB10 18 MiB).
-        assert (
-            configure_l2_persistence(arena, max_persist_bytes=32 << 20, stream=stream)
-            is True
-        )
-        expected_explicit = min(arena.numel(), 32 << 20, max_persist, max_window)
-        st_attr2, attr_val2 = cuda.cuStreamGetAttribute(
-            cuda.CUstream(stream.cuda_stream),
-            layer_mod._access_policy_window_attr_id(),
-        )
-        assert st_attr2 == cuda.CUresult.CUDA_SUCCESS
-        assert int(attr_val2.accessPolicyWindow.num_bytes) == expected_explicit
+            # Fresh OS thread with unbound CUDA primary context + raw stream handle.
+            thread_stream = torch.cuda.Stream(device=device)
+            thread_result: dict[str, object] = {}
+
+            def worker() -> None:
+                st_before, ctx_before = cuda.cuCtxGetCurrent()
+                ok_raw = configure_l2_persistence(
+                    arena, stream=thread_stream.cuda_stream
+                )
+                ok_default = configure_l2_persistence(arena)
+                st_after, ctx_after = cuda.cuCtxGetCurrent()
+                thread_result["st_before"] = st_before
+                thread_result["ctx_before"] = int(ctx_before)
+                thread_result["ok_raw"] = ok_raw
+                thread_result["ok_default"] = ok_default
+                thread_result["st_after"] = st_after
+                thread_result["ctx_after"] = int(ctx_after)
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(timeout=10)
+            assert not t.is_alive()
+            assert thread_result["st_before"] == cuda.CUresult.CUDA_SUCCESS
+            assert thread_result["ctx_before"] == 0
+            assert thread_result["ok_raw"] is True
+            assert thread_result["ok_default"] is True
+            assert thread_result["st_after"] == cuda.CUresult.CUDA_SUCCESS
+            assert thread_result["ctx_after"] == 0
+            st_tattr, tattr_val = cuda.cuStreamGetAttribute(
+                cuda.CUstream(thread_stream.cuda_stream),
+                layer_mod._access_policy_window_attr_id(),
+            )
+            assert st_tattr == cuda.CUresult.CUDA_SUCCESS
+            assert int(tattr_val.accessPolicyWindow.base_ptr) == int(arena.data_ptr())
+            assert int(tattr_val.accessPolicyWindow.num_bytes) == expected_default
+
+            # Explicit 32 MiB call also succeeds on GPUs with max_persist < 32 MiB (e.g. GB10 18 MiB).
+            assert (
+                configure_l2_persistence(
+                    arena, max_persist_bytes=32 << 20, stream=stream
+                )
+                is True
+            )
+            expected_explicit = min(arena.numel(), 32 << 20, max_persist, max_window)
+            st_attr2, attr_val2 = cuda.cuStreamGetAttribute(
+                cuda.CUstream(stream.cuda_stream),
+                layer_mod._access_policy_window_attr_id(),
+            )
+            assert st_attr2 == cuda.CUresult.CUDA_SUCCESS
+            assert int(attr_val2.accessPolicyWindow.num_bytes) == expected_explicit
+        finally:
+            cuda.cuCtxSetLimit(
+                cuda.CUlimit.CU_LIMIT_PERSISTING_L2_CACHE_SIZE, int(orig_limit)
+            )
