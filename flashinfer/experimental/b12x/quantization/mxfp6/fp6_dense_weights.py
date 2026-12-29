@@ -76,33 +76,36 @@ _CAPTURE_ASSIGNED: dict[tuple, tuple] = {}
 _CAPTURE_CLAIMED: dict[tuple, list[int]] = {}
 
 
-def _active_capture_id(stream: int) -> int:
-    """Return the CUDA driver's unique capture ID for an active stream capture, or 0."""
-    if not stream:
-        return 0
+def _active_capture_id(stream: int) -> int | None:
+    """Return the non-zero CUDA driver capture ID for an active stream capture, or None."""
+    from cuda.bindings import driver as cuda
+    from b12x._lib.utils.device import _can_query_capture_stream
+
+    raw_stream = _can_query_capture_stream(stream)
+    if raw_stream is None:
+        return None
     try:
-        from cuda.bindings import driver as cuda
+        info = cuda.cuStreamGetCaptureInfo(cuda.CUstream(raw_stream))
     except Exception:
-        return 0
-    try:
-        info = cuda.cuStreamGetCaptureInfo(cuda.CUstream(stream))
-    except Exception:
-        return 0
+        return None
     if (
         not info
         or len(info) < 3
         or info[0] != cuda.CUresult.CUDA_SUCCESS
         or info[1] != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
     ):
-        return 0
-    return int(info[2])
+        return None
+    capture_id = int(info[2])
+    return capture_id if capture_id != 0 else None
 
 
 def _small_m_quant_scratch(m_pad: int, k: int, device: torch.device | str) -> tuple:
-    """Return stream-local decode scratch with capture-stable ownership.
+    """Return stream-local decode scratch with per-capture stable ownership.
 
-    Capture claims a prewarmed eager bucket and fails if none is available;
-    allocation and zero-initialization never occur inside capture.
+    Each distinct CUDA graph capture claims its own unclaimed prewarmed eager
+    bucket and fails closed if none is available or if no active driver capture
+    ID can be queried; allocation and zero-initialization never occur inside
+    capture.
     """
     from b12x.quantization.mxfp6 import allocate_bf16_to_fp6_tma_outputs
 
@@ -118,14 +121,13 @@ def _small_m_quant_scratch(m_pad: int, k: int, device: torch.device | str) -> tu
             capturing = bool(torch.cuda.is_current_stream_capturing())
             # Stream ownership permits independent main and side-stream execution.
             stream = int(torch.cuda.current_stream(target_device).cuda_stream)
-            capture_id = _active_capture_id(stream) if capturing else 0
+            capture_id = _active_capture_id(stream) if capturing else None
     else:
         dev_idx = 0 if target_device.index is None else target_device.index
         capturing = False
         stream = 0
-        capture_id = 0
+        capture_id = None
     key = (target_device.type, dev_idx, stream, m_pad, k)
-    capture_key = (target_device.type, dev_idx, stream, capture_id, m_pad, k)
     bucket_key = (target_device.type, dev_idx, m_pad, k)
     if _PERSISTENT_SCRATCH and not capturing:
         entry = _QUANT_SCRATCH.get(key)
@@ -133,6 +135,12 @@ def _small_m_quant_scratch(m_pad: int, k: int, device: torch.device | str) -> tu
         if entry is not None and id(entry) not in claimed:
             return entry
     if capturing:
+        if capture_id is None or capture_id == 0:
+            raise RuntimeError(
+                "decode quantization cannot claim a scratch bucket during "
+                "CUDA graph capture without a valid active capture ID."
+            )
+        capture_key = (target_device.type, dev_idx, stream, capture_id, m_pad, k)
         assigned = _CAPTURE_ASSIGNED.get(capture_key)
         if assigned is not None:
             return assigned
@@ -149,8 +157,9 @@ def _small_m_quant_scratch(m_pad: int, k: int, device: torch.device | str) -> tu
                 return entry
         raise RuntimeError(
             "decode quantization requires a prewarmed scratch bucket during "
-            "CUDA graph capture. Run an eager forward on each capture stream "
-            "at the required shape before capture."
+            "CUDA graph capture. Each distinct capture claims its own unclaimed "
+            "bucket; run an eager forward at the required shape before each "
+            "capture or prewarm one bucket per distinct capture/stream."
         )
     out = allocate_bf16_to_fp6_tma_outputs(m_pad, k, device=target_device, emit="bytes")
     alpha = torch.zeros(1, dtype=torch.float32, device=target_device)

@@ -62,6 +62,9 @@ def test_capture_claims_eager_bucket_per_stream(monkeypatch):
 
     # "Capture" on the same stream: must claim the eager bucket, not allocate.
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(
+        fdw, "_active_capture_id", lambda s: 1002 if s == side.cuda_stream else 1001
+    )
     claimed = fdw._small_m_quant_scratch(m_pad, k, device)
     assert claimed is eager_entry
     assert len(fdw._QUANT_SCRATCH) == 2
@@ -89,6 +92,7 @@ def test_capture_refuses_unplanned_quant_scratch(monkeypatch):
     import b12x.quantization.mxfp6.fp6_dense_weights as fdw
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(fdw, "_active_capture_id", lambda _s: 1001)
     with pytest.raises(RuntimeError, match="prewarmed scratch bucket"):
         fdw._small_m_quant_scratch(128, 512, torch.device("cuda"))
 
@@ -191,19 +195,24 @@ def test_small_m_quant_scratch_resolves_device_ordinal_and_scopes_capture_check(
             ]
         ),
     )
+
+    def fake_zeros(*a, device=None, **kw):
+        alloc_devices.append(torch.device(device))
+        return orig_zeros(*a, **kw)
+
+    def fake_ones(*a, device=None, **kw):
+        alloc_devices.append(torch.device(device))
+        return orig_ones(*a, **kw)
+
     monkeypatch.setattr(mxfp6_pkg, "allocate_bf16_to_fp6_tma_outputs", fake_alloc)
-    monkeypatch.setattr(
-        torch, "zeros", lambda *a, device=None, **kw: orig_zeros(*a, **kw)
-    )
-    monkeypatch.setattr(
-        torch, "ones", lambda *a, device=None, **kw: orig_ones(*a, **kw)
-    )
+    monkeypatch.setattr(torch, "zeros", fake_zeros)
+    monkeypatch.setattr(torch, "ones", fake_ones)
 
     # Ambient device is 1 (not capturing), while device 0 IS capturing.
     # Passing unindexed torch.device("cuda") must resolve to ordinal 1, NOT 0.
     e1 = fdw._small_m_quant_scratch(128, 512, torch.device("cuda"))
     assert capture_checks_on_device == [1]
-    assert alloc_devices == [torch.device("cuda", 1)]
+    assert alloc_devices == [torch.device("cuda", 1)] * 3
     assert ("cuda", 1, 0x2000, 128, 512) in fdw._QUANT_SCRATCH
     assert all(key[1] == 1 for key in fdw._QUANT_SCRATCH)
 
@@ -288,6 +297,62 @@ def test_small_m_quant_scratch_capture_id_prevents_stream_handle_aba(monkeypatch
     capture_id[0] = 303
     with pytest.raises(RuntimeError, match="prewarmed scratch bucket"):
         fdw._small_m_quant_scratch(128, 512, torch.device("cuda", 0))
+
+
+def test_small_m_quant_scratch_fails_closed_when_capture_id_unavailable(monkeypatch):
+    """Unavailable or zero driver capture IDs fail closed without consuming prewarmed buckets."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    import b12x.quantization.mxfp6 as mxfp6_pkg
+    import b12x.quantization.mxfp6.fp6_dense_weights as fdw
+
+    # Synthetic small stream handles must never dereference libcuda.so.
+    for synthetic in (0, 1, 0x1000, 0xBEEF):
+        assert fdw._active_capture_id(synthetic) is None
+
+    _clear_registries(fdw)
+    capturing = [False]
+    capture_id: list[int | None] = [None]
+
+    @contextmanager
+    def fake_device(_dev):
+        yield
+
+    orig_zeros = torch.zeros
+    orig_ones = torch.ones
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", fake_device)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda _dev=None: SimpleNamespace(cuda_stream=0x20000),
+    )
+    monkeypatch.setattr(fdw, "_active_capture_id", lambda _s: capture_id[0])
+    monkeypatch.setattr(
+        mxfp6_pkg,
+        "allocate_bf16_to_fp6_tma_outputs",
+        lambda m_pad, k, *, device, emit="bytes": SimpleNamespace(id=object()),
+    )
+    monkeypatch.setattr(
+        torch, "zeros", lambda *a, device=None, **kw: orig_zeros(*a, **kw)
+    )
+    monkeypatch.setattr(
+        torch, "ones", lambda *a, device=None, **kw: orig_ones(*a, **kw)
+    )
+
+    prewarmed = fdw._small_m_quant_scratch(128, 512, torch.device("cuda", 0))
+    capturing[0] = True
+    for bad_id in (None, 0):
+        capture_id[0] = bad_id
+        with pytest.raises(RuntimeError, match="valid active capture ID"):
+            fdw._small_m_quant_scratch(128, 512, torch.device("cuda", 0))
+    # Failed capture queries must not assign or consume any prewarmed bucket.
+    assert not fdw._CAPTURE_ASSIGNED
+    assert not fdw._CAPTURE_CLAIMED
+    capturing[0] = False
+    assert fdw._small_m_quant_scratch(128, 512, torch.device("cuda", 0)) is prewarmed
 
 
 @cuda_required

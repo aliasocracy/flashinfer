@@ -47,7 +47,7 @@ _TENSOR_FACTORIES = frozenset(
 # - moe/fused_moe/_impl.py:_W13_NORMALIZED_STORAGES tracks caller-owned weight tensors
 #   already normalized in-place from w31 to w13 (cleared by clear_tp_moe_caches()).
 # - quantization/mxfp6/fp6_dense_weights.py:{_QUANT_SCRATCH,_CAPTURE_ASSIGNED} hold
-#   mutable stream-local decode workspaces claimed per capture stream.
+#   mutable stream-local decode workspaces claimed per capture.
 # - testing/vllm_routing_trace.py:_owners holds opt-in vLLM routing trace buffers.
 _ALLOWED_NON_CONSTANT_TENSOR_DICTS = frozenset(
     {
