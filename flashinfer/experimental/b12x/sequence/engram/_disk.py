@@ -138,7 +138,9 @@ class DiskTable:
                     if not getattr(self, "resident_scales", False):
                         self.scale_bytes = None
             scale_owner = getattr(self, "_scale_owner", None)
-            if scale_owner is not None:
+            if scale_owner is not None and not (
+                cache is not None and getattr(cache, "_cache_used", False)
+            ):
                 try:
                     scale_owner.close()
                 except Exception as exc:

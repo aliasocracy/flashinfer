@@ -547,3 +547,57 @@ def test_engram_disk_table_init_rolls_back_cache_and_scale_owner_on_zero_error(
         "rollback cache error" in note
         for note in getattr(exc_info.value, "__notes__", ())
     )
+
+
+def test_engram_disk_table_close_preserves_resident_scale_on_gpu_drain_failure(
+    monkeypatch,
+) -> None:
+    """Undrained GPU lookup reads resident scale_bytes; never free it on sync failure."""
+    events: list[str] = []
+
+    class _UndrainedCache:
+        def __init__(self, **kwargs):
+            del kwargs
+            self._lock = threading.RLock()
+            self._transaction_thread = None
+            self._cache_used = True
+            self.weight = torch.zeros((48, 256), dtype=torch.uint8)
+            self.scale = None
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            events.append(f"cache:{self.close_calls}")
+            if self.close_calls == 1:
+                raise RuntimeError("gpu drain failed")
+            self._cache_used = False
+
+    def scale_factory(shape, dtype, device):
+        return _FakeAllocation(shape, dtype, device, name="scale_owner", events=events)
+
+    monkeypatch.setattr(disk_table, "DiskRowCache", _UndrainedCache)
+    monkeypatch.setattr(disk_table, "MappedHostAllocation", scale_factory)
+    monkeypatch.setattr(engram_disk, "_require_disk_eager", lambda _dev: None)
+
+    table = DiskTable(_fake_engram_state(resident_scales=True), resident_scales=True)
+
+    with pytest.raises(RuntimeError, match="gpu drain failed"):
+        table.close()
+
+    # GPU drain failed -> resident scale_owner must NOT be freed yet, while table is
+    # operationally closed and teardown remains incomplete for retry.
+    assert events == ["cache:1"]
+    assert table._closed is True
+    assert table._teardown_complete is False
+    assert table._scale_owner is not None
+    assert table._scale_owner.close_calls == 0
+    with pytest.raises(RuntimeError, match="closed"):
+        table.stats()
+
+    # Once GPU drain succeeds on retry, both cache and resident scale_owner close cleanly.
+    table.close()
+    assert events == ["cache:1", "cache:2", "close:scale_owner:1"]
+    assert table._teardown_complete is True
+    assert table._scale_owner is None
+    assert table.weight is None
+    assert table.scale_bytes is None
