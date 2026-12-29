@@ -1,6 +1,6 @@
 """Compile and retain a fused or separate hyperconnection gate invocation."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -12,9 +12,12 @@ from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._tuning import Config, Query, TUNING, projection_query, projection_config
 
 
+_ROW_CAPACITY_INVARIANT_IMPLEMENTATIONS = frozenset({"fused", "simt", "mma", "torch"})
+
+
 def _compile_query_payload(query: Query, config: Config) -> FrozenMapping:
-    payload = TUNING.encode_query(query)
-    if config.implementation == "fused":
+    payload = TUNING.encode_query(replace(query, autotune_effort="default"))
+    if config.implementation in _ROW_CAPACITY_INVARIANT_IMPLEMENTATIONS:
         payload["max_rows"] = 1
     return FrozenMapping(payload)
 
@@ -76,7 +79,7 @@ def compile_gate(query_payload, config_payload, ordinal):
                 STREAMS=q.streams,
                 BLOCK_H=c.gate_block,
                 num_warps=4,
-                grid=(q.max_rows, triton.cdiv(q.hidden_size, c.gate_block)),
+                grid=(1, triton.cdiv(q.hidden_size, c.gate_block)),
             ),
         }
 

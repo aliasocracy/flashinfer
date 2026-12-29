@@ -1048,8 +1048,8 @@ def test_fused_compile_jobs_and_cache_dedup_across_max_rows(monkeypatch):
     assert len(set(fused_jobs)) == 1
     assert fused_jobs[0][0].args[0]["max_rows"] == 1
 
-    # Unfused implementations preserve exact max_rows for compile_gemv.
-    for impl in ("simt", "tc", "torch"):
+    # Row-capacity-invariant separate implementations also canonicalize to max_rows=1.
+    for impl in ("simt", "mma", "torch"):
         sep_cfg = gate.Config(implementation=impl, gate_block=256)
         sep_jobs = [
             prep.plan(
@@ -1058,8 +1058,26 @@ def test_fused_compile_jobs_and_cache_dedup_across_max_rows(monkeypatch):
             )._compile_jobs(sep_cfg, sm121)
             for rows in (4, 64)
         ]
-        assert len(set(sep_jobs)) == 2
-        assert [jobs[0].args[0]["max_rows"] for jobs in sep_jobs] == [4, 64]
+        assert len(set(sep_jobs)) == 1
+        assert sep_jobs[0][0].args[0]["max_rows"] == 1
+        assert sep_jobs[0][0].args[0]["autotune_effort"] == "default"
+
+    # Row-capacity-sensitive implementations (tc, prefill) preserve exact max_rows.
+    for impl in ("tc", "prefill"):
+        dep_cfg = gate.Config(implementation=impl, gate_block=256)
+        dep_jobs = [
+            prep.plan(
+                gate.Query(max_rows=rows, hidden_size=2560, streams=4, rank=320),
+                override=dep_cfg,
+            )._compile_jobs(dep_cfg, sm121)
+            for rows in (4, 64)
+        ]
+        assert len(set(dep_jobs)) == 2
+        assert [jobs[0].args[0]["max_rows"] for jobs in dep_jobs] == [4, 64]
+        assert [jobs[0].args[0]["autotune_effort"] for jobs in dep_jobs] == [
+            "default",
+            "default",
+        ]
 
     # Materialize passes canonical max_rows=1 for fused while preserving live query capacity.
     compile_calls: list[dict] = []
@@ -1148,3 +1166,125 @@ def test_fused_shared_cubin_across_max_rows_matches_reference():
                     workspace=ws_all,
                     plan=plans[1],
                 )
+
+
+def test_effort_capture_tiers_pruning_and_compile_job_invariance(monkeypatch):
+    from b12x.gemm.hyperconnection_gate import _preparation as prep
+    from b12x.gemm.hyperconnection_gate._tuning import TUNING
+    from b12x.preparation import DeviceIdentity
+    from b12x.preparation._efficiency import autotune_effort
+
+    # 1. Effort capture from env var and context manager, plus invalid rejection.
+    monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "default")
+    q_def = gate.Query(max_rows=16, hidden_size=4096, streams=4, rank=320)
+    monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "audit")
+    q_aud = gate.Query(max_rows=16, hidden_size=4096, streams=4, rank=320)
+    assert q_def.autotune_effort == "default"
+    assert q_aud.autotune_effort == "audit"
+    assert TUNING.encode_query(q_def) != TUNING.encode_query(q_aud)
+    with autotune_effort("off"):
+        q_off = gate.Query(max_rows=16, hidden_size=4096, streams=4, rank=320)
+    assert q_off.autotune_effort == "off"
+    monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "invalid")
+    with pytest.raises(ValueError):
+        gate.Query(max_rows=16, hidden_size=4096, streams=4, rank=320)
+    monkeypatch.delenv("B12X_AUTOTUNE_EFFORT", raising=False)
+
+    # 2. autotune_effort does not perturb CompileJob identity.
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    for cfg in (
+        gate.Config(),
+        gate.Config(implementation="simt", rows_per_tile=4, gate_block=256),
+        gate.Config(implementation="tc", gate_block=256),
+        gate.Config(implementation="torch", gate_block=256),
+    ):
+        jobs = [
+            prep.plan(replace(q_def, autotune_effort=eff), override=cfg)._compile_jobs(
+                cfg, gb10
+            )
+            for eff in ("off", "default", "audit")
+        ]
+        assert jobs[0] == jobs[1] == jobs[2]
+        assert jobs[0][0].args[0]["autotune_effort"] == "default"
+
+    # 3. Default effort prunes candidate and unique CompileJob counts while audit
+    #    retains the full legal space across representative buckets.
+    buckets = (1, 16, 64, 256, 2048)
+    default_jobs: set = set()
+    audit_jobs: set = set()
+    for rows in buckets:
+        qd = gate.Query(
+            max_rows=rows,
+            hidden_size=4096,
+            streams=4,
+            rank=320,
+            autotune_effort="default",
+        )
+        qa = replace(qd, autotune_effort="audit")
+        d_cfgs = [cfg for _, cfg in TUNING.choices(qd, gb10)]
+        a_cfgs = [cfg for _, cfg in TUNING.choices(qa, gb10)]
+        assert len(d_cfgs) <= 22, (rows, len(d_cfgs))
+        assert len(a_cfgs) >= 116, (rows, len(a_cfgs))
+        assert set(d_cfgs) < set(a_cfgs)
+        # Non-fused default candidates pin gate_block == 256; audit keeps all blocks.
+        assert {c.gate_block for c in d_cfgs if c.implementation != "fused"} == {256}
+        assert len({c.gate_block for c in a_cfgs if c.implementation != "fused"}) == 8
+        for cfg in d_cfgs:
+            default_jobs.update(prep.plan(qd)._compile_jobs(cfg, gb10))
+        for cfg in a_cfgs:
+            audit_jobs.update(prep.plan(qa)._compile_jobs(cfg, gb10))
+    assert len(default_jobs) <= 40, len(default_jobs)
+    assert len(audit_jobs) >= 120, len(audit_jobs)
+
+    # 4. Explicit override pin outside default efficiency subset remains valid.
+    for pinned_cfg in (
+        gate.Config(implementation="torch", gate_block=64),
+        gate.Config(tile_m=64, tile_h=64, tile_k=32, num_stages=2),
+    ):
+        TUNING.validate_config(q_def, pinned_cfg, gb10)
+        assert pinned_cfg not in {cfg for _, cfg in TUNING.choices(q_def, gb10)}
+        assert pinned_cfg in {cfg for _, cfg in TUNING.choices(q_aud, gb10)}
+        configured = TUNING.configure(q_def, device=gb10, override=pinned_cfg)
+        assert configured.default == configured.pinned == pinned_cfg
+
+
+def test_effort_nested_tiers_and_default_membership_across_devices():
+    from b12x.gemm.hyperconnection_gate._tuning import TUNING
+    from b12x.preparation import DeviceIdentity
+
+    devices = (
+        DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"),
+        DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090"),
+        DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA SM103"),
+        DeviceIdentity("nvidia", (8, 0), 80, "A100-80"),
+        None,
+    )
+    for device in devices:
+        for max_rows in (1, 2, 4, 8, 16, 32, 64, 256, 1024, 2048):
+            for hidden_size, streams, rank in (
+                (64, 1, 32),
+                (256, 8, 128),
+                (512, 4, 32),
+                (2560, 4, 320),
+                (4096, 2, 256),
+                (4096, 4, 320),
+            ):
+                base = gate.Query(
+                    max_rows=max_rows,
+                    hidden_size=hidden_size,
+                    streams=streams,
+                    rank=rank,
+                    autotune_effort="default",
+                )
+                default = TUNING.default_config(base, device)
+                TUNING.validate_config(base, default, device)
+                prev = {default}
+                for eff in ("off", "default", "audit"):
+                    active = replace(base, autotune_effort=eff)
+                    space = TUNING.parameter_space(active, device)
+                    space.validate(TUNING.config_payload(default))
+                    selected = {cfg for _, cfg in TUNING.choices(active, device)}
+                    assert prev <= selected
+                    if eff == "off":
+                        assert selected == {default}
+                    prev = selected
