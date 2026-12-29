@@ -123,6 +123,13 @@ FUSED_GATED_RMSNORM_TUNING = make_fixed_contract(
 )
 
 
+def _compile_query_payload(query: FusedGatedRmsNormNvfp4Query) -> FrozenMapping:
+    """Canonicalize ``max_m`` so capacity buckets share one compiled bundle."""
+    payload = FUSED_GATED_RMSNORM_TUNING.encode_query(query)
+    payload["max_m"] = FUSED_GATED_RMSNORM_NVFP4_MAX_M
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
 def compile_fused_gated_rmsnorm_plan(payload, ordinal):
     q = FusedGatedRmsNormNvfp4Query(**dict(payload))
@@ -172,6 +179,14 @@ class PreparedFusedGatedRmsNormNvfp4:
         weight_offset: float = 0.0,
     ) -> None:
         q = self.query
+        if (
+            isinstance(hidden, torch.Tensor)
+            and hidden.ndim in (2, 3)
+            and int(hidden.shape[0]) > q.max_m
+        ):
+            raise ValueError(
+                f"runtime m={int(hidden.shape[0])} exceeds compiled max_m={q.max_m}"
+            )
         launch_fused_gated_rmsnorm_nvfp4(
             hidden=hidden,
             gate=gate,
@@ -192,7 +207,7 @@ class PreparedFusedGatedRmsNormNvfp4:
             fp64_norm=q.fp64_norm,
             fast_math=q.fast_math,
             use_pdl=q.use_pdl,
-            max_m=q.max_m,
+            max_m=None,
             compiled=self.bundle,
         )
 
@@ -299,20 +314,20 @@ def plan_fused_gated_rmsnorm(
         use_pdl=resolved_pdl,
     )
 
+    compile_payload = _compile_query_payload(query)
+
     def jobs(config, detected):
         return (
             CompileJob.create(
                 "b12x.quantization.nvfp4._fused_gated_rmsnorm_prep:"
                 "compile_fused_gated_rmsnorm_plan",
-                FUSED_GATED_RMSNORM_TUNING.encode_query(query),
+                compile_payload,
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def materialize(selection, detected):
-        bundle = compile_fused_gated_rmsnorm_plan(
-            FUSED_GATED_RMSNORM_TUNING.encode_query(query), detected.ordinal
-        )
+        bundle = compile_fused_gated_rmsnorm_plan(compile_payload, detected.ordinal)
         load_programs(bundle)
         cuda_device = torch.device("cuda", detected.ordinal)
         return attach_programs(
