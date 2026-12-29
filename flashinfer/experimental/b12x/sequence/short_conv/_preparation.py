@@ -108,14 +108,33 @@ def _compile_query_payload(
         payload["max_seqs"] = 1 if query.max_seqs == 1 else 2
         payload["max_tokens"] = min(query.max_tokens, query.max_speculative_tokens + 1)
         payload["max_state_slots"] = 1
+    elif config is not None and config.backend == "triton":
+        # Triton short-conv kernels receive max_seqs, max_tokens, and state_capacity
+        # as unspecialized runtime int32 scalars (or launch grids only), so
+        # max_seqs, max_tokens, and max_state_slots do not specialize cubins.
+        payload["max_seqs"] = 1
+        payload["max_tokens"] = 1
+        payload["max_state_slots"] = 1
     return FrozenMapping(payload)
 
 
-def _state_args(q: ShortConvQuery, block_c: int):
+def _prepare_state_args(q: ShortConvQuery, block_c: int):
     return (
         q.channels,
         q.state_length,
         q.state_capacity,
+        *q.state_strides,
+        q.max_speculative_tokens,
+        q.mode == "decode",
+        q.mode == "mixed",
+        block_c,
+    )
+
+
+def _update_state_args(q: ShortConvQuery, block_c: int):
+    return (
+        q.channels,
+        q.state_length,
         *q.state_strides,
         q.max_speculative_tokens,
         q.mode == "decode",
@@ -318,7 +337,6 @@ def compile_pipeline(payload, config_payload, ordinal):
                 p["num_seqs"],
                 p["num_tokens"],
                 p["request_ids"],
-                q.max_tokens,
                 num_warps=1,
                 grid=(q.max_tokens,),
             ),
@@ -330,7 +348,7 @@ def compile_pipeline(payload, config_payload, ordinal):
                 p["request_is_prefill"],
                 p["num_seqs"],
                 p["gathered_state"],
-                *_state_args(q, c.block_c),
+                *_prepare_state_args(q, c.block_c),
                 num_warps=state_warps,
                 grid=(q.max_seqs, channel_grid),
             ),
@@ -386,7 +404,7 @@ def compile_pipeline(payload, config_payload, ordinal):
                 p["request_is_prefill"],
                 p["num_seqs"],
                 p["conv_state"],
-                *_state_args(q, c.block_c),
+                *_update_state_args(q, c.block_c),
                 q.input_row_stride,
                 num_warps=state_warps,
                 grid=(q.max_seqs, channel_grid),
@@ -958,7 +976,6 @@ class PreparedShortConv:
                 num_seqs,
                 num_tokens,
                 request_ids,
-                q.max_tokens,
             )
             p[1][(q.max_seqs, channels, 1)](
                 conv_state,
@@ -968,7 +985,7 @@ class PreparedShortConv:
                 request_is_prefill,
                 num_seqs,
                 gathered_state,
-                *_state_args(q, c.block_c),
+                *_prepare_state_args(q, c.block_c),
             )
             token_block = c.token_block
             if token_block > 1:
@@ -1020,7 +1037,7 @@ class PreparedShortConv:
                 request_is_prefill,
                 num_seqs,
                 conv_state,
-                *_state_args(q, c.block_c),
+                *_update_state_args(q, c.block_c),
                 q.input_row_stride,
             )
 

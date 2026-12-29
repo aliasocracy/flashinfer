@@ -101,7 +101,6 @@ def compile_layer(query_payload, config_payload, ordinal):
     state_options = dict(
         CHANNELS=channels,
         STATE_LENGTH=length,
-        STATE_CAPACITY=capacity,
         stride_state_slot=query.state_strides[0],
         stride_state_channel=query.state_strides[1],
         stride_state_position=query.state_strides[2],
@@ -119,7 +118,6 @@ def compile_layer(query_payload, config_payload, ordinal):
                 p["num_seqs"],
                 p["num_tokens"],
                 p["request_ids"],
-                MAX_TOKENS=m,
                 num_warps=1,
                 grid=(m,),
             ),
@@ -131,6 +129,7 @@ def compile_layer(query_payload, config_payload, ordinal):
                 p["request_is_prefill"],
                 p["num_seqs"],
                 p["gathered_state"],
+                state_capacity=capacity,
                 **state_options,
             ),
             kernels._gated_u_norm_kernel.warmup(
@@ -228,6 +227,7 @@ class _PleState:
     decode: bool = field(init=False)
     mixed: bool = field(init=False)
     state_args: tuple = field(init=False)
+    update_state_args: tuple = field(init=False)
 
     def __post_init__(self):
         channels, length, capacity, block_h = _geometry(self.query)
@@ -248,6 +248,19 @@ class _PleState:
                 channels,
                 length,
                 capacity,
+                *self.query.state_strides,
+                self.query.max_speculative_tokens,
+                self.decode,
+                self.mixed,
+                128,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "update_state_args",
+            (
+                channels,
+                length,
                 *self.query.state_strides,
                 self.query.max_speculative_tokens,
                 self.decode,
@@ -338,9 +351,7 @@ class _PleState:
         count = int(residual.shape[0])
         state_args = self.state_args
         with torch.cuda.device(self.layout.caps.device):
-            p[0][(count, 1, 1)](
-                query_start_loc, num_seqs, num_tokens, request_ids, q.max_tokens
-            )
+            p[0][(count, 1, 1)](query_start_loc, num_seqs, num_tokens, request_ids)
             p[1][(q.max_seqs, self.channel_grid, 1)](
                 conv_state,
                 state_slot_ids,
@@ -392,7 +403,7 @@ class _PleState:
                 request_is_prefill,
                 num_seqs,
                 conv_state,
-                *state_args,
+                *self.update_state_args,
             )
 
 

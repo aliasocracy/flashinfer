@@ -190,29 +190,30 @@ def _gdn_payload(query):
     }
 
 
-def _assert_pool_independent(family, payload, query, config, expected_count):
-    """Slot count changes nothing; a sequence capacity change still changes the programs."""
-    larger = replace(query, max_state_slots=SLOT_COUNTS[1])
-    wider = replace(query, max_seqs=query.max_seqs + 1, max_tokens=query.max_tokens + 1)
-    small, large, wide = _program_keys(
-        [
-            (family, payload(query), config),
-            (family, payload(larger), config),
-            (family, payload(wider), config),
-        ]
-    )
-    assert len(small) == expected_count
-    assert small == large
-    assert small != wide
-
-
 @pytest.mark.parametrize("mode", ("decode", "prefill", "mixed"))
 def test_ple_programs_ignore_the_state_slot_count(mode):
     # The PLE contract is fixed: its only configuration is the Triton backend.
+    # Its Triton kernels also take capacity bounds only through launch grids,
+    # so varying max_state_slots, max_seqs, and max_tokens reuses the same
+    # 5 compiled programs while changing kernel geometry produces a distinct set.
     query = _ple_query(mode)
     config = PLE.encode_config(PLE.default_config(query, IDENTITY))
     assert config == {"backend": "triton"}
-    _assert_pool_independent("ple", _ple_payload, query, config, 5)
+    larger = replace(query, max_state_slots=SLOT_COUNTS[1])
+    wider = replace(query, max_seqs=query.max_seqs + 1, max_tokens=query.max_tokens + 1)
+    different = replace(query, kernel_size=query.kernel_size + 1)
+    small, large, wide, diff = _program_keys(
+        [
+            ("ple", _ple_payload(query), config),
+            ("ple", _ple_payload(larger), config),
+            ("ple", _ple_payload(wider), config),
+            ("ple", _ple_payload(different), config),
+        ]
+    )
+    assert len(small) == 5
+    assert small == large
+    assert small == wide
+    assert small != diff
 
 
 @pytest.mark.parametrize("recurrent_block_v", (32, 16))
