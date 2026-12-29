@@ -222,30 +222,53 @@ static void checkpoint_release(checkpoint_executor_t* e) {
   if (has_cuda) {
     int previous = -1;
     bool had_previous = save_cuda_device(&previous);
-    (void)cudaSetDevice(e->device);
+    if (cudaSetDevice(e->device) != cudaSuccess) {
+      /* Retain CUDA/cuFile allocations when target device cannot be selected. */
+      e->poisoned = true;
+      e->closed = true;
+      pthread_mutex_unlock(&e->mutex);
+      return;
+    }
+    bool all_drained = true;
     for (int i = 0; i < 16; i++) {
       checkpoint_worker_t* w = &e->workers[i];
+      bool worker_drained = true;
       if (w->stream) {
-        cudaStreamSynchronize(w->stream);
-        cudaStreamDestroy(w->stream);
-        w->stream = NULL;
+        if (cudaStreamSynchronize(w->stream) != cudaSuccess) {
+          worker_drained = false;
+          all_drained = false;
+        } else {
+          cudaStreamDestroy(w->stream);
+          w->stream = NULL;
+        }
       }
+      if (!worker_drained) continue;
       if (w->registered) {
-        cuFileBufDeregister(w->scratch);
-        w->registered = false;
+        if (cuFileBufDeregister(w->scratch).err == CU_FILE_SUCCESS)
+          w->registered = false;
+        else
+          all_drained = false;
       }
-      if (w->allocation) {
+      if (!w->registered && w->allocation) {
         cudaFree(w->allocation);
         w->allocation = NULL;
+        w->scratch = NULL;
       }
-      w->scratch = NULL;
     }
-    for (size_t i = 0; i < e->file_count; i++) cuFileHandleDeregister(e->files[i].handle);
+    if (all_drained) {
+      for (size_t i = 0; i < e->file_count; i++) cuFileHandleDeregister(e->files[i].handle);
+      free(e->files);
+      e->files = NULL;
+      e->file_count = 0;
+    } else {
+      e->poisoned = true;
+    }
     restore_cuda_device(had_previous, previous, e->device);
+  } else {
+    free(e->files);
+    e->files = NULL;
+    e->file_count = 0;
   }
-  free(e->files);
-  e->files = NULL;
-  e->file_count = 0;
   e->closed = true;
   pthread_mutex_unlock(&e->mutex);
 }
@@ -277,10 +300,12 @@ static PyObject* checkpoint_create(PyObject* self, PyObject* args) {
   pthread_cond_init(&e->done, NULL);
   failure_t failure = {{0}};
   int previous = -1;
-  bool had_previous = false;
+  bool had_previous = false, device_scoped = false;
   Py_BEGIN_ALLOW_THREADS had_previous = save_cuda_device(&previous);
-  gpu_ok(cudaSetDevice(device), "select checkpoint device", &failure);
-  if (!failure.message[0]) open_driver(&failure, &e->version);
+  if (gpu_ok(cudaSetDevice(device), "select checkpoint device", &failure)) {
+    device_scoped = true;
+    open_driver(&failure, &e->version);
+  }
   CUfunction kernels[] = {e->copy, e->expand};
   for (int k = 0; k < 2 && !failure.message[0]; k++) {
     for (unsigned i = 0; i <= 8; i++) {
@@ -318,7 +343,7 @@ static PyObject* checkpoint_create(PyObject* self, PyObject* args) {
     }
     e->count++;
   }
-  restore_cuda_device(had_previous, previous, device);
+  if (device_scoped) restore_cuda_device(had_previous, previous, device);
   Py_END_ALLOW_THREADS PyObject* capsule = PyCapsule_New(e, CHECKPOINT_CAPSULE, checkpoint_delete);
   if (!capsule) {
     Py_BEGIN_ALLOW_THREADS checkpoint_release(e);
