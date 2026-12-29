@@ -24,7 +24,7 @@ _BLOCK_N = 32
 _BLOCK_K = 64
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["m"])
 def _mla_query_projection_bf16_kernel(
     q_nope_ptr,
     weight_ptr,
