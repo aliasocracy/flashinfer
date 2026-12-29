@@ -19,6 +19,7 @@ from b12x._lib.compile_plan import (
     launch_triton,
     register_native_triton_jit,
 )
+from b12x._lib.utils.device import cuda_device_context
 
 from ..paged._selected_forward_config import (
     is_page_token_head_layout as _is_page_token_head_layout,
@@ -233,6 +234,12 @@ def _write_fp8_block128_kv_op(
     slots: torch.Tensor,
     scale_floor: float,
 ) -> None:
+    tensors = (key, value, key_cache, value_cache, key_scales, value_scales, slots)
+    device = key.device
+    if any(tensor.device != device for tensor in tensors):
+        raise ValueError("all write_fp8_block128_kv tensors must share one device")
+    if device.type != "cuda":
+        raise ValueError("write_fp8_block128_kv requires CUDA tensors")
     if int(key.shape[0]) == 0:
         return
     grid, args, kwargs = _kernel_args(
@@ -245,7 +252,8 @@ def _write_fp8_block128_kv_op(
         slots,
         scale_floor,
     )
-    _write_fp8_block128_kv_kernel[grid](*args, **kwargs)
+    with cuda_device_context(device):
+        _write_fp8_block128_kv_kernel[grid](*args, **kwargs)
 
 
 @_write_fp8_block128_kv_op.register_fake
@@ -259,16 +267,11 @@ def _write_fp8_block128_kv_fake(
     slots: torch.Tensor,
     scale_floor: float,
 ) -> None:
-    del (
-        key,
-        value,
-        key_cache,
-        value_cache,
-        key_scales,
-        value_scales,
-        slots,
-        scale_floor,
-    )
+    del scale_floor
+    tensors = (key, value, key_cache, value_cache, key_scales, value_scales, slots)
+    device = key.device
+    if any(tensor.device != device for tensor in tensors):
+        raise ValueError("all write_fp8_block128_kv tensors must share one device")
 
 
 def write_fp8_block128_kv(
@@ -405,7 +408,8 @@ def write_fp8_block128_kv(
             slots,
             scale_floor_f,
         )
-        launch_triton(_write_fp8_block128_kv_kernel, grid, *args, **kwargs)
+        with cuda_device_context(device):
+            launch_triton(_write_fp8_block128_kv_kernel, grid, *args, **kwargs)
         return
 
     if not key.is_cuda:
