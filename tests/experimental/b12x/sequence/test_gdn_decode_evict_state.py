@@ -758,11 +758,13 @@ def test_kda_triton_evict_state_bit_exact_and_cudagraph(
 
 
 @torch.inference_mode()
-def test_kda_triton_evict_state_emits_evict_first_ptx() -> None:
-    """Verify Triton KDA decode emits L2::evict_first in PTX only when evict_state=True."""
-    device = require_b12x()
-    from b12x.sequence.gdn_decode._kernels import _packed_sequential_kda_decode_kernel
+def test_kda_triton_evict_state_emits_evict_first_ptx(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify Triton KDA decode emits L2::evict_first PTX and EF SASS only when evict_state=True."""
+    import shutil
 
+    device = require_b12x()
     caps = gdn.Caps(
         device=device,
         max_tokens=4,
@@ -779,49 +781,38 @@ def test_kda_triton_evict_state_emits_evict_first_ptx() -> None:
     )
     t = _make_gpu_tensors(device, caps, (1, 1, 1, 1), seed=777)
     inv = gdn.invocation_from_tensors(caps, **t)
+    query = gdn.plan(caps, invocation=inv).query
+    query_payload = _preparation._compile_query_payload(query)
+    cuobjdump = shutil.which("cuobjdump")
 
     ptx_evict_counts: dict[bool, int] = {}
+    sass_ef_counts: dict[bool, tuple[int, int]] = {}
     for evict in (False, True):
-        dev_cache = _packed_sequential_kda_decode_kernel.cache.get(device.index, {})
-        dev_cache.clear()
-        decl = gdn.plan(
-            caps,
-            invocation=inv,
-            override=GdnConfig(
-                backend="triton", recurrent_block_v=32, evict_state=evict
-            ),
+        cfg = GdnConfig(backend="triton", recurrent_block_v=32, evict_state=evict)
+        compiled, _norm, _commit = _preparation.compile_decode(
+            query_payload, FrozenMapping(cfg.to_dict()), device.index
         )
-        scratch = torch.empty(
-            decl.memory_requirements().scratch_nbytes,
-            dtype=torch.uint8,
-            device=device,
-        )
-        session = PreparationSession(device=device, autotune=False, compile_workers=1)
-        prep = None
-        try:
-            prep = session.prepare((decl.request(name="kda"),))
-            binding = gdn.bind_kda(prep.plans["kda"], scratch=scratch, **t)
-            gdn.run_kda(binding, eps=1.0e-6)
-            torch.cuda.synchronize(device)
-            compiled_list = [
-                c
-                for c in _packed_sequential_kda_decode_kernel.cache.get(
-                    device.index, {}
-                ).values()
-                if getattr(c, "asm", None) and "ptx" in c.asm
-            ]
-            assert compiled_list, (
-                f"expected compiled Triton KDA kernel for evict={evict}"
+        ptx = compiled.asm["ptx"]
+        ptx_evict_counts[evict] = ptx.count("L2::evict_first")
+        if cuobjdump is not None and "cubin" in compiled.asm:
+            cubin_path = tmp_path / f"kda_evict_{int(evict)}.cubin"
+            cubin_path.write_bytes(compiled.asm["cubin"])
+            sass = subprocess.check_output(
+                [cuobjdump, "--dump-sass", str(cubin_path)], text=True
             )
-            ptx_evict_counts[evict] = sum(
-                c.asm["ptx"].count("evict_first") for c in compiled_list
+            res = subprocess.check_output(
+                [cuobjdump, "--dump-resource-usage", str(cubin_path)], text=True
             )
-        finally:
-            if prep is not None:
-                prep.close()
-            session.close()
+            assert "STACK:0" in res, f"Unexpected KDA stack usage:\n{res}"
+            ldg_ef = len(re.findall(r"\bLDG\.E(?:\.[A-Z0-9]+)*\.EF\b", sass))
+            stg_ef = len(re.findall(r"\bSTG\.E(?:\.[A-Z0-9]+)*\.EF\b", sass))
+            sass_ef_counts[evict] = (ldg_ef, stg_ef)
+
     assert ptx_evict_counts[False] == 0
     assert ptx_evict_counts[True] > 0
+    if sass_ef_counts:
+        assert sass_ef_counts[False] == (0, 0)
+        assert sass_ef_counts[True][0] > 0 and sass_ef_counts[True][1] > 0
 
 
 @torch.inference_mode()
