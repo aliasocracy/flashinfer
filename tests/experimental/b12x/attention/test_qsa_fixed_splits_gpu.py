@@ -454,6 +454,7 @@ def test_sm121_split_cta_cap_matches_legacy_splits_under_graph_replay(
     capped_binding = _make_binding(override=None if is_sm121 else capped_cfg)
     assert capped_binding.state.config.sparse_gqa_split_cta_cap == expected_cap
     assert capped_binding.scratch.numel() < legacy_binding.scratch.numel()
+    assert capped_binding.state.programs is legacy_binding.state.programs
 
     def _run_graph(binding):
         dynamic = _inputs(binding, start=2051, live=rows)
