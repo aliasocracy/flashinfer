@@ -570,15 +570,11 @@ def compile_p8_programs(spec: P8ProgramSpec, tokens: int, ordinal: int):
             "compile_p8_programs declares only the programs of full-coupled "
             "deterministic runtimes"
         )
-    if isinstance(ordinal, bool):
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
         raise ValueError(
             f"compile_p8_programs requires a non-negative integer ordinal, got {ordinal!r}"
         )
-    device_ordinal = int(ordinal)
-    if device_ordinal < 0:
-        raise ValueError(
-            f"compile_p8_programs requires a non-negative integer ordinal, got {device_ordinal}"
-        )
+    device_ordinal = ordinal
     _validate_p8_program_experts(spec)
     _validate_p8_program_swiglu_limit(spec)
     with cuda_device_context(device_ordinal):

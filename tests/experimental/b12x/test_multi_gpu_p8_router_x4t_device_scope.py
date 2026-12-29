@@ -212,12 +212,43 @@ def test_w4a16_direct_launch_scopes_compile_and_launch(
         assert launch_events == [(1, streams[1])]
         assert active[0] == 0
 
-        # Bare torch.device("cuda") resolves to active current_device() (1), not 0.
+        # Bare torch.device("cuda") under GPU 1 reuses GPU 1's cache entry,
+        # device=None isolates GPU 0 vs GPU 1, and CPU never aliases CUDA ordinal 0.
+        compile_events.clear()
+        small_common = dict(
+            m=1,
+            hidden_size=64,
+            intermediate_size=64,
+            num_experts=8,
+            topk=2,
+            activation="silu",
+            fast_math=False,
+            topk_ids_dtype=torch.int32,
+            scale_format="e4m3_k16",
+            swiglu_limit=None,
+            swiglu_clamp_after_silu=False,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+            w13_layout="w13",
+        )
         with torch.cuda.device(1):
-            resolved_bare = mod._resolve_cuda_device_ordinal(torch.device("cuda"))
-        assert resolved_bare == 1
+            bare_gpu1 = mod._compile_w4a16_small_m_direct(
+                **small_common, device=torch.device("cuda")
+            )
+            none_gpu1 = mod._compile_w4a16_small_m_direct(**small_common, device=None)
+        assert compile_events == []
+        assert bare_gpu1 is none_gpu1
 
-        # Cross-device rejection for small-M direct launch.
+        none_gpu0 = mod._compile_w4a16_small_m_direct(**small_common, device=None)
+        cpu_entry = mod._compile_w4a16_small_m_direct(
+            **small_common, device=torch.device("cpu")
+        )
+        assert none_gpu0 is not none_gpu1
+        assert cpu_entry is not none_gpu0
+        assert compile_events == [(0, streams[0]), (0, streams[0])]
+        assert active[0] == 0
+
+        # Cross-device rejection for small-M direct launch (CUDA anchor + CPU anchor).
         bad_out = _aligned_fake((1, 64), torch.bfloat16, dev0)
         with pytest.raises(ValueError, match="output must be on cuda:1"):
             mod._w4a16_small_m_direct_launch_flat(
@@ -232,6 +263,38 @@ def test_w4a16_direct_launch_scopes_compile_and_launch(
                 topk_ids=t_i32,
                 topk_weights=t_f32,
                 output=bad_out,
+                barrier_count=t_i32,
+                barrier_epoch=t_i32,
+                m=1,
+                hidden_size=64,
+                intermediate_size=64,
+                num_experts=8,
+                topk=2,
+                activation="silu",
+                fast_math=False,
+                scale_format="e4m3_k16",
+                has_swiglu_limit=False,
+                swiglu_limit_value=0.0,
+                swiglu_clamp_after_silu=False,
+                swiglu_alpha=1.0,
+                swiglu_beta=0.0,
+                w13_layout="w13",
+                stream_int=streams[1],
+            )
+        cpu_in = torch.zeros((1, 64), dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="w13_u8 must be on cpu"):
+            mod._w4a16_small_m_direct_launch_flat(
+                a_input=cpu_in,
+                w13_u8=t_u8,
+                w13_scale_u8=t_u8,
+                w13_global_scale=t_f32,
+                w2_global_scale=t_f32,
+                inter_u32=t_u32,
+                w2_u8=t_u8,
+                w2_scale_u8=t_u8,
+                topk_ids=t_i32,
+                topk_weights=t_f32,
+                output=t_bf16,
                 barrier_count=t_i32,
                 barrier_epoch=t_i32,
                 m=1,
@@ -274,6 +337,25 @@ def test_w4a16_direct_launch_scopes_compile_and_launch(
         assert launch_events == [(1, streams[1])]
         assert active[0] == 0
 
+        # FC2 CPU entry does not alias CUDA ordinal 0.
+        compile_events.clear()
+        fc2_gpu0 = mod._compile_w4a16_fc2_direct(
+            hidden_size=64,
+            intermediate_size=64,
+            num_experts=8,
+            topk_ids_dtype=torch.int32,
+            device=dev0,
+        )
+        fc2_cpu = mod._compile_w4a16_fc2_direct(
+            hidden_size=64,
+            intermediate_size=64,
+            num_experts=8,
+            topk_ids_dtype=torch.int32,
+            device=torch.device("cpu"),
+        )
+        assert fc2_gpu0 is not fc2_cpu
+        assert compile_events == [(0, streams[0]), (0, streams[0])]
+
         with pytest.raises(ValueError, match="output must be on cuda:1"):
             mod._w4a16_fc2_direct_launch_flat(
                 intermediate=t_bf16,
@@ -283,6 +365,23 @@ def test_w4a16_direct_launch_scopes_compile_and_launch(
                 route_ids=t_i32,
                 route_weights=t_f32,
                 output=bad_out,
+                barrier_count=t_i32,
+                barrier_epoch=t_i32,
+                m=1,
+                hidden_size=64,
+                intermediate_size=64,
+                num_experts=8,
+                stream_int=streams[1],
+            )
+        with pytest.raises(ValueError, match="w2_u8 must be on cpu"):
+            mod._w4a16_fc2_direct_launch_flat(
+                intermediate=cpu_in,
+                w2_u8=t_u8,
+                w2_scale_u8=t_u8,
+                w2_global_scale=t_f32,
+                route_ids=t_i32,
+                route_weights=t_f32,
+                output=t_bf16,
                 barrier_count=t_i32,
                 barrier_epoch=t_i32,
                 m=1,
@@ -527,6 +626,10 @@ def test_p8_native_kernel_scopes_compile_and_launches(
         mod.compile_p8_programs(spec, 1, -1)
     with pytest.raises(ValueError, match="non-negative integer ordinal"):
         mod.compile_p8_programs(spec, 1, True)
+    with pytest.raises(ValueError, match="non-negative integer ordinal"):
+        mod.compile_p8_programs(spec, 1, 1.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-negative integer ordinal"):
+        mod.compile_p8_programs(spec, 1, torch.device("cuda", 1))  # type: ignore[arg-type]
 
     mod.compile_p8_programs(spec, 1, 1)
     assert compile_events
@@ -634,17 +737,30 @@ def test_p8_native_kernel_scopes_compile_and_launches(
     topk_ids = _aligned_fake((1, 2), torch.int32, dev1)
     topk_weights = _aligned_fake((1, 2), torch.float32, dev1)
 
-    # 1. run_routed_fc1_fc2
+    # 1. run_routed_fc1_fc2 (including arena clear under GPU 1 context)
+    zero_ordinals: list[int] = []
+    orig_zero = _FakeCudaTensor.zero_
+
+    def tracked_zero(self):
+        zero_ordinals.append(active[0])
+        return orig_zero(self)
+
+    monkeypatch.setattr(_FakeCudaTensor, "zero_", tracked_zero)
+
     rt_coupled = _make_stub_runtime(full_coupled=True)
+    rt_coupled.rp2_skip_input_clear = False
     rt_coupled.run_routed_fc1_fc2(topk_weights, topk_ids, scratch=scratch)
+    assert zero_ordinals and all(ord_ == 1 for ord_ in zero_ordinals)
     assert require_events == [(1, dev1, streams[1])]
     assert launch_events == [("arm", 1, streams[1])]
     assert active[0] == 0
 
-    # 2. __call__ with full_coupled reducer
+    # 2. __call__ with full_coupled reducer (and arena clear under GPU 1 context)
+    zero_ordinals.clear()
     require_events.clear()
     launch_events.clear()
     rt_coupled(x, topk_weights, topk_ids, out, scratch=scratch)
+    assert zero_ordinals and all(ord_ == 1 for ord_ in zero_ordinals)
     assert require_events == [(1, dev1, streams[1])]
     assert launch_events == [("arm", 1, streams[1]), ("reducer", 1, streams[1])]
     assert active[0] == 0

@@ -18,7 +18,10 @@ from cutlass.cutlass_dsl import Int32, Int64, Uint8, Uint32
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.program_cache import program_cache
-from b12x._lib.quant.x4t_scales import X4TScaleBatch
+from b12x._lib.quant.x4t_scales import (
+    X4TScaleBatch,
+    _compile_device_context_key,
+)
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
@@ -356,10 +359,6 @@ class _PackedScalePairDecode:
             )
 
 
-def _compile_device_context_key(*_args, **_kwargs) -> int | None:
-    return int(torch.cuda.current_device()) if torch.cuda.is_available() else None
-
-
 @program_cache(context_key=_compile_device_context_key)
 def _compiled_packed_scale_pair(first, second):
     launch = _PackedScalePairDecode(first, second)
@@ -602,7 +601,7 @@ def decode_x4t_packed_scale_pair(
                 for batch in (first, second)
             )
             compiled = _compiled_packed_scale_pair(*keys)
-        _launch_x4t_packed_scale_pair(
+        _launch_x4t_packed_scale_pair_scoped(
             first,
             second,
             expert_ids,
@@ -611,6 +610,49 @@ def decode_x4t_packed_scale_pair(
             program=compiled,
             stream=stream,
         )
+
+
+def _launch_x4t_packed_scale_pair_scoped(
+    first,
+    second,
+    expert_ids,
+    output_first,
+    output_second,
+    *,
+    program,
+    stream=None,
+):
+    pointers = []
+    for batch, output in ((first, output_first), (second, output_second)):
+        for tensor, dtype, alignment in (
+            (batch.fixed, cutlass.Uint8, 16),
+            (batch.exceptions, cutlass.Uint32, 16),
+            (batch.task_exception_offsets, cutlass.Int64, 8),
+            (output, cutlass.Uint8, 16),
+        ):
+            pointers.append(
+                make_ptr(
+                    dtype,
+                    tensor.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=alignment,
+                )
+            )
+    ids64 = expert_ids.dtype == torch.int64
+    program(
+        *pointers,
+        make_ptr(
+            cutlass.Int64 if ids64 else cutlass.Int32,
+            expert_ids.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=8 if ids64 else 4,
+        ),
+        first.num_experts,
+        first.exceptions.numel(),
+        second.exceptions.numel(),
+        expert_ids.numel(),
+        current_cuda_stream() if stream is None else stream,
+    )
 
 
 def _launch_x4t_packed_scale_pair(
@@ -641,35 +683,13 @@ def _launch_x4t_packed_scale_pair(
             raise ValueError(
                 f"Packed X4T {name} must be on {device}, got {tensor.device}"
             )
-    pointers = []
-    for batch, output in ((first, output_first), (second, output_second)):
-        for tensor, dtype, alignment in (
-            (batch.fixed, cutlass.Uint8, 16),
-            (batch.exceptions, cutlass.Uint32, 16),
-            (batch.task_exception_offsets, cutlass.Int64, 8),
-            (output, cutlass.Uint8, 16),
-        ):
-            pointers.append(
-                make_ptr(
-                    dtype,
-                    tensor.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=alignment,
-                )
-            )
-    ids64 = expert_ids.dtype == torch.int64
     with cuda_device_context(device):
-        program(
-            *pointers,
-            make_ptr(
-                cutlass.Int64 if ids64 else cutlass.Int32,
-                expert_ids.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=8 if ids64 else 4,
-            ),
-            first.num_experts,
-            first.exceptions.numel(),
-            second.exceptions.numel(),
-            expert_ids.numel(),
-            current_cuda_stream() if stream is None else stream,
+        _launch_x4t_packed_scale_pair_scoped(
+            first,
+            second,
+            expert_ids,
+            output_first,
+            output_second,
+            program=program,
+            stream=stream,
         )

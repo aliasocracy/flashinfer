@@ -8,6 +8,7 @@ from b12x.moe._shared.kernels.activations import SWIGLUOAI_UNINTERLEAVE
 from b12x._lib.compiler import compile as b12x_compile
 import cuda.bindings.driver as cuda
 from b12x._lib.utils.device import (
+    _normalize_cuda_device,
     cuda_device_context,
     current_cuda_stream,
     effective_cooperative_sms,
@@ -102,28 +103,6 @@ def _small_m_direct_host_barrier_reset_enabled() -> bool:
     return os.environ.get("B12X_W4A16_SMALL_M_HOST_BARRIER_RESET", "1") != "0"
 
 
-def _resolve_cuda_device_ordinal(device: torch.device | None) -> int | None:
-    if device is None:
-        return None
-    dev = torch.device(device)
-    if dev.type != "cuda":
-        return 0 if dev.index is None else int(dev.index)
-    if dev.index is not None:
-        return int(dev.index)
-    return int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
-
-
-def _target_cuda_device(
-    device: torch.device | None, resolved_ordinal: int | None
-) -> torch.device | None:
-    if device is None:
-        return None
-    dev = torch.device(device)
-    if dev.type == "cuda" and resolved_ordinal is not None:
-        return torch.device("cuda", resolved_ordinal)
-    return dev
-
-
 def _compile_w4a16_small_m_direct(
     *,
     m: int,
@@ -154,11 +133,15 @@ def _compile_w4a16_small_m_direct(
         swiglu_beta,
     )
     eff_sms = effective_cooperative_sms(device, reserve_sms)
-    resolved_ordinal = _resolve_cuda_device_ordinal(device)
-    target_device = _target_cuda_device(device, resolved_ordinal)
+    target_device, resolved_ordinal = _normalize_cuda_device(device)
+    device_cache_key = (
+        resolved_ordinal
+        if resolved_ordinal is not None
+        else (None if target_device is None else str(target_device))
+    )
     cache_key = (
         "w4a16_small_m_direct",
-        resolved_ordinal,
+        device_cache_key,
         int(m),
         int(hidden_size),
         int(intermediate_size),
@@ -317,11 +300,15 @@ def _compile_w4a16_fc2_direct(
     # otherwise-identical kernel per layer.  Use a capacity bucket instead;
     # route validation still guarantees IDs are within the actual tensors.
     expert_capacity = _w4a16_fc2_direct_expert_capacity(num_experts)
-    resolved_ordinal = _resolve_cuda_device_ordinal(device)
-    target_device = _target_cuda_device(device, resolved_ordinal)
+    target_device, resolved_ordinal = _normalize_cuda_device(device)
+    device_cache_key = (
+        resolved_ordinal
+        if resolved_ordinal is not None
+        else (None if target_device is None else str(target_device))
+    )
     cache_key = (
         "w4a16_fc2_direct",
-        resolved_ordinal,
+        device_cache_key,
         int(hidden_size),
         int(intermediate_size),
         int(expert_capacity),
@@ -442,26 +429,25 @@ def _w4a16_small_m_direct_launch_flat(
     reserve_sms: int = 0,
 ) -> None:
     target_device = a_input.device
-    if target_device.type == "cuda":
-        for name, tensor in (
-            ("w13_u8", w13_u8),
-            ("w13_scale_u8", w13_scale_u8),
-            ("w13_global_scale", w13_global_scale),
-            ("w2_global_scale", w2_global_scale),
-            ("inter_u32", inter_u32),
-            ("w2_u8", w2_u8),
-            ("w2_scale_u8", w2_scale_u8),
-            ("topk_ids", topk_ids),
-            ("topk_weights", topk_weights),
-            ("output", output),
-            ("barrier_count", barrier_count),
-            ("barrier_epoch", barrier_epoch),
-        ):
-            if tensor.device != target_device:
-                raise ValueError(
-                    f"W4A16 small-M direct {name} must be on {target_device}, "
-                    f"got {tensor.device}"
-                )
+    for name, tensor in (
+        ("w13_u8", w13_u8),
+        ("w13_scale_u8", w13_scale_u8),
+        ("w13_global_scale", w13_global_scale),
+        ("w2_global_scale", w2_global_scale),
+        ("inter_u32", inter_u32),
+        ("w2_u8", w2_u8),
+        ("w2_scale_u8", w2_scale_u8),
+        ("topk_ids", topk_ids),
+        ("topk_weights", topk_weights),
+        ("output", output),
+        ("barrier_count", barrier_count),
+        ("barrier_epoch", barrier_epoch),
+    ):
+        if tensor.device != target_device:
+            raise ValueError(
+                f"W4A16 small-M direct {name} must be on {target_device}, "
+                f"got {tensor.device}"
+            )
     swiglu_limit = float(swiglu_limit_value) if has_swiglu_limit else None
     direct_launch = (
         launcher
@@ -641,22 +627,21 @@ def _w4a16_fc2_direct_launch_flat(
     launcher=None,
 ) -> None:
     target_device = intermediate.device
-    if target_device.type == "cuda":
-        for name, tensor in (
-            ("w2_u8", w2_u8),
-            ("w2_scale_u8", w2_scale_u8),
-            ("w2_global_scale", w2_global_scale),
-            ("route_ids", route_ids),
-            ("route_weights", route_weights),
-            ("output", output),
-            ("barrier_count", barrier_count),
-            ("barrier_epoch", barrier_epoch),
-        ):
-            if tensor.device != target_device:
-                raise ValueError(
-                    f"W4A16 FC2 direct {name} must be on {target_device}, "
-                    f"got {tensor.device}"
-                )
+    for name, tensor in (
+        ("w2_u8", w2_u8),
+        ("w2_scale_u8", w2_scale_u8),
+        ("w2_global_scale", w2_global_scale),
+        ("route_ids", route_ids),
+        ("route_weights", route_weights),
+        ("output", output),
+        ("barrier_count", barrier_count),
+        ("barrier_epoch", barrier_epoch),
+    ):
+        if tensor.device != target_device:
+            raise ValueError(
+                f"W4A16 FC2 direct {name} must be on {target_device}, "
+                f"got {tensor.device}"
+            )
     launch = (
         launcher
         if launcher is not None

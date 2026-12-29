@@ -24,7 +24,11 @@ import cutlass.cute as cute
 import torch
 from cutlass.cutlass_dsl import Int32, Int64, Uint8, Uint32
 
-from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
+from b12x._lib.compiler import (
+    KernelCompileSpec,
+    _current_device_ordinal,
+    compile as b12x_compile,
+)
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import (
@@ -903,7 +907,7 @@ class _X4TTP12W4A16DecodeLaunch:
 
 
 def _compile_device_context_key(*_args, **_kwargs) -> int | None:
-    return int(torch.cuda.current_device()) if torch.cuda.is_available() else None
+    return _current_device_ordinal()
 
 
 @program_cache(context_key=_compile_device_context_key)
