@@ -249,6 +249,28 @@ def _ld_global_nc_l2_hint_v4_u32(
     )
 
 
+@dsl_user_op
+def _ld_global_cs_v2_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32]:
+    """Load 64 bits (2 x uint32) with streaming (.cs / evict-first) hint."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
 @cute.jit
 def _run_e4m3_dequant_producer_half(
     lane: Int32,
@@ -1820,7 +1842,7 @@ class PagedNVFP4SplitMergeKernel:
             elif lse_s != -Float32.inf:
                 if state_m == -Float32.inf:
                     for dc in cutlass.range_constexpr(self.d_chunks):
-                        w0, w1 = ld_global_nc_v2_u32(
+                        w0, w1 = _ld_global_cs_v2_u32(
                             get_ptr_as_int64(
                                 mPartOBytes,
                                 Int64(prow) * po_row_stride_b
@@ -1840,7 +1862,7 @@ class PagedNVFP4SplitMergeKernel:
                     s1 = _exp2_approx_ftz_f32(lse_s - new_m)
                     state_d = state_d * s0 + s1
                     for dc in cutlass.range_constexpr(self.d_chunks):
-                        w0, w1 = ld_global_nc_v2_u32(
+                        w0, w1 = _ld_global_cs_v2_u32(
                             get_ptr_as_int64(
                                 mPartOBytes,
                                 Int64(prow) * po_row_stride_b

@@ -43,7 +43,7 @@ from ._tuning import (
 _PREFILL_ID = "attention.paged_nvfp4.prefill"
 _MERGE_ID = "attention.paged_nvfp4.split_merge"
 _MSA_UNION_ID = "attention.paged_nvfp4.msa_union"
-_COMPILE_VERSION = 14
+_COMPILE_VERSION = 15
 _MAX_CUDA_DEVICE_INDEX = 127
 _FP32_MAX = float(torch.finfo(torch.float32).max)
 
