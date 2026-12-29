@@ -15,6 +15,14 @@ from ._tuning import Query, Config, TUNING
 _DEFAULT_FUSED_GRID = True
 
 
+def _compile_query_payload(query: Query) -> FrozenMapping:
+    """Canonicalize capacity and readiness fields that do not affect the compiled program."""
+    payload = TUNING.encode_query(query)
+    payload["rows"] = 1
+    payload["affine_prefetch_ready"] = False
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
 def compile_norm(payload, pdl, ordinal, fused_grid: bool = _DEFAULT_FUSED_GRID):
     from ._kernels import compile_fused_mla_norm_mxfp8, mla_norm_mxfp8_kernel
@@ -421,13 +429,15 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
     if invocation:
         raise ValueError("MLA normalization semantics belong in Query")
 
+    compile_payload = _compile_query_payload(query)
+
     def materialize(selection, device):
         if device.ordinal is None:
             raise RuntimeError("MLA normalization requires a CUDA device")
         target = torch.device("cuda", device.ordinal)
         with torch.cuda.device(target):
             program = compile_norm(
-                TUNING.encode_query(query),
+                compile_payload,
                 selection.config.programmatic_serialization,
                 device.ordinal,
                 _DEFAULT_FUSED_GRID,
@@ -453,7 +463,7 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
         _compile_jobs=lambda config, device: (
             CompileJob.create(
                 "b12x.quantization.mla_norm_mxfp8._preparation:compile_norm",
-                TUNING.encode_query(query),
+                compile_payload,
                 config.programmatic_serialization,
                 CompileJob.DEVICE_ORDINAL,
                 _DEFAULT_FUSED_GRID,

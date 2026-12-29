@@ -16,11 +16,19 @@ from b12x._lib.utils.pdl import resolve_sm120_consumer_pdl
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
 from .._fused_rope_fp8_kv_write import (
+    FUSED_ROPE_FP8_KV_MAX_TOKENS,
     _validate_bool_param,
     compile_fused_rope_fp8_kv_write,
     launch_fused_rope_fp8_kv_write,
 )
 from ._tuning import FusedRopeFp8KvQuery, TUNING
+
+
+def _compile_query_payload(query: FusedRopeFp8KvQuery) -> FrozenMapping:
+    """Canonicalize ``max_tokens`` so capacity buckets share one compiled bundle."""
+    payload = TUNING.encode_query(query)
+    payload["max_tokens"] = FUSED_ROPE_FP8_KV_MAX_TOKENS
+    return FrozenMapping(payload)
 
 
 @program_cache(scope="preparation")
@@ -84,6 +92,14 @@ class PreparedFusedRopeFp8Kv:
         weight_offset: float = 0.0,
     ) -> None:
         query = self.query
+        if (
+            isinstance(q, torch.Tensor)
+            and q.ndim == 3
+            and int(q.shape[0]) > query.max_tokens
+        ):
+            raise ValueError(
+                f"runtime num_tokens={int(q.shape[0])} exceeds compiled max_tokens={query.max_tokens}"
+            )
         launch_fused_rope_fp8_kv_write(
             q=q,
             k=k,
@@ -109,7 +125,7 @@ class PreparedFusedRopeFp8Kv:
             weight_offset=weight_offset,
             fp64_norm=query.fp64_norm,
             use_pdl=query.use_pdl,
-            max_tokens=query.max_tokens,
+            max_tokens=None,
             compiled=self.bundle,
         )
 
@@ -165,11 +181,13 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         use_pdl=resolved_pdl,
     )
 
+    compile_payload = _compile_query_payload(query)
+
     def jobs(config, detected):
         return (
             CompileJob.create(
                 "b12x.attention.fused_rope_fp8_kv._preparation:compile_kernel",
-                TUNING.encode_query(query),
+                compile_payload,
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -190,7 +208,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             )
         cuda_device = torch.device("cuda", ordinal)
         with torch.cuda.device(cuda_device):
-            bundle = compile_kernel(TUNING.encode_query(query), ordinal)
+            bundle = compile_kernel(compile_payload, ordinal)
             load_programs(bundle)
         return attach_programs(
             PreparedFusedRopeFp8Kv(query, cuda_device, bundle),
