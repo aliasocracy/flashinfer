@@ -100,8 +100,28 @@ def _sparse_mla_pdl_key(
     )
 
 
-@program_cache(scope="preparation", context_key=_sparse_mla_pdl_key)
-def compile_sparse_mla(
+def _can_split_decode_compile_jobs(caps: Caps, config: SparseMlaConfig) -> bool:
+    """Return True when multi-split decode compiles split-invariant grid + merge jobs."""
+    if config.use_prefill_mg:
+        return False
+    if caps.mode != "decode" and caps.model_type != ModelType.GLM_NSA:
+        return False
+    if config.num_splits is None or int(config.num_splits) < 2:
+        return False
+    # H24 decode uses compile-time split bounds; keep it on the monolithic job.
+    if caps.model_type == ModelType.DSV41 and caps.num_q_heads == 24:
+        return False
+    # Fail closed if DSV4 H8/H16 auto-selection could depend on num_splits.
+    if (
+        caps.model_type == ModelType.DSV4
+        and config.dsv4_heads_per_block is None
+        and caps.num_q_heads % 16 == 0
+    ):
+        return False
+    return True
+
+
+def _compile_sparse_mla_impl(
     caps,
     ordinal,
     prefill_mg_enabled=True,
@@ -110,6 +130,8 @@ def compile_sparse_mla(
     dsv4_heads_per_block=None,
     native_glm_h8_override=None,
     use_prefill_mg=None,
+    *,
+    compile_stage: str = "all",
 ):
     """Extract real decode or prefill native programs from FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -227,12 +249,125 @@ def compile_sparse_mla(
                 if caps.has_attention_sink
                 else None
             ),
+            compile_stage=compile_stage,
         )
     if state.prepared is None:
         raise RuntimeError(
             "sparse MLA compile factory did not retain its decode launchers"
         )
     return state.prepared
+
+
+@program_cache(scope="preparation", context_key=_sparse_mla_pdl_key)
+def compile_sparse_mla(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    num_splits=None,
+    dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
+    use_prefill_mg=None,
+):
+    """Extract real decode or prefill native programs from FakeTensor metadata."""
+    return _compile_sparse_mla_impl(
+        caps,
+        ordinal,
+        prefill_mg_enabled=prefill_mg_enabled,
+        sm_count=sm_count,
+        num_splits=num_splits,
+        dsv4_heads_per_block=dsv4_heads_per_block,
+        native_glm_h8_override=native_glm_h8_override,
+        use_prefill_mg=use_prefill_mg,
+        compile_stage="all",
+    )
+
+
+def _sparse_mla_grid_pdl_key(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
+    use_prefill_mg=None,
+):
+    del caps, prefill_mg_enabled, sm_count, dsv4_heads_per_block
+    del native_glm_h8_override, use_prefill_mg
+    return (
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_DECODE_PDL", default=True
+        ),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_DECODE_PDL", default=False
+        ),
+    )
+
+
+@program_cache(scope="preparation", context_key=_sparse_mla_grid_pdl_key)
+def compile_sparse_mla_decode_grid(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
+    use_prefill_mg=False,
+):
+    """Compile the split-count-invariant UnifiedDecodeKernel grid once across split counts >= 2."""
+    return _compile_sparse_mla_impl(
+        caps,
+        ordinal,
+        prefill_mg_enabled=prefill_mg_enabled,
+        sm_count=sm_count,
+        num_splits=2,
+        dsv4_heads_per_block=dsv4_heads_per_block,
+        native_glm_h8_override=native_glm_h8_override,
+        use_prefill_mg=use_prefill_mg,
+        compile_stage="grid",
+    )
+
+
+def _sparse_mla_merge_pdl_key(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    num_splits=None,
+    dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
+    use_prefill_mg=None,
+):
+    del caps, prefill_mg_enabled, sm_count, num_splits
+    del dsv4_heads_per_block, native_glm_h8_override, use_prefill_mg
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL", default=True),
+    )
+
+
+@program_cache(scope="preparation", context_key=_sparse_mla_merge_pdl_key)
+def compile_sparse_mla_decode_merge(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    num_splits=None,
+    dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
+    use_prefill_mg=False,
+):
+    """Compile only the split-merge (and optional final-LSE) kernels for one split count."""
+    return _compile_sparse_mla_impl(
+        caps,
+        ordinal,
+        prefill_mg_enabled=prefill_mg_enabled,
+        sm_count=sm_count,
+        num_splits=num_splits,
+        dsv4_heads_per_block=dsv4_heads_per_block,
+        native_glm_h8_override=native_glm_h8_override,
+        use_prefill_mg=use_prefill_mg,
+        compile_stage="merge",
+    )
 
 
 def _glm_next_writer_pdl_key(payload, ordinal):
@@ -578,6 +713,7 @@ class _SparseMlaState:
         extra_kv_cache=None,
         attention_sink=None,
         q_alignment=None,
+        compile_stage: str = "all",
     ):
         """Resolve every declared launcher from this state's exact live ABI."""
         resolved_extra_kv = self._resolve_extra_kv_cache(binding, extra_kv_cache)
@@ -622,6 +758,7 @@ class _SparseMlaState:
                 )
                 prepared = compile_unified_decode_launch(
                     prepared=prepared,
+                    compile_stage=compile_stage,
                     q_all=binding.q,
                     swa_k_cache=kv_cache,
                     swa_indices=binding.selected_indices,
@@ -1166,13 +1303,38 @@ def plan(
     def compile_jobs(config, device):
         from b12x.attention._shared.mla.prefill import resolve_active_sm_count
 
+        sm_count = resolve_active_sm_count(device)
+        if _can_split_decode_compile_jobs(caps, config):
+            return (
+                CompileJob.create(
+                    "b12x.attention.sparse_mla._preparation:compile_sparse_mla_decode_grid",
+                    caps,
+                    CompileJob.DEVICE_ORDINAL,
+                    query.prefill_mg_enabled,
+                    sm_count,
+                    config.dsv4_heads_per_block,
+                    query.glm_h8_native_env,
+                    config.use_prefill_mg,
+                ),
+                CompileJob.create(
+                    "b12x.attention.sparse_mla._preparation:compile_sparse_mla_decode_merge",
+                    caps,
+                    CompileJob.DEVICE_ORDINAL,
+                    query.prefill_mg_enabled,
+                    sm_count,
+                    config.num_splits,
+                    config.dsv4_heads_per_block,
+                    query.glm_h8_native_env,
+                    config.use_prefill_mg,
+                ),
+            )
         return (
             CompileJob.create(
                 "b12x.attention.sparse_mla._preparation:compile_sparse_mla",
                 caps,
                 CompileJob.DEVICE_ORDINAL,
                 query.prefill_mg_enabled,
-                resolve_active_sm_count(device),
+                sm_count,
                 config.num_splits,
                 config.dsv4_heads_per_block,
                 query.glm_h8_native_env,
