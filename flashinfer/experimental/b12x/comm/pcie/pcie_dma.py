@@ -4470,26 +4470,20 @@ class PCIeDmaAllReduce:
     def close(self) -> None:
         if getattr(self, "_coordinated_close_complete", False):
             return
-        if (
-            getattr(self, "_closed", False)
-            and self._slab is None
-            and not getattr(self, "_owned_streams", ())
-        ):
-            self._coordinated_close_complete = True
-            return
         if getattr(self, "_capture_context_depth", 0) != 0:
             raise RuntimeError("cannot close PCIe DMA channel during capture")
         self._closed = True
         with cuda_runtime_device(self.device, self._ipc):
-            # Drain the main and four auxiliary streams before any rank unmaps a
-            # peer allocation.  Every importer must unmap before its owner frees
-            # the exported slab.
-            torch.cuda.synchronize(self.device)
-            for replays in self._eager_replays.values():
-                for _, _, graph in replays:
-                    with suppress(Exception):
-                        graph.reset()
-            self._eager_replays.clear()
+            # Drain queued work before resetting cached eager replay graphs so
+            # graph teardown never races live kernels; _coordinated_close_channels
+            # also synchronizes before the first teardown barrier.
+            if self._eager_replays:
+                torch.cuda.synchronize(self.device)
+                for replays in self._eager_replays.values():
+                    for _, _, graph in replays:
+                        with suppress(Exception):
+                            graph.reset()
+                self._eager_replays.clear()
             self._scratch_u8_views = ()
             self._local_accum = None
             self._fp8_stage = None

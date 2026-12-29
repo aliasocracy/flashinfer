@@ -934,3 +934,127 @@ def test_pcie_dma_init_binds_device_for_memop_probe_and_propagates_keyboard_inte
     assert released_streams == [1]
     assert finish_called[0] is False
     assert current_device[0] == 0
+
+
+@pytest.mark.parametrize("peer_fail_phase", ["unmap", "free"])
+def test_pcie_dma_close_peer_failure_retry_completes_coordinated_protocol(
+    monkeypatch: pytest.MonkeyPatch, peer_fail_phase: str
+) -> None:
+    events: list[object] = []
+    current_device = [0]
+
+    class _DeviceTrackingIPC:
+        def cudaGetDevice(self) -> int:
+            return current_device[0]
+
+        def cudaSetDevice(self, dev: int) -> None:
+            events.append(("set_device", dev))
+            current_device[0] = dev
+
+        def cudaIpcCloseMemHandle(self, ptr: int) -> None:
+            events.append(("unmap", current_device[0], ptr))
+
+        def cudaFree(self, ptr: int) -> None:
+            events.append(("free", current_device[0], ptr))
+
+    if peer_fail_phase == "unmap":
+        peer_statuses = iter(
+            [
+                lambda local: [local, ("peer close failed",)],
+                lambda local: [local, ()],
+                lambda local: [local, ()],
+            ]
+        )
+    else:
+        peer_statuses = iter(
+            [
+                lambda local: [local, ()],
+                lambda local: [local, ("peer export free failed",)],
+                lambda local: [local, ()],
+                lambda local: [local, ()],
+            ]
+        )
+
+    monkeypatch.setattr(
+        pcie_oneshot_mod.torch.cuda,
+        "synchronize",
+        lambda dev: events.append(("sync", current_device[0], dev.index)),
+    )
+    monkeypatch.setattr(
+        pcie_oneshot_mod.dist,
+        "barrier",
+        lambda group=None, device_ids=None: events.append(("barrier", device_ids)),
+    )
+    monkeypatch.setattr(
+        pcie_oneshot_mod,
+        "_broadcast_gather_object",
+        lambda local_status, group: next(peer_statuses)(local_status),
+    )
+
+    dma = object.__new__(pcie_dma_mod.PCIeDmaAllReduce)
+    dma._closed = False
+    dma._ipc_imports_closed = False
+    dma._ipc_exports_freed = False
+    dma._coordinated_close_complete = False
+    dma._closed_ipc_import_indices = set()
+    dma._capture_context_depth = 0
+    dma.device = torch.device("cuda:2")
+    dma.group = object()
+    dma._ipc = _DeviceTrackingIPC()
+    dma._slab = SimpleNamespace(remote_ptrs=(0x100, 0x200), local_ptr=0x300)
+    dma._flags_base = [0x300, 0x100, 0x200]
+    dma._scratch_base = [0x310, 0x110, 0x210]
+    dma._send_counters_base = 0x320
+    dma._wait_counters_base = 0x330
+    dma._wait_done_base = 0x340
+    dma._scratch_u8_views = ()
+    dma._local_accum = None
+    dma._fp8_stage = None
+    dma._const_one = None
+    dma._owned_streams = [
+        SimpleNamespace(_b12x_release=lambda: events.append("destroy_stream"))
+    ]
+    dma._eager_replays = {}
+
+    if peer_fail_phase == "unmap":
+        with pytest.raises(RuntimeError, match="group rank 1: peer close failed"):
+            dma.close()
+        assert current_device[0] == 0
+        assert ("free", 2, 0x300) not in events
+        assert dma._slab is not None
+        assert dma._ipc_imports_closed is True
+        assert dma._ipc_exports_freed is False
+        assert dma._coordinated_close_complete is False
+
+        events.clear()
+        dma.close()
+        assert current_device[0] == 0
+        assert not any(isinstance(e, tuple) and e[0] == "unmap" for e in events)
+        assert ("free", 2, 0x300) in events
+        assert events.count(("barrier", [2])) == 3
+        assert events.count(("sync", 2, 2)) == 1
+        assert dma._coordinated_close_complete is True
+    else:
+        with pytest.raises(RuntimeError, match="group rank 1: peer export free failed"):
+            dma.close()
+        assert current_device[0] == 0
+        assert dma._slab is None
+        assert dma._ipc_exports_freed is True
+        assert dma._owned_streams == []
+        assert dma._coordinated_close_complete is False
+
+        # Locally-freed rank must still enter _coordinated_close_channels on retry
+        # and run all 3 barriers so the failing peer never deadlocks.
+        events.clear()
+        dma.close()
+        assert current_device[0] == 0
+        assert not any(isinstance(e, tuple) and e[0] == "unmap" for e in events)
+        assert not any(isinstance(e, tuple) and e[0] == "free" for e in events)
+        assert events.count(("barrier", [2])) == 3
+        assert events.count(("sync", 2, 2)) == 1
+        assert dma._coordinated_close_complete is True
+
+        # Once coordinated close completes, subsequent close() calls are no-ops.
+        events_after_complete = list(events)
+        dma.close()
+        assert events == events_after_complete
