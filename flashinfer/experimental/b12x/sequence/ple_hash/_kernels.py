@@ -25,7 +25,6 @@ def _request_ids_kernel(
     num_seqs_ptr,
     num_tokens_ptr,
     request_ids_ptr,
-    MAX_TOKENS: tl.constexpr,
 ):
     token = tl.program_id(0)
     num_tokens = tl.load(num_tokens_ptr).to(tl.int32)
@@ -73,7 +72,7 @@ def _source_token(
     return tl.where(from_query, query_value, history_value)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["eos_token_id"])
 def _hash_ids_kernel(
     token_ids_ptr,
     query_start_loc_ptr,
@@ -84,8 +83,7 @@ def _hash_ids_kernel(
     prime_sizes_ptr,
     table_offsets_ptr,
     out_ptr,
-    eos_token_id,
-    MAX_TOKENS: tl.constexpr,
+    eos_token_id: tl.int64,
     MAX_ORDER: tl.constexpr,
     HEADS_PER_ORDER: tl.constexpr,
     HEAD_COUNT: tl.constexpr,

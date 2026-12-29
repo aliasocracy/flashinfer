@@ -115,9 +115,8 @@ def compile_engram(query_payload, config_payload, ordinal):
                 p["num_seqs"],
                 p["num_tokens"],
                 p["request_ids"],
-                MAX_TOKENS=t,
                 num_warps=1,
-                grid=(t, 1, 1),
+                grid=(1, 1, 1),
             ),
             kernels._hash_vec.warmup(
                 p["compressed"],

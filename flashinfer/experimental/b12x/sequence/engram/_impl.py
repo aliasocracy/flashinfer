@@ -105,7 +105,6 @@ class _State:
                 binding.num_seqs,
                 binding.num_tokens,
                 binding.request_ids,
-                self.caps.max_tokens,
             )
             hash_blocks = (prepared + _HASH_VEC_BLOCK_T - 1) // _HASH_VEC_BLOCK_T
             hashes[(hash_blocks, 1, 1)](
