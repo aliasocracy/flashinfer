@@ -257,8 +257,8 @@ class DiskRowCache:
     def add_shard(
         self, shard_index: int, path: str, offset: int, *, scale: bool = False
     ) -> None:
-        self._require_open()
         with self._lock:
+            self._require_open()
             if self._frozen:
                 raise RuntimeError("cannot change disk shards after binding")
             shard_index = operator.index(shard_index)
@@ -287,8 +287,10 @@ class DiskRowCache:
             self._sources.add(key)
 
     def require_complete(self) -> None:
-        self._require_open()
         with self._lock:
+            self._require_open()
+            if self.shard_start >= self.shard_end:
+                return
             first = self.shard_start // self.shard_rows
             last = (self.shard_end + self.shard_rows - 1) // self.shard_rows
             for shard in range(first, last):

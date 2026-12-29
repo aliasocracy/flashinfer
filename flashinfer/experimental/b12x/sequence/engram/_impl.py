@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import operator
+import threading
 from dataclasses import dataclass
 import torch
 from b12x._lib.scratch import ScratchBufferSpec, scratch_buffer_spec, scratch_tensor
@@ -375,6 +376,20 @@ def run_lookup(binding, token_count=None, *, clear_tail=True):
 
 
 _READ_POOL = None
+_READ_POOL_LOCK = threading.Lock()
+
+
+def _read_pool():
+    global _READ_POOL
+    if _READ_POOL is None:
+        with _READ_POOL_LOCK:
+            if _READ_POOL is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                _READ_POOL = ThreadPoolExecutor(
+                    max_workers=3, thread_name_prefix="b12x-engram-read"
+                )
+    return _READ_POOL
 
 
 def run_lookups(bindings, token_counts, *, clear_tail=True):
@@ -382,9 +397,10 @@ def run_lookups(bindings, token_counts, *, clear_tail=True):
 
     Each disk table owns an io_uring reader and its read releases the GIL, so the
     host reads for different tables overlap instead of running back to back.
-    Stream order and results match calling run_lookup for each binding in turn.
+    If any disk table appears more than once in ``bindings``, the batch falls
+    back to sequential ``run_lookup`` calls. Stream order and results match
+    calling run_lookup for each binding in turn.
     """
-    global _READ_POOL
     bindings = tuple(bindings)
     counts = tuple(operator.index(n) for n in token_counts)
     if len(bindings) != len(counts):
@@ -395,34 +411,75 @@ def run_lookups(bindings, token_counts, *, clear_tail=True):
         if not 0 <= n <= b.hash_ids.shape[0]:
             raise ValueError("token count exceeds capacity")
     disk = [i for i, b in enumerate(bindings) if b.disk_table is not None]
-    if len(disk) < 2:
+    if len(disk) < 2 or len({id(bindings[i].disk_table._cache) for i in disk}) < len(
+        disk
+    ):
         return tuple(
             run_lookup(b, n, clear_tail=clear_tail) for b, n in zip(bindings, counts)
         )
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import Future
     from contextlib import ExitStack
     from ._kernels import lookup_op
 
-    if _READ_POOL is None:
-        _READ_POOL = ThreadPoolExecutor(
-            max_workers=3, thread_name_prefix="b12x-engram-read"
-        )
+    def _read_into(future: Future, cache, count: int) -> None:
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            cache._read_staged(count)
+        except BaseException as exc:
+            future.set_exception(exc)
+        else:
+            future.set_result(None)
+
+    pool = _read_pool()
     with ExitStack() as stack:
         caches = {}
-        for i in disk:
+        # Acquire distinct table transactions in canonical cache-identity order to avoid ABBA deadlocks.
+        for i in sorted(disk, key=lambda idx: id(bindings[idx].disk_table._cache)):
             bindings[i].disk_table._require_open()
             caches[i] = stack.enter_context(bindings[i].disk_table._cache.transaction())
+            bindings[i].disk_table._require_open()
+        for i in disk:
             caches[i]._stage_ids(bindings[i].hash_ids, counts[i] * 24)
-        futures = [
-            _READ_POOL.submit(caches[i]._read_staged, counts[i] * 24) for i in disk[1:]
-        ]
+        futures: list[Future | None] = []
+        errors: list[BaseException] = []
+        deferred_interrupt: BaseException | None = None
+        body_ok = False
         try:
+            for i in disk[1:]:
+                future: Future = Future()
+                futures.append(future)
+                try:
+                    pool.submit(_read_into, future, caches[i], counts[i] * 24)
+                except BaseException:
+                    futures.pop()
+                    raise
             caches[disk[0]]._read_staged(counts[disk[0]] * 24)
+            body_ok = True
         finally:
-            errors = [f.exception() for f in futures]
+            while True:
+                try:
+                    for idx in range(len(futures)):
+                        f = futures[idx]
+                        if f is None:
+                            continue
+                        if (
+                            not body_ok or deferred_interrupt is not None
+                        ) and f.cancel():
+                            futures[idx] = None
+                            continue
+                        err = f.exception()
+                        futures[idx] = None
+                        if err is not None:
+                            errors.append(err)
+                    break
+                except BaseException as exc:
+                    if deferred_interrupt is None:
+                        deferred_interrupt = exc
+            if deferred_interrupt is not None:
+                raise deferred_interrupt
         for error in errors:
-            if error is not None:
-                raise error
+            raise error
         for b, n in zip(bindings, counts):
             lookup_op(
                 b.plan.handle,

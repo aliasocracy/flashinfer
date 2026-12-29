@@ -78,14 +78,18 @@ class DiskTable:
         )
         self.weight = self._cache.weight.view(torch.float8_e4m3fn)
         self.scale_bytes = self._cache.scale
-        if resident_scales:
-            # Retain the original E8M0 bytes, not decoded/requantized scales.
-            # The caller must budget this allocation: ceil(rows/TP) * 8 bytes.
-            self._scale_owner = MappedHostAllocation(
-                state.scale_shape, torch.uint8, state.caps.device
-            )
-            self._scale_owner.host_view.zero_()
-            self.scale_bytes = self._scale_owner.device_view
+        try:
+            if resident_scales:
+                # Retain the original E8M0 bytes, not decoded/requantized scales.
+                # The caller must budget this allocation: ceil(rows/TP) * 8 bytes.
+                self._scale_owner = MappedHostAllocation(
+                    state.scale_shape, torch.uint8, state.caps.device
+                )
+                self._scale_owner.host_view.zero_()
+                self.scale_bytes = self._scale_owner.device_view
+        except Exception:
+            self.close()
+            raise
 
     @property
     def prefetch_pending(self) -> bool:
@@ -101,18 +105,33 @@ class DiskTable:
     def close(self) -> None:
         if getattr(self, "_closed", True):
             return
-        self._cache.close()
-        if self._scale_owner is not None:
-            self._scale_owner.close()
-        self._closed = True
+        cache = getattr(self, "_cache", None)
+        lock = getattr(cache, "_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            if getattr(self, "_closed", True):
+                return
+            if cache is not None:
+                cache.close()
+            try:
+                scale_owner = getattr(self, "_scale_owner", None)
+                if scale_owner is not None:
+                    scale_owner.close()
+            finally:
+                self._closed = True
+        finally:
+            if lock is not None:
+                lock.release()
 
     def _require_open(self):
         if self._closed:
             raise RuntimeError("disk Engram table is closed")
 
     def freeze(self):
-        self.require_complete()
-        self._cache.freeze()
+        with self._cache._lock:
+            self.require_complete()
+            self._cache.freeze()
 
     def __enter__(self):
         self._require_open()
@@ -137,6 +156,7 @@ class DiskTable:
             self._cache.add_shard(index, path, offset, scale=scale)
             return
         with self._cache._lock:
+            self._require_open()
             if self._cache._frozen:
                 raise RuntimeError("cannot change disk shards after binding")
             index, offset = operator.index(index), operator.index(offset)
@@ -169,16 +189,17 @@ class DiskTable:
             self._scale_sources.add(index)
 
     def require_complete(self) -> None:
-        self._require_open()
-        self._cache.require_complete()
-        if self.resident_scales:
-            first = self._cache.shard_start // self._cache.shard_rows
-            last = (
-                self._cache.shard_end + self._cache.shard_rows - 1
-            ) // self._cache.shard_rows
-            for shard in range(first, last):
-                if shard not in self._scale_sources:
-                    raise ValueError(f"missing resident scale shard {shard}")
+        with self._cache._lock:
+            self._require_open()
+            self._cache.require_complete()
+            if self.resident_scales and self._cache.shard_start < self._cache.shard_end:
+                first = self._cache.shard_start // self._cache.shard_rows
+                last = (
+                    self._cache.shard_end + self._cache.shard_rows - 1
+                ) // self._cache.shard_rows
+                for shard in range(first, last):
+                    if shard not in self._scale_sources:
+                        raise ValueError(f"missing resident scale shard {shard}")
 
     def stats(self) -> dict[str, int | float]:
         """Return shared reader counters and batch-bounded staging sizes."""
