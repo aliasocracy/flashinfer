@@ -1124,17 +1124,22 @@ def zero_u32_async(
     Uses ``cuMemsetD32Async`` directly so the memset captures cleanly into CUDA
     graphs and Helios native graph exports without launching a separate kernel.
     """
+    if tensor.device.type != "cuda":
+        raise ValueError(
+            f"zero_u32_async requires a CUDA tensor, got device {tensor.device}"
+        )
+    if tensor.element_size() != 4 or not tensor.is_contiguous():
+        raise ValueError("zero_u32_async requires a contiguous 32-bit tensor")
     nwords = int(tensor.numel())
     if nwords == 0:
         return
-    if tensor.element_size() != 4 or not tensor.is_contiguous():
-        raise ValueError("zero_u32_async requires a contiguous 32-bit tensor")
-    cu_stream = (
-        stream
-        if isinstance(stream, cuda.CUstream)
-        else cuda_stream_from_int_or_current(stream)
-    )
-    (err,) = cuda.cuMemsetD32Async(tensor.data_ptr(), 0, nwords, cu_stream)
+    with cuda_device_context(tensor.device):
+        cu_stream = (
+            stream
+            if isinstance(stream, cuda.CUstream)
+            else cuda_stream_from_int_or_current(stream, device=tensor.device)
+        )
+        (err,) = cuda.cuMemsetD32Async(tensor.data_ptr(), 0, nwords, cu_stream)
     if err != cuda.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"cuMemsetD32Async failed with {err}")
 
