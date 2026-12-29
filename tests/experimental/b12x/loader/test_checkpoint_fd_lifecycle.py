@@ -125,7 +125,7 @@ def test_direct_session_close_preserves_group_error_and_notes_fd_close_error(
     assert any("fd 302 close error" in note for note in exc_info.value.__notes__)
 
 
-def test_shared_read_group_close_closes_all_fds_when_owner_close_fails(monkeypatch):
+def test_shared_read_group_close_retains_fds_until_owner_close_succeeds(monkeypatch):
     closed = []
     monkeypatch.setattr(os, "close", lambda fd: closed.append(fd))
 
@@ -137,18 +137,24 @@ def test_shared_read_group_close_closes_all_fds_when_owner_close_fails(monkeypat
         files={("a", 1): 401, ("b", 2): 402, ("c", 3): 403},
     )
 
+    # While owner_close fails, both executor and its CUfile-registered fds stay retained.
     with pytest.raises(RuntimeError, match="owner_close stream sync failed"):
         group.close()
 
-    assert closed == [401, 402, 403]
-    assert group.files == {}
-    # Executor remains retained so active/unsafe native cleanup is not silently dropped.
+    assert closed == []
     assert group.executor is executor
+    assert group.files == {("a", 1): 401, ("b", 2): 402, ("c", 3): 403}
 
-    # Once owner_close succeeds on retry, executor clears and no fd is double-closed.
+    # Once owner_close succeeds on retry, executor clears and every fd closes once.
     owner_close.side_effect = None
     group.close()
     assert group.executor is None
+    assert group.files == {}
+    assert closed == [401, 402, 403]
+    assert owner_close.call_count == 2
+
+    # Subsequent retry must never double-close any fd.
+    group.close()
     assert closed == [401, 402, 403]
     assert owner_close.call_count == 2
 
@@ -250,22 +256,29 @@ def test_manifest_opens_nonblocking_and_rejects_fifo_and_non_regular_files(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX fd lifecycle check")
-def test_manifest_closes_fd_on_invalid_header(monkeypatch):
+def test_manifest_closes_fd_on_invalid_header(tmp_path, monkeypatch):
+    import fcntl
+
+    bad_file = tmp_path / "bad.safetensors"
+    bad_file.write_bytes((1 << 30).to_bytes(8, "little") + b"\x00" * 8)
+
+    real_open = os.open
+    real_close = os.close
+    opened = []
     closed = []
-    monkeypatch.setattr(os, "open", lambda path, flags: 888)
-    monkeypatch.setattr(
-        os,
-        "fstat",
-        lambda fd: SimpleNamespace(
-            st_mode=stat.S_IFREG | 0o644,
-            st_size=16,
-            st_dev=1,
-            st_ino=1,
-            st_mtime_ns=0,
-            st_ctime_ns=0,
-        ),
-    )
-    monkeypatch.setattr(os, "close", lambda fd: closed.append(fd))
+
+    def open_without_direct(path, flags):
+        # Drop O_DIRECT so the test runs on tmpfs while preserving O_NONBLOCK/O_CLOEXEC.
+        fd = real_open(path, flags & ~getattr(os, "O_DIRECT", 0))
+        opened.append((fd, flags))
+        return fd
+
+    def tracked_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", open_without_direct)
+    monkeypatch.setattr(os, "close", tracked_close)
 
     session = _stub_session()
     session.native = SimpleNamespace(
@@ -273,11 +286,88 @@ def test_manifest_closes_fd_on_invalid_header(monkeypatch):
     )
 
     with pytest.raises(ValueError, match="invalid safetensors header length"):
-        session.manifest("/fake/weights.safetensors")
+        session.manifest(bad_file)
 
-    assert closed == [888]
+    assert len(opened) == 1
+    assert opened[0][1] & os.O_NONBLOCK
+    assert closed == [opened[0][0]]
     assert session.files == []
     assert session.file_identities == {}
+    with pytest.raises(OSError):
+        fcntl.fcntl(opened[0][0], fcntl.F_GETFL)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX O_NONBLOCK semantics")
+def test_manifest_and_shared_plan_clear_nonblock_after_regular_file_check(
+    tmp_path, monkeypatch
+):
+    import fcntl
+    import json
+
+    import torch
+
+    payload = b"\x00\x01\x02\x03"
+    header = json.dumps(
+        {"w": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}}
+    ).encode()
+    ckpt = tmp_path / "valid.safetensors"
+    raw = len(header).to_bytes(8, "little") + header + payload
+    ckpt.write_bytes(raw)
+
+    real_open = os.open
+    open_flags = []
+
+    def open_without_direct(path, flags):
+        open_flags.append(flags)
+        return real_open(path, flags & ~getattr(os, "O_DIRECT", 0))
+
+    monkeypatch.setattr(os, "open", open_without_direct)
+
+    session = _stub_session()
+    session.native = SimpleNamespace(
+        direct_bytes=lambda _reader, fd, off, n: os.pread(fd, n, off)
+    )
+    try:
+        entries = session.manifest(ckpt)
+        assert len(entries) == 1
+        assert len(session.files) == 1
+        assert open_flags[-1] & os.O_NONBLOCK
+        registered_fd = session.files[0]
+        assert not (fcntl.fcntl(registered_fd, fcntl.F_GETFL) & os.O_NONBLOCK)
+    finally:
+        session._close()
+
+    # SharedReadGroup._plan() also opens with O_NONBLOCK and clears it on the registered fd.
+    group = _stub_group()
+    group.native = SimpleNamespace(
+        owner_close=Mock(),
+        owner_import=Mock(),
+        owner_execute=Mock(),
+    )
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda _dev: SimpleNamespace(cuda_stream=0)
+    )
+    fd_probe = real_open(ckpt, os.O_RDONLY)
+    try:
+        identity = SharedReadGroup._identity(fd_probe)
+    finally:
+        os.close(fd_probe)
+
+    members = [
+        {
+            "sources": [identity],
+            "allocations": [],
+            "records": b"",
+        }
+    ]
+    try:
+        group._plan(members)
+        assert open_flags[-1] & os.O_NONBLOCK
+        assert identity in group.files
+        plan_fd = group.files[identity]
+        assert not (fcntl.fcntl(plan_fd, fcntl.F_GETFL) & os.O_NONBLOCK)
+    finally:
+        group.close()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX O_NONBLOCK semantics")

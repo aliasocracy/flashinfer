@@ -12,7 +12,7 @@ import stat
 from threading import Thread
 import time
 
-from ._checkpoint import _close_fds, _record_close_error
+from ._checkpoint import _clear_nonblock, _close_fds
 from ._shared_read_plan import Copy, plan_reads
 
 
@@ -244,6 +244,7 @@ class SharedReadGroup:
                         raise ValueError(
                             f"shared checkpoint path must be a regular file: {identity[0]}"
                         )
+                    _clear_nonblock(fd)
                     if self._identity(fd) != identity:
                         raise RuntimeError("shared checkpoint source identity changed")
                 except BaseException:
@@ -407,28 +408,19 @@ class SharedReadGroup:
     def close(self):
         if self.unsafe:
             return
-        first_error = None
-        try:
-            if self._initializer is not None:
-                initializer = self._initializer
-                self._initializer = None
-                initializer.join()
-            if self._initialization is not None:
-                initialization = self._initialization
-                self._initialization = None
-                # Initialization errors are reported collectively by prepare.
-                if initialization.exception() is None:
-                    self.executor = initialization.result()
-            if self.executor is not None:
-                try:
-                    self.native.owner_close(self.executor)
-                except Exception as exc:
-                    first_error = _record_close_error(first_error, exc)
-                else:
-                    self.executor = None
-        finally:
-            files = list(self.files.values())
-            self.files.clear()
-            first_error = _close_fds(files, first_error)
+        if self._initializer is not None:
+            self._initializer.join()
+            self._initializer = None
+        if self._initialization is not None:
+            # Initialization errors are reported collectively by prepare.
+            if self._initialization.exception() is None:
+                self.executor = self._initialization.result()
+            self._initialization = None
+        if self.executor is not None:
+            self.native.owner_close(self.executor)
+            self.executor = None
+        files = list(self.files.values())
+        self.files.clear()
+        first_error = _close_fds(files)
         if first_error is not None:
             raise first_error

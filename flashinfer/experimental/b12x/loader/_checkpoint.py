@@ -30,6 +30,17 @@ def _close_fds(fds, first_error: Exception | None = None) -> Exception | None:
     return first_error
 
 
+def _clear_nonblock(fd: int) -> None:
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    if not nonblock or os.name == "nt":
+        return
+    import fcntl
+
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    if flags & nonblock:
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~nonblock)
+
+
 def _unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -282,6 +293,7 @@ class DirectWeightSession:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"checkpoint path must be a regular file: {path}")
+            _clear_nonblock(fd)
             identity = (
                 self._file_identity_from_stat(st)
                 if self.shared_read_group is not None
