@@ -49,6 +49,11 @@ class DiskTable:
 
         from ._impl import _State
 
+        self._closed = True
+        self._cache = None
+        self._cache_closed = False
+        self._scale_sources: set[int] = set()
+        self._scale_owner = None
         if not isinstance(state, _State):
             raise TypeError("state must be prepared Engram state")
         if state.caps.device.type != "cuda":
@@ -57,28 +62,26 @@ class DiskTable:
         if not isinstance(resident_scales, bool) or not isinstance(prefetch, bool):
             raise TypeError("resident_scales and prefetch must be bool")
         self.state = state
-        self._closed = False
         if not state.compact_rows or state.resident_scales != resident_scales:
             raise ValueError(
                 "disk row and scale layouts differ from Engram preparation"
             )
         self.resident_scales = resident_scales
-        self._scale_sources: set[int] = set()
-        self._scale_owner = None
-        self._cache = DiskRowCache(
-            device=state.caps.device,
-            max_lookups=state.caps.max_tokens * 24,
-            table_rows=state.table_rows,
-            shard_start=min(state.shard_start, state.table_rows),
-            shard_end=min(state.shard_end, state.table_rows),
-            shard_rows=state.table_rows if shard_rows is None else shard_rows,
-            weight_row_bytes=256,
-            scale_row_bytes=0 if resident_scales else 8,
-            queue_depth=queue_depth,
-        )
-        self.weight = self._cache.weight.view(torch.float8_e4m3fn)
-        self.scale_bytes = self._cache.scale
+        self._closed = False
         try:
+            self._cache = DiskRowCache(
+                device=state.caps.device,
+                max_lookups=state.caps.max_tokens * 24,
+                table_rows=state.table_rows,
+                shard_start=min(state.shard_start, state.table_rows),
+                shard_end=min(state.shard_end, state.table_rows),
+                shard_rows=state.table_rows if shard_rows is None else shard_rows,
+                weight_row_bytes=256,
+                scale_row_bytes=0 if resident_scales else 8,
+                queue_depth=queue_depth,
+            )
+            self.weight = self._cache.weight.view(torch.float8_e4m3fn)
+            self.scale_bytes = self._cache.scale
             if resident_scales:
                 # Retain the original E8M0 bytes, not decoded/requantized scales.
                 # The caller must budget this allocation: ceil(rows/TP) * 8 bytes.
@@ -87,8 +90,11 @@ class DiskTable:
                 )
                 self._scale_owner.host_view.zero_()
                 self.scale_bytes = self._scale_owner.device_view
-        except Exception:
-            self.close()
+        except BaseException as exc:
+            try:
+                self.close()
+            except Exception as cleanup_exc:
+                exc.add_note(f"rollback close failed: {cleanup_exc!r}")
             raise
 
     @property
@@ -112,14 +118,35 @@ class DiskTable:
         try:
             if getattr(self, "_closed", True):
                 return
-            if cache is not None:
-                cache.close()
-            try:
-                scale_owner = getattr(self, "_scale_owner", None)
-                if scale_owner is not None:
+            if (
+                cache is not None
+                and getattr(cache, "_transaction_thread", None) is not None
+            ):
+                raise RuntimeError("cannot close a disk row cache during a transaction")
+            primary: Exception | None = None
+            if cache is not None and not getattr(self, "_cache_closed", False):
+                try:
+                    cache.close()
+                except Exception as exc:
+                    primary = exc
+                else:
+                    self._cache_closed = True
+            scale_owner = getattr(self, "_scale_owner", None)
+            if scale_owner is not None:
+                try:
                     scale_owner.close()
-            finally:
-                self._closed = True
+                except Exception as exc:
+                    if primary is None:
+                        primary = exc
+                    else:
+                        primary.add_note(
+                            f"secondary _scale_owner.close() failed: {exc!r}"
+                        )
+                else:
+                    self._scale_owner = None
+            if primary is not None:
+                raise primary
+            self._closed = True
         finally:
             if lock is not None:
                 lock.release()

@@ -1,0 +1,502 @@
+"""CPU lifecycle, partial-init rollback, and error-isolation tests for DiskRowCache and DiskTable."""
+
+from __future__ import annotations
+
+import threading
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from b12x.sequence._shared import disk_table
+from b12x.sequence._shared.disk_table import DiskRowCache
+from b12x.sequence.engram import _disk as engram_disk
+from b12x.sequence.engram import _impl as engram_impl
+from b12x.sequence.engram._disk import DiskTable
+
+
+class _FakeAllocation:
+    def __init__(
+        self,
+        shape,
+        dtype,
+        device,
+        *,
+        name: str,
+        events: list[str],
+        fail_on: set[str] | None = None,
+    ):
+        del device
+        self.name = name
+        self._events = events
+        self._fail_on = fail_on or set()
+        self.host_view = torch.zeros(shape, dtype=dtype)
+        self.device_view = self.host_view
+        self.close_calls = 0
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self._events.append(f"close:{self.name}:{self.close_calls}")
+        if f"{self.name}:{self.close_calls}" in self._fail_on:
+            raise RuntimeError(f"{self.name} close failure #{self.close_calls}")
+
+
+def _patch_io_uring_init(monkeypatch, *, alloc_factory, event_factory):
+    from b12x.loader import _native
+
+    fake_native = SimpleNamespace(ple_reader=lambda *args: SimpleNamespace(args=args))
+    monkeypatch.setattr(_native, "load", lambda: fake_native)
+    monkeypatch.setattr(disk_table, "MappedHostAllocation", alloc_factory)
+    monkeypatch.setattr(torch.cuda, "Event", event_factory)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
+    orig_empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.delenv("B12X_DISK_BACKEND", raising=False)
+
+
+def _new_cache(**overrides) -> DiskRowCache:
+    params = dict(
+        device=torch.device("cuda", 0),
+        max_lookups=4,
+        table_rows=16,
+        shard_start=0,
+        shard_end=16,
+        shard_rows=16,
+        weight_row_bytes=32,
+        scale_row_bytes=8,
+        queue_depth=2,
+    )
+    params.update(overrides)
+    return DiskRowCache(**params)
+
+
+def test_disk_row_cache_init_rolls_back_weight_allocation_when_scale_alloc_fails(
+    monkeypatch,
+) -> None:
+    events: list[str] = []
+    created: list[_FakeAllocation] = []
+
+    def alloc_factory(shape, dtype, device):
+        if not created:
+            alloc = _FakeAllocation(shape, dtype, device, name="weight", events=events)
+            created.append(alloc)
+            return alloc
+        raise RuntimeError("injected scale MappedHostAllocation failure")
+
+    _patch_io_uring_init(
+        monkeypatch,
+        alloc_factory=alloc_factory,
+        event_factory=lambda: SimpleNamespace(synchronize=lambda: None),
+    )
+
+    with pytest.raises(
+        RuntimeError, match="injected scale MappedHostAllocation failure"
+    ):
+        _new_cache()
+
+    assert len(created) == 1
+    assert created[0].close_calls == 1
+    assert events == ["close:weight:1"]
+
+
+def test_disk_row_cache_init_rolls_back_all_allocations_when_event_creation_fails(
+    monkeypatch,
+) -> None:
+    events: list[str] = []
+    created: list[_FakeAllocation] = []
+
+    def alloc_factory(shape, dtype, device):
+        name = "weight" if not created else "scale"
+        alloc = _FakeAllocation(shape, dtype, device, name=name, events=events)
+        created.append(alloc)
+        return alloc
+
+    event_calls = 0
+
+    def failing_event():
+        nonlocal event_calls
+        event_calls += 1
+        if event_calls == 2:
+            raise RuntimeError("injected second cuda Event failure")
+        return SimpleNamespace(synchronize=lambda: None)
+
+    _patch_io_uring_init(
+        monkeypatch,
+        alloc_factory=alloc_factory,
+        event_factory=failing_event,
+    )
+
+    with pytest.raises(RuntimeError, match="injected second cuda Event failure"):
+        _new_cache()
+
+    assert [a.close_calls for a in created] == [1, 1]
+    assert events == ["close:scale:1", "close:weight:1"]
+
+
+def test_disk_row_cache_init_rolls_back_gds_when_event_creation_fails(
+    monkeypatch,
+) -> None:
+    from b12x.sequence._shared import _gds
+
+    events: list[str] = []
+
+    class _FakeGdsRows:
+        def __init__(self, cache, queue_depth):
+            del cache, queue_depth
+            self.weight = torch.zeros((4, 32), dtype=torch.uint8)
+            self.scale = torch.zeros((4, 8), dtype=torch.uint8)
+
+        def close(self) -> None:
+            events.append("close:gds")
+
+    monkeypatch.setenv("B12X_DISK_BACKEND", "gds")
+    monkeypatch.setattr(_gds, "GdsRows", _FakeGdsRows)
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: (_ for _ in ()).throw(RuntimeError("event boom"))
+    )
+    orig_empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+
+    with pytest.raises(RuntimeError, match="event boom"):
+        _new_cache()
+
+    assert events == ["close:gds"]
+
+
+def test_disk_row_cache_close_preserves_fail_closed_gpu_drain_before_freeing(
+    monkeypatch,
+) -> None:
+    events: list[str] = []
+    allocs: list[_FakeAllocation] = []
+
+    def alloc_factory(shape, dtype, device):
+        name = "weight" if not allocs else "scale"
+        alloc = _FakeAllocation(shape, dtype, device, name=name, events=events)
+        allocs.append(alloc)
+        return alloc
+
+    sync_calls = 0
+
+    class _FakeEvent:
+        def synchronize(self) -> None:
+            nonlocal sync_calls
+            sync_calls += 1
+            events.append(f"sync:{sync_calls}")
+            if sync_calls == 1:
+                raise RuntimeError("gpu drain failed")
+
+    _patch_io_uring_init(
+        monkeypatch,
+        alloc_factory=alloc_factory,
+        event_factory=_FakeEvent,
+    )
+    cache = _new_cache()
+    cache._cache_used = True
+
+    with pytest.raises(RuntimeError, match="gpu drain failed"):
+        cache.close()
+
+    # Host allocations must NOT be freed while GPU drain failed.
+    assert [a.close_calls for a in allocs] == [0, 0]
+    assert cache._closed is False
+    assert cache._cache_used is True
+
+    # Retry succeeds once GPU drain succeeds, and frees both allocations once.
+    cache.close()
+    assert [a.close_calls for a in allocs] == [1, 1]
+    assert cache._closed is True
+    assert cache._cache_used is False
+    assert events == ["sync:1", "sync:2", "close:scale:1", "close:weight:1"]
+
+    # Repeated close is a no-op.
+    cache.close()
+    assert [a.close_calls for a in allocs] == [1, 1]
+
+
+def test_disk_row_cache_close_isolates_errors_and_retries_without_double_close(
+    monkeypatch,
+) -> None:
+    events: list[str] = []
+    allocs: list[_FakeAllocation] = []
+
+    def alloc_factory(shape, dtype, device):
+        name = "weight" if not allocs else "scale"
+        alloc = _FakeAllocation(
+            shape,
+            dtype,
+            device,
+            name=name,
+            events=events,
+            fail_on={"scale:1", "weight:1"},
+        )
+        allocs.append(alloc)
+        return alloc
+
+    _patch_io_uring_init(
+        monkeypatch,
+        alloc_factory=alloc_factory,
+        event_factory=lambda: SimpleNamespace(synchronize=lambda: None),
+    )
+    cache = _new_cache()
+
+    with pytest.raises(RuntimeError, match="scale close failure #1") as exc_info:
+        cache.close()
+
+    # Both closers ran; secondary failure attached via __notes__.
+    assert [a.close_calls for a in allocs] == [1, 1]
+    assert any(
+        "weight close failure #1" in note
+        for note in getattr(exc_info.value, "__notes__", ())
+    )
+    assert cache._closed is False
+    assert cache._reader is None and cache._native is None
+
+    # Retry closes both cleanly without error, then marks closed.
+    cache.close()
+    assert [a.close_calls for a in allocs] == [2, 2]
+    assert cache._closed is True
+
+    # Single-failure case: healthy allocation is cleared so retry does not double-close it.
+    events.clear()
+    allocs.clear()
+
+    def alloc_factory_single(shape, dtype, device):
+        name = "weight" if not allocs else "scale"
+        alloc = _FakeAllocation(
+            shape,
+            dtype,
+            device,
+            name=name,
+            events=events,
+            fail_on={"scale:1"},
+        )
+        allocs.append(alloc)
+        return alloc
+
+    monkeypatch.setattr(disk_table, "MappedHostAllocation", alloc_factory_single)
+    cache2 = _new_cache()
+    with pytest.raises(RuntimeError, match="scale close failure #1"):
+        cache2.close()
+    # weight succeeded and must not be double-closed on retry.
+    assert events == ["close:scale:1", "close:weight:1"]
+    assert cache2._weight_allocation is None
+    assert cache2._scale_allocation is not None
+    cache2.close()
+    assert events == ["close:scale:1", "close:weight:1", "close:scale:2"]
+    assert cache2._closed is True
+
+
+def _fake_engram_state(*, resident_scales: bool = True):
+    state = object.__new__(engram_impl._State)
+    for name, value in dict(
+        caps=SimpleNamespace(device=torch.device("cuda", 0), max_tokens=2),
+        table_rows=8,
+        shard_start=0,
+        shard_end=8,
+        shard_rows=8,
+        compact_rows=True,
+        resident_scales=resident_scales,
+    ).items():
+        object.__setattr__(state, name, value)
+    return state
+
+
+def test_engram_disk_table_close_isolates_cache_and_scale_owner_and_retries_safely(
+    monkeypatch,
+) -> None:
+    events: list[str] = []
+
+    class _FakeCache:
+        def __init__(self, **kwargs):
+            del kwargs
+            self._lock = threading.RLock()
+            self._transaction_thread = None
+            self.weight = torch.zeros((48, 256), dtype=torch.uint8)
+            self.scale = None
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            events.append(f"cache:{self.close_calls}")
+            if self.close_calls == 1:
+                raise RuntimeError("cache close failure #1")
+
+    created_scales: list[_FakeAllocation] = []
+
+    def scale_factory(shape, dtype, device):
+        alloc = _FakeAllocation(
+            shape,
+            dtype,
+            device,
+            name="scale_owner",
+            events=events,
+            fail_on={"scale_owner:1"},
+        )
+        created_scales.append(alloc)
+        return alloc
+
+    monkeypatch.setattr(disk_table, "DiskRowCache", _FakeCache)
+    monkeypatch.setattr(disk_table, "MappedHostAllocation", scale_factory)
+    monkeypatch.setattr(engram_disk, "_require_disk_eager", lambda _dev: None)
+
+    table = DiskTable(_fake_engram_state(resident_scales=True), resident_scales=True)
+
+    # First close: both fail; scale_owner still executes, primary error preserves secondary note.
+    with pytest.raises(RuntimeError, match="cache close failure #1") as exc_info:
+        table.close()
+    assert events == ["cache:1", "close:scale_owner:1"]
+    assert any(
+        "scale_owner close failure #1" in note
+        for note in getattr(exc_info.value, "__notes__", ())
+    )
+    assert table._closed is False
+
+    # Second close retries both and marks closed.
+    table.close()
+    assert events == [
+        "cache:1",
+        "close:scale_owner:1",
+        "cache:2",
+        "close:scale_owner:2",
+    ]
+    assert table._closed is True
+
+    # Third close is a no-op.
+    table.close()
+    assert events == [
+        "cache:1",
+        "close:scale_owner:1",
+        "cache:2",
+        "close:scale_owner:2",
+    ]
+
+
+def test_engram_disk_table_close_does_not_double_close_completed_resource_on_retry(
+    monkeypatch,
+) -> None:
+    events: list[str] = []
+
+    class _HealthyCache:
+        def __init__(self, **kwargs):
+            del kwargs
+            self._lock = threading.RLock()
+            self._transaction_thread = None
+            self.weight = torch.zeros((48, 256), dtype=torch.uint8)
+            self.scale = None
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            events.append(f"cache:{self.close_calls}")
+
+    def scale_factory(shape, dtype, device):
+        return _FakeAllocation(
+            shape,
+            dtype,
+            device,
+            name="scale_owner",
+            events=events,
+            fail_on={"scale_owner:1"},
+        )
+
+    monkeypatch.setattr(disk_table, "DiskRowCache", _HealthyCache)
+    monkeypatch.setattr(disk_table, "MappedHostAllocation", scale_factory)
+    monkeypatch.setattr(engram_disk, "_require_disk_eager", lambda _dev: None)
+
+    table = DiskTable(_fake_engram_state(resident_scales=True), resident_scales=True)
+
+    with pytest.raises(RuntimeError, match="scale_owner close failure #1"):
+        table.close()
+    assert events == ["cache:1", "close:scale_owner:1"]
+    assert table._closed is False
+
+    # Retry must ONLY close scale_owner, never double-closing cache.
+    table.close()
+    assert events == ["cache:1", "close:scale_owner:1", "close:scale_owner:2"]
+    assert table._closed is True
+
+
+def test_engram_disk_table_close_rejects_active_transaction_without_freeing_scale_owner(
+    monkeypatch,
+) -> None:
+    events: list[str] = []
+
+    class _ActiveCache:
+        def __init__(self, **kwargs):
+            del kwargs
+            self._lock = threading.RLock()
+            self._transaction_thread = threading.get_ident()
+            self.weight = torch.zeros((48, 256), dtype=torch.uint8)
+            self.scale = None
+
+        def close(self) -> None:
+            events.append("cache:close")
+
+    def scale_factory(shape, dtype, device):
+        return _FakeAllocation(shape, dtype, device, name="scale_owner", events=events)
+
+    monkeypatch.setattr(disk_table, "DiskRowCache", _ActiveCache)
+    monkeypatch.setattr(disk_table, "MappedHostAllocation", scale_factory)
+    monkeypatch.setattr(engram_disk, "_require_disk_eager", lambda _dev: None)
+
+    table = DiskTable(_fake_engram_state(resident_scales=True), resident_scales=True)
+
+    with pytest.raises(RuntimeError, match="during a transaction"):
+        table.close()
+
+    assert events == []
+    assert table._closed is False
+
+    table._cache._transaction_thread = None
+    table.close()
+    assert events == ["cache:close", "close:scale_owner:1"]
+    assert table._closed is True
+
+
+def test_engram_disk_table_init_rolls_back_cache_and_scale_owner_on_zero_error(
+    monkeypatch,
+) -> None:
+    events: list[str] = []
+
+    class _FakeCache:
+        def __init__(self, **kwargs):
+            del kwargs
+            self._lock = threading.RLock()
+            self._transaction_thread = None
+            self.weight = torch.zeros((48, 256), dtype=torch.uint8)
+            self.scale = None
+
+        def close(self) -> None:
+            events.append("cache:close")
+            raise RuntimeError("rollback cache error")
+
+    class _FailingZeroAlloc(_FakeAllocation):
+        def __init__(self, shape, dtype, device):
+            super().__init__(shape, dtype, device, name="scale_owner", events=events)
+            self.host_view = SimpleNamespace(
+                zero_=lambda: (_ for _ in ()).throw(RuntimeError("zero boom"))
+            )
+
+    monkeypatch.setattr(disk_table, "DiskRowCache", _FakeCache)
+    monkeypatch.setattr(disk_table, "MappedHostAllocation", _FailingZeroAlloc)
+    monkeypatch.setattr(engram_disk, "_require_disk_eager", lambda _dev: None)
+
+    with pytest.raises(RuntimeError, match="zero boom") as exc_info:
+        DiskTable(_fake_engram_state(resident_scales=True), resident_scales=True)
+
+    assert events == ["cache:close", "close:scale_owner:1"]
+    assert any(
+        "rollback cache error" in note
+        for note in getattr(exc_info.value, "__notes__", ())
+    )
