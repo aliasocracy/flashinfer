@@ -152,8 +152,8 @@ def test_compile_specs_ignore_capacities_and_merge_when_pdl_disabled(
         _cute.compile_compress(1, 16, 4, 8, 0)
         _cute.compile_compress(1, 2048, 64, 512, 0)
         assert [(kid, v, k) for kid, v, k, _h in recorded] == [
-            ("attention.mla_compress.cute", 5, (1, 0)),
-            ("attention.mla_compress.cute", 5, (1, 0)),
+            ("attention.mla_compress.cute", 6, (1, 0)),
+            ("attention.mla_compress.cute", 6, (1, 0)),
         ]
         assert recorded[0][3] == recorded[1][3]
     finally:

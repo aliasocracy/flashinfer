@@ -9,18 +9,23 @@ Reduction and pointer/compiler handling reuse b12x helpers.
 
 from __future__ import annotations
 
+from typing import Tuple
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils
 import torch
 from cutlass import BFloat16, Boolean, Float32, Int32, Int64, Uint32, Uint64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute
 from b12x._lib.compiler import run_compiled
 from b12x._lib.intrinsics.conversion import pack_f32x2_to_bf16x2
 from b12x._lib.intrinsics.math import fabs_f32, rcp_approx_ftz
 from b12x._lib.intrinsics.memory import (
+    ld_global_cs_v4_u32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
     st_global_u64,
@@ -40,6 +45,28 @@ from b12x._lib.utils.pointers import make_ptr
 
 def _add(a, b):
     return a + b
+
+
+@dsl_user_op
+def _ld_global_cs_v2_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """Load 64 bits (2 x uint32) from global memory with streaming (.cs) hint."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
 
 
 def _canonical_pdl_tokens(max_tokens: int) -> int:
@@ -238,7 +265,7 @@ class _Compress:
             gate_stride = Int64(gate_row_stride)
             val_stride_b = val_stride * Int64(4)
             gate_stride_b = gate_stride * Int64(4)
-            vec_ok = cutlass.const_expr(self.ratio == 2) and (
+            vec_r2 = cutlass.const_expr(self.ratio == 2) and (
                 (
                     val_addr
                     | gate_addr
@@ -251,22 +278,20 @@ class _Compress:
                 )
                 & Int64(15)
             ) == Int64(0)
-            if vec_ok:
+            val_stride_r1_b = val_stride * Int64(2)
+            vec_r1 = cutlass.const_expr(self.ratio == 1) and (
+                ((val_addr | val_stride_r1_b | out_addr) & Int64(7)) == Int64(0)
+                and (w_addr & Int64(15)) == Int64(0)
+            )
+            if vec_r2:
                 tid_off_b = Int64(tid) * Int64(16)
                 val_row_off_b = Int64(token) * val_stride_b + tid_off_b
                 gate_row_off_b = Int64(token) * gate_stride_b + tid_off_b
-                if cutlass.const_expr(self.use_pdl):
-                    v1_0, v1_1, v1_2, v1_3 = ld_global_v4_u32(val_addr + val_row_off_b)
-                    g1_0, g1_1, g1_2, g1_3 = ld_global_v4_u32(
-                        gate_addr + gate_row_off_b
-                    )
-                else:
-                    v1_0, v1_1, v1_2, v1_3 = ld_global_nc_v4_u32(
-                        val_addr + val_row_off_b
-                    )
-                    g1_0, g1_1, g1_2, g1_3 = ld_global_nc_v4_u32(
-                        gate_addr + gate_row_off_b
-                    )
+                # Stream single-use values, gates, and pending carries with coherent
+                # ld.global.cs so large prefill inputs do not evict L2 working sets
+                # or the immediately consumed output while preserving PDL ordering.
+                v1_0, v1_1, v1_2, v1_3 = ld_global_cs_v4_u32(val_addr + val_row_off_b)
+                g1_0, g1_1, g1_2, g1_3 = ld_global_cs_v4_u32(gate_addr + gate_row_off_b)
                 v0_0 = Uint32(0)
                 v0_1 = Uint32(0)
                 v0_2 = Uint32(0)
@@ -277,31 +302,15 @@ class _Compress:
                 g0_3 = Uint32(0)
                 if use_pending:
                     old_off_b = state_id * Int64(2048) + tid_off_b
-                    if cutlass.const_expr(self.use_pdl):
-                        v0_0, v0_1, v0_2, v0_3 = ld_global_v4_u32(pv_addr + old_off_b)
-                        g0_0, g0_1, g0_2, g0_3 = ld_global_v4_u32(pg_addr + old_off_b)
-                    else:
-                        v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(
-                            pv_addr + old_off_b
-                        )
-                        g0_0, g0_1, g0_2, g0_3 = ld_global_nc_v4_u32(
-                            pg_addr + old_off_b
-                        )
+                    v0_0, v0_1, v0_2, v0_3 = ld_global_cs_v4_u32(pv_addr + old_off_b)
+                    g0_0, g0_1, g0_2, g0_3 = ld_global_cs_v4_u32(pg_addr + old_off_b)
                 else:
-                    if cutlass.const_expr(self.use_pdl):
-                        v0_0, v0_1, v0_2, v0_3 = ld_global_v4_u32(
-                            val_addr + val_row_off_b - val_stride_b
-                        )
-                        g0_0, g0_1, g0_2, g0_3 = ld_global_v4_u32(
-                            gate_addr + gate_row_off_b - gate_stride_b
-                        )
-                    else:
-                        v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(
-                            val_addr + val_row_off_b - val_stride_b
-                        )
-                        g0_0, g0_1, g0_2, g0_3 = ld_global_nc_v4_u32(
-                            gate_addr + gate_row_off_b - gate_stride_b
-                        )
+                    v0_0, v0_1, v0_2, v0_3 = ld_global_cs_v4_u32(
+                        val_addr + val_row_off_b - val_stride_b
+                    )
+                    g0_0, g0_1, g0_2, g0_3 = ld_global_cs_v4_u32(
+                        gate_addr + gate_row_off_b - gate_stride_b
+                    )
                 for item in cutlass.range_constexpr(4):
                     if cutlass.const_expr(item == 0):
                         val1, gt1, val0, gt0 = (
@@ -344,6 +353,48 @@ class _Compress:
                     val = Float32(BFloat16(val0 * w0 + val1 * w1))
                     rounded[item] = val
                     sq_buf[Int32(tid * 4 + item)] = val * val
+                cute.arch.sync_threads()
+                for item in cutlass.range_constexpr(4):
+                    square_sum += Float32(sq_buf[Int32(tid + item * 128)])
+                total = block_reduce(
+                    warp_reduce(square_sum, _add), _add, reduction, Float32(0.0)
+                )
+                inverse = cute.math.rsqrt(
+                    total / Float32(512.0) + Float32(1e-20), fastmath=True
+                )
+                if cutlass.const_expr(self.use_pdl):
+                    w0, w1, w2, w3 = ld_global_v4_u32(w_addr + Int64(tid) * Int64(16))
+                else:
+                    w0, w1, w2, w3 = ld_global_nc_v4_u32(
+                        w_addr + Int64(tid) * Int64(16)
+                    )
+                n0 = rounded[0] * inverse * u32_as_f32(w0)
+                n1 = rounded[1] * inverse * u32_as_f32(w1)
+                n2 = rounded[2] * inverse * u32_as_f32(w2)
+                n3 = rounded[3] * inverse * u32_as_f32(w3)
+                p01 = pack_f32x2_to_bf16x2(n0, n1)
+                p23 = pack_f32x2_to_bf16x2(n2, n3)
+                packed64 = Uint64(p01) | (Uint64(p23) << Uint64(32))
+                st_global_u64(
+                    out_addr + Int64(token) * Int64(1024) + Int64(tid) * Int64(8),
+                    packed64,
+                )
+            elif vec_r1:
+                vw0, vw1 = _ld_global_cs_v2_u32(
+                    val_addr + Int64(token) * val_stride_r1_b + Int64(tid) * Int64(8)
+                )
+                f0 = u32_as_f32(vw0 << Uint32(16))
+                f1 = u32_as_f32(vw0 & Uint32(0xFFFF0000))
+                f2 = u32_as_f32(vw1 << Uint32(16))
+                f3 = u32_as_f32(vw1 & Uint32(0xFFFF0000))
+                rounded[0] = f0
+                rounded[1] = f1
+                rounded[2] = f2
+                rounded[3] = f3
+                sq_buf[Int32(tid * 4 + 0)] = f0 * f0
+                sq_buf[Int32(tid * 4 + 1)] = f1 * f1
+                sq_buf[Int32(tid * 4 + 2)] = f2 * f2
+                sq_buf[Int32(tid * 4 + 3)] = f3 * f3
                 cute.arch.sync_threads()
                 for item in cutlass.range_constexpr(4):
                     square_sum += Float32(sq_buf[Int32(tid + item * 128)])
@@ -662,7 +713,7 @@ def _compile_compress_no_commit(
             Int64(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.mla_compress.cute_no_commit", 4, key
+                "attention.mla_compress.cute_no_commit", 5, key
             ),
         )
 
@@ -694,7 +745,7 @@ def compile_compress(ratio, max_tokens, max_requests, max_states, device_index):
             Int64(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.mla_compress.cute", 5, key
+                "attention.mla_compress.cute", 6, key
             ),
         )
     if ratio != 2:
