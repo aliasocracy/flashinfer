@@ -712,6 +712,7 @@ class Plan(_PreparedSlot, Generic[ConfigT]):
 
     def memory_requirements(self):
         """Memory of the prepared configuration, else of the default one."""
+        from .._lib.utils.l2 import device_l2_cache_bytes_scope
         from .device import detect_device
 
         prepared = self.prepared
@@ -723,9 +724,10 @@ class Plan(_PreparedSlot, Generic[ConfigT]):
                 if self._device is not None
                 else getattr(self.query, "device", None)
             )
-            configuration = self.contract.configure(
-                self.query, device=device.identity, override=self.override
-            )
+            with device_l2_cache_bytes_scope(device.identity, device.l2_cache_size):
+                configuration = self.contract.configure(
+                    self.query, device=device.identity, override=self.override
+                )
             config = (
                 configuration.default
                 if configuration.pinned is None

@@ -165,7 +165,7 @@ _SM121_WAVE_ALIGN_MAX_FACTOR = 6
 def _device_identity(device: DeviceIdentity | object | None):
     if device is None:
         return None
-    return getattr(device, "identity", None) or device
+    return getattr(device, "identity", device)
 
 
 def _partial_scratch_bytes(query: DenseMlaQuery, num_splits: int) -> int:

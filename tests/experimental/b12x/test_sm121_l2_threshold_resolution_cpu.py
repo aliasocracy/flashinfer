@@ -263,6 +263,7 @@ def test_dense_mla_sm121_l2_thresholds_resolve_from_device_l2() -> None:
             q = replace(base_q, autotune_effort=effort)
             for dev in (
                 None,
+                DetectedDevice(None, None),
                 _SM120_170,
                 dev_sm120,
                 _SM121_48,
@@ -274,6 +275,9 @@ def test_dense_mla_sm121_l2_thresholds_resolve_from_device_l2() -> None:
                 dense_mla_tuning.TUNING.validate_config(q, default_cfg, dev)
                 choices = [cfg for _, cfg in dense_mla_tuning.TUNING.choices(q, dev)]
                 assert default_cfg in choices
+            assert dense_mla_tuning.TUNING.default_config(
+                q, DetectedDevice(None, None)
+            ) == dense_mla_tuning.TUNING.default_config(q, None)
 
 
 def test_bmm_sm121_l2_cap_resolves_from_device_l2(
@@ -374,6 +378,7 @@ def test_bmm_sm121_l2_cap_resolves_from_device_l2(
             q = replace(base_q, autotune_effort=effort)
             for dev in (
                 None,
+                DetectedDevice(None, None),
                 _SM120_170,
                 dev_sm120,
                 _SM121_48,
@@ -385,6 +390,9 @@ def test_bmm_sm121_l2_cap_resolves_from_device_l2(
                 bmm_tuning.TUNING.validate_config(q, default_cfg, dev)
                 choices = [cfg for _, cfg in bmm_tuning.TUNING.choices(q, dev)]
                 assert default_cfg in choices
+            assert bmm_tuning.TUNING.default_config(
+                q, DetectedDevice(None, None)
+            ) == bmm_tuning.TUNING.default_config(q, None)
 
 
 def _kda_query(
@@ -510,6 +518,7 @@ def test_kda_prefill_and_segment_sm121_l2_thresholds_resolve_from_device_l2() ->
                 q = replace(base_q, autotune_effort=effort)
                 for dev in (
                     None,
+                    DetectedDevice(None, None),
                     _SM120_170,
                     dev_sm120,
                     _SM121_48,
@@ -521,3 +530,94 @@ def test_kda_prefill_and_segment_sm121_l2_thresholds_resolve_from_device_l2() ->
                     contract.validate_config(q, default_cfg, dev)
                     choices = [cfg for _, cfg in contract.choices(q, dev)]
                     assert default_cfg in choices
+                assert contract.default_config(
+                    q, DetectedDevice(None, None)
+                ) == contract.default_config(q, None)
+
+
+def test_plan_memory_requirements_uses_detected_device_l2_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unprepared Plan.memory_requirements() must resolve the same L2-aware default
+    config as PreparationSession(autotune=False) on non-24 MiB SM121 devices.
+    """
+    from b12x.preparation import device as device_mod
+
+    q_mla = _dense_mla_query(
+        mode="extend", query_rows=64, max_batch=2, cache_tokens=10240
+    )
+    q_kda = _kda_query(heads=16, max_seqs=3, max_tokens=16384)
+    # state_bytes = 3 * 16 * 64 KiB = 3 MiB:
+    # - 12 MiB SM121 (state_max=2 MiB) -> 112 MiB window budget
+    # - 24 MiB SM121 (state_max=4 MiB) -> 9 MiB window budget
+    dev_12m = DetectedDevice(None, _SM121_48, l2_cache_size=12 * _MIB)
+    dev_24m = DetectedDevice(None, _SM121_48, l2_cache_size=24 * _MIB)
+    dev_48m = DetectedDevice(None, _SM121_48, l2_cache_size=48 * _MIB)
+
+    for dev, expected_splits in ((dev_12m, 5), (dev_24m, 3), (dev_48m, 1)):
+        monkeypatch.setattr(device_mod, "detect_device", lambda _d, d=dev: d)
+        seen_configs: list[object] = []
+
+        def _mem(config, _d, seen=seen_configs):
+            seen.append(config)
+            return MemoryRequirements()
+
+        plan = Plan(
+            contract=dense_mla_tuning.TUNING,
+            query=q_mla,
+            invocation=FrozenMapping(),
+            _compile_jobs=lambda _c, _d: (),
+            _memory_requirements=_mem,
+            _materialize=lambda sel, _d: sel.config,
+        )
+        plan.memory_requirements()
+        with PreparationSession(
+            device=dev, autotune=False, compile_workers=0
+        ) as session:
+            result = session.prepare(
+                (
+                    plan.request(
+                        name="mla",
+                        prepare_call=lambda _st: PreparedCall(run=lambda: None),
+                    ),
+                )
+            )
+        assert seen_configs
+        assert all(cfg == result.selections["mla"].config for cfg in seen_configs)
+        assert seen_configs[0].max_splits == expected_splits
+
+    for dev, expected_budget in (
+        (dev_12m, kda_tuning._SM121_LARGE_WINDOW_BYTES_BUDGET),
+        (dev_24m, kda_tuning.SM121_WINDOW_BYTES_BUDGET),
+    ):
+        monkeypatch.setattr(device_mod, "detect_device", lambda _d, d=dev: d)
+        seen_configs = []
+
+        def _mem_kda(config, _d, seen=seen_configs):
+            seen.append(config)
+            return MemoryRequirements()
+
+        plan = Plan(
+            contract=kda_tuning.TUNING,
+            query=q_kda,
+            invocation=FrozenMapping(),
+            _compile_jobs=lambda _c, _d: (),
+            _memory_requirements=_mem_kda,
+            _materialize=lambda sel, _d: sel.config,
+        )
+        plan.memory_requirements()
+        with PreparationSession(
+            device=dev, autotune=False, compile_workers=0
+        ) as session:
+            result = session.prepare(
+                (
+                    plan.request(
+                        name="kda",
+                        prepare_call=lambda _st: PreparedCall(run=lambda: None),
+                    ),
+                )
+            )
+        assert seen_configs
+        assert all(cfg == result.selections["kda"].config for cfg in seen_configs)
+        assert kda_tuning._window_bytes_budget(q_kda, dev) == expected_budget
+        assert seen_configs[0] == kda_tuning.TUNING.default_config(q_kda, dev)

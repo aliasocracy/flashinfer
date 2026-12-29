@@ -49,6 +49,7 @@ from b12x._lib.runtime_control import (
     KernelResolutionFrozenError,
     kernel_resolution_guard,
 )
+from b12x._lib.utils.l2 import device_l2_cache_bytes_scope
 from ._cache import SelectionCache, _json, cache_identity, digest
 from ._efficiency import AutotuneEffort, capture_autotune_effort
 from ._discovery import discovery_key, discovery_record, restore_discovery
@@ -777,9 +778,6 @@ def _default_compile_workers(device):
         )
         return max(1, min(cpu_cap, ram_cap))
     return max(1, cpu_cap)
-
-
-from .._lib.utils.l2 import device_l2_cache_bytes_scope
 
 
 def _device_cache_key(device: DetectedDevice):

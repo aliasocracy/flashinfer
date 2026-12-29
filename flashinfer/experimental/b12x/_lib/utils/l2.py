@@ -241,13 +241,17 @@ def resolve_l2_cache_bytes(
        compute capability (24 MiB on SM121, 96 MiB otherwise).
     2. Explicit ``l2_cache_size`` / ``L2_cache_size`` attribute on ``device`` or
        ``device.identity``.
-    3. Live ``torch.cuda.get_device_properties(ordinal).L2_cache_size`` when
+    3. Active thread/context-local ``device_l2_cache_bytes_scope(identity,
+       l2_cache_size)`` when ``device`` matches the scoped ``identity`` by exact
+       type and equality (for ``PreparationSession`` / ``Plan.memory_requirements``
+       forwarding ``DetectedDevice.l2_cache_size`` across ``DeviceIdentity`` hooks).
+    4. Live ``torch.cuda.get_device_properties(ordinal).L2_cache_size`` when
        ``device`` names a CUDA device, or when ``device`` and
        ``compute_capability`` are both omitted and CUDA is already initialized
        (or an offline compile worker ordinal is pinned). Index-less ``"cuda"``,
        ``torch.device("cuda")``, and ``None`` never trigger CUDA lazy
        initialization on an uninitialized runtime.
-    4. Architecture fallback: 24 MiB on ``(12, 1)``, 96 MiB otherwise. When a
+    5. Architecture fallback: 24 MiB on ``(12, 1)``, 96 MiB otherwise. When a
        live CUDA device probe supplies ``(major, minor)`` but reports a
        non-positive ``L2_cache_size``, the probed capability takes precedence
        over a caller-supplied fallback ``compute_capability``.

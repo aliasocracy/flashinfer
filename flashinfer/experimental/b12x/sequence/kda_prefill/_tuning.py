@@ -87,7 +87,7 @@ _SM121_MIN_OVERLAP_WINDOWS = 8
 def _device_identity(device):
     if device is None:
         return None
-    return getattr(device, "identity", None) or device
+    return getattr(device, "identity", device)
 
 
 def _sm121_l2_state_bytes_max(device) -> int:
