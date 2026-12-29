@@ -12,7 +12,10 @@ import torch
 import triton
 import triton.language as tl
 
-from b12x._lib.utils.device import require_min_compute_sms
+from b12x._lib.utils.device import (
+    is_cuda_stream_capturing,
+    require_min_compute_sms,
+)
 from ._island_rs_cute import MAX_BLOCKS, _AG_ARRIVED, _RS_ARRIVED, _XS_ARRIVED
 from ._island_slab_layout import (
     COPY_FLAG_BYTES as _COPY_FLAG_BYTES,
@@ -1691,7 +1694,7 @@ class TP8RoRowReduction:
             owner="PCIe TP8 RO row reduction",
         )
         state = self.owner._ext._state(self.owner._ptr)
-        capturing = torch.cuda.is_current_stream_capturing()
+        capturing = is_cuda_stream_capturing(self.owner.device, stream)
         if state.device_slot_selection or capturing:
             if not state.device_slot_selection:
                 state.slot_bias = state.eager_slot & 1

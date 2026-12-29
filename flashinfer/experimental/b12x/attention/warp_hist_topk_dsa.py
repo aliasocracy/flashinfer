@@ -48,7 +48,7 @@ from b12x._lib.intrinsics.atomics import (
 from b12x._lib.intrinsics.memory import get_ptr_as_int64, shared_ptr_to_u32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
@@ -2313,11 +2313,12 @@ def _launch_warp_hist_topk_dsa(
         )
 
     if outputs is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "outputs must be preallocated when calling fused_radix_topk_page_gather "
-                "during CUDA stream capture"
-            )
+        with cuda_device_context(device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "outputs must be preallocated when calling fused_radix_topk_page_gather "
+                    "during CUDA stream capture"
+                )
         outputs = allocate_warp_hist_topk_outputs(
             batch_size,
             topk,
@@ -2448,11 +2449,12 @@ def _launch_warp_hist_topk_dsa(
         return outputs
 
     if workspace is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "workspace must be preallocated when calling split-mode "
-                "fused_radix_topk_page_gather during CUDA stream capture"
-            )
+        with cuda_device_context(device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "workspace must be preallocated when calling split-mode "
+                    "fused_radix_topk_page_gather during CUDA stream capture"
+                )
         workspace = allocate_warp_hist_topk_workspace(batch_size, topk, device=device)
     else:
         if not isinstance(workspace, WarpHistTopkWorkspace):

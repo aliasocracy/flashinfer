@@ -900,6 +900,7 @@ def test_residency_and_capability_checks_respect_green_context_sm_count(
         _ptr=0,
         _ext=SimpleNamespace(_state=lambda _p: fake_state),
     )
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev=None: nullcontext())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     tp8_row = island_row.TP8RoRowReduction(
         owner=fake_owner,
@@ -1222,7 +1223,8 @@ def test_island_copy_checks_min_compute_sms_once_per_collective(
         finished=_FakeEvent(),
         ipc=_FakeIPC(),
     )
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: main_stream)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev=None: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev=None: main_stream)
     slabs16 = tuple(256 * (i + 1) for i in range(16))
 
     _island_copy.get_packet_programs.cache_clear()
@@ -1394,6 +1396,7 @@ def test_row_reduction_arguments_tp8_stream_and_dma_wait_add_guards(
         _ptr=0,
         _ext=SimpleNamespace(_state=lambda _p: eager_state),
     )
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev=None: nullcontext())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     tp8_row = island_row.TP8RoRowReduction(
         owner=tp8_owner,

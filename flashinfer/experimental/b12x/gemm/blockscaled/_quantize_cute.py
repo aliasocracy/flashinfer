@@ -38,7 +38,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
 _THREADS = 128
@@ -646,7 +646,17 @@ def compile_blockscaled_quantize(
     pad_scale_rows = bool(pad_scale_rows)
     vec_loads = bool(vec_loads)
     release_dependents = bool(release_dependents)
+    if isinstance(device_ordinal, bool):
+        raise ValueError(
+            "blockscaled quantize requires a non-negative integer device_ordinal, "
+            f"got {device_ordinal!r}"
+        )
     device_ordinal = int(device_ordinal)
+    if device_ordinal < 0:
+        raise ValueError(
+            "blockscaled quantize requires a non-negative integer device_ordinal, "
+            f"got {device_ordinal}"
+        )
     swiglu_limit = None if swiglu_limit is None else float(swiglu_limit)
     round_silu = bool(round_silu)
 
@@ -660,10 +670,11 @@ def compile_blockscaled_quantize(
         )
     if not fp4 and group != 32:
         raise ValueError("MXFP8 blockscaled quantize requires group=32")
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "blockscaled quantizer must be prewarmed before CUDA graph capture"
-        )
+    with cuda_device_context(device_ordinal):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "blockscaled quantizer must be prewarmed before CUDA graph capture"
+            )
 
     launch_obj = BlockscaledQuantizeLaunch(
         input_k=input_k,
@@ -697,7 +708,8 @@ def compile_blockscaled_quantize(
         cache_key=cache_key,
     )
     src_align = 16 if vec_loads else 2
-    with torch.cuda.device(device_ordinal):
+    expected_device = torch.device("cuda", device_ordinal)
+    with cuda_device_context(device_ordinal):
         raw = b12x_compile(
             launch_obj,
             make_ptr(
@@ -745,6 +757,19 @@ def compile_blockscaled_quantize(
         m = int(m)
         if m <= 0:
             return
+        for name, tensor in (
+            ("source", source),
+            ("packed_values", packed_values),
+            ("packed_scales", packed_scales),
+            ("ag", ag),
+            ("wg", wg),
+            ("alpha", alpha),
+        ):
+            if tensor.device.type == "cuda" and tensor.device != expected_device:
+                raise ValueError(
+                    f"blockscaled quantizer {name} must be on {expected_device}, "
+                    f"got {tensor.device}"
+                )
         if source.data_ptr() % src_align != 0:
             raise ValueError(
                 f"blockscaled quantizer source must be {src_align}-byte aligned"
@@ -765,46 +790,47 @@ def compile_blockscaled_quantize(
             raise ValueError(
                 "blockscaled quantizer scale pointers must be 4-byte aligned"
             )
-        raw(
-            make_ptr(
-                cutlass.BFloat16,
-                source.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=src_align,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                packed_values.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                packed_scales.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Float32,
-                ag.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                cutlass.Float32,
-                wg.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                cutlass.Float32,
-                alpha.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            int(m),
-            current_cuda_stream(),
-        )
+        with cuda_device_context(device_ordinal):
+            raw(
+                make_ptr(
+                    cutlass.BFloat16,
+                    source.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=src_align,
+                ),
+                make_ptr(
+                    cutlass.Uint8,
+                    packed_values.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint8,
+                    packed_scales.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Float32,
+                    ag.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    cutlass.Float32,
+                    wg.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    cutlass.Float32,
+                    alpha.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                int(m),
+                current_cuda_stream(),
+            )
 
     attach_programs(run, raw)
     return run
