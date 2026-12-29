@@ -295,14 +295,27 @@ def make_plan(
         )
 
     def materialize(selection, device):
-        programs = compile_hash(
-            TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
-        )
-        load_programs(programs)
+        ordinal = getattr(device, "ordinal", None)
+        if caps.device.type != "cuda":
+            raise ValueError(
+                f"PLE hash materialize requires a CUDA plan device, got {caps.device}"
+            )
+        if type(ordinal) is not int or ordinal < 0:
+            raise ValueError(
+                f"PLE hash materialize requires a valid CUDA ordinal, got {ordinal!r}"
+            )
+        if caps.device.index != ordinal:
+            raise ValueError(f"PLE hash plan targets {caps.device}, not cuda:{ordinal}")
+        with torch.cuda.device(ordinal):
+            programs = compile_hash(
+                TUNING.encode_query(query), selection.config.to_dict(), ordinal
+            )
+            load_programs(programs)
+            geometry_tensors = inputs.materialize(caps.device)
         return _HashState(
             query,
             _materialize_layout(caps, inputs.geometry, selection.config),
-            inputs.materialize(caps.device),
+            geometry_tensors,
             programs,
         )
 

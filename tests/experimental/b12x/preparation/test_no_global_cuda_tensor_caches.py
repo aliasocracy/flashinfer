@@ -1695,7 +1695,6 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
             owner.sources = (None, None, None)
             owner.key = ("ple-test",)
             owner._storage = None
-            owner._validated = True
             ple_tensors = owner.materialize(device)
             for tensor in (
                 ple_tensors.prime_sizes,
