@@ -11,7 +11,16 @@ _MAX_TRITON_BATCH = 256
 _MAX_TRITON_SMS = 512
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "batch_size",
+        "next_n",
+        "num_sms",
+        "context_lens_row_stride",
+        "schedule_row_stride",
+        "split_kv",
+    ]
+)
 def _build_paged_mqa_schedule_triton(
     context_lens_ptr,
     schedule_ptr,
