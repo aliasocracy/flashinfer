@@ -34,9 +34,12 @@ _TOTAL_FEATURES = _Q_FEATURES + _KV_FEATURES
 
 @triton.jit
 def _sum_slices(partials, offsets, total, mask, SLICES: tl.constexpr = 4):
-    accum = tl.load(partials + offsets, mask=mask, other=0)
-    for s in tl.static_range(1, SLICES):
-        accum += tl.load(partials + s * total + offsets, mask=mask, other=0)
+    total_i64 = tl.cast(total, tl.int64)
+    ptr = partials + offsets
+    accum = tl.load(ptr, mask=mask, other=0)
+    for _ in tl.static_range(1, SLICES):
+        ptr += total_i64
+        accum += tl.load(ptr, mask=mask, other=0)
     # Preserve the original QKV projection output rounding.
     return accum.to(tl.bfloat16).to(tl.float32)
 
@@ -66,7 +69,7 @@ def _quantize_mxfp8_group(grouped, MIN_AMAX: tl.constexpr):
 def reduce_norm_mxfp8_kernel(
     PARTIALS,
     PROJECTED,
-    TOTAL: tl.constexpr,
+    total,
     QW,
     KW,
     ANGLES,
@@ -114,10 +117,10 @@ def reduce_norm_mxfp8_kernel(
                 tl.extra.cuda.gdc_wait()
             row_off = row * (Q_FEATURES + KV_FEATURES)
             x0 = _sum_slices(
-                PARTIALS, row_off + c0, TOTAL, c0 < Q_FEATURES, SLICES=SLICES
+                PARTIALS, row_off + c0, total, c0 < Q_FEATURES, SLICES=SLICES
             )
             x1 = _sum_slices(
-                PARTIALS, row_off + c1, TOTAL, c1 < Q_FEATURES, SLICES=SLICES
+                PARTIALS, row_off + c1, total, c1 < Q_FEATURES, SLICES=SLICES
             )
             if WRITE_PROJECTED:
                 tl.store(PROJECTED + row_off + c0, x0)
@@ -154,7 +157,7 @@ def reduce_norm_mxfp8_kernel(
             if INCOMING_PDL:
                 tl.extra.cuda.gdc_wait()
             offsets = row * (Q_FEATURES + KV_FEATURES) + c
-            x = _sum_slices(PARTIALS, offsets, TOTAL, c < Q_FEATURES, SLICES=SLICES)
+            x = _sum_slices(PARTIALS, offsets, total, c < Q_FEATURES, SLICES=SLICES)
             if WRITE_PROJECTED:
                 tl.store(PROJECTED + offsets, x, c < Q_FEATURES)
             variance = tl.sum(x * x, 0) / Q_FEATURES
@@ -182,7 +185,7 @@ def reduce_norm_mxfp8_kernel(
             tl.extra.cuda.gdc_wait()
         kv_base = row * (Q_FEATURES + KV_FEATURES) + Q_FEATURES
         kv_offsets = kv_base + kc
-        kx = _sum_slices(PARTIALS, kv_offsets, TOTAL, kc < KV_FEATURES, SLICES=SLICES)
+        kx = _sum_slices(PARTIALS, kv_offsets, total, kc < KV_FEATURES, SLICES=SLICES)
         if WRITE_PROJECTED:
             tl.store(PROJECTED + kv_offsets, kx)
         inv_rms = tl.rsqrt(tl.sum(kx * kx, 0) / KV_FEATURES + EPSILON)
@@ -195,10 +198,10 @@ def reduce_norm_mxfp8_kernel(
             if TRIM_Q and KV_FEATURES == 512:
                 # Direct 64-col RoPE loads avoid masked (8, 32, 2) reduction.
                 kx_e = _sum_slices(
-                    PARTIALS, kv_base + ro, TOTAL, pair < 32, SLICES=SLICES
+                    PARTIALS, kv_base + ro, total, pair < 32, SLICES=SLICES
                 )
                 kx_o = _sum_slices(
-                    PARTIALS, kv_base + ro + 1, TOTAL, pair < 32, SLICES=SLICES
+                    PARTIALS, kv_base + ro + 1, total, pair < 32, SLICES=SLICES
                 )
                 kw_e = tl.load(KW + ro).to(tl.float32)
                 kw_o = tl.load(KW + ro + 1).to(tl.float32)
@@ -569,7 +572,6 @@ def _validate_reduce_norm_operands(
 @program_cache
 def _program(
     device_ordinal: int,
-    rows: int,
     query_dtype: torch.dtype,
     kv_dtype: torch.dtype,
     pdl: bool,
@@ -601,7 +603,6 @@ def _program(
         target=reduce_norm_mxfp8_kernel,
         cache_key=(
             device_ordinal,
-            rows,
             query_dtype,
             kv_dtype,
             pdl,
@@ -625,7 +626,7 @@ def _program(
         result = reduce_norm_mxfp8_kernel.warmup(
             torch.float32,
             torch.bfloat16,
-            rows * _TOTAL_FEATURES,
+            1 << 33,
             query_dtype,
             kv_dtype,
             torch.float32,
@@ -655,7 +656,7 @@ def _program(
             split_k_slices,
             skip_q8,
             trim_q,
-            grid=(rows, 2, 1),
+            grid=(1, 2, 1),
             num_warps=warps,
             enable_fp_fusion=False,
             launch_pdl=pdl,
@@ -700,7 +701,6 @@ def prepare_reduce_norm(
     with torch.cuda.device(device):
         _program(
             device.index,
-            spec.rows,
             getattr(torch, spec.query_weight_dtype),
             getattr(torch, spec.kv_weight_dtype),
             norm.programmatic_serialization,
@@ -810,7 +810,6 @@ def reduce_norm_partials(
     with torch.cuda.device(partials.device):
         launch = _program(
             partials.device.index,
-            rows,
             qw.dtype,
             kw.dtype,
             bool(pdl),
@@ -936,7 +935,6 @@ class _NormalizePartials:
         with torch.cuda.device(partials.device):
             launch = _program(
                 partials.device.index,
-                self.rows,
                 qw.dtype,
                 kw.dtype,
                 pdl,
