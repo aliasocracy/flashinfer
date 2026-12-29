@@ -346,7 +346,7 @@ def test_pcie_island_and_tp8_launchers_scope_compile_and_run_to_device_index(
         factory.cache_clear()
 
 
-@pytest.mark.parametrize("bad_device_index", [-1, True, False, 1.5, "1"])
+@pytest.mark.parametrize("bad_device_index", [-1, True, False, 0.0, 1.0, 1.5, "1"])
 def test_pcie_island_and_tp8_launchers_reject_invalid_device_index(
     bad_device_index: object,
 ) -> None:
@@ -357,6 +357,68 @@ def test_pcie_island_and_tp8_launchers_reject_invalid_device_index(
                 build_launcher(bad_device_index)
         finally:
             factory.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "case_idx",
+    range(10),
+    ids=[
+        "island_rs",
+        "island_norm3584",
+        "island_resnorm7168",
+        "island_mix7168",
+        "island_resnorm7168_wide",
+        "island_norm3584_wide",
+        "island_mix7168_wide",
+        "tp8_ro_mix7168",
+        "tp8_ro_norm3584",
+        "tp8_ro_resnorm7168",
+    ],
+)
+def test_pcie_island_and_tp8_launchers_reject_bool_and_float_on_warm_cache(
+    case_idx: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warm @program_cache entries for 0/1 must not let False/True/0.0/1.0 bypass validation."""
+    _MultiGpuHarness(monkeypatch)
+    _name, mod, factory, build_launcher, _call_launcher = _pcie_launcher_specs()[
+        case_idx
+    ]
+    monkeypatch.setattr(mod, "b12x_compile", lambda *args, **_kwargs: (lambda *_: None))
+    factory.cache_clear()
+    try:
+        # Populate warm cache entries for ordinals 0 and 1.
+        build_launcher(0)
+        build_launcher(1)
+        assert factory.cache_info().currsize == 2
+
+        # Do NOT clear the cache: bool and float equivalents of 0/1 must still raise.
+        for bad_device_index in (False, True, 0.0, 1.0):
+            with pytest.raises(ValueError, match="device_index"):
+                build_launcher(bad_device_index)
+    finally:
+        factory.cache_clear()
+
+
+def test_pcie_island_launcher_rejects_keyword_bool_and_float_on_warm_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.comm.pcie import _island_rs_cute
+
+    _MultiGpuHarness(monkeypatch)
+    monkeypatch.setattr(
+        _island_rs_cute, "b12x_compile", lambda *args, **_kwargs: (lambda *_: None)
+    )
+    factory = _island_rs_cute.get_island_rs_launcher
+    factory.cache_clear()
+    try:
+        factory(16, 0, device_index=0)
+        factory(16, 0, device_index=1)
+        for bad_device_index in (False, True, 0.0, 1.0, -1):
+            with pytest.raises(ValueError, match="device_index"):
+                factory(16, 0, device_index=bad_device_index)
+    finally:
+        factory.cache_clear()
 
 
 def test_bf16_prefill_mm_scopes_stream_and_launch_to_operand_device(
@@ -436,7 +498,10 @@ def test_compile_fused_mla_norm_mxfp8_scopes_to_device(
     assert compile_events == [(1, harness.STREAMS[1])]
 
 
-@pytest.mark.parametrize("bad_device", [-1, True, False, 1.5])
+@pytest.mark.parametrize(
+    "bad_device",
+    [-1, True, False, 1.5, "cpu", torch.device("cpu"), "meta", torch.device("meta")],
+)
 def test_compile_fused_mla_norm_mxfp8_rejects_invalid_device(
     bad_device: object,
 ) -> None:
@@ -452,6 +517,46 @@ def test_compile_fused_mla_norm_mxfp8_rejects_invalid_device(
             kw_is_bf16=True,
             device=bad_device,
         )
+
+
+def test_compile_norm_forwards_ordinal_to_compile_fused_mla_norm_mxfp8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.quantization.mla_norm_mxfp8 import _kernels, _preparation
+    from b12x.quantization.mla_norm_mxfp8._tuning import TUNING, Query
+
+    _MultiGpuHarness(monkeypatch)
+    captured: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        _kernels,
+        "compile_fused_mla_norm_mxfp8",
+        lambda **kwargs: captured.append(kwargs) or "compiled",
+    )
+    q = Query(
+        rows=4,
+        query_features=1536,
+        kv_features=512,
+        query_weight_dtype="bfloat16",
+        kv_weight_dtype="bfloat16",
+        epsilon=1e-6,
+        min_amax=1e-12,
+        release_dependents=False,
+        fuse_kv_rope=False,
+        split_angles=False,
+        write_qbf=True,
+        write_scale_rows=True,
+        kv_rope_dim=0,
+        quantize_swa_kv=False,
+        write_kv_bf16=True,
+        affine_prefetch_ready=False,
+    )
+    _preparation.compile_norm.cache_clear()
+    try:
+        assert _preparation.compile_norm(TUNING.encode_query(q), False, 1) == "compiled"
+        assert len(captured) == 1
+        assert captured[0]["device"] == 1
+    finally:
+        _preparation.compile_norm.cache_clear()
 
 
 def test_launch_and_grid_fused_mla_norm_scope_device_and_reject_mismatched_operands(
@@ -505,36 +610,54 @@ def test_launch_and_grid_fused_mla_norm_scope_device_and_reject_mismatched_opera
         assert compile_events == [(1, harness.STREAMS[1]), (0, harness.STREAMS[0])]
         assert run_events[-1] == (0, harness.STREAMS[0], "compiled-gpu-0")
 
-        # CPU stub call keys under "cpu" without aliasing ordinal 0
-        _kernels.mla_norm_mxfp8_fused_grid(*cpu_tensors, **grid_kwargs)
-        assert harness.active == 0
-        assert len(_kernels._FUSED_MLA_NORM_CACHE) == 3
-        assert {key[0] for key in _kernels._FUSED_MLA_NORM_CACHE} == {0, 1, "cpu"}
+        # Non-CUDA (CPU and meta) operands are rejected fail-closed (including rows == 0)
+        meta_tensors = _make_fused_mla_norm_tensors("meta", rows=4)
+        empty_cpu = _make_fused_mla_norm_tensors("cpu", rows=0)
+        empty_meta = _make_fused_mla_norm_tensors("meta", rows=0)
+        for non_cuda_tensors in (cpu_tensors, meta_tensors, empty_cpu, empty_meta):
+            with pytest.raises(ValueError, match="CUDA operands"):
+                _kernels.launch_fused_mla_norm_mxfp8("precompiled", *non_cuda_tensors)
+            with pytest.raises(ValueError, match="CUDA operands"):
+                _kernels.mla_norm_mxfp8_fused_grid(*non_cuda_tensors, **grid_kwargs)
+        assert len(_kernels._FUSED_MLA_NORM_CACHE) == 2
+        assert {key[0] for key in _kernels._FUSED_MLA_NORM_CACHE} == {0, 1}
 
         # Symmetric mixed-device rejection for both entry points (including optional kv_swa_out & rows=0)
         mixed_cases = [
-            (gpu1_tensors[0], gpu0_tensors[1], *gpu1_tensors[2:], None),
-            (gpu1_tensors[0], cpu_tensors[1], *gpu1_tensors[2:], None),
-            (cpu_tensors[0], gpu1_tensors[1], *cpu_tensors[2:], None),
-            (*gpu1_tensors, swa_gpu0),
-            (*cpu_tensors, swa_gpu1),
+            (
+                gpu1_tensors[0],
+                gpu0_tensors[1],
+                *gpu1_tensors[2:],
+                None,
+                "share one CUDA device",
+            ),
+            (
+                gpu1_tensors[0],
+                cpu_tensors[1],
+                *gpu1_tensors[2:],
+                None,
+                "share one CUDA device",
+            ),
+            (cpu_tensors[0], gpu1_tensors[1], *cpu_tensors[2:], None, "CUDA operands"),
+            (*gpu1_tensors, swa_gpu0, "share one CUDA device"),
+            (*cpu_tensors, swa_gpu1, "CUDA operands"),
         ]
-        for *args, swa in mixed_cases:
-            with pytest.raises(ValueError, match="share one device"):
+        for *args, swa, pattern in mixed_cases:
+            with pytest.raises(ValueError, match=pattern):
                 _kernels.launch_fused_mla_norm_mxfp8(
                     "precompiled", *args, kv_swa_out=swa
                 )
-            with pytest.raises(ValueError, match="share one device"):
+            with pytest.raises(ValueError, match=pattern):
                 _kernels.mla_norm_mxfp8_fused_grid(*args, kv_swa_out=swa, **grid_kwargs)
 
         # Even when rows == 0, mixed-device operands are rejected
         empty_gpu1 = _make_fused_mla_norm_tensors("cuda:1", rows=0)
         empty_gpu0 = _make_fused_mla_norm_tensors("cuda:0", rows=0)
-        with pytest.raises(ValueError, match="share one device"):
+        with pytest.raises(ValueError, match="share one CUDA device"):
             _kernels.launch_fused_mla_norm_mxfp8(
                 "precompiled", empty_gpu1[0], empty_gpu0[1], *empty_gpu1[2:]
             )
-        with pytest.raises(ValueError, match="share one device"):
+        with pytest.raises(ValueError, match="share one CUDA device"):
             _kernels.mla_norm_mxfp8_fused_grid(
                 empty_gpu1[0], empty_gpu0[1], *empty_gpu1[2:], **grid_kwargs
             )

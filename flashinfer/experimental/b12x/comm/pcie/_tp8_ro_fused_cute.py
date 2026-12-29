@@ -41,6 +41,7 @@ from ._cute_intrinsics import (
 from ._island_rs_cute import (
     _add_rn_f32,
     _atom_acqrel_gpu_add_u32,
+    _device_index_context_key,
     _div_full_f32,
     _fma_rn_f32,
     _ld_cg_v4_u32,
@@ -1314,7 +1315,7 @@ class _TP8RoResNorm7168Launch:
         )
 
 
-@program_cache
+@program_cache(context_key=_device_index_context_key(12))
 def get_tp8_ro_mix7168_launcher(
     rank: int,
     rows: int,
@@ -1505,7 +1506,7 @@ def get_tp8_ro_mix7168_launcher(
     return attach_programs(run, raw)
 
 
-@program_cache
+@program_cache(context_key=_device_index_context_key(7))
 def get_tp8_ro_norm3584_launcher(
     rank: int,
     rows: int,
@@ -1625,7 +1626,7 @@ def get_tp8_ro_norm3584_launcher(
     return attach_programs(run, raw)
 
 
-@program_cache
+@program_cache(context_key=_device_index_context_key(7))
 def get_tp8_ro_resnorm7168_launcher(
     rank: int,
     rows: int,

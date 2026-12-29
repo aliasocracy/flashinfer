@@ -43,6 +43,7 @@ from ._island_rs_cute import (
     _add_rn_f32,
     _atom_acqrel_gpu_add_u32,
     _atomic_add_global_u32,
+    _device_index_context_key,
     _div_full_f32,
     _flag_address,
     _fma_rn_f32,
@@ -1249,7 +1250,7 @@ def _validate_wide_grid(rows: int, blocks: int, active_blocks: int) -> None:
         )
 
 
-@program_cache
+@program_cache(context_key=_device_index_context_key(2))
 def get_island_resnorm7168_wide_launcher(
     rank: int,
     rows: int,
@@ -1373,7 +1374,7 @@ def get_island_resnorm7168_wide_launcher(
     return attach_programs(run, raw)
 
 
-@program_cache
+@program_cache(context_key=_device_index_context_key(2))
 def get_island_norm3584_wide_launcher(
     rank: int,
     rows: int,
@@ -1478,7 +1479,7 @@ def get_island_norm3584_wide_launcher(
     return attach_programs(run, raw)
 
 
-@program_cache
+@program_cache(context_key=_device_index_context_key(7))
 def get_island_mix7168_wide_launcher(
     rank: int,
     rows: int,

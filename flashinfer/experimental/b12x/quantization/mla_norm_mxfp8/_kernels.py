@@ -872,6 +872,10 @@ def _validate_fused_mla_norm_devices(
     kv_swa_out: torch.Tensor | None = None,
 ) -> torch.device:
     target = projected.device
+    if target.type != "cuda":
+        raise ValueError(
+            f"fused MLA norm requires CUDA operands, got projected on {target}"
+        )
     for name, tensor in (
         ("qw", qw),
         ("kw", kw),
@@ -887,7 +891,7 @@ def _validate_fused_mla_norm_devices(
     ):
         if tensor is not None and tensor.device != target:
             raise ValueError(
-                "all fused MLA norm operands must share one device, "
+                "all fused MLA norm operands must share one CUDA device, "
                 f"got projected on {target} and {name} on {tensor.device}"
             )
     return target
@@ -924,6 +928,11 @@ def compile_fused_mla_norm_mxfp8(
             f"or None, got {device!r}"
         )
     target_device, _ = _normalize_cuda_device(device)
+    if device is not None and (target_device is None or target_device.type != "cuda"):
+        raise ValueError(
+            "device must be a CUDA device, non-negative CUDA ordinal, or None, "
+            f"got {device!r}"
+        )
     spec_key = _fused_mla_norm_spec_key(
         q_features=q_features,
         kv_features=kv_features,

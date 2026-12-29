@@ -2528,7 +2528,24 @@ def _validate_device_index(device_index: int) -> int:
     return device_index
 
 
-@program_cache
+def _device_index_context_key(positional_index: int) -> Callable[..., int | None]:
+    """Validate ``device_index`` before ``@program_cache`` lookup (``typed=False``)."""
+
+    def _context_key(*args, **kwargs) -> int | None:
+        has_pos = len(args) > positional_index
+        has_kw = "device_index" in kwargs
+        if has_pos and has_kw:
+            return None
+        if has_kw:
+            return _validate_device_index(kwargs["device_index"])
+        if has_pos:
+            return _validate_device_index(args[positional_index])
+        return None
+
+    return _context_key
+
+
+@program_cache(context_key=_device_index_context_key(2))
 def get_island_rs_launcher(
     world_size: int,
     rank: int,
@@ -3700,7 +3717,7 @@ class _IslandV4ResNorm7168Launch:
                     )
 
 
-@program_cache
+@program_cache(context_key=_device_index_context_key(2))
 def get_island_norm3584_launcher(
     rank: int,
     rows: int,
@@ -3806,7 +3823,7 @@ def get_island_norm3584_launcher(
     return attach_programs(run, raw)
 
 
-@program_cache
+@program_cache(context_key=_device_index_context_key(2))
 def get_island_resnorm7168_launcher(
     rank: int,
     rows: int,

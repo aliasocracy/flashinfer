@@ -47,6 +47,7 @@ def compile_norm(payload, pdl, ordinal, fused_grid: bool = _DEFAULT_FUSED_GRID):
                 quantize_swa_kv=bool(query.quantize_swa_kv),
                 write_kv_bf16=bool(query.write_kv_bf16),
                 rows=int(query.rows),
+                device=ordinal,
             )
     q_weight_dtype = getattr(torch, query.query_weight_dtype)
     kv_weight_dtype = getattr(torch, query.kv_weight_dtype)
