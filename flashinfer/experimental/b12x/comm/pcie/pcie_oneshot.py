@@ -594,12 +594,7 @@ class _OwnedSharedBuffer:
 
 
 def _ipc_device_scope(device: Optional[torch.device], ipc: object):
-    if (
-        device is not None
-        and device.type == "cuda"
-        and ipc is not None
-        and hasattr(ipc, "cudaSetDevice")
-    ):
+    if device is not None and ipc is not None and hasattr(ipc, "cudaSetDevice"):
         return cuda_runtime_device(device, ipc)
     return nullcontext()
 
@@ -683,18 +678,26 @@ class _RetryableIPCExport:
         if self.state == "unmap":
             failures: list[str] = []
 
-            remaining_remote_ptrs: list[int] = []
-            if self.remote_ptrs:
-                with _ipc_device_scope(self.device, self.ipc):
-                    for ptr in self.remote_ptrs:
-                        try:
-                            self.ipc.cudaIpcCloseMemHandle(ptr)
-                        except Exception as exc:
-                            remaining_remote_ptrs.append(ptr)
-                            failures.append(
-                                f"CUDA IPC import {ptr}: {type(exc).__name__}: {exc}"
-                            )
-            self.remote_ptrs = remaining_remote_ptrs
+            remaining_remote_ptrs = list(self.remote_ptrs)
+            if remaining_remote_ptrs:
+                try:
+                    with _ipc_device_scope(self.device, self.ipc):
+                        attempted_remaining: list[int] = []
+                        for ptr in remaining_remote_ptrs:
+                            try:
+                                self.ipc.cudaIpcCloseMemHandle(ptr)
+                            except Exception as exc:
+                                attempted_remaining.append(ptr)
+                                failures.append(
+                                    f"CUDA IPC import {ptr}: {type(exc).__name__}: {exc}"
+                                )
+                        remaining_remote_ptrs = attempted_remaining
+                except Exception as exc:
+                    failures.append(
+                        f"CUDA device scope for IPC import close: {type(exc).__name__}: {exc}"
+                    )
+                finally:
+                    self.remote_ptrs = remaining_remote_ptrs
 
             local_error = RuntimeError(" | ".join(failures)) if failures else None
             if self.exchange_group is None:
@@ -723,13 +726,12 @@ class _RetryableIPCExport:
         free_error: BaseException | None = None
         if self.local_ptr:
             ptr = self.local_ptr
-            with _ipc_device_scope(self.device, self.ipc):
-                try:
+            try:
+                with _ipc_device_scope(self.device, self.ipc):
                     self.ipc.cudaFree(ptr)
-                except Exception as exc:
-                    free_error = exc
-                else:
                     self.local_ptr = 0
+            except Exception as exc:
+                free_error = exc
 
         if self.exchange_group is None:
             if free_error is not None:
@@ -1211,6 +1213,7 @@ def _abort_collective_ipc_setup(
                 remote_ptrs=remote_ptrs,
                 local_cleanup=retained_cleanup,
                 state="native",
+                device=target_device,
             )
             error = RuntimeError(
                 _setup_failure_message(
@@ -1234,6 +1237,7 @@ def _abort_collective_ipc_setup(
                 remote_ptrs=remote_ptrs,
                 local_cleanup=retained_cleanup,
                 state="native",
+                device=target_device,
             )
             error = RuntimeError(
                 _setup_failure_message(
@@ -1248,17 +1252,24 @@ def _abort_collective_ipc_setup(
             )
 
     unmap_failures: list[str] = []
-    remaining_remote_ptrs: list[int] = []
-    if remote_ptrs:
-        with _ipc_device_scope(target_device, ipc):
-            for ptr in remote_ptrs:
-                try:
-                    ipc.cudaIpcCloseMemHandle(ptr)
-                except Exception as exc:
-                    remaining_remote_ptrs.append(ptr)
-                    unmap_failures.append(
-                        f"CUDA IPC import {ptr}: {type(exc).__name__}: {exc}"
-                    )
+    remaining_remote_ptrs = list(remote_ptrs)
+    if remaining_remote_ptrs:
+        try:
+            with _ipc_device_scope(target_device, ipc):
+                attempted_remaining: list[int] = []
+                for ptr in remaining_remote_ptrs:
+                    try:
+                        ipc.cudaIpcCloseMemHandle(ptr)
+                    except Exception as exc:
+                        attempted_remaining.append(ptr)
+                        unmap_failures.append(
+                            f"CUDA IPC import {ptr}: {type(exc).__name__}: {exc}"
+                        )
+                remaining_remote_ptrs = attempted_remaining
+        except Exception as exc:
+            unmap_failures.append(
+                f"CUDA device scope for IPC import close: {type(exc).__name__}: {exc}"
+            )
 
     try:
         unmap_statuses = _exchange_setup_failures(
@@ -1277,6 +1288,7 @@ def _abort_collective_ipc_setup(
             remote_ptrs=remaining_remote_ptrs,
             local_cleanup=retained_cleanup,
             state="unmap",
+            device=target_device,
         )
         error = RuntimeError(
             _setup_failure_message(
@@ -1301,6 +1313,7 @@ def _abort_collective_ipc_setup(
             remote_ptrs=remaining_remote_ptrs,
             local_cleanup=retained_cleanup,
             state="unmap",
+            device=target_device,
         )
         error = RuntimeError(
             _setup_failure_message(
@@ -1315,13 +1328,12 @@ def _abort_collective_ipc_setup(
     free_error: BaseException | None = None
     live_local_ptr = int(local_ptr or 0)
     if local_ptr is not None:
-        with _ipc_device_scope(target_device, ipc):
-            try:
+        try:
+            with _ipc_device_scope(target_device, ipc):
                 ipc.cudaFree(local_ptr)
-            except Exception as exc:
-                free_error = exc
-            else:
                 live_local_ptr = 0
+        except Exception as exc:
+            free_error = exc
     try:
         free_statuses = _exchange_setup_failures(
             free_error,
@@ -1336,6 +1348,7 @@ def _abort_collective_ipc_setup(
             owner=owner,
             phase=setup_phase,
             state="free",
+            device=target_device,
         )
         error = RuntimeError(
             _setup_failure_message(
@@ -1356,6 +1369,7 @@ def _abort_collective_ipc_setup(
             owner=owner,
             phase=setup_phase,
             state="free",
+            device=target_device,
         )
         error = RuntimeError(
             _setup_failure_message(
@@ -1392,9 +1406,11 @@ def _finish_collective_runtime_setup(
     local_error: BaseException | None,
     local_cleanup: Optional[Callable[[], None]] = None,
     detach_shared_ownership: Optional[Callable[[], None]] = None,
+    device: Optional[torch.device] = None,
 ) -> None:
     """Require every rank to construct its native runtime before returning."""
 
+    target_device = device if device is not None else _infer_ipc_device(ipc)
     try:
         statuses = _exchange_setup_failures(
             local_error,
@@ -1418,6 +1434,7 @@ def _finish_collective_runtime_setup(
             remote_ptrs=shared.remote_ptrs,
             local_cleanup=local_cleanup,
             state="native",
+            device=target_device,
         )
         if detach_shared_ownership is not None:
             detach_shared_ownership()
@@ -1439,6 +1456,7 @@ def _finish_collective_runtime_setup(
                 remote_ptrs=shared.remote_ptrs,
                 local_error=local_error,
                 local_cleanup=local_cleanup,
+                device=target_device,
             )
         finally:
             # Rollback either released the shared allocation or transferred it
@@ -2999,6 +3017,7 @@ class PCIeOneshotAllReduce:
                     sentinel=sentinel_supported,
                 ),
                 ipc=ipc,
+                device=device_obj,
             )
             owned_buffers = [channel_buffers.owned_buffer]
             runtime, init_error = cls._from_prepared_factory(
@@ -3040,6 +3059,7 @@ class PCIeOneshotAllReduce:
                 local_error=init_error,
                 local_cleanup=abort_native_runtime,
                 detach_shared_ownership=detach_shared_ownership,
+                device=device_obj,
             )
             return runtime
 
@@ -3078,10 +3098,12 @@ class PCIeOneshotAllReduce:
         zero_fill: bool,
         ipc: CudaRTLibrary,
         peer_ranks: Optional[Sequence[int]] = None,
+        device: Optional[torch.device] = None,
     ) -> _OwnedSharedBuffer:
         _require_no_retained_ipc_setup(exchange_group)
         world_size = dist.get_world_size(group=exchange_group)
         rank = dist.get_rank(group=exchange_group)
+        target_device = device if device is not None else _infer_ipc_device(ipc)
         selected_peers = (
             set(range(world_size)) - {rank}
             if peer_ranks is None
@@ -3096,26 +3118,27 @@ class PCIeOneshotAllReduce:
         local_handle: bytes | None = None
         prepare_error: BaseException | None = None
         try:
-            local_ptr = ipc.cudaMalloc(size_in_bytes)
-            if zero_fill:
-                ipc.cudaMemset(local_ptr, 0, size_in_bytes)
-                # cudaMemset is host-async on stream 0; drain it before
-                # exporting the IPC handle so peers cannot race the zero-fill.
-                # Custom recording-allocator IPC adapters (e.g., VMM peer slabs)
-                # may expose cudaDeviceSynchronize instead of cudaStreamSynchronize.
-                sync_stream = getattr(ipc, "cudaStreamSynchronize", None)
-                if sync_stream is not None:
-                    sync_stream(0)
-                else:
-                    sync_dev = getattr(ipc, "cudaDeviceSynchronize", None)
-                    if sync_dev is not None:
-                        sync_dev()
+            with _ipc_device_scope(device, ipc):
+                local_ptr = ipc.cudaMalloc(size_in_bytes)
+                if zero_fill:
+                    ipc.cudaMemset(local_ptr, 0, size_in_bytes)
+                    # cudaMemset is host-async on stream 0; drain it before
+                    # exporting the IPC handle so peers cannot race the zero-fill.
+                    # Custom recording-allocator IPC adapters (e.g., VMM peer slabs)
+                    # may expose cudaDeviceSynchronize instead of cudaStreamSynchronize.
+                    sync_stream = getattr(ipc, "cudaStreamSynchronize", None)
+                    if sync_stream is not None:
+                        sync_stream(0)
                     else:
-                        raise AttributeError(
-                            "IPC adapter must implement cudaStreamSynchronize "
-                            "or cudaDeviceSynchronize when zero_fill=True"
-                        )
-            local_handle = ipc.cudaIpcGetMemHandleBytes(local_ptr)
+                        sync_dev = getattr(ipc, "cudaDeviceSynchronize", None)
+                        if sync_dev is not None:
+                            sync_dev()
+                        else:
+                            raise AttributeError(
+                                "IPC adapter must implement cudaStreamSynchronize "
+                                "or cudaDeviceSynchronize when zero_fill=True"
+                            )
+                local_handle = ipc.cudaIpcGetMemHandleBytes(local_ptr)
         except Exception as exc:
             prepare_error = exc
 
@@ -3136,6 +3159,7 @@ class PCIeOneshotAllReduce:
                 owner="PCIe shared buffer",
                 phase="CUDA IPC export preparation",
                 state="unmap",
+                device=target_device,
             )
             error = RuntimeError(
                 "failed to exchange CUDA IPC export preparation status; "
@@ -3148,13 +3172,12 @@ class PCIeOneshotAllReduce:
             free_error: BaseException | None = None
             live_local_ptr = int(local_ptr or 0)
             if local_ptr is not None:
-                with _ipc_device_scope(_infer_ipc_device(ipc), ipc):
-                    try:
+                try:
+                    with _ipc_device_scope(target_device, ipc):
                         ipc.cudaFree(local_ptr)
-                    except Exception as exc:
-                        free_error = exc
-                    else:
                         live_local_ptr = 0
+                except Exception as exc:
+                    free_error = exc
             try:
                 free_statuses = _exchange_setup_failures(
                     free_error,
@@ -3169,6 +3192,7 @@ class PCIeOneshotAllReduce:
                     owner="PCIe shared buffer",
                     phase="CUDA IPC export preparation",
                     state="free",
+                    device=target_device,
                 )
                 error = RuntimeError(
                     "failed to exchange CUDA IPC export rollback status; "
@@ -3185,6 +3209,7 @@ class PCIeOneshotAllReduce:
                     owner="PCIe shared buffer",
                     phase="CUDA IPC export preparation",
                     state="free",
+                    device=target_device,
                 )
                 error = RuntimeError(
                     _setup_failure_message(
@@ -3223,6 +3248,7 @@ class PCIeOneshotAllReduce:
                 owner="PCIe shared buffer",
                 phase="CUDA IPC handle exchange",
                 state="unmap",
+                device=target_device,
             )
             error = RuntimeError(
                 "CUDA IPC handle exchange failed; CUDA IPC ownership was retained"
@@ -3231,28 +3257,34 @@ class PCIeOneshotAllReduce:
 
         open_error: BaseException | None = None
         open_failures: list[BaseException] = []
-        for idx, handle in enumerate(handles):
-            if idx == rank:
-                peer_ptrs.append(local_ptr)
-                continue
-            if idx not in selected_peers:
-                peer_ptrs.append(0)
-                continue
-            try:
-                remote_ptr = ipc.cudaIpcOpenMemHandleBytes(handle)
-            except Exception as exc:
-                open_failures.append(exc)
-                if open_error is None:
-                    open_error = RuntimeError(
-                        f"failed to open CUDA IPC handle for peer group rank {idx}"
-                    )
-                    open_error.__cause__ = exc
-                # Preserve group-rank indexing while every rank completes the
-                # same open loop and reaches the collective verdict.
-                peer_ptrs.append(0)
-            else:
-                peer_ptrs.append(remote_ptr)
-                remote_ptrs.append(remote_ptr)
+        try:
+            with _ipc_device_scope(device, ipc):
+                for idx, handle in enumerate(handles):
+                    if idx == rank:
+                        peer_ptrs.append(local_ptr)
+                        continue
+                    if idx not in selected_peers:
+                        peer_ptrs.append(0)
+                        continue
+                    try:
+                        remote_ptr = ipc.cudaIpcOpenMemHandleBytes(handle)
+                    except Exception as exc:
+                        open_failures.append(exc)
+                        if open_error is None:
+                            open_error = RuntimeError(
+                                f"failed to open CUDA IPC handle for peer group rank {idx}"
+                            )
+                            open_error.__cause__ = exc
+                        # Preserve group-rank indexing while every rank completes the
+                        # same open loop and reaches the collective verdict.
+                        peer_ptrs.append(0)
+                    else:
+                        peer_ptrs.append(remote_ptr)
+                        remote_ptrs.append(remote_ptr)
+        except Exception as exc:
+            open_failures.append(exc)
+            if open_error is None:
+                open_error = exc
 
         if len(handles) != world_size or len(peer_ptrs) != world_size:
             open_failures.append(ValueError("invalid CUDA IPC handle count"))
@@ -3274,6 +3306,7 @@ class PCIeOneshotAllReduce:
                 phase="CUDA IPC import open",
                 remote_ptrs=remote_ptrs,
                 state="unmap",
+                device=target_device,
             )
             error = RuntimeError(
                 "failed to exchange CUDA IPC import-open status; CUDA IPC "
@@ -3318,6 +3351,7 @@ class PCIeOneshotAllReduce:
                     phase="CUDA IPC import classification",
                     remote_ptrs=remote_ptrs,
                     state="unmap",
+                    device=target_device,
                 )
                 error = RuntimeError(
                     "failed to exchange CUDA IPC import classification; "
@@ -3334,6 +3368,7 @@ class PCIeOneshotAllReduce:
                 remote_ptrs=remote_ptrs,
                 local_error=open_error,
                 direct_mapping_unavailable=mapping_unavailable,
+                device=target_device,
             )
 
         return _OwnedSharedBuffer(
@@ -3352,6 +3387,7 @@ class PCIeOneshotAllReduce:
         eager_buffer_bytes: int,
         eager_storage_shards: int,
         ipc: CudaRTLibrary,
+        device: Optional[torch.device] = None,
     ) -> _ChannelSharedBuffers:
         signal_bytes = int(signal_bytes)
         eager_buffer_bytes = int(eager_buffer_bytes)
@@ -3377,6 +3413,7 @@ class PCIeOneshotAllReduce:
             # post an arrival that a later local memset would erase.
             zero_fill=True,
             ipc=ipc,
+            device=device,
         )
         return _ChannelSharedBuffers(
             owned_buffer=slab,
@@ -4041,18 +4078,21 @@ class PCIeOneshotAllReduce:
                 for remote_index, _ in enumerate(shared.remote_ptrs)
             )
             if has_open_imports:
-                with _ipc_device_scope(self.device, self._ipc):
-                    for buffer_index, shared in enumerate(self._owned_buffers):
-                        for remote_index, ptr in enumerate(shared.remote_ptrs):
-                            key = (buffer_index, remote_index)
-                            if key in closed:
-                                continue
-                            try:
-                                self._ipc.cudaIpcCloseMemHandle(ptr)
-                            except Exception as exc:
-                                failures.append((f"CUDA IPC import {ptr}", exc))
-                            else:
-                                closed.add(key)
+                try:
+                    with _ipc_device_scope(self.device, self._ipc):
+                        for buffer_index, shared in enumerate(self._owned_buffers):
+                            for remote_index, ptr in enumerate(shared.remote_ptrs):
+                                key = (buffer_index, remote_index)
+                                if key in closed:
+                                    continue
+                                try:
+                                    self._ipc.cudaIpcCloseMemHandle(ptr)
+                                except Exception as exc:
+                                    failures.append((f"CUDA IPC import {ptr}", exc))
+                                else:
+                                    closed.add(key)
+                except Exception as exc:
+                    failures.append(("CUDA device scope for IPC import close", exc))
         elif any(shared.remote_ptrs for shared in self._owned_buffers):
             failures.append(
                 (
@@ -4075,28 +4115,33 @@ class PCIeOneshotAllReduce:
             return
         self._close_ipc_imports_strict()
         failures: list[tuple[str, Exception]] = []
-        remaining = []
+        remaining = list(self._owned_buffers)
         if self._ipc is not None:
-            if self._owned_buffers:
-                with _ipc_device_scope(self.device, self._ipc):
-                    for shared in self._owned_buffers:
-                        try:
-                            self._ipc.cudaFree(shared.local_ptr)
-                        except Exception as exc:
-                            remaining.append(shared)
-                            failures.append(
-                                (f"CUDA IPC export {shared.local_ptr}", exc)
-                            )
-        elif self._owned_buffers:
-            remaining = list(self._owned_buffers)
+            if remaining:
+                try:
+                    with _ipc_device_scope(self.device, self._ipc):
+                        attempted_remaining = []
+                        for shared in remaining:
+                            try:
+                                self._ipc.cudaFree(shared.local_ptr)
+                            except Exception as exc:
+                                attempted_remaining.append(shared)
+                                failures.append(
+                                    (f"CUDA IPC export {shared.local_ptr}", exc)
+                                )
+                        remaining = attempted_remaining
+                except Exception as exc:
+                    failures.append(("CUDA device scope for IPC export free", exc))
+                finally:
+                    self._owned_buffers = remaining
+        elif remaining:
             failures.append(
                 (
                     "CUDA IPC exports",
                     RuntimeError("CUDA runtime is unavailable for export free"),
                 )
             )
-        self._owned_buffers = remaining
-        if not remaining:
+        if not remaining and not failures:
             self._registered_input_ptrs.clear()
             self._ipc_exports_freed = True
         if failures:
@@ -4414,6 +4459,7 @@ class PCIeOneshotAllReducePool:
                 eager_buffer_bytes=self.eager_buffer_bytes,
                 eager_storage_shards=self._eager_storage_shards,
                 ipc=self._ipc,
+                device=self.device,
             )
             owned_buffers = [channel_buffers.owned_buffer]
             channel, init_error = PCIeOneshotAllReduce._from_prepared_factory(
@@ -4457,6 +4503,7 @@ class PCIeOneshotAllReducePool:
                 local_error=init_error,
                 local_cleanup=abort_native_runtime,
                 detach_shared_ownership=detach_shared_ownership,
+                device=self.device,
             )
             channel._bind_stream_key(stream_key)
             self._all_channels.append(channel)
