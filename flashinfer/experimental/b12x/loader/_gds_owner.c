@@ -35,14 +35,14 @@ struct owner_executor {
   checkpoint_executor_t files;
   pthread_mutex_t mutex;
   pthread_cond_t ready;
-  bool stopping, active, poisoned, closed, registered, unsafe;
+  bool stopping, active, closing, poisoned, closed, registered, unsafe;
   unsigned workers, running, parts;
   void *allocation, *arena;
   owner_slot_t slots[OWNER_SLOTS];
   owner_worker_t threads[16];
   owner_import_t* imports;
   size_t import_count;
-  failure_t failure;
+  failure_t failure, release_failure;
 };
 
 static void* owner_worker(void* argument) {
@@ -111,14 +111,30 @@ static bool owner_unmap_all(owner_executor_t* e, failure_t* failure) {
   return ok;
 }
 
-static bool owner_release(owner_executor_t* e, failure_t* failure) {
-  if (e->closed) return true;
-  pthread_mutex_lock(&e->mutex);
+/* Caller must hold e->mutex; always unlocks e->mutex before returning. */
+static bool owner_release_locked(owner_executor_t* e, failure_t* failure) {
+  bool waited = false;
+  while (e->closing) {
+    waited = true;
+    pthread_cond_wait(&e->ready, &e->mutex);
+  }
+  if (e->closed) {
+    pthread_mutex_unlock(&e->mutex);
+    return true;
+  }
+  if (waited && e->release_failure.message[0]) {
+    if (!failure->message[0]) *failure = e->release_failure;
+    pthread_mutex_unlock(&e->mutex);
+    return false;
+  }
+  e->closing = true;
   e->stopping = true;
   pthread_cond_broadcast(&e->ready);
-  pthread_mutex_unlock(&e->mutex);
-  for (unsigned i = 0; i < e->running; i++) pthread_join(e->threads[i].thread, NULL);
+  unsigned running = e->running;
   e->running = 0;
+  pthread_mutex_unlock(&e->mutex);
+
+  for (unsigned i = 0; i < running; i++) pthread_join(e->threads[i].thread, NULL);
   int previous = -1;
   bool had_previous = save_cuda_device(&previous);
   bool ok = gpu_ok(cudaSetDevice(e->files.device), "set shared reader cleanup device", failure);
@@ -129,9 +145,14 @@ static bool owner_release(owner_executor_t* e, failure_t* failure) {
   }
   /* Retain registrations and mappings if CUDA cannot prove work has drained. */
   if (!ok) {
+    restore_cuda_device(had_previous, previous, e->files.device);
+    pthread_mutex_lock(&e->mutex);
     e->poisoned = true;
     e->unsafe = true;
-    restore_cuda_device(had_previous, previous, e->files.device);
+    if (failure->message[0]) e->release_failure = *failure;
+    e->closing = false;
+    pthread_cond_broadcast(&e->ready);
+    pthread_mutex_unlock(&e->mutex);
     return false;
   }
   ok = owner_unmap_all(e, failure);
@@ -163,8 +184,14 @@ static bool owner_release(owner_executor_t* e, failure_t* failure) {
   free(e->files.files);
   e->files.files = NULL;
   e->files.file_count = 0;
-  e->closed = ok;
   restore_cuda_device(had_previous, previous, e->files.device);
+
+  pthread_mutex_lock(&e->mutex);
+  e->closed = ok;
+  if (!ok && failure->message[0]) e->release_failure = *failure;
+  e->closing = false;
+  pthread_cond_broadcast(&e->ready);
+  pthread_mutex_unlock(&e->mutex);
   return ok;
 }
 
@@ -176,7 +203,8 @@ static void owner_destruct(PyObject* capsule) {
   }
   failure_t failure = {{0}};
   bool safe;
-  Py_BEGIN_ALLOW_THREADS safe = owner_release(e, &failure);
+  Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&e->mutex);
+  safe = owner_release_locked(e, &failure);
   Py_END_ALLOW_THREADS if (!safe) {
     fprintf(stderr, "b12x shared reader retained unsafe CUDA resources: %s\n", failure.message);
     return;
@@ -556,7 +584,7 @@ static PyObject* owner_unmap(PyObject* self, PyObject* capsule) {
   failure_t failure = {{0}};
   Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&e->mutex);
   if (e->active || e->stopping)
-    snprintf(failure.message, sizeof(failure.message), "shared reader is active");
+    snprintf(failure.message, sizeof(failure.message), "shared reader is active or stopping");
   else {
     int previous = -1;
     bool had_previous = save_cuda_device(&previous);
@@ -576,16 +604,12 @@ static PyObject* owner_close(PyObject* self, PyObject* capsule) {
   if (!e) return NULL;
   failure_t failure = {{0}};
   Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&e->mutex);
-  bool active = e->active;
-  if (!active) {
-    e->stopping = true;
-    pthread_cond_broadcast(&e->ready);
-  }
-  pthread_mutex_unlock(&e->mutex);
-  if (active)
+  if (e->active) {
+    pthread_mutex_unlock(&e->mutex);
     snprintf(failure.message, sizeof(failure.message), "shared reader is active");
-  else
-    owner_release(e, &failure);
+  } else {
+    owner_release_locked(e, &failure);
+  }
   Py_END_ALLOW_THREADS if (failure.message[0]) return PyErr_Format(PyExc_RuntimeError, "%s",
                                                                    failure.message);
   Py_RETURN_NONE;

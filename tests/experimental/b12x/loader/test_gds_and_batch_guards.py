@@ -191,10 +191,13 @@ struct cudaPointerAttributes {
 static __thread int g_current_device = 0;
 static int g_get_device_rc = cudaSuccess;
 static int g_set_device_rc = cudaSuccess;
-static int g_set_device_calls = 0;
-static int g_set_device_history[64];
+static __thread int g_set_device_calls = 0;
+static __thread int g_set_device_history[64];
 static int g_fail_malloc_at = -1;
 static int g_malloc_calls = 0;
+static int g_cuda_free_calls = 0;
+static int g_stream_sync_sleep_us = 0;
+static int g_stream_sync_rc = cudaSuccess;
 
 static void cuda_stub_reset(int initial_device) {
   g_current_device = initial_device;
@@ -203,6 +206,9 @@ static void cuda_stub_reset(int initial_device) {
   g_set_device_calls = 0;
   g_fail_malloc_at = -1;
   g_malloc_calls = 0;
+  g_cuda_free_calls = 0;
+  g_stream_sync_sleep_us = 0;
+  g_stream_sync_rc = cudaSuccess;
 }
 
 static inline const char* cudaGetErrorString(cudaError_t s) { return s == 0 ? "ok" : "cuda_err"; }
@@ -231,6 +237,7 @@ static inline cudaError_t cudaMalloc(void** ptr, size_t size) {
   return *ptr ? cudaSuccess : cudaErrorInitializationError;
 }
 static inline cudaError_t cudaFree(void* ptr) {
+  __sync_fetch_and_add(&g_cuda_free_calls, 1);
   free(ptr);
   return cudaSuccess;
 }
@@ -250,7 +257,11 @@ static inline cudaError_t cudaHostUnregister(void* p) { (void)p; return cudaSucc
 static inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned f) {
   (void)f; *s = (cudaStream_t)(uintptr_t)0x10; return cudaSuccess;
 }
-static inline cudaError_t cudaStreamSynchronize(cudaStream_t s) { (void)s; return cudaSuccess; }
+static inline cudaError_t cudaStreamSynchronize(cudaStream_t s) {
+  (void)s;
+  if (g_stream_sync_sleep_us > 0) usleep((useconds_t)g_stream_sync_sleep_us);
+  return g_stream_sync_rc;
+}
 static inline cudaError_t cudaStreamDestroy(cudaStream_t s) { (void)s; return cudaSuccess; }
 static inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned f) {
   (void)f; *e = (cudaEvent_t)(uintptr_t)0x20; return cudaSuccess;
@@ -366,8 +377,15 @@ static inline CUfileError_t cuFileDriverGetProperties(CUfileDrvProps_t* p) {
 static inline CUfileError_t cuFileBufRegister(const void* b, size_t l, int f) {
   (void)b; (void)l; (void)f; return (CUfileError_t){0, 0};
 }
+static int g_buf_deregister_calls = 0;
+static unsigned g_batch_submitted = 0;
+static void* g_batch_cookies[16];
+static size_t g_batch_sizes[16];
+
 static inline CUfileError_t cuFileBufDeregister(const void* b) {
-  (void)b; return (CUfileError_t){0, 0};
+  (void)b;
+  __sync_fetch_and_add(&g_buf_deregister_calls, 1);
+  return (CUfileError_t){0, 0};
 }
 static inline CUfileError_t cuFileHandleRegister(CUfileHandle_t* fh, CUfileDescr_t* d) {
   (void)d; *fh = (CUfileHandle_t)(uintptr_t)0x30; return (CUfileError_t){0, 0};
@@ -382,12 +400,28 @@ static inline CUfileError_t cuFileBatchIOCancel(CUfileBatchHandle_t h) {
 }
 static inline CUfileError_t cuFileBatchIOSubmit(CUfileBatchHandle_t h, unsigned n,
                                                 CUfileIOParams_t* p, unsigned f) {
-  (void)h; (void)n; (void)p; (void)f; return (CUfileError_t){0, 0};
+  (void)h; (void)f;
+  g_batch_submitted = n < 16 ? n : 16;
+  for (unsigned i = 0; i < g_batch_submitted; i++) {
+    g_batch_cookies[i] = p[i].cookie;
+    g_batch_sizes[i] = p[i].u.batch.size;
+  }
+  return (CUfileError_t){0, 0};
 }
 static inline CUfileError_t cuFileBatchIOGetStatus(CUfileBatchHandle_t h, unsigned min_nr,
                                                    unsigned* nr, CUfileIOEvents_t* ev,
                                                    struct timespec* to) {
-  (void)h; (void)min_nr; (void)ev; (void)to; *nr = 0; return (CUfileError_t){0, 0};
+  (void)h; (void)min_nr; (void)to;
+  unsigned out = g_batch_submitted;
+  if (out > *nr) out = *nr;
+  for (unsigned i = 0; i < out; i++) {
+    ev[i].cookie = g_batch_cookies[i];
+    ev[i].status = CUFILE_COMPLETE;
+    ev[i].ret = (ssize_t)g_batch_sizes[i];
+  }
+  g_batch_submitted -= out;
+  *nr = out;
+  return (CUfileError_t){0, 0};
 }
 static inline ssize_t cuFileRead(CUfileHandle_t fh, void* buf, size_t sz, off_t foff, off_t boff) {
   (void)fh; (void)buf; (void)foff; (void)boff; return (ssize_t)sz;
@@ -570,11 +604,28 @@ static void test_gds_reader_device_restore_and_locking(void) {
   assert(res == Py_None);
   assert(r2->gather == (CUfunction)(uintptr_t)0x1000);
 
-  /* execute() with 0 jobs restores device 0, and close_reader() restores device 0. */
+  /* execute() with a real 1-job plan transitions device 0 -> 1 -> 0. */
+  r2->plan.files = calloc(1, sizeof(*r2->plan.files));
+  r2->plan.file_count = 1;
+  r2->handles = calloc(1, sizeof(*r2->handles));
+  r2->handles[0] = (CUfileHandle_t)(uintptr_t)0x30;
+  r2->plan.job_count = 1;
+  r2->plan.jobs[0] = (ple_job_t){
+      .file = 0,
+      .begin = 0,
+      .end = 0,
+      .offset = 0,
+      .length = 4096,
+      .expected = 4096,
+  };
+  g_set_device_calls = 0;
   g_args.cap = cap2;
   g_args.ull0 = 0;
   assert(execute(NULL, NULL) == Py_None);
   assert(g_current_device == 0);
+  assert(g_set_device_calls >= 2);
+  assert(g_set_device_history[0] == 1);
+  assert(g_set_device_history[g_set_device_calls - 1] == 0);
 
   assert(close_reader(NULL, cap2) == Py_None);
   assert(g_current_device == 0);
@@ -622,9 +673,10 @@ static void test_gds_owner_device_restore_and_close_toctou(void) {
   assert(owner_unmap(NULL, cap) == Py_None);
   assert(g_current_device == 0);
 
+  char dummy_frag = 0;
   g_args.cap = cap;
-  g_args.buf0 = (Py_buffer){NULL, 0, NULL};
-  g_args.buf1 = (Py_buffer){NULL, 0, NULL};
+  g_args.buf0 = (Py_buffer){&dummy_frag, 0, NULL};
+  g_args.buf1 = (Py_buffer){&dummy_frag, 0, NULL};
   g_args.ull0 = 0;
   g_args.i0 = 0;
   assert(owner_execute(NULL, NULL) != NULL);
@@ -660,10 +712,81 @@ static void test_gds_owner_device_restore_and_close_toctou(void) {
   free(cap);
 }
 
+static void* concurrent_owner_close_thread(void* arg) {
+  return owner_close(NULL, (PyObject*)arg);
+}
+
+static void test_gds_owner_concurrent_close_serialization(void) {
+  /* Case 1: two concurrent owner_close() calls serialize cleanly and release once. */
+  cuda_stub_reset(0);
+  g_buf_deregister_calls = 0;
+  g_args.i0 = 1;
+  g_args.u0 = 4;
+  g_args.ull0 = 0x1000;
+  g_args.ull1 = 0x2000;
+  PyObject* cap = owner_create(NULL, NULL);
+  assert(cap != NULL);
+  owner_executor_t* e = PyCapsule_GetPointer(cap, OWNER_CAPSULE);
+  assert(e != NULL);
+
+  g_stream_sync_sleep_us = 10000;
+  pthread_t t1, t2;
+  assert(pthread_create(&t1, NULL, concurrent_owner_close_thread, cap) == 0);
+  assert(pthread_create(&t2, NULL, concurrent_owner_close_thread, cap) == 0);
+  void *r1 = NULL, *r2 = NULL;
+  assert(pthread_join(t1, &r1) == 0);
+  assert(pthread_join(t2, &r2) == 0);
+  assert(r1 == Py_None);
+  assert(r2 == Py_None);
+  assert(e->closed);
+  assert(!e->closing);
+  assert(g_cuda_free_calls == 1);
+  assert(g_buf_deregister_calls == 1);
+  g_stream_sync_sleep_us = 0;
+  owner_destruct(cap);
+  free(cap);
+
+  /* Case 2: concurrent owner_close() when stream sync fails propagates error to both callers. */
+  cuda_stub_reset(0);
+  g_buf_deregister_calls = 0;
+  g_args.i0 = 1;
+  g_args.u0 = 4;
+  g_args.ull0 = 0x1000;
+  g_args.ull1 = 0x2000;
+  PyObject* cap_fail = owner_create(NULL, NULL);
+  assert(cap_fail != NULL);
+  owner_executor_t* ef = PyCapsule_GetPointer(cap_fail, OWNER_CAPSULE);
+  assert(ef != NULL);
+
+  g_stream_sync_sleep_us = 10000;
+  g_stream_sync_rc = cudaErrorInitializationError;
+  assert(pthread_create(&t1, NULL, concurrent_owner_close_thread, cap_fail) == 0);
+  assert(pthread_create(&t2, NULL, concurrent_owner_close_thread, cap_fail) == 0);
+  r1 = r2 = Py_None;
+  assert(pthread_join(t1, &r1) == 0);
+  assert(pthread_join(t2, &r2) == 0);
+  assert(r1 == NULL);
+  assert(r2 == NULL);
+  assert(!ef->closed);
+  assert(ef->unsafe);
+  assert(!ef->closing);
+  assert(g_cuda_free_calls == 0);
+  assert(g_buf_deregister_calls == 0);
+  g_stream_sync_sleep_us = 0;
+  g_stream_sync_rc = cudaSuccess;
+  /* Retain unsafe struct cleanly (owner_destruct retains when unsafe); free test stub wrapper. */
+  free(ef->allocation);
+  pthread_cond_destroy(&ef->ready);
+  pthread_mutex_destroy(&ef->mutex);
+  free(ef);
+  free(cap_fail);
+}
+
 int main(void) {
   (void)PyInit__b12x_gds_reader;
   test_gds_reader_device_restore_and_locking();
   test_gds_owner_device_restore_and_close_toctou();
+  test_gds_owner_concurrent_close_serialization();
   return 0;
 }
 """
