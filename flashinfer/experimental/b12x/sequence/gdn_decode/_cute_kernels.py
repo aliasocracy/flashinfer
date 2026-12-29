@@ -22,9 +22,13 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.intrinsics.conversion import pack_f32x2_to_bf16x2
 from b12x._lib.intrinsics.memory import (
+    ld_global_cs_v4_f32,
+    ld_global_cs_v4_u32,
     ld_global_v2_u32,
     ld_global_v4_f32,
     ld_global_v4_u32,
+    st_global_cs_v4_f32,
+    st_global_cs_v4_u32,
     st_global_v2_u32,
     st_global_v4_f32,
     st_global_v4_u32,
@@ -377,6 +381,7 @@ class _PackedRecurrentQwenKernel:
         null_state_index: int | None,
         state_type: type[cutlass.Numeric],
         use_pdl: bool = False,
+        evict_state: bool = False,
     ) -> None:
         self.state_index_columns = int(state_index_columns)
         self.key_heads = int(key_heads)
@@ -394,6 +399,7 @@ class _PackedRecurrentQwenKernel:
         self.null_state_index = 0 if null_state_index is None else int(null_state_index)
         self.state_type = state_type
         self.use_pdl = bool(use_pdl)
+        self.evict_state = bool(evict_state)
 
     @cute.jit
     def __call__(
@@ -466,9 +472,11 @@ class _PackedRecurrentQwenKernel:
                 row_bytes = state_base_ptr + state_base * Int64(2)
                 for chunk in cutlass.range_constexpr(2):
                     col0 = key_lane * Int32(8) + Int32(chunk * 64)
-                    w0, w1, w2, w3 = ld_global_v4_u32(
-                        row_bytes + col0.to(Int64) * Int64(2)
-                    )
+                    addr = row_bytes + col0.to(Int64) * Int64(2)
+                    if cutlass.const_expr(self.evict_state):
+                        w0, w1, w2, w3 = ld_global_cs_v4_u32(addr)
+                    else:
+                        w0, w1, w2, w3 = ld_global_v4_u32(addr)
                     f0, f1 = _bf16x2_to_f32x2(w0)
                     f2, f3 = _bf16x2_to_f32x2(w1)
                     f4, f5 = _bf16x2_to_f32x2(w2)
@@ -493,9 +501,11 @@ class _PackedRecurrentQwenKernel:
                 row_bytes = state_base_ptr + state_base * Int64(4)
                 for chunk in cutlass.range_constexpr(4):
                     col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                    v0, v1, v2, v3 = ld_global_v4_f32(
-                        row_bytes + col0.to(Int64) * Int64(4)
-                    )
+                    addr = row_bytes + col0.to(Int64) * Int64(4)
+                    if cutlass.const_expr(self.evict_state):
+                        v0, v1, v2, v3 = ld_global_cs_v4_f32(addr)
+                    else:
+                        v0, v1, v2, v3 = ld_global_v4_f32(addr)
                     state[chunk * 4 + 0] = v0
                     state[chunk * 4 + 1] = v1
                     state[chunk * 4 + 2] = v2
@@ -523,21 +533,23 @@ class _PackedRecurrentQwenKernel:
                 row_bytes = state_base_ptr + destination_base * Int64(2)
                 for chunk in cutlass.range_constexpr(2):
                     col0 = key_lane * Int32(8) + Int32(chunk * 64)
-                    st_global_v4_u32(
-                        row_bytes + col0.to(Int64) * Int64(2),
-                        pack_f32x2_to_bf16x2(
-                            state[chunk * 8 + 0], state[chunk * 8 + 1]
-                        ),
-                        pack_f32x2_to_bf16x2(
-                            state[chunk * 8 + 2], state[chunk * 8 + 3]
-                        ),
-                        pack_f32x2_to_bf16x2(
-                            state[chunk * 8 + 4], state[chunk * 8 + 5]
-                        ),
-                        pack_f32x2_to_bf16x2(
-                            state[chunk * 8 + 6], state[chunk * 8 + 7]
-                        ),
+                    addr = row_bytes + col0.to(Int64) * Int64(2)
+                    p0 = pack_f32x2_to_bf16x2(
+                        state[chunk * 8 + 0], state[chunk * 8 + 1]
                     )
+                    p1 = pack_f32x2_to_bf16x2(
+                        state[chunk * 8 + 2], state[chunk * 8 + 3]
+                    )
+                    p2 = pack_f32x2_to_bf16x2(
+                        state[chunk * 8 + 4], state[chunk * 8 + 5]
+                    )
+                    p3 = pack_f32x2_to_bf16x2(
+                        state[chunk * 8 + 6], state[chunk * 8 + 7]
+                    )
+                    if cutlass.const_expr(self.evict_state):
+                        st_global_cs_v4_u32(addr, p0, p1, p2, p3)
+                    else:
+                        st_global_v4_u32(addr, p0, p1, p2, p3)
             else:
                 for chunk in cutlass.range_constexpr(2):
                     col0 = key_lane * Int32(8) + Int32(chunk * 64)
@@ -550,13 +562,23 @@ class _PackedRecurrentQwenKernel:
                 row_bytes = state_base_ptr + destination_base * Int64(4)
                 for chunk in cutlass.range_constexpr(4):
                     col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                    st_global_v4_f32(
-                        row_bytes + col0.to(Int64) * Int64(4),
-                        state[chunk * 4 + 0],
-                        state[chunk * 4 + 1],
-                        state[chunk * 4 + 2],
-                        state[chunk * 4 + 3],
-                    )
+                    addr = row_bytes + col0.to(Int64) * Int64(4)
+                    if cutlass.const_expr(self.evict_state):
+                        st_global_cs_v4_f32(
+                            addr,
+                            state[chunk * 4 + 0],
+                            state[chunk * 4 + 1],
+                            state[chunk * 4 + 2],
+                            state[chunk * 4 + 3],
+                        )
+                    else:
+                        st_global_v4_f32(
+                            addr,
+                            state[chunk * 4 + 0],
+                            state[chunk * 4 + 1],
+                            state[chunk * 4 + 2],
+                            state[chunk * 4 + 3],
+                        )
             else:
                 for chunk in cutlass.range_constexpr(4):
                     col0 = key_lane * Int32(4) + Int32(chunk * 32)
@@ -1505,7 +1527,10 @@ class _PackedRecurrentQwenKernel:
 
 
 def _binding_key(
-    binding: Binding, *, use_pdl: bool | None = None
+    binding: Binding,
+    *,
+    use_pdl: bool | None = None,
+    evict_state: bool | None = None,
 ) -> tuple[object, ...]:
     if not isinstance(binding, Binding):
         raise TypeError(f"binding must be GDN Binding, got {type(binding)!r}")
@@ -1521,6 +1546,11 @@ def _binding_key(
     pdl = (
         _pdl_enabled(binding.output.device.index) if use_pdl is None else bool(use_pdl)
     )
+    if evict_state is None:
+        config = getattr(binding._state, "config", None)
+        evict = bool(getattr(config, "evict_state", False))
+    else:
+        evict = bool(evict_state)
     return (
         binding.output.device.index,
         caps.state_index_columns,
@@ -1533,16 +1563,21 @@ def _binding_key(
         binding.A_log.dtype,
         binding.dt_bias.dtype,
         pdl,
+        evict,
     )
 
 
 def _compile(
-    binding: Binding, *, use_pdl: bool | None = None
+    binding: Binding,
+    *,
+    use_pdl: bool | None = None,
+    evict_state: bool | None = None,
 ) -> tuple[tuple[object, ...], Callable[..., None]]:
     pdl = (
         _pdl_enabled(binding.output.device.index) if use_pdl is None else bool(use_pdl)
     )
-    key = _binding_key(binding, use_pdl=pdl)
+    key = _binding_key(binding, use_pdl=pdl, evict_state=evict_state)
+    evict = bool(key[-1])
     cached = _KERNEL_CACHE.get(key)
     if cached is not None:
         return key, cached
@@ -1561,6 +1596,7 @@ def _compile(
         null_state_index=caps.null_state_index,
         state_type=state_type,
         use_pdl=pdl,
+        evict_state=evict,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile",
@@ -1594,7 +1630,7 @@ def _compile(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "sequence.gdn_decode.packed_recurrent_qwen",
-            5,
+            6,
             key[1:],
         ),
     )

@@ -140,13 +140,14 @@ class GdnQuery:
 class GdnConfig:
     backend: str
     recurrent_block_v: int
+    evict_state: bool = False
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "GdnConfig":
-        expected = {"backend", "recurrent_block_v"}
+        expected = {"backend", "recurrent_block_v", "evict_state"}
         if set(payload) != expected:
             raise ValueError(
-                "GDN configs require exactly backend and recurrent_block_v"
+                "GDN configs require exactly backend, recurrent_block_v, and evict_state"
             )
         backend = payload["backend"]
         if not isinstance(backend, str):
@@ -156,9 +157,13 @@ class GdnConfig:
             recurrent_block_v, bool
         ):
             raise TypeError("GDN recurrent_block_v must be an integer")
+        evict_state = payload["evict_state"]
+        if type(evict_state) is not bool:
+            raise TypeError("GDN evict_state must be a boolean")
         return cls(
             backend=backend,
             recurrent_block_v=recurrent_block_v,
+            evict_state=evict_state,
         )
 
 
@@ -205,6 +210,7 @@ def _default_config(
     return GdnConfig(
         backend=backend,
         recurrent_block_v=recurrent_block_v,
+        evict_state=False,
     )
 
 
@@ -308,6 +314,12 @@ def _validate_config(
         )
     if not query.is_kda and config.recurrent_block_v != 32:
         raise ValueError("Qwen GDN requires recurrent_block_v=32")
+    if type(config.evict_state) is not bool:
+        raise TypeError("GDN evict_state must be a boolean")
+    if query.is_kda and query.recover_speculative_state and config.evict_state:
+        raise ValueError(
+            "KDA recovery already streams recurrent state and requires evict_state=False"
+        )
 
 
 def _backend(query: GdnQuery) -> str:
@@ -322,9 +334,17 @@ def _tuning_parameters(query: GdnQuery, device):
     # Equal-head KDA supports both 16-row and 32-row value tiles (CuTe
     # speculative recovery and Triton decode) across all devices; scalar GDN
     # requires recurrent_block_v=32.
+    # Coherent streaming (.cs / evict-first) state accesses are tunable for
+    # scalar-GDN and non-recovery Triton KDA; KDA recovery already streams
+    # recurrent state in _recovery._Verify/_Commit and fixes evict_state=False.
     return {
         "backend": (_backend(query),),
         "recurrent_block_v": (16, 32) if query.is_kda else (32,),
+        "evict_state": (
+            (False,)
+            if query.is_kda and query.recover_speculative_state
+            else (False, True)
+        ),
     }
 
 
@@ -342,9 +362,9 @@ def _encode_query(query: GdnQuery) -> dict[str, object]:
 TUNING = TuningContract(
     component_id="attention.gdn",
     query_schema_version=23,
-    config_schema_version=22,
+    config_schema_version=23,
     query_fields=_KEY_FIELDS,
-    config_fields=frozenset({"backend", "recurrent_block_v"}),
+    config_fields=frozenset({"backend", "recurrent_block_v", "evict_state"}),
     encode_query=_encode_query,
     encode_config=asdict,
     decode_config=GdnConfig.from_config,
@@ -356,8 +376,11 @@ TUNING = TuningContract(
         Knob(
             name="recurrent_block_v", values=(16, 32), binding=ParameterBinding.COMPILE
         ),
+        Knob(
+            name="evict_state", values=(False, True), binding=ParameterBinding.COMPILE
+        ),
     ),
-    candidate_contract_version=4,
+    candidate_contract_version=5,
     parameters=_tuning_parameters,
 )
 

@@ -298,6 +298,7 @@ def compile_decode(query_payload, config_payload, ordinal):
                 QK_L2NORM=caps.qk_l2norm,
                 HAS_NULL_STATE_INDEX=caps.null_state_index is not None,
                 NULL_STATE_INDEX=int(caps.null_state_index or 0),
+                EVICT_STATE=config.evict_state,
                 num_warps=layout.recurrent_num_warps,
                 num_stages=3,
                 grid=(triton.cdiv(128, config.recurrent_block_v), caps.value_heads, n),
@@ -305,7 +306,7 @@ def compile_decode(query_payload, config_payload, ordinal):
         else:
             from ._cute_kernels import _compile, _compile_norm_tensors
 
-            recurrent = _compile(b, use_pdl=use_pdl)[1]
+            recurrent = _compile(b, use_pdl=use_pdl, evict_state=config.evict_state)[1]
             norm = _compile_norm_tensors(
                 device_index=ordinal,
                 value_heads=caps.value_heads,
@@ -379,6 +380,7 @@ class _GdnState:
     _kda: bool = field(init=False)
     _has_null: bool = field(init=False)
     _null: int = field(init=False)
+    _evict_state: bool = field(init=False)
     _value_tiles: int = field(init=False)
     _sigmoid_gate: bool = field(init=False)
     _norm_fp32: bool = field(init=False)
@@ -391,6 +393,7 @@ class _GdnState:
             "_kda": q.is_kda,
             "_has_null": q.null_state_index is not None,
             "_null": int(q.null_state_index or 0),
+            "_evict_state": bool(self.layout.config.evict_state),
             "_value_tiles": triton.cdiv(128, self.layout.recurrent_block_v),
             "_sigmoid_gate": q.gate_activation == "sigmoid",
             "_norm_fp32": q.norm_weight_dtype == "float32",
@@ -572,6 +575,7 @@ class _GdnState:
                 q.qk_l2norm,
                 self._has_null,
                 self._null,
+                self._evict_state,
             )
         else:
             self.recurrent(

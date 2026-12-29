@@ -179,7 +179,7 @@ def test_cute_compile_specs_and_launch_grid_use_live_capacities(
         assert norm_small is norm_large
 
         assert [(kid, ver) for kid, ver, _ in compiled_specs] == [
-            ("sequence.gdn_decode.packed_recurrent_qwen", 5),
+            ("sequence.gdn_decode.packed_recurrent_qwen", 6),
             ("sequence.gdn_decode.gated_rmsnorm", 4),
         ]
 
