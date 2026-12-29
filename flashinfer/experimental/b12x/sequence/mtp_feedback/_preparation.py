@@ -16,7 +16,11 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation._tracing import safe_data_ptr
-from ._cute_prefill_config import TMA_ALIGNMENT_BYTES
+from ._cute_prefill_config import (
+    TMA_ALIGNMENT_BYTES,
+    projection_capacity_rows,
+    select_prefill_tile_config,
+)
 from ._impl import (
     Caps,
     _bind,
@@ -60,6 +64,57 @@ class _CompilePointer:
 
     def data_ptr(self):
         return self.alignment
+
+
+_CANONICAL_MAX_TOKENS_CANDIDATES = (
+    1,
+    8,
+    16,
+    32,
+    64,
+    96,
+    256,
+    272,
+    288,
+    1024,
+    1040,
+    1056,
+)
+
+
+def _select_projection_tile_pair(
+    max_tokens: int, streams: int, hidden_size: int
+) -> tuple[tuple[int, int, int, int, int, int], tuple[int, int, int, int, int, int]]:
+    token_rows, state_rows = projection_capacity_rows(
+        max_tokens=max_tokens,
+        streams=streams,
+        hidden_size=hidden_size,
+    )
+    return (
+        select_prefill_tile_config(token_rows, hidden_size),
+        select_prefill_tile_config(state_rows, hidden_size),
+    )
+
+
+def _canonical_compile_max_tokens(query: MtpFeedbackQuery) -> int:
+    """Map ``query.max_tokens`` to a canonical representative sharing both CuTe tile configs."""
+    target = _select_projection_tile_pair(
+        query.max_tokens, query.streams, query.hidden_size
+    )
+    for candidate in _CANONICAL_MAX_TOKENS_CANDIDATES:
+        if (
+            _select_projection_tile_pair(candidate, query.streams, query.hidden_size)
+            == target
+        ):
+            return candidate
+    return query.max_tokens
+
+
+def _compile_query_payload(query: MtpFeedbackQuery) -> FrozenMapping:
+    """Canonicalize ``max_tokens`` so capacities sharing tile configs share one CompileJob."""
+    payload = TUNING.encode_query(query)
+    payload["max_tokens"] = _canonical_compile_max_tokens(query)
+    return FrozenMapping(payload)
 
 
 @program_cache(scope="preparation")
@@ -431,12 +486,14 @@ def make_plan(caps, *, invocation, override):
             layouts[config] = _materialize_layout(caps, config)
         return layouts[config]
 
+    compile_payload = _compile_query_payload(query)
+
     def compile_jobs(config, device):
         return (
             CompileJob.create(
                 "b12x.sequence.mtp_feedback._preparation:compile_feedback",
-                TUNING.encode_query(query),
-                config.to_dict(),
+                compile_payload,
+                FrozenMapping(config.to_dict()),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -456,12 +513,24 @@ def make_plan(caps, *, invocation, override):
                 f"plan device {caps.device}"
             )
         target_device = torch.device("cuda", ordinal)
+        live_layout = layout(selection.config)
         with torch.cuda.device(target_device):
             programs = compile_feedback(
-                TUNING.encode_query(query), selection.config.to_dict(), ordinal
+                compile_payload,
+                FrozenMapping(selection.config.to_dict()),
+                ordinal,
             )
             load_programs(programs)
-        return _MtpState(query, layout(selection.config), MappingProxyType(programs))
+        if "projections" in programs:
+            token_proj, state_proj = programs["projections"]
+            programs = {
+                **programs,
+                "projections": (
+                    token_proj.for_rows(live_layout.token_projection_rows),
+                    state_proj.for_rows(live_layout.state_projection_rows),
+                ),
+            }
+        return _MtpState(query, live_layout, MappingProxyType(programs))
 
     return Plan(
         contract=TUNING,
