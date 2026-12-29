@@ -28,6 +28,7 @@ from b12x._lib.intrinsics.math import (
 )
 from b12x._lib.intrinsics.memory import (
     ld_global_b16,
+    ld_global_cs_v4_u32,
     ld_global_f32,
     ld_global_v4_u32,
     st_global_f32,
@@ -165,8 +166,11 @@ def _ue8m0_scale_and_inv(amax: Float32, fmt_max: Float32):
 def _load_8_bf16_packed(
     base_ptr: Int64,
     vec_loads: cutlass.Constexpr[bool],
+    streaming: cutlass.Constexpr[bool],
 ):
     if cutlass.const_expr(vec_loads):
+        if cutlass.const_expr(streaming):
+            return ld_global_cs_v4_u32(base_ptr)
         return ld_global_v4_u32(base_ptr)
     b0 = ld_global_b16(base_ptr)
     b1 = ld_global_b16(base_ptr + Int64(2))
@@ -333,8 +337,8 @@ class BlockscaledQuantizeLaunch:
                 row_off = row * Int64(2 * self.input_k)
                 gate_ptr = x_base + (row_off + chunk_col) * Int64(2)
                 up_ptr = x_base + (row_off + Int64(self.input_k) + chunk_col) * Int64(2)
-                g0, g1, g2, g3 = _load_8_bf16_packed(gate_ptr, self.vec_loads)
-                u0, u1, u2, u3 = _load_8_bf16_packed(up_ptr, self.vec_loads)
+                g0, g1, g2, g3 = _load_8_bf16_packed(gate_ptr, self.vec_loads, False)
+                u0, u1, u2, u3 = _load_8_bf16_packed(up_ptr, self.vec_loads, False)
                 w0 = _swiglu_bf16_pair_packed(
                     g0, u0, self.swiglu_limit, self.round_silu
                 )
@@ -349,7 +353,7 @@ class BlockscaledQuantizeLaunch:
                 )
             else:
                 src_ptr = x_base + (row * Int64(self.input_k) + chunk_col) * Int64(2)
-                w0, w1, w2, w3 = _load_8_bf16_packed(src_ptr, self.vec_loads)
+                w0, w1, w2, w3 = _load_8_bf16_packed(src_ptr, self.vec_loads, True)
         return w0, w1, w2, w3
 
     @cute.jit
@@ -727,7 +731,7 @@ def compile_blockscaled_quantize(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.blockscaled.quantize_cute",
-                2,
+                3,
                 cache_key,
                 labels=(
                     "input_k",
