@@ -26,6 +26,7 @@ from b12x._lib.scratch import (
     scratch_tensor,
 )
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.l2 import get_l2_cache_size
 from b12x._lib.utils.pointers import make_ptr
 from b12x.attention._shared.contiguous.forward import (
     ContiguousAttentionForwardKernel,
@@ -965,6 +966,7 @@ class _VarlenAttentionForwardLaunch:
         q_stride: tuple[int, ...] | None = None,
         k_stride: tuple[int, ...] | None = None,
         v_stride: tuple[int, ...] | None = None,
+        l2_cache_size: int | None = None,
     ):
         self._block_sparse = bool(block_sparse)
         self._per_segment_tiles = bool(per_segment_tiles)
@@ -1050,6 +1052,7 @@ class _VarlenAttentionForwardLaunch:
             tile_n=tile_n,
             is_block_sparse=block_sparse,
             per_segment_tiles=per_segment_tiles,
+            l2_cache_size=l2_cache_size,
         )
         assert head_dim == head_dim_k
 
@@ -1236,7 +1239,20 @@ def _compile_varlen_attention(
     q_stride: tuple[int, ...] | None = None,
     k_stride: tuple[int, ...] | None = None,
     v_stride: tuple[int, ...] | None = None,
+    l2_cache_size: int | None = None,
 ):
+    if l2_cache_size is None:
+        resolved_l2_cache_size = int(get_l2_cache_size())
+    else:
+        if (
+            isinstance(l2_cache_size, bool)
+            or not isinstance(l2_cache_size, int)
+            or l2_cache_size <= 0
+        ):
+            raise ValueError(
+                f"l2_cache_size must be a positive integer or None, got {l2_cache_size!r}"
+            )
+        resolved_l2_cache_size = int(l2_cache_size)
     cutlass_dtype = _torch_to_cutlass_dtype(dtype)
     launch = _VarlenAttentionForwardLaunch(
         q_shape=q_shape,
@@ -1260,6 +1276,7 @@ def _compile_varlen_attention(
         q_stride=q_stride,
         k_stride=k_stride,
         v_stride=v_stride,
+        l2_cache_size=resolved_l2_cache_size,
     )
     return b12x_compile(
         launch,
@@ -1280,7 +1297,7 @@ def _compile_varlen_attention(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "attention.contiguous.varlen_forward",
-            6,
+            7,
             (
                 q_shape,
                 k_shape,
@@ -1303,6 +1320,7 @@ def _compile_varlen_attention(
                 q_stride,
                 k_stride,
                 v_stride,
+                resolved_l2_cache_size,
             ),
         ),
     )
@@ -1466,6 +1484,7 @@ def _get_varlen_attention_plan(
             q_stride=q_stride,
             k_stride=k_stride,
             v_stride=v_stride,
+            l2_cache_size=get_l2_cache_size(device_index),
         ),
         cutlass_dtype=_torch_to_cutlass_dtype(dtype),
     )
