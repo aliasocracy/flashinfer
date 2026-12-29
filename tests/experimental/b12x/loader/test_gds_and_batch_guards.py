@@ -35,6 +35,8 @@ typedef struct _pyobj {
   void* ptr;
   const char* name;
   long long ival;
+  void (*destructor)(struct _pyobj*);
+  int heap_owned;
 } PyObject;
 typedef ssize_t Py_ssize_t;
 #define PY_SSIZE_T_MAX SSIZE_MAX
@@ -58,9 +60,9 @@ typedef struct {
   PyMethodDef* m_methods;
 } PyModuleDef;
 
-static PyObject g_none_obj = {NULL, "None", 0};
-static PyObject g_exc_runtime = {NULL, "RuntimeError", 0};
-static PyObject g_exc_value = {NULL, "ValueError", 0};
+static PyObject g_none_obj = {NULL, "None", 0, NULL, 0};
+static PyObject g_exc_runtime = {NULL, "RuntimeError", 0, NULL, 0};
+static PyObject g_exc_value = {NULL, "ValueError", 0, NULL, 0};
 #define Py_None (&g_none_obj)
 #define PyExc_RuntimeError (&g_exc_runtime)
 #define PyExc_ValueError (&g_exc_value)
@@ -68,8 +70,14 @@ static PyObject g_exc_value = {NULL, "ValueError", 0};
 #define Py_RETURN_NONE return Py_None
 #define Py_BEGIN_ALLOW_THREADS {
 #define Py_END_ALLOW_THREADS }
-#define Py_DECREF(o) do { (void)(o); } while (0)
-#define Py_XDECREF(o) do { (void)(o); } while (0)
+static inline void Py_DECREF(PyObject* o) {
+  if (!o) return;
+  if (o->destructor) o->destructor(o);
+  if (o->heap_owned) free(o);
+}
+static inline void Py_XDECREF(PyObject* o) {
+  if (o) Py_DECREF(o);
+}
 
 typedef struct {
   void* buf;
@@ -102,10 +110,11 @@ static inline void PyErr_Clear(void) {
   g_last_py_err[0] = 0;
 }
 static inline PyObject* PyCapsule_New(void* ptr, const char* name, void (*destructor)(PyObject*)) {
-  (void)destructor;
   PyObject* cap = calloc(1, sizeof(*cap));
   cap->ptr = ptr;
   cap->name = name;
+  cap->destructor = destructor;
+  cap->heap_owned = 1;
   return cap;
 }
 static inline void* PyCapsule_GetPointer(PyObject* cap, const char* name) {
@@ -706,7 +715,7 @@ static void test_gds_reader_device_restore_and_locking(void) {
   /* Active batch rejects begin() and configure_gather() under lock with zero CUDA calls. */
   r2->batches[0].active = true;
   int64_t ids_buf[4] = {0, 1, 2, 3};
-  PyObject ids_obj = {ids_buf, "ids", sizeof(ids_buf)};
+  PyObject ids_obj = {ids_buf, "ids", sizeof(ids_buf), NULL, 0};
   g_args.cap = cap2;
   g_args.obj0 = &ids_obj;
   g_args.s0 = 1;
@@ -932,6 +941,7 @@ static void test_gds_reader_device_restore_and_locking(void) {
   g_event_sync_rc = cudaErrorInitializationError;
   assert(close_reader(NULL, cap_ev) == NULL);
   assert(rev->unsafe);
+  assert(rev->poisoned);
   assert(!rev->closed);
   assert(g_event_sync_calls == 2);
   assert(g_event_sync_device == 1);
@@ -943,6 +953,28 @@ static void test_gds_reader_device_restore_and_locking(void) {
   assert(g_set_device_calls == 2);
   assert(g_set_device_history[0] == 1);
   assert(g_set_device_history[1] == 0);
+  /* Subsequent operations must fail closed after incomplete teardown. */
+  {
+    int64_t ids_val = 0;
+    PyObject fail_ids = {&ids_val, "ids", sizeof(ids_val), NULL, 0};
+    g_args.cap = cap_ev;
+    g_args.obj0 = &fail_ids;
+    g_args.s0 = 1;
+    g_args.ull0 = 0x10;
+    assert(begin(NULL, NULL) == NULL);
+    g_args.cap = cap_ev;
+    g_args.ull0 = 0x10;
+    assert(execute(NULL, NULL) == NULL);
+    g_args.cap = cap_ev;
+    g_args.ull0 = 0x1000;
+    g_args.u0 = 128;
+    g_args.u1 = 0;
+    g_args.ull1 = 0x2000;
+    g_args.ull2 = 0x3000;
+    assert(configure_gather(NULL, NULL) == NULL);
+    assert(info(NULL, cap_ev) == NULL);
+    assert(stats(NULL, cap_ev) == NULL);
+  }
   /* Clean up stub memory after verifying retention. */
   rev->unsafe = false;
   cuda_stub_reset(0);
@@ -952,6 +984,9 @@ static void test_gds_reader_device_restore_and_locking(void) {
   /* release() fail-closed on cudaSetDevice error: no CUDA/cuFile teardown and no spurious restore. */
   cuda_stub_reset(0);
   cufile_stub_reset();
+  g_args.l0 = 4; g_args.l1 = 8; g_args.l2 = 0; g_args.l3 = 8;
+  g_args.l4 = 64; g_args.l5 = 0; g_args.l6 = 4;
+  g_args.i0 = 2; g_args.i1 = 1;
   PyObject* cap_sd = create(NULL, NULL);
   assert(cap_sd != NULL);
   gds_reader_t* rsd = PyCapsule_GetPointer(cap_sd, GDS_CAPSULE);
@@ -960,20 +995,45 @@ static void test_gds_reader_device_restore_and_locking(void) {
   g_set_device_rc = cudaErrorInitializationError;
   assert(close_reader(NULL, cap_sd) == NULL);
   assert(rsd->unsafe);
+  assert(rsd->poisoned);
   assert(!rsd->closed);
   assert(g_event_sync_calls == 0);
   assert(g_buf_deregister_calls == 0);
   assert(g_cuda_free_calls == 0);
   assert(g_set_device_calls == 1);
   assert(g_set_device_history[0] == 1);
+  {
+    int64_t ids_val = 0;
+    PyObject fail_ids = {&ids_val, "ids", sizeof(ids_val), NULL, 0};
+    g_args.cap = cap_sd;
+    g_args.obj0 = &fail_ids;
+    g_args.s0 = 1;
+    g_args.ull0 = 0x10;
+    assert(begin(NULL, NULL) == NULL);
+    g_args.cap = cap_sd;
+    g_args.ull0 = 0x10;
+    assert(execute(NULL, NULL) == NULL);
+    g_args.cap = cap_sd;
+    g_args.ull0 = 0x1000;
+    g_args.u0 = 128;
+    g_args.u1 = 0;
+    g_args.ull1 = 0x2000;
+    g_args.ull2 = 0x3000;
+    assert(configure_gather(NULL, NULL) == NULL);
+    assert(info(NULL, cap_sd) == NULL);
+    assert(stats(NULL, cap_sd) == NULL);
+  }
   rsd->unsafe = false;
   cuda_stub_reset(0);
   destroy(cap_sd);
   free(cap_sd);
 
-  /* release() fail-closed on cuFileBufDeregister error: skips cudaFree(allocation) & sets unsafe. */
+  /* release() fail-closed on cuFileBufDeregister error: skips cudaFree(allocation) & fails closed. */
   cuda_stub_reset(0);
   cufile_stub_reset();
+  g_args.l0 = 4; g_args.l1 = 8; g_args.l2 = 0; g_args.l3 = 8;
+  g_args.l4 = 64; g_args.l5 = 0; g_args.l6 = 4;
+  g_args.i0 = 2; g_args.i1 = 1;
   PyObject* cap_dereg = create(NULL, NULL);
   assert(cap_dereg != NULL);
   gds_reader_t* rdg = PyCapsule_GetPointer(cap_dereg, GDS_CAPSULE);
@@ -982,11 +1042,36 @@ static void test_gds_reader_device_restore_and_locking(void) {
   g_buf_deregister_rc = 7;
   assert(close_reader(NULL, cap_dereg) == NULL);
   assert(rdg->unsafe);
+  assert(rdg->poisoned);
   assert(!rdg->closed);
   assert(rdg->allocation != NULL);
+  assert(rdg->host_desc == NULL);
+  assert(rdg->device_desc == NULL);
   assert(g_buf_deregister_calls == 2);
   assert(g_cuda_free_calls == 1); /* device_desc freed, arena allocation retained */
   assert(g_current_device == 0);
+  /* Subsequent operations must fail closed instead of dereferencing NULL host_desc/device_desc. */
+  {
+    int64_t ids_val = 0;
+    PyObject fail_ids = {&ids_val, "ids", sizeof(ids_val), NULL, 0};
+    g_args.cap = cap_dereg;
+    g_args.obj0 = &fail_ids;
+    g_args.s0 = 1;
+    g_args.ull0 = 0x10;
+    assert(begin(NULL, NULL) == NULL);
+    g_args.cap = cap_dereg;
+    g_args.ull0 = 0x10;
+    assert(execute(NULL, NULL) == NULL);
+    g_args.cap = cap_dereg;
+    g_args.ull0 = 0x1000;
+    g_args.u0 = 128;
+    g_args.u1 = 0;
+    g_args.ull1 = 0x2000;
+    g_args.ull2 = 0x3000;
+    assert(configure_gather(NULL, NULL) == NULL);
+    assert(info(NULL, cap_dereg) == NULL);
+    assert(stats(NULL, cap_dereg) == NULL);
+  }
   rdg->unsafe = false;
   cuda_stub_reset(0);
   cufile_stub_reset();

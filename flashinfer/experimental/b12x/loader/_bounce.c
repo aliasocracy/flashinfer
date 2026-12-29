@@ -246,6 +246,7 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
   size_t next = 0;
   int64_t row = 0, within = 0;
   unsigned outstanding = 0;
+  bool wait_unsafe = false;
   while ((!failure->message[0] && next < count) || outstanding) {
     unsigned pending = 0;
     while (!failure->message[0] && next < count && outstanding + pending < ring->depth) {
@@ -336,7 +337,7 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
             snprintf(failure->message, sizeof(failure->message), "io_uring bounce wait: %s",
                      strerror(-status));
           ring->poisoned = true;
-          ring->unsafe = true;
+          wait_unsafe = true;
           break;
         }
         continue;
@@ -368,6 +369,7 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
   }
   pthread_mutex_lock(&ring->mutex);
   while (ring->copying) pthread_cond_wait(&ring->drained, &ring->mutex);
+  if (wait_unsafe) ring->unsafe = true;
   if (ring->copy_failure.message[0]) {
     if (!failure->message[0]) *failure = ring->copy_failure;
     ring->poisoned = true;

@@ -118,6 +118,12 @@ static bool check_reader_usable_locked(const gds_reader_t* r, failure_t* failure
     snprintf(failure->message, sizeof(failure->message), "GDS reader is closed");
     return false;
   }
+  if (r->unsafe) {
+    snprintf(failure->message, sizeof(failure->message),
+             "GDS reader is unusable after an incomplete teardown or DMA failure; create a new "
+             "reader");
+    return false;
+  }
   if (r->poisoned) {
     snprintf(failure->message, sizeof(failure->message),
              "GDS reader is unusable after a transport failure; create a new reader");
@@ -138,7 +144,8 @@ static void release(gds_reader_t* r) {
     bool had_previous = save_cuda_device(&previous);
     if (cudaSetDevice(r->device) != cudaSuccess) {
       /* Cannot select r->device to prove gather drain or release CUDA/cuFile
-         resources; retain DMA targets until process exit. */
+         resources; retain DMA targets until process exit and prevent reuse. */
+      r->poisoned = true;
       r->unsafe = true;
       return;
     }
@@ -148,6 +155,7 @@ static void release(gds_reader_t* r) {
         drained = false;
     }
     if (!drained) {
+      r->poisoned = true;
       r->unsafe = true;
       restore_cuda_device(had_previous, previous, r->device);
       return;
@@ -175,6 +183,7 @@ static void release(gds_reader_t* r) {
         r->arena = NULL;
       }
     } else {
+      r->poisoned = true;
       r->unsafe = true;
     }
     for (size_t i = 0; i < r->handle_count; i++) cuFileHandleDeregister(r->handles[i]);

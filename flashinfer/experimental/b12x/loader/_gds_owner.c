@@ -146,6 +146,23 @@ static bool owner_release_locked(owner_executor_t* e, failure_t* failure) {
   pthread_mutex_unlock(&e->mutex);
 
   for (unsigned i = 0; i < running; i++) pthread_join(e->threads[i].thread, NULL);
+  bool has_cuda = e->allocation != NULL || e->registered || e->import_count > 0 ||
+                  e->files.file_count > 0;
+  for (unsigned i = 0; i < OWNER_SLOTS && !has_cuda; i++) {
+    if (e->slots[i].stream || e->slots[i].event) has_cuda = true;
+  }
+  if (!has_cuda) {
+    free(e->imports);
+    e->imports = NULL;
+    free(e->files.files);
+    e->files.files = NULL;
+    pthread_mutex_lock(&e->mutex);
+    e->closed = true;
+    e->closing = false;
+    pthread_cond_broadcast(&e->ready);
+    pthread_mutex_unlock(&e->mutex);
+    return true;
+  }
   int previous = -1;
   bool had_previous = save_cuda_device(&previous);
   bool device_scoped =

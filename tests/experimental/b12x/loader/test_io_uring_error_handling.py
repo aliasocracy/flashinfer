@@ -220,43 +220,115 @@ _BOUNCE_HARNESS_C = r"""
 typedef int cudaError_t;
 typedef void* cudaStream_t;
 #define cudaSuccess 0
+#define cudaErrorInitializationError 3
 #define cudaMemcpyHostToDevice 1
 #define cudaStreamNonBlocking 1
 #define cudaHostRegisterDefault 0
+
+static pthread_mutex_t g_cuda_stub_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread int g_current_device = 0;
+static int g_set_device_calls = 0;
+static int g_set_device_history[32];
+static cudaError_t g_set_device_rc = cudaSuccess;
+static int g_stream_sync_calls = 0;
+static int g_stream_sync_fail_call = 0;
+static cudaError_t g_stream_sync_rc = cudaSuccess;
+static int g_stream_destroy_calls = 0;
+static int g_host_register_calls = 0;
+static int g_host_register_device = -1;
+static cudaError_t g_host_register_rc = cudaSuccess;
+static int g_stream_create_calls = 0;
+static int g_stream_create_device = -1;
+static cudaError_t g_stream_create_rc = cudaSuccess;
+static int g_host_unregister_calls = 0;
+static int g_host_unregister_device = -1;
+static cudaError_t g_host_unregister_rc = cudaSuccess;
+
+static void cuda_stub_reset(int initial_device) {
+  pthread_mutex_lock(&g_cuda_stub_mu);
+  g_current_device = initial_device;
+  g_set_device_calls = 0;
+  memset(g_set_device_history, 0, sizeof(g_set_device_history));
+  g_set_device_rc = cudaSuccess;
+  g_stream_sync_calls = 0;
+  g_stream_sync_fail_call = 0;
+  g_stream_sync_rc = cudaSuccess;
+  g_stream_destroy_calls = 0;
+  g_host_register_calls = 0;
+  g_host_register_device = -1;
+  g_host_register_rc = cudaSuccess;
+  g_stream_create_calls = 0;
+  g_stream_create_device = -1;
+  g_stream_create_rc = cudaSuccess;
+  g_host_unregister_calls = 0;
+  g_host_unregister_device = -1;
+  g_host_unregister_rc = cudaSuccess;
+  pthread_mutex_unlock(&g_cuda_stub_mu);
+}
 
 static const char* cudaGetErrorString(cudaError_t s) {
   return s == 0 ? "ok" : "err";
 }
 static cudaError_t cudaGetDevice(int* d) {
-  *d = 0;
+  *d = g_current_device;
   return cudaSuccess;
 }
 static cudaError_t cudaSetDevice(int d) {
-  (void)d;
+  pthread_mutex_lock(&g_cuda_stub_mu);
+  if (g_set_device_calls < 32) g_set_device_history[g_set_device_calls] = d;
+  g_set_device_calls++;
+  cudaError_t rc = g_set_device_rc;
+  pthread_mutex_unlock(&g_cuda_stub_mu);
+  if (rc != cudaSuccess) return rc;
+  g_current_device = d;
   return cudaSuccess;
 }
 static cudaError_t cudaStreamSynchronize(cudaStream_t s) {
   (void)s;
-  return cudaSuccess;
+  pthread_mutex_lock(&g_cuda_stub_mu);
+  g_stream_sync_calls++;
+  cudaError_t rc = cudaSuccess;
+  if (g_stream_sync_rc != cudaSuccess &&
+      (g_stream_sync_fail_call == 0 || g_stream_sync_calls == g_stream_sync_fail_call))
+    rc = g_stream_sync_rc;
+  pthread_mutex_unlock(&g_cuda_stub_mu);
+  return rc;
 }
 static cudaError_t cudaStreamDestroy(cudaStream_t s) {
   (void)s;
+  pthread_mutex_lock(&g_cuda_stub_mu);
+  g_stream_destroy_calls++;
+  pthread_mutex_unlock(&g_cuda_stub_mu);
   return cudaSuccess;
 }
-static int g_host_unregister_calls = 0;
 static cudaError_t cudaHostUnregister(void* p) {
   (void)p;
+  pthread_mutex_lock(&g_cuda_stub_mu);
   g_host_unregister_calls++;
-  return cudaSuccess;
+  g_host_unregister_device = g_current_device;
+  cudaError_t rc = g_host_unregister_rc;
+  pthread_mutex_unlock(&g_cuda_stub_mu);
+  return rc;
 }
 static cudaError_t cudaHostRegister(void* p, size_t n, unsigned f) {
   (void)p;
   (void)n;
   (void)f;
-  return cudaSuccess;
+  pthread_mutex_lock(&g_cuda_stub_mu);
+  g_host_register_calls++;
+  g_host_register_device = g_current_device;
+  cudaError_t rc = g_host_register_rc;
+  pthread_mutex_unlock(&g_cuda_stub_mu);
+  return rc;
 }
 static cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned f) {
   (void)f;
+  pthread_mutex_lock(&g_cuda_stub_mu);
+  g_stream_create_calls++;
+  g_stream_create_device = g_current_device;
+  cudaError_t rc = g_stream_create_rc;
+  pthread_mutex_unlock(&g_cuda_stub_mu);
+  if (rc != cudaSuccess) return rc;
   *s = (cudaStream_t)(uintptr_t)0x1;
   return cudaSuccess;
 }
@@ -314,7 +386,7 @@ static bool validate_direct_range(int fd, int64_t offset, int64_t bytes, failure
 
 static void run_fatal_case(int err_code) {
   stub_reset();
-  g_host_unregister_calls = 0;
+  cuda_stub_reset(0);
   failure_t failure = {{0}};
   bounce_ring_t* ring = bounce_create(0, 4, &failure);
   assert(ring != NULL);
@@ -361,7 +433,7 @@ static void run_fatal_case(int err_code) {
 
 static void run_retry_then_succeed_case(void) {
   stub_reset();
-  g_host_unregister_calls = 0;
+  cuda_stub_reset(0);
   failure_t failure = {{0}};
   bounce_ring_t* ring = bounce_create(0, 4, &failure);
   assert(ring != NULL);
@@ -396,10 +468,133 @@ static void run_retry_then_succeed_case(void) {
   assert(g_host_unregister_calls == 1);
 }
 
+static void run_bounce_create_device_scoping_cases(void) {
+  /* 1. bounce_create on device 1 registers & creates stream on device 1 and restores device 0. */
+  stub_reset();
+  cuda_stub_reset(0);
+  failure_t failure = {{0}};
+  bounce_ring_t* ring = bounce_create(1, 4, &failure);
+  assert(ring != NULL);
+  assert(g_host_register_calls == 1);
+  assert(g_host_register_device == 1);
+  assert(g_stream_create_calls == 1);
+  assert(g_stream_create_device == 1);
+  assert(g_current_device == 0);
+  assert(g_set_device_calls >= 2);
+  assert(g_set_device_history[0] == 1);
+  assert(g_set_device_history[1] == 0);
+  bounce_release(ring);
+  assert(g_host_unregister_calls == 1);
+  assert(g_host_unregister_device == 1);
+  assert(g_current_device == 0);
+
+  /* 2. bounce_create on cudaSetDevice error makes no spurious restore and no CUDA teardown. */
+  stub_reset();
+  cuda_stub_reset(0);
+  g_set_device_rc = cudaErrorInitializationError;
+  failure = (failure_t){{0}};
+  assert(bounce_create(1, 4, &failure) == NULL);
+  assert(g_set_device_calls == 1);
+  assert(g_set_device_history[0] == 1);
+  assert(g_host_register_calls == 0);
+  assert(g_stream_create_calls == 0);
+  assert(g_host_unregister_calls == 0);
+  assert(g_current_device == 0);
+
+  /* 3. bounce_create on cudaStreamCreateWithFlags error restores device 0 and unregisters host. */
+  stub_reset();
+  cuda_stub_reset(0);
+  g_stream_create_rc = cudaErrorInitializationError;
+  failure = (failure_t){{0}};
+  assert(bounce_create(1, 4, &failure) == NULL);
+  assert(g_host_register_calls == 1);
+  assert(g_host_register_device == 1);
+  assert(g_stream_create_calls == 1);
+  assert(g_host_unregister_calls == 1);
+  assert(g_host_unregister_device == 1);
+  assert(g_current_device == 0);
+}
+
+static void run_bounce_worker_and_execute_sync_failure_cases(void) {
+  char dst[4096];
+  read_job_t job = {
+      .fd = 3,
+      .offset = 0,
+      .bytes = 4096,
+      .destination = dst,
+      .expand_bf16 = false,
+      .host_copy = false,
+      .rows = 1,
+      .source_stride = 4096,
+      .destination_stride = 4096,
+  };
+
+  /* 1. bounce_copy_worker cudaStreamSynchronize failure marks ring->unsafe and retains buffers. */
+  stub_reset();
+  cuda_stub_reset(0);
+  failure_t failure = {{0}};
+  bounce_ring_t* ring = bounce_create(0, 4, &failure);
+  assert(ring != NULL);
+  g_stream_sync_rc = cudaErrorInitializationError;
+  g_stream_sync_fail_call = 1; /* fails inside bounce_copy_worker */
+  assert(!bounce_execute(ring, &job, 1, &failure));
+  assert(ring->poisoned);
+  assert(ring->unsafe);
+  assert(strstr(failure.message, "complete checkpoint ring copy") != NULL);
+  char* retained = ring->buffers;
+  bounce_release(ring);
+  assert(g_host_unregister_calls == 0);
+  free(retained);
+
+  /* 2. bounce_execute final cudaStreamSynchronize failure marks ring->unsafe & retains buffers. */
+  stub_reset();
+  cuda_stub_reset(0);
+  failure = (failure_t){{0}};
+  ring = bounce_create(0, 4, &failure);
+  assert(ring != NULL);
+  g_stream_sync_rc = cudaErrorInitializationError;
+  g_stream_sync_fail_call = 2; /* worker sync #1 succeeds; execute final sync #2 fails */
+  assert(!bounce_execute(ring, &job, 1, &failure));
+  assert(ring->poisoned);
+  assert(ring->unsafe);
+  assert(strstr(failure.message, "complete checkpoint metadata copies") != NULL);
+  retained = ring->buffers;
+  bounce_release(ring);
+  assert(g_host_unregister_calls == 0);
+  free(retained);
+
+  /* 3. bounce_release on cudaSetDevice failure makes no spurious restore and retains buffers. */
+  stub_reset();
+  cuda_stub_reset(0);
+  failure = (failure_t){{0}};
+  ring = bounce_create(1, 4, &failure);
+  assert(ring != NULL);
+  /* Wait for the copier worker's startup cudaSetDevice(1) before resetting counters. */
+  for (;;) {
+    pthread_mutex_lock(&g_cuda_stub_mu);
+    int calls = g_set_device_calls;
+    pthread_mutex_unlock(&g_cuda_stub_mu);
+    if (calls >= 3) break;
+    usleep(1000);
+  }
+  cuda_stub_reset(0);
+  g_set_device_rc = cudaErrorInitializationError;
+  retained = ring->buffers;
+  bounce_release(ring);
+  assert(g_set_device_calls == 1);
+  assert(g_set_device_history[0] == 1);
+  assert(g_stream_sync_calls == 0);
+  assert(g_stream_destroy_calls == 0);
+  assert(g_host_unregister_calls == 0);
+  free(retained);
+}
+
 int main(void) {
   run_fatal_case(-EIO);
   run_fatal_case(-EBADF);
   run_retry_then_succeed_case();
+  run_bounce_create_device_scoping_cases();
+  run_bounce_worker_and_execute_sync_failure_cases();
   return 0;
 }
 """
