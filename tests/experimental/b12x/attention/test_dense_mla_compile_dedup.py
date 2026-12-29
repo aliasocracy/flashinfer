@@ -210,7 +210,7 @@ def test_static_fp8_quant_cache_key_invariant_to_max_numel(
         _, _, spec1 = static_fp8_quant._launch(b1)
         _, _, spec8 = static_fp8_quant._launch(b8)
     assert spec1.json_key == spec8.json_key
-    assert spec1.version == 6
+    assert spec1.version == 7
     assert static_fp8_quant._cache_key(b1) == static_fp8_quant._cache_key(b8) == (0,)
     assert static_fp8_quant._signature(b1) != static_fp8_quant._signature(b8)
 
