@@ -825,7 +825,7 @@ def test_preparation_session_autotunes_evict_state_end_to_end(
         assert selection.source == "tuned"
         assert isinstance(selection.config, GdnConfig)
         assert isinstance(selection.config.evict_state, bool)
-        assert session._published_owners.get(f"gdn_{decay_mode}", ()) == ()
+        assert prep.plans[f"gdn_{decay_mode}"].prepared.owners == ()
 
         binding = (
             gdn.bind_kda(prep.plans[f"gdn_{decay_mode}"], scratch=scratch, **tensors)
