@@ -31,7 +31,9 @@ def _compile_query_payload(query: EmbeddingQuery) -> FrozenMapping:
     payload = TUNING.encode_query(query)
     payload["max_rows"] = 1
     payload["table_rows"] = 1
-    payload["row_stride"] = query.width
+    payload["row_stride"] = (
+        query.width // 32 * 34 if query.weight_dtype == "uint8" else query.width
+    )
     payload["device_count"] = False
     return FrozenMapping(payload)
 

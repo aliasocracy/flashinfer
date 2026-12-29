@@ -118,6 +118,32 @@ def test_embedding_compile_jobs_deduplicate_across_capacities(monkeypatch) -> No
         not in jobs
     )
 
+    # Q8_0 (weight_dtype="uint8") canonicalizes row_stride to (width // 32) * 34
+    # so EmbeddingQuery.__post_init__ accepts the canonical compile payload.
+    q8_jobs = set()
+    for max_rows, table_rows, row_stride, device_count in (
+        (1, 512, 1024 // 32 * 34, False),
+        (16, 4096, 1024 // 32 * 34, True),
+        (64, 8192, 1024 // 32 * 34 + 64, False),
+    ):
+        q_q8 = EmbeddingQuery(
+            max_rows=max_rows,
+            table_rows=table_rows,
+            width=1024,
+            row_stride=row_stride,
+            weight_dtype="uint8",
+            id_dtype="int32",
+            device_count=device_count,
+        )
+        p_q8 = plan_embedding(q_q8, device="cuda:0")
+        q8_jobs.add(
+            p_q8._compile_jobs(p_q8.contract.default_config(q_q8, SM121_48), detected)
+        )
+        # Ensure canonical payload round-trips through EmbeddingQuery validation.
+        EmbeddingQuery(**dict(q8_jobs.__iter__().__next__()[0].args[0]))
+    assert len(q8_jobs) == 1
+    assert q8_jobs.isdisjoint(jobs)
+
     # _EmbeddingState still enforces exact declared max_rows on run.
     monkeypatch.setattr(embedding_api, "_check_tensors", lambda *a, **k: None)
     state = _EmbeddingState(
@@ -299,6 +325,26 @@ def test_shared_programs_multi_bucket_cuda_parity() -> None:
     )
     p_emb_4 = plan_embedding(q_emb_4, device=device)
     p_emb_16 = plan_embedding(q_emb_16, device=device)
+    q_q8_4 = EmbeddingQuery(
+        max_rows=4,
+        table_rows=64,
+        width=256,
+        row_stride=256 // 32 * 34,
+        weight_dtype="uint8",
+        id_dtype="int32",
+        device_count=False,
+    )
+    q_q8_16 = EmbeddingQuery(
+        max_rows=16,
+        table_rows=128,
+        width=256,
+        row_stride=256 // 32 * 34,
+        weight_dtype="uint8",
+        id_dtype="int32",
+        device_count=False,
+    )
+    p_q8_4 = plan_embedding(q_q8_4, device=device)
+    p_q8_16 = plan_embedding(q_q8_16, device=device)
 
     # 3. mhc_combine_norm_mxfp8 across max_tokens=4 and max_tokens=16
     p_mhc_4 = plan_combine_norm_mxfp8(
@@ -359,6 +405,14 @@ def test_shared_programs_multi_bucket_cuda_parity() -> None:
                 p_emb_16.request(
                     name="emb_16", prepare_call=lambda s: PreparedCall(run=lambda: None)
                 ),
+                p_q8_4.request(
+                    name="emb_q8_4",
+                    prepare_call=lambda s: PreparedCall(run=lambda: None),
+                ),
+                p_q8_16.request(
+                    name="emb_q8_16",
+                    prepare_call=lambda s: PreparedCall(run=lambda: None),
+                ),
                 p_mhc_4.request(
                     name="mhc_4", prepare_call=lambda s: PreparedCall(run=lambda: None)
                 ),
@@ -389,6 +443,25 @@ def test_shared_programs_multi_bucket_cuda_parity() -> None:
         assert torch.equal(out_16, weight[:16])
         with pytest.raises(ValueError):
             run_embedding(weight[:64], ids_16[:8], out=out_16[:8], plan=p_emb_4)
+
+        # Verify Q8_0 (uint8) embedding execution on both buckets + capacity check on p_q8_4
+        q8_weight = torch.zeros((128, 256 // 32, 34), device=device, dtype=torch.uint8)
+        q8_weight[:, :, 0] = 0x00
+        q8_weight[:, :, 1] = 0x3C  # fp16 1.0 scale per 32-element block
+        q8_weight[:, :, 2] = 1
+        q8_out_4 = torch.full(
+            (4, 256), float("nan"), device=device, dtype=torch.bfloat16
+        )
+        q8_out_16 = torch.full(
+            (16, 256), float("nan"), device=device, dtype=torch.bfloat16
+        )
+        run_embedding(q8_weight[:64], ids_16[:4], out=q8_out_4, plan=p_q8_4)
+        run_embedding(q8_weight, ids_16, out=q8_out_16, plan=p_q8_16)
+        torch.cuda.synchronize()
+        assert torch.isfinite(q8_out_4).all()
+        assert torch.equal(q8_out_4, q8_out_16[:4])
+        with pytest.raises(ValueError):
+            run_embedding(q8_weight[:64], ids_16[:8], out=q8_out_16[:8], plan=p_q8_4)
 
         # Verify mla_norm_mxfp8 execution on both buckets
         qw = torch.ones((1280,), device=device, dtype=torch.bfloat16)
