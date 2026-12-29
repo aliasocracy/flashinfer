@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import sys
+
 import torch
+
+
 import triton
 import triton.language as tl
-from dataclasses import dataclass
 
 
 @triton.jit
@@ -45,14 +49,22 @@ class GdsRows:
         from b12x.loader._gds_native import load
         from .disk_table import _tensor_from_pointer
 
-        self.native = load()
+        self.native = None
         self.reader = None
         self.device = cache.device
-        self.closed = False
+        self.closed = True
+        self._teardown_complete = True
         self.used = False
-        self.done = torch.cuda.Event()
+        self._drain_device = False
+        self.done = None
+        self.arena = self.descriptors = self.weight = self.scale = self.program = None
+
+        self.native = load()
+        self.closed = False
+        self._teardown_complete = False
         with torch.cuda.device(cache.device):
             try:
+                self.done = torch.cuda.Event()
                 self.reader = self.native.create(
                     cache.shard_rows,
                     cache.table_rows,
@@ -116,41 +128,84 @@ class GdsRows:
                     self.weight.data_ptr(),
                     (self.scale if self.scale is not None else self.weight).data_ptr(),
                 )
-            except BaseException:
-                self.close()
+            except BaseException as exc:
+                try:
+                    self.close()
+                except Exception as close_exc:
+                    exc.add_note(f"rollback close failed: {close_exc!r}")
                 raise
 
     def read(self, ids_buffer, count, stream):
-        if self.used:
-            self.done.synchronize()
-        try:
-            self.native.begin(self.reader, ids_buffer, count, stream.cuda_stream)
-            self.weight[:count].zero_()
-            if self.scale is not None:
-                self.scale[:count].zero_()
-            self.native.execute(self.reader, stream.cuda_stream)
-            self.done.record(stream)
-            self.used = True
-        except BaseException:
-            # Include any enqueued descriptor copy or gather before teardown/retry.
-            self.done.record(stream)
-            self.used = True
+        if self.closed:
+            raise RuntimeError("GDS row reader is closed")
+        with torch.cuda.device(self.device):
+            if self.used:
+                self.done.synchronize()
+                self.used = False
             try:
-                self.close()
-            except Exception:
-                pass
-            raise
+                self.native.begin(self.reader, ids_buffer, count, stream.cuda_stream)
+                with torch.cuda.stream(stream):
+                    self.weight[:count].zero_()
+                    if self.scale is not None:
+                        self.scale[:count].zero_()
+                self.native.execute(self.reader, stream.cuda_stream)
+                self.done.record(stream)
+                self.used = True
+            except BaseException as exc:
+                self.closed = True
+                # Include any enqueued descriptor copy or gather before teardown/retry.
+                record_failed = False
+                try:
+                    self.done.record(stream)
+                    self.used = True
+                except Exception as record_exc:
+                    record_failed = True
+                    self.used = True
+                    exc.add_note(f"failed to record drain event: {record_exc!r}")
+                skip_close = False
+                if record_failed:
+                    try:
+                        stream.synchronize()
+                        self.used = False
+                    except Exception as sync_exc:
+                        self._drain_device = True
+                        skip_close = True
+                        exc.add_note(f"stream drain failed: {sync_exc!r}")
+                if not skip_close:
+                    try:
+                        self.close()
+                    except Exception as close_exc:
+                        exc.add_note(f"cleanup close failed: {close_exc!r}")
+                raise
 
     def close(self):
-        if self.closed:
+        if self._teardown_complete:
             return
-        if self.used:
-            self.done.synchronize()
-        if self.reader is not None:
-            self.native.close(self.reader)
         self.closed = True
+        with torch.cuda.device(self.device):
+            if self._drain_device:
+                torch.cuda.synchronize(self.device)
+                self._drain_device = False
+                self.used = False
+            elif self.used:
+                if self.done is None:
+                    raise RuntimeError("GDS row reader drain event is unavailable")
+                self.done.synchronize()
+                self.used = False
+            if self.reader is not None:
+                self.native.close(self.reader)
+                self.reader = None
+            self.arena = self.descriptors = self.weight = self.scale = None
+            self.program = None
+            self._teardown_complete = True
 
     def __del__(self):
+        if (
+            getattr(self, "_teardown_complete", True)
+            or sys is None
+            or sys.is_finalizing()
+        ):
+            return
         try:
             self.close()
         except Exception:
