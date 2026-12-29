@@ -391,46 +391,64 @@ def test_runtime_min_tiles_zero_extra_compiles_parity_and_cudagraph(
     monkeypatch.setattr(_preparation, "b12x_compile", _counting_compile)
 
     try:
-        for mt in _tuning.MIN_TILES_PER_SPLIT_CHOICES:
-            cfg = replace(base_cfg, min_tiles_per_split=mt)
-            plan = _prepare(paged_nvfp4.plan(caps, override=cfg), device)
-            scratch = _alloc_scratch(plan, device)
-            out = torch.empty_like(q)
-            binding = paged_nvfp4.bind(
-                plan,
-                q=q,
-                k_cache=k_cache,
-                k_scales=k_scales,
-                v_cache=v_cache,
-                v_scales=v_scales,
-                page_table=page_table,
-                cache_seqlens=cache_seqlens,
-                cu_seqlens_q=cu_seqlens_q,
-                output=out,
-                scratch=scratch,
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=0
+        ) as sess:
+            plans = {
+                mt: paged_nvfp4.plan(
+                    caps, override=replace(base_cfg, min_tiles_per_split=mt)
+                )
+                for mt in _tuning.MIN_TILES_PER_SPLIT_CHOICES
+            }
+            sess.prepare(
+                tuple(
+                    plan.request(
+                        name=f"mt_{mt}",
+                        prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                    )
+                    for mt, plan in plans.items()
+                )
             )
-            paged_nvfp4.run(binding)
-            torch.cuda.synchronize(device)
-            eager_out = out.clone()
-            assert torch.isfinite(eager_out).all(), (
-                f"mt={mt} produced non-finite values"
-            )
-            rel_l2 = ((eager_out.float() - ref.float()).norm() / ref_norm).item()
-            assert rel_l2 < 4e-2, f"mt={mt} rel_l2={rel_l2:.5f} exceeded tolerance"
+            sess.freeze()
 
-            graph = torch.cuda.CUDAGraph()
-            try:
-                out.fill_(float("nan"))
-                with torch.cuda.graph(graph):
-                    paged_nvfp4.run(binding)
-                out.fill_(float("nan"))
-                for buf in scratch:
-                    buf.fill_(0x7F)
-                graph.replay()
+            for mt, plan in plans.items():
+                scratch = _alloc_scratch(plan, device)
+                out = torch.empty_like(q)
+                binding = paged_nvfp4.bind(
+                    plan,
+                    q=q,
+                    k_cache=k_cache,
+                    k_scales=k_scales,
+                    v_cache=v_cache,
+                    v_scales=v_scales,
+                    page_table=page_table,
+                    cache_seqlens=cache_seqlens,
+                    cu_seqlens_q=cu_seqlens_q,
+                    output=out,
+                    scratch=scratch,
+                )
+                paged_nvfp4.run(binding)
                 torch.cuda.synchronize(device)
-                assert torch.equal(out, eager_out)
-            finally:
-                graph.reset()
+                eager_out = out.clone()
+                assert torch.isfinite(eager_out).all(), (
+                    f"mt={mt} produced non-finite values"
+                )
+                rel_l2 = ((eager_out.float() - ref.float()).norm() / ref_norm).item()
+                assert rel_l2 < 4e-2, f"mt={mt} rel_l2={rel_l2:.5f} exceeded tolerance"
+
+                graph = torch.cuda.CUDAGraph()
+                try:
+                    out.fill_(float("nan"))
+                    with torch.cuda.graph(graph):
+                        paged_nvfp4.run(binding)
+                    out.fill_(float("nan"))
+                    for buf in scratch:
+                        buf.fill_(0x7F)
+                    graph.replay()
+                    torch.cuda.synchronize(device)
+                    assert torch.equal(out, eager_out)
+                finally:
+                    graph.reset()
 
         # Exactly 1 forward + 1 merge compilation across all 5 min_tiles_per_split values.
         assert compile_calls == 2
@@ -490,6 +508,7 @@ def test_preparation_session_autotunes_min_tiles_per_split_end_to_end():
             for s in state.scratch_specs()
         ]
         binding = state.bind(
+            plan=decl,
             q=q,
             k_cache=k_cache,
             k_scales=k_scales,
