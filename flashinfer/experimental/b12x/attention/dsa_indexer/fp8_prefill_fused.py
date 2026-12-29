@@ -18,7 +18,7 @@ import os
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Float32, Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 import torch
@@ -31,7 +31,6 @@ from b12x._lib.compiler import (
 from b12x._lib.intrinsics.math import fmax_f32, fmin_f32
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global_pred,
-    cp_async4_shared_global_pred_l2_256b,
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
     ldmatrix_m8n8x4_b16,
@@ -947,6 +946,57 @@ def _store_quad_4(
             carry_u32[q_idx_base + Int64(slot)] = Uint32(k3)
 
 
+@dsl_user_op
+def _create_l2_evict_first_policy_pure(*, loc=None, ip=None) -> Uint64:
+    """Create a rematerializable L2 evict-first cache policy for one-pass K pages."""
+    # Marking the pure descriptor constructor has_side_effects=False lets LLVM/ptxas
+    # CSE it across adjacent cp.async loads and rematerialize it in UR instead of
+    # holding a 64-bit policy value live across the inner MMA/top-k loop.
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _cp_async4_shared_global_l2_256b_l2hint(
+    smem_addr: Int32,
+    gmem_addr: Int64,
+    *,
+    loc=None,
+    ip=None,
+):
+    """16-byte ``cp.async.cg.shared.global.L2::256B.L2::cache_hint`` evict-first copy."""
+    # Masking smem_addr to 20 bits (1 MiB > SM120 SMEM) prevents ptxas 13.x on
+    # sm_120a from folding a uniform dynamic-SMEM base (UR) into LDGSTS alongside
+    # the L2 cache-policy descriptor, which otherwise mis-encodes desc[UR1] (err 715).
+    cache_policy = _create_l2_evict_first_policy_pure(loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .u32 sm; and.b32 sm, $0, 0x000fffff; cp.async.cg.shared.global.L2::256B.L2::cache_hint [sm], [$1], 16, $2; }",
+        "r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def _issue_4page_step(
     stage_idx: Int32,
@@ -977,33 +1027,28 @@ def _issue_4page_step(
         s_ctrl[Int32(6) + stage_idx * Int32(4) + cp_page_slot] = v_my
     if v_my != Int32(0):
         poff = Int64(pid_my) * k_cache_row_stride + k_cp_src_off0
-        cp_async4_shared_global_pred_l2_256b(
+        _cp_async4_shared_global_l2_256b_l2hint(
             s_k_stage_base + k_cp_dst_off0,
             get_ptr_as_int64(index_k_cache, poff),
-            Int32(1),
         )
-        cp_async4_shared_global_pred_l2_256b(
+        _cp_async4_shared_global_l2_256b_l2hint(
             s_k_stage_base + k_cp_dst_off1,
             get_ptr_as_int64(index_k_cache, poff + Int64(16 * _INDEX_HEAD_DIM)),
-            Int32(1),
         )
-        cp_async4_shared_global_pred_l2_256b(
+        _cp_async4_shared_global_l2_256b_l2hint(
             s_k_stage_base + k_cp_dst_off2,
             get_ptr_as_int64(index_k_cache, poff + Int64(32 * _INDEX_HEAD_DIM)),
-            Int32(1),
         )
-        cp_async4_shared_global_pred_l2_256b(
+        _cp_async4_shared_global_l2_256b_l2hint(
             s_k_stage_base + k_cp_dst_off3,
             get_ptr_as_int64(index_k_cache, poff + Int64(48 * _INDEX_HEAD_DIM)),
-            Int32(1),
         )
         if ks_cp_active:
-            cp_async4_shared_global_pred_l2_256b(
+            _cp_async4_shared_global_l2_256b_l2hint(
                 s_ks_stage_base + ks_cp_dst_off,
                 get_ptr_as_int64(
                     index_k_cache, Int64(pid_my) * k_cache_row_stride + ks_cp_src_off
                 ),
-                Int32(1),
             )
     cute.arch.cp_async_commit_group()
 
@@ -2417,7 +2462,7 @@ def run_fp8_prefill_fused(
         ) + (policy,)
         labels = tuple(name for name, _ in key_tensors) + ("policy",)
         compile_spec = KernelCompileSpec.from_key(
-            "attention.indexer.fp8_prefill_fused", 3, cache_key, labels=labels
+            "attention.indexer.fp8_prefill_fused", 4, cache_key, labels=labels
         )
         b12x_launch(
             kernel,
