@@ -13,6 +13,11 @@ from b12x.preparation._efficiency import (
 from typing import Mapping
 
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+from b12x._lib.utils.l2 import (
+    DEFAULT_SM121_L2_CACHE_BYTES,
+    l2_working_set_threshold_bytes,
+    resolve_l2_cache_bytes,
+)
 from b12x.preparation import (
     DeviceIdentity,
     FrozenMapping,
@@ -140,13 +145,13 @@ def _query_tile(query: DenseMlaQuery) -> int:
     return 2
 
 
-_SM121_L2_OVERFLOW_BYTES = 16 * 1024 * 1024
-_SM121_L2_WAVE_ALIGNED_OVERFLOW_BYTES = 20 * 1024 * 1024
-_SM121_L2_SMALL_GRID_OVERFLOW_BYTES = 8 * 1024 * 1024
-_SM121_L2_SPLIT_BYTES = 12 * 1024 * 1024
-_SM121_L2_VERIFY_UNALIGNED_SPLIT_BYTES = 6 * 1024 * 1024
-_SM121_L2_EXTEND_SPLIT_BYTES = 9 * 1024 * 1024
-_SM121_L2_SMALL_GRID_SPLIT_BYTES = 3 * 1024 * 1024
+_SM121_L2_OVERFLOW_BYTES = l2_working_set_threshold_bytes(DEFAULT_SM121_L2_CACHE_BYTES)
+_SM121_L2_WAVE_ALIGNED_OVERFLOW_BYTES = (DEFAULT_SM121_L2_CACHE_BYTES * 5) // 6
+_SM121_L2_SMALL_GRID_OVERFLOW_BYTES = DEFAULT_SM121_L2_CACHE_BYTES // 3
+_SM121_L2_SPLIT_BYTES = DEFAULT_SM121_L2_CACHE_BYTES // 2
+_SM121_L2_VERIFY_UNALIGNED_SPLIT_BYTES = DEFAULT_SM121_L2_CACHE_BYTES // 4
+_SM121_L2_EXTEND_SPLIT_BYTES = (DEFAULT_SM121_L2_CACHE_BYTES * 3) // 8
+_SM121_L2_SMALL_GRID_SPLIT_BYTES = DEFAULT_SM121_L2_CACHE_BYTES // 8
 _SM121_L2_MEDIUM_GRID_BOOST_CAP = 12
 _SM121_L2_TARGET_WAVES = 8
 _SM121_L2_EXTEND_BATCH_MAX_Q_PER_REQ = 64
@@ -155,6 +160,12 @@ _SM121_MAX_L2_SPLITS = 24
 _SM121_WAVE_ALIGN_MIN_REQ_KV_BYTES = 1 * 1024 * 1024
 _SM121_WAVE_ALIGN_DEEP_REQ_KV_BYTES = 2 * 1024 * 1024
 _SM121_WAVE_ALIGN_MAX_FACTOR = 6
+
+
+def _device_identity(device: DeviceIdentity | object | None):
+    if device is None:
+        return None
+    return getattr(device, "identity", None) or device
 
 
 def _partial_scratch_bytes(query: DenseMlaQuery, num_splits: int) -> int:
@@ -233,14 +244,23 @@ def _sm121_l2_min_splits(
     Default partial-output scratch is capped at 512 MiB, and caller budgets and
     cache chunk counts always clamp the returned split count.
     """
-    sm_count = getattr(device, "sm_count", 0)
+    identity = _device_identity(device)
+    sm_count = getattr(identity, "sm_count", 0)
     if (
-        getattr(device, "compute_capability", None) != (12, 1)
+        getattr(identity, "compute_capability", None) != (12, 1)
         or not isinstance(sm_count, int)
         or isinstance(sm_count, bool)
         or sm_count <= 0
     ):
         return 1
+    l2_bytes = resolve_l2_cache_bytes(device, compute_capability=(12, 1))
+    l2_overflow_bytes = l2_working_set_threshold_bytes(l2_bytes)
+    l2_wave_aligned_overflow_bytes = (l2_bytes * 5) // 6
+    l2_small_grid_overflow_bytes = l2_bytes // 3
+    l2_split_bytes = max(1, l2_bytes // 2)
+    l2_verify_unaligned_split_bytes = max(1, l2_bytes // 4)
+    l2_extend_split_bytes = max(1, (l2_bytes * 3) // 8)
+    l2_small_grid_split_bytes = max(1, l2_bytes // 8)
     kv_elem_bytes = 1 if query.kv_dtype == "float8_e4m3fn" else 2
     query_tile = _query_tile(query)
     query_tiles = (max(query.query_rows, 1) + query_tile - 1) // query_tile
@@ -266,17 +286,15 @@ def _sm121_l2_min_splits(
             query.max_batch >= 2
             and avg_q_per_req <= _SM121_L2_EXTEND_BATCH_MAX_Q_PER_REQ
         ):
-            if active_kv_bytes <= _SM121_L2_OVERFLOW_BYTES:
+            if active_kv_bytes <= l2_overflow_bytes:
                 return 1
             l2_splits = (
-                active_kv_bytes + _SM121_L2_EXTEND_SPLIT_BYTES - 1
-            ) // _SM121_L2_EXTEND_SPLIT_BYTES
+                active_kv_bytes + l2_extend_split_bytes - 1
+            ) // l2_extend_split_bytes
         elif query_tile <= 2 or avg_q_per_req <= _SM121_L2_EXTEND_BATCH_MAX_Q_PER_REQ:
-            if req_kv_bytes <= _SM121_L2_OVERFLOW_BYTES:
+            if req_kv_bytes <= l2_overflow_bytes:
                 return 1
-            l2_splits = (
-                req_kv_bytes + _SM121_L2_SPLIT_BYTES - 1
-            ) // _SM121_L2_SPLIT_BYTES
+            l2_splits = (req_kv_bytes + l2_split_bytes - 1) // l2_split_bytes
         else:
             return 1
     else:
@@ -286,36 +304,31 @@ def _sm121_l2_min_splits(
             independent_tiles % sm_count == 0 or sm_count % independent_tiles == 0
         )
         if wave_aligned:
-            if (
-                query.max_batch < 2
-                or active_kv_bytes <= _SM121_L2_WAVE_ALIGNED_OVERFLOW_BYTES
-            ):
+            if query.max_batch < 2 or active_kv_bytes <= l2_wave_aligned_overflow_bytes:
                 return 1
-            l2_splits = (
-                active_kv_bytes + _SM121_L2_SPLIT_BYTES - 1
-            ) // _SM121_L2_SPLIT_BYTES
-        elif active_kv_bytes > _SM121_L2_OVERFLOW_BYTES:
-            # Skip borderline 16-20 MiB splits when 2-split partial merge
+            l2_splits = (active_kv_bytes + l2_split_bytes - 1) // l2_split_bytes
+        elif active_kv_bytes > l2_overflow_bytes:
+            # Skip borderline 2/3..5/6 L2 splits when 2-split partial merge
             # traffic exceeds 75% of the active KV working set.
             if (
-                active_kv_bytes <= _SM121_L2_WAVE_ALIGNED_OVERFLOW_BYTES
+                active_kv_bytes <= l2_wave_aligned_overflow_bytes
                 and bytes_per_split * 8 > active_kv_bytes * 3
             ):
                 return 1
             split_bytes = (
-                _SM121_L2_VERIFY_UNALIGNED_SPLIT_BYTES
+                l2_verify_unaligned_split_bytes
                 if query.mode == "verify" and independent_tiles <= 3 * sm_count
-                else _SM121_L2_SPLIT_BYTES
+                else l2_split_bytes
             )
             base_l2_splits = (active_kv_bytes + split_bytes - 1) // split_bytes
             if independent_tiles < sm_count:
                 l2_splits = (
-                    active_kv_bytes + _SM121_L2_SMALL_GRID_SPLIT_BYTES - 1
-                ) // _SM121_L2_SMALL_GRID_SPLIT_BYTES
+                    active_kv_bytes + l2_small_grid_split_bytes - 1
+                ) // l2_small_grid_split_bytes
             elif independent_tiles < 2 * sm_count:
                 small_grid_splits = (
-                    active_kv_bytes + _SM121_L2_SMALL_GRID_SPLIT_BYTES - 1
-                ) // _SM121_L2_SMALL_GRID_SPLIT_BYTES
+                    active_kv_bytes + l2_small_grid_split_bytes - 1
+                ) // l2_small_grid_split_bytes
                 l2_splits = max(
                     base_l2_splits,
                     min(small_grid_splits, _SM121_L2_MEDIUM_GRID_BOOST_CAP),
@@ -335,7 +348,7 @@ def _sm121_l2_min_splits(
             else:
                 l2_splits = 1
                 if (
-                    active_kv_bytes > _SM121_L2_SMALL_GRID_OVERFLOW_BYTES
+                    active_kv_bytes > l2_small_grid_overflow_bytes
                     and independent_tiles < 2 * sm_count
                 ):
                     l2_splits = (_SM121_L2_TARGET_WAVES * sm_count) // independent_tiles
@@ -386,12 +399,13 @@ def _default_config(
             - 1
             + (0 if query.causal else query.query_rows),
         )
+    identity = _device_identity(device)
     splits = choose_num_splits(
         max_cache_tokens=max_attended_tokens,
         max_total_q=query.query_rows,
         num_q_heads=query.num_q_heads,
         query_tile=_query_tile(query),
-        sm_count=1 if device is None else device.sm_count,
+        sm_count=1 if identity is None else identity.sm_count,
         budget=Budget(
             max_splits=query.max_splits, max_partial_rows=query.max_partial_rows
         ),
@@ -529,7 +543,8 @@ def _tuning_parameters(query: DenseMlaQuery, device: DeviceIdentity | None):
         if quotient == 1:
             break
         divisor = (capacity - 1) // (quotient - 1) + 1
-    if getattr(device, "compute_capability", None) == (12, 1):
+    identity = _device_identity(device)
+    if getattr(identity, "compute_capability", None) == (12, 1):
         # Expose 48-SM wave-aligned split rungs at zero extra compile cost
         # because max_splits is runtime-bound under split_kv=True.
         for rung in (3, 6, 12, 24, 48):

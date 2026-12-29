@@ -779,6 +779,13 @@ def _default_compile_workers(device):
     return max(1, cpu_cap)
 
 
+from .._lib.utils.l2 import device_l2_cache_bytes_scope
+
+
+def _device_cache_key(device: DetectedDevice):
+    return (device.identity, device.l2_cache_size)
+
+
 class PreparationSession:
     def __init__(
         self,
@@ -1095,12 +1102,15 @@ class PreparationSession:
                     )
                 for item in group:
                     plan = item.plan
-                    plan.contract.configure(
-                        plan.query,
-                        device=self.device.identity,
-                        override=config,
-                        search=False,
-                    )
+                    with device_l2_cache_bytes_scope(
+                        self.device.identity, self.device.l2_cache_size
+                    ):
+                        plan.contract.configure(
+                            plan.query,
+                            device=self.device.identity,
+                            override=config,
+                            search=False,
+                        )
                     if (
                         plan.override is not None
                         and plan.contract.config_payload(plan.override) != payload
@@ -1176,22 +1186,25 @@ class PreparationSession:
         for requests in _coalesce_requests(expanded):
             requests = _memory_requests(requests)
             plan = requests[0].plan
-            configuration = plan.contract.configure(
-                plan.query,
-                device=self.device.identity,
-                override=plan.override,
-                search=self._autotune_effort is not AutotuneEffort.OFF,
-            )
-            configs = (
-                (configuration.pinned,)
-                if configuration.pinned is not None
-                else (configuration.default,)
-                if self._autotune_effort is AutotuneEffort.OFF
-                else (
-                    configuration.default,
-                    *(config for _, config in plan.contract.iterate(configuration)),
+            with device_l2_cache_bytes_scope(
+                self.device.identity, self.device.l2_cache_size
+            ):
+                configuration = plan.contract.configure(
+                    plan.query,
+                    device=self.device.identity,
+                    override=plan.override,
+                    search=self._autotune_effort is not AutotuneEffort.OFF,
                 )
-            )
+                configs = (
+                    (configuration.pinned,)
+                    if configuration.pinned is not None
+                    else (configuration.default,)
+                    if self._autotune_effort is AutotuneEffort.OFF
+                    else (
+                        configuration.default,
+                        *(config for _, config in plan.contract.iterate(configuration)),
+                    )
+                )
             seen = set()
             admitted = 0
             for config in configs:
@@ -1907,7 +1920,12 @@ class PreparationJob:
         scorer = obligation.request.plan.contract.candidate_score_us
         if scorer is None:
             return float(latency_us)
-        with _scoring_physical_sm_count_scope(self.session.device.physical_sm_count):
+        with (
+            _scoring_physical_sm_count_scope(self.session.device.physical_sm_count),
+            device_l2_cache_bytes_scope(
+                self.session.device.identity, self.session.device.l2_cache_size
+            ),
+        ):
             raw = scorer(
                 obligation.configuration.query,
                 obligation.configuration.device,
@@ -1943,7 +1961,7 @@ class PreparationJob:
         effort = configuration.space.autotune_effort
         enum_key = (
             _declaration_key(plan),
-            self.session.device.identity,
+            _device_cache_key(self.session.device),
             effort,
         )
         enumerated = self.session._enumeration_cache.get(enum_key)
@@ -1953,9 +1971,12 @@ class PreparationJob:
                 if plan.contract.config_payload(config) == target_payload:
                     return assignment
             return None
-        for assignment, config in plan.contract.iterate(configuration):
-            if plan.contract.config_payload(config) == target_payload:
-                return assignment
+        with device_l2_cache_bytes_scope(
+            self.session.device.identity, self.session.device.l2_cache_size
+        ):
+            for assignment, config in plan.contract.iterate(configuration):
+                if plan.contract.config_payload(config) == target_payload:
+                    return assignment
         return None
 
     def _selection(self, obligation, config, source, assignment=None):
@@ -1992,7 +2013,12 @@ class PreparationJob:
             obligation.request.plan.contract,
         )
         assignment = FrozenMapping(record["assignment"])
-        config = contract._lower(configuration.query, configuration.device, assignment)
+        with device_l2_cache_bytes_scope(
+            self.session.device.identity, self.session.device.l2_cache_size
+        ):
+            config = contract._lower(
+                configuration.query, configuration.device, assignment
+            )
         obligation.selection = self._selection(obligation, config, "cached", assignment)
         obligation.coverage = dict(record["coverage"])
         self._cache_hits += 1
@@ -2095,12 +2121,15 @@ class PreparationJob:
                     or resolved.index != self.session.device.ordinal
                 ):
                     raise ValueError("declaration and session devices differ")
-            configuration = plan.contract.configure(
-                plan.query,
-                device=self.session.device.identity,
-                override=self._selected_configs.get(plan, plan.override),
-                search=not self._warmup_only,
-            )
+            with device_l2_cache_bytes_scope(
+                self.session.device.identity, self.session.device.l2_cache_size
+            ):
+                configuration = plan.contract.configure(
+                    plan.query,
+                    device=self.session.device.identity,
+                    override=self._selected_configs.get(plan, plan.override),
+                    search=not self._warmup_only,
+                )
             obligation = _Obligation(request, configuration, requests=requests)
             obligations.append(obligation)
             prepared = plan.prepared
@@ -2204,7 +2233,7 @@ class PreparationJob:
                     )
                     enum_key = (
                         _declaration_key(plan),
-                        self.session.device.identity,
+                        _device_cache_key(self.session.device),
                         effort,
                     )
                     enumerated = self.session._enumeration_cache.get(enum_key)
@@ -2224,7 +2253,11 @@ class PreparationJob:
                             ):
                                 break
                             try:
-                                candidate = iterator.step()
+                                with device_l2_cache_bytes_scope(
+                                    self.session.device.identity,
+                                    self.session.device.l2_cache_size,
+                                ):
+                                    candidate = iterator.step()
                             except StopIteration:
                                 break
                             if candidate is not None:
@@ -2482,7 +2515,7 @@ class PreparationJob:
         effort = configuration.space.autotune_effort
         enum_key = (
             _declaration_key(plan),
-            self.session.device.identity,
+            _device_cache_key(self.session.device),
             effort,
         )
         enumerated = self.session._enumeration_cache.get(enum_key)
@@ -2497,7 +2530,11 @@ class PreparationJob:
                 if self._warmup_only:
                     return False
                 try:
-                    candidate = iterator.step()
+                    with device_l2_cache_bytes_scope(
+                        self.session.device.identity,
+                        self.session.device.l2_cache_size,
+                    ):
+                        candidate = iterator.step()
                 except StopIteration:
                     break
                 if candidate is not None:
@@ -2542,7 +2579,12 @@ class PreparationJob:
             else self.session._autotune_effort
         )
         dep_configs = self._dependency_configs(obligation.request, self._selections)
-        base = (declaration, self.session.device.identity, effort, dep_configs)
+        base = (
+            declaration,
+            _device_cache_key(self.session.device),
+            effort,
+            dep_configs,
+        )
         if self.session._scratch_limit is None:
             return base
         return (
@@ -4310,11 +4352,14 @@ class PreparationJob:
             else:
                 (winner,) = by_key[contribution.key]
                 configuration.space.validate(winner.assignment)
-                config = obligation.request.plan.contract._lower(
-                    configuration.query,
-                    configuration.device,
-                    winner.assignment,
-                )
+                with device_l2_cache_bytes_scope(
+                    self.session.device.identity, self.session.device.l2_cache_size
+                ):
+                    config = obligation.request.plan.contract._lower(
+                        configuration.query,
+                        configuration.device,
+                        winner.assignment,
+                    )
                 obligation.selection = self._selection(
                     obligation, config, "tuned", winner.assignment
                 )
