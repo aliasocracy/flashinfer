@@ -35,7 +35,7 @@ _SM103 = DeviceIdentity(
 
 
 def test_sm121_compact_w4a8_candidate_contract_version() -> None:
-    assert TUNING.candidate_contract_version == 95
+    assert TUNING.candidate_contract_version == 96
 
 
 @pytest.mark.parametrize(
@@ -147,3 +147,156 @@ def test_non_sm121_defaults_and_choices_unaffected(device: DeviceIdentity) -> No
     default_cfg = TUNING.default_config(q, device)
     choices = {c for _, c in TUNING.choices(q, device)}
     assert default_cfg in choices
+
+
+@pytest.mark.parametrize("sm_count", (40, 44, 48))
+@pytest.mark.parametrize(
+    "num_experts,intermediate_size",
+    (
+        (128, 960),
+        (256, 960),
+        (64, 768),
+        (128, 768),
+        (128, 1536),
+    ),
+)
+def test_sm121_wide_prefill_w4a8_csf_prunes_to_three_scale_modes_and_preserves_audit(
+    sm_count: int,
+    num_experts: int,
+    intermediate_size: int,
+) -> None:
+    sm121 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA GB10",
+        compute_capability=(12, 1),
+        sm_count=sm_count,
+    )
+    q_def = _make_query(
+        num_experts=num_experts,
+        hidden_size=4096,
+        intermediate_size=intermediate_size,
+        top_k=8,
+        num_tokens=4096,
+        prequantized_input=True,
+        csf_inline_scales=True,
+        autotune_effort="default",
+    )
+    default_cfg = TUNING.default_config(q_def, sm121)
+    validate_moe_decode_config(q_def, default_cfg, sm121)
+
+    off_cands = [
+        c for _, c in TUNING.choices(replace(q_def, autotune_effort="off"), sm121)
+    ]
+    def_cands = [c for _, c in TUNING.choices(q_def, sm121)]
+    aud_cands = [
+        c for _, c in TUNING.choices(replace(q_def, autotune_effort="audit"), sm121)
+    ]
+
+    assert off_cands == [default_cfg]
+    assert default_cfg in def_cands
+    assert set(off_cands) <= set(def_cands) <= set(aud_cands)
+    assert len(def_cands) == 3
+    assert {(c.csf_inline_scales, c.csf_inline_phase2) for c in def_cands} == {
+        (True, False),
+        (False, False),
+        (False, True),
+    }
+    assert all(
+        c.backend == "dynamic"
+        and c.dynamic_tile_m == 128
+        and c.route_planner == "triton"
+        and c.max_active_clusters is None
+        for c in def_cands
+    )
+    assert any(c.dynamic_tile_m != 128 for c in aud_cands if c.backend == "dynamic")
+    assert any(c.route_planner == "internal" for c in aud_cands)
+    assert any(c.max_active_clusters is not None for c in aud_cands)
+
+
+def test_sm121_l2_aware_w4a8_csf_defaults() -> None:
+    # L2-spilling (> 24 MiB) scale footprints retain full inline CSF through r/E <= 256.
+    for num_experts, intermediate_size in ((128, 768), (128, 960), (256, 960)):
+        q_spill = _make_query(
+            num_experts=num_experts,
+            hidden_size=4096,
+            intermediate_size=intermediate_size,
+            top_k=8,
+            num_tokens=4096,
+            prequantized_input=True,
+            csf_inline_scales=True,
+        )
+        cfg = TUNING.default_config(q_spill, _SM121)
+        validate_moe_decode_config(q_spill, cfg, _SM121)
+        assert cfg.csf_inline_scales is True
+        assert cfg.csf_inline_phase2 is False
+        assert cfg in [c for _, c in TUNING.choices(q_spill, _SM121)]
+
+    # L2-resident (<= 24 MiB) scale footprints preserve full inline CSF through
+    # r/E <= 128 (M=1024, E=64) and switch to Phase-2 inline CSF above r/E > 128
+    # (M=4096, E=64, r/E=512).
+    for prequant in (False, True):
+        q_m1024 = _make_query(
+            num_experts=64,
+            hidden_size=4096,
+            intermediate_size=768,
+            top_k=8,
+            num_tokens=1024,
+            prequantized_input=prequant,
+            csf_inline_scales=True,
+        )
+        cfg_m1024 = TUNING.default_config(q_m1024, _SM121)
+        validate_moe_decode_config(q_m1024, cfg_m1024, _SM121)
+        assert cfg_m1024.csf_inline_scales is True
+        assert cfg_m1024.csf_inline_phase2 is False
+        assert cfg_m1024 in [c for _, c in TUNING.choices(q_m1024, _SM121)]
+
+        q_m4096 = _make_query(
+            num_experts=64,
+            hidden_size=4096,
+            intermediate_size=768,
+            top_k=8,
+            num_tokens=4096,
+            prequantized_input=prequant,
+            csf_inline_scales=True,
+        )
+        cfg_m4096 = TUNING.default_config(q_m4096, _SM121)
+        validate_moe_decode_config(q_m4096, cfg_m4096, _SM121)
+        assert cfg_m4096.csf_inline_scales is False
+        assert cfg_m4096.csf_inline_phase2 is True
+        assert cfg_m4096 in [c for _, c in TUNING.choices(q_m4096, _SM121)]
+
+    # Low-reuse L2-resident prefill (r/E = 48 < 128) retains full inline CSF.
+    for num_experts, hidden_size, intermediate_size, top_k, num_tokens, prequant in (
+        (64, 2048, 512, 8, 384, False),
+        (128, 2048, 512, 8, 768, False),
+        (64, 5120, 576, 6, 512, True),
+    ):
+        q_low = _make_query(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            num_tokens=num_tokens,
+            prequantized_input=prequant,
+            csf_inline_scales=True,
+        )
+        cfg = TUNING.default_config(q_low, _SM121)
+        validate_moe_decode_config(q_low, cfg, _SM121)
+        assert cfg.csf_inline_scales is True
+        assert cfg.csf_inline_phase2 is False
+
+    # Ungated clamped_relu2 stays on Phase-2 inline CSF (never full inline by default).
+    q_relu2 = _make_query(
+        num_experts=128,
+        hidden_size=4096,
+        intermediate_size=1024,
+        top_k=8,
+        num_tokens=4096,
+        activation="clamped_relu2",
+        prequantized_input=True,
+        csf_inline_scales=True,
+    )
+    cfg_relu2 = TUNING.default_config(q_relu2, _SM121)
+    validate_moe_decode_config(q_relu2, cfg_relu2, _SM121)
+    assert cfg_relu2.csf_inline_scales is False
+    assert cfg_relu2.csf_inline_phase2 is True
