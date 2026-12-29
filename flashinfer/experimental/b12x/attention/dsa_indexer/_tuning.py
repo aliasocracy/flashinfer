@@ -1011,6 +1011,7 @@ def _parameters(query, device):
 
             num_req = _query_num_requests(query)
             req_aligned = _query_request_aligned(query)
+            cap = device_compute_capability(device)
             mq_qt = multiquery_q_tile(
                 query.max_q_rows,
                 query.num_q_heads,
@@ -1018,7 +1019,7 @@ def _parameters(query, device):
                 sms=eff_sms,
                 num_requests=num_req,
                 request_aligned=req_aligned,
-                compute_capability=device_compute_capability(device),
+                compute_capability=cap,
             )
             mq_cap = multiquery_ctas(
                 query.max_q_rows,
@@ -1026,6 +1027,7 @@ def _parameters(query, device):
                 eff_sms,
                 mq_qt,
                 num_groups=num_req if req_aligned and mq_qt <= 6 else None,
+                compute_capability=cap,
             )
             max_c = (
                 1

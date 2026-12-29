@@ -666,6 +666,8 @@ def multiquery_ctas(
             cap = min(wave, sms if width >= 98304 else 128)
         elif sms >= 64:
             cap = min(wave, 96 if width >= 98304 else 64)
+        elif compute_capability == (12, 1) and q_tile >= 4 and width >= 65536:
+            cap = min(wave, sms)
         else:
             cap = 32
     else:

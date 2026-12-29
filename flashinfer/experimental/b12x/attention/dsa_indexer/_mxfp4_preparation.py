@@ -328,6 +328,7 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
     tuning_width = query_tuning_width(query)
     num_requests = _query_num_requests(query)
     req_aligned = _query_request_aligned(query)
+    cap = device_compute_capability(device)
     q_tile = (
         int(fused.mxfp4_mq_q_tile)
         if fused.mxfp4_mq_q_tile != 0
@@ -338,7 +339,7 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
             sms=sms,
             num_requests=num_requests,
             request_aligned=req_aligned,
-            compute_capability=device_compute_capability(device),
+            compute_capability=cap,
         )
     )
     if fused.ctas_per_row == default_ctas(query.max_q_rows, tuning_width, sms):
@@ -348,6 +349,7 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
             sms,
             q_tile,
             num_groups=num_requests if req_aligned and q_tile <= 6 else None,
+            compute_capability=cap,
         )
     else:
         ctas = max(1, min((width + 255) // 256, fused.ctas_per_row))
