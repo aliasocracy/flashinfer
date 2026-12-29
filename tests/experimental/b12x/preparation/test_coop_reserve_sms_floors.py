@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -60,6 +61,7 @@ def _patch_active_sms(monkeypatch: pytest.MonkeyPatch, active_sms: int) -> None:
     monkeypatch.setattr(b12x_device, "_offline_compile_active", lambda: False)
     monkeypatch.setattr(b12x_device.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(b12x_device.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(b12x_device.torch.cuda, "device", lambda _d: nullcontext())
     monkeypatch.setattr(b12x_device, "get_active_sm_count", lambda *a, **kw: active_sms)
     monkeypatch.setattr(
         b12x_device,
