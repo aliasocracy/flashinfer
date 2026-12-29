@@ -14,18 +14,47 @@ import triton.language as tl
 
 @triton.jit
 def _gather(arena, descriptors, weights, scales, BLOCK: tl.constexpr):
+    """Gather disk-read row fragments from GDS bounce ``arena`` into plane buffers.
+
+    Caller contract: ``arena``, ``descriptors``, ``weights``, and ``scales`` are
+    16-byte aligned (matching ``_Pointer.data_ptr() == 16``). Fragments whose
+    byte offsets and length are 16-byte aligned take the vectorized 128-bit
+    ``uint32x4`` path; arbitrary unaligned fragments fall back to byte copies.
+    All reads from the transient GDS bounce ``arena`` stream with ``evict_first``
+    while destination plane stores remain write-back.
+    """
     fragment = tl.program_id(0).to(tl.int64)
     source = tl.load(descriptors + fragment * 4)
     dest = tl.load(descriptors + fragment * 4 + 1)
     length = tl.load(descriptors + fragment * 4 + 2)
     plane = tl.load(descriptors + fragment * 4 + 3)
-    for start in range(0, length, BLOCK):
-        col = start + tl.arange(0, BLOCK).to(tl.int64)
-        data = tl.load(arena + source + col, col < length, 0)
-        if plane:
-            tl.store(scales + dest + col, data, col < length)
-        else:
-            tl.store(weights + dest + col, data, col < length)
+    dst_bytes = tl.where(plane != 0, scales, weights)
+    if (
+        (source >= 0)
+        & (dest >= 0)
+        & (length > 0)
+        & (((source | dest | length) & 15) == 0)
+    ):
+        src_u32 = arena.to(tl.pointer_type(tl.uint32)) + tl.multiple_of(source >> 2, 4)
+        dst_u32 = dst_bytes.to(tl.pointer_type(tl.uint32)) + tl.multiple_of(
+            dest >> 2, 4
+        )
+        n_vec = length >> 4
+        lane = tl.arange(0, 4).to(tl.int64)
+        for start in range(0, n_vec, BLOCK):
+            vec = start + tl.arange(0, BLOCK).to(tl.int64)
+            valid = vec[:, None] < n_vec
+            off = vec[:, None] * 4 + lane[None, :]
+            data = tl.load(src_u32 + off, valid, 0, eviction_policy="evict_first")
+            tl.store(dst_u32 + off, data, valid)
+    else:
+        for start in range(0, length, BLOCK):
+            col = start + tl.arange(0, BLOCK).to(tl.int64)
+            valid = col < length
+            data = tl.load(
+                arena + source + col, valid, 0, eviction_policy="evict_first"
+            )
+            tl.store(dst_bytes + dest + col, data, valid)
 
 
 @dataclass(frozen=True)
@@ -120,13 +149,21 @@ class GdsRows:
                     raise RuntimeError(
                         "GDS byte gather requires a scratch-free ordinary CUDA launch"
                     )
+                weight_ptr = self.weight.data_ptr()
+                scale_ptr = (
+                    self.scale if self.scale is not None else self.weight
+                ).data_ptr()
+                if (arena | descriptors | weight_ptr | scale_ptr) & 15:
+                    raise ValueError(
+                        "GDS gather arena, descriptors, and destination planes must be 16-byte aligned"
+                    )
                 self.native.configure_gather(
                     self.reader,
                     self.program.function,
                     metadata.num_warps * metadata.warp_size,
                     metadata.shared,
-                    self.weight.data_ptr(),
-                    (self.scale if self.scale is not None else self.weight).data_ptr(),
+                    weight_ptr,
+                    scale_ptr,
                 )
             except BaseException as exc:
                 try:
