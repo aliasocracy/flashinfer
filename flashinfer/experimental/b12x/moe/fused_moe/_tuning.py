@@ -2066,6 +2066,21 @@ def validate_moe_decode_config(
         raise ValueError("dynamic_route_mode is only valid for dynamic MoE")
 
 
+def _sm121_w4a8_m128_inline_max_rows_per_expert(
+    query: MoeDecodeQuery,
+    device: DeviceIdentity | None,
+) -> int:
+    """Return the SM121 M128 W4A8-MX full-inline CSF rows/expert limit.
+
+    On SM121 (24 MiB L2), L2-spilling scale planes (> L2) keep full inline CSF
+    through 256 rows/expert to avoid DRAM scale expansion write+read traffic,
+    whereas L2-resident scale planes (<= L2) preserve the 128 rows/expert
+    boundary.
+    """
+    sm121_l2_bytes = resolve_l2_cache_bytes(device, compute_capability=(12, 1))
+    return 256 if _w4a8_mx_expanded_scale_bytes(query) > sm121_l2_bytes else 128
+
+
 def _sm121_csf_default_config(
     query: MoeDecodeQuery,
     config: MoeDecodeConfig,
@@ -2150,17 +2165,9 @@ def _sm121_csf_default_config(
             )
             or config.dynamic_tile_m == 128
         )
-        sm121_l2_bytes = resolve_l2_cache_bytes(device, compute_capability=(12, 1))
         if w4a8_inline_ok and config.dynamic_tile_m == 128:
-            expanded_scale_bytes = _w4a8_mx_expanded_scale_bytes(query)
-            # On SM121 (24 MiB L2), L2-spilling scale planes (> L2) keep full
-            # inline CSF through 256 rows/expert to avoid DRAM scale expansion
-            # write+read traffic, whereas L2-resident scale planes (<= L2)
-            # preserve the existing 128 rows/expert boundary.
-            max_rows_per_expert = (
-                2 * config.dynamic_tile_m
-                if expanded_scale_bytes > sm121_l2_bytes
-                else config.dynamic_tile_m
+            max_rows_per_expert = _sm121_w4a8_m128_inline_max_rows_per_expert(
+                query, device
             )
             rows_within_inline_band = (
                 query.routed_rows <= max_rows_per_expert * query.num_experts
@@ -2230,21 +2237,16 @@ def _csf_default_config(query, config, device):
         and config.dynamic_tile_m in {64, 128}
         and query.routed_rows > 32 * query.num_experts
     )
-    sm121_l2_bytes = (
-        resolve_l2_cache_bytes(device, compute_capability=(12, 1))
-        if device.compute_capability == (12, 1)
-        else 0
-    )
     if _compact_w4a8_query(query):
         if (
             device.compute_capability == (12, 1)
             and config.backend == "dynamic"
             and config.dynamic_tile_m == 128
-            and query.activation != CLAMPED_RELU2
-            and _w4a8_mx_expanded_scale_bytes(query) > sm121_l2_bytes
         ):
             compact_rows_inline = (
-                query.routed_rows <= 2 * config.dynamic_tile_m * query.num_experts
+                query.routed_rows
+                <= _sm121_w4a8_m128_inline_max_rows_per_expert(query, device)
+                * query.num_experts
             )
         else:
             compact_rows_inline = (
@@ -3494,13 +3496,14 @@ def _tuning_parameters(query, device):
         wide_lock_prequant_triton = False
         wide_lock_mac_none = False
 
-    def sm120_wide_prefill_w4a8_search(p):
+    def wide_prefill_w4a8_search(p):
         if not wide_prefill_lock:
             return True
-        if wide_lock_inline_false and p["csf_inline_scales"]:
-            return False
-        if p["csf_inline_phase2"] not in wide_phase2_allowed:
-            return False
+        if sm120_wide_prefill_lock:
+            if wide_lock_inline_false and p["csf_inline_scales"]:
+                return False
+            if p["csf_inline_phase2"] not in wide_phase2_allowed:
+                return False
         if (
             wide_lock_tile_m128
             and p["backend"] == "dynamic"
@@ -3657,7 +3660,7 @@ def _tuning_parameters(query, device):
         efficiency_predicates=(
             compact_packed_search,
             compact_w4a8_search,
-            sm120_wide_prefill_w4a8_search,
+            wide_prefill_w4a8_search,
             uniform_trellis_search,
             compact_small_sm_grid_exact,
             large_prefill_w4a8_guard,

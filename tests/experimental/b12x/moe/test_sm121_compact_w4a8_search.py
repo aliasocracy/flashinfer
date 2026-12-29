@@ -286,17 +286,21 @@ def test_sm121_l2_aware_w4a8_csf_defaults() -> None:
         assert cfg.csf_inline_phase2 is False
 
     # Ungated clamped_relu2 stays on Phase-2 inline CSF (never full inline by default).
-    q_relu2 = _make_query(
-        num_experts=128,
-        hidden_size=4096,
-        intermediate_size=1024,
-        top_k=8,
-        num_tokens=4096,
-        activation="clamped_relu2",
-        prequantized_input=True,
-        csf_inline_scales=True,
+    q_relu2 = replace(
+        _make_query(
+            num_experts=128,
+            hidden_size=4096,
+            intermediate_size=1024,
+            top_k=8,
+            num_tokens=4096,
+            activation="clamped_relu2",
+            prequantized_input=True,
+            csf_inline_scales=True,
+        ),
+        relu2_clamp_scale=16.0,
     )
     cfg_relu2 = TUNING.default_config(q_relu2, _SM121)
     validate_moe_decode_config(q_relu2, cfg_relu2, _SM121)
     assert cfg_relu2.csf_inline_scales is False
     assert cfg_relu2.csf_inline_phase2 is True
+    assert cfg_relu2 in [c for _, c in TUNING.choices(q_relu2, _SM121)]
