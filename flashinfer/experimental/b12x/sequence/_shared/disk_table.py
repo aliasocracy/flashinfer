@@ -154,6 +154,7 @@ class DiskRowCache:
         from b12x.loader._native import load
 
         self._closed = True
+        self._teardown_complete = True
         self._lock = threading.RLock()
         self._transaction_thread: int | None = None
         self._transaction_stream: torch.cuda.Stream | None = None
@@ -191,6 +192,7 @@ class DiskRowCache:
         self._weight_buffer = self._scale_buffer = None
         self.weight = self.scale = None
         self._closed = False
+        self._teardown_complete = False
         try:
             if self._backend == "io_uring":
                 self._native = load()
@@ -241,16 +243,17 @@ class DiskRowCache:
             raise RuntimeError("disk row cache is closed")
 
     def __del__(self):
-        if not getattr(self, "_closed", True):
+        if not getattr(self, "_teardown_complete", getattr(self, "_closed", True)):
             with suppress(Exception):
                 self.close()
 
     def close(self):
         with self._lock:
-            if self._closed:
+            if getattr(self, "_teardown_complete", self._closed):
                 return
             if getattr(self, "_transaction_thread", None) is not None:
                 raise RuntimeError("cannot close a disk row cache during a transaction")
+            self._closed = True
             if getattr(self, "_cache_used", False):
                 with torch.cuda.device(self.device):
                     self._cache_done.synchronize()
@@ -269,10 +272,16 @@ class DiskRowCache:
                         primary.add_note(f"secondary {attr}.close() failed: {exc!r}")
                 else:
                     setattr(self, attr, None)
+                    if attr == "_gds":
+                        self.weight = self.scale = None
+                    elif attr == "_scale_allocation":
+                        self.scale = self.scale_host = self._scale_buffer = None
+                    elif attr == "_weight_allocation":
+                        self.weight = self.weight_host = self._weight_buffer = None
             self._reader = self._native = None
             if primary is not None:
                 raise primary
-            self._closed = True
+            self._teardown_complete = True
 
     def add_shard(
         self, shard_index: int, path: str, offset: int, *, scale: bool = False
@@ -335,6 +344,7 @@ class DiskRowCache:
                     "disk table preparation must run outside CUDA graph capture"
                 )
             with self._lock:
+                self._require_open()
                 if self._transaction_thread is not None:
                     raise RuntimeError("disk row transactions cannot be nested")
                 stream = torch.cuda.current_stream(self.device)

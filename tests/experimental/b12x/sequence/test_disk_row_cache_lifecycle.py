@@ -207,15 +207,23 @@ def test_disk_row_cache_close_preserves_fail_closed_gpu_drain_before_freeing(
     with pytest.raises(RuntimeError, match="gpu drain failed"):
         cache.close()
 
-    # Host allocations must NOT be freed while GPU drain failed.
+    # Host allocations must NOT be freed while GPU drain failed, yet the cache is
+    # operationally closed to new work while remaining retryable for teardown.
     assert [a.close_calls for a in allocs] == [0, 0]
-    assert cache._closed is False
+    assert cache._closed is True
+    assert cache._teardown_complete is False
     assert cache._cache_used is True
+    with pytest.raises(RuntimeError, match="closed"):
+        cache.stats()
+    with pytest.raises(RuntimeError, match="closed"):
+        with cache.transaction():
+            pass
 
     # Retry succeeds once GPU drain succeeds, and frees both allocations once.
     cache.close()
     assert [a.close_calls for a in allocs] == [1, 1]
     assert cache._closed is True
+    assert cache._teardown_complete is True
     assert cache._cache_used is False
     assert events == ["sync:1", "sync:2", "close:scale:1", "close:weight:1"]
 
@@ -254,20 +262,31 @@ def test_disk_row_cache_close_isolates_errors_and_retries_without_double_close(
         cache.close()
 
     # Both closers ran; secondary failure attached via __notes__.
+    # Operational state is immediately closed while teardown stays retryable.
     assert [a.close_calls for a in allocs] == [1, 1]
     assert any(
         "weight close failure #1" in note
         for note in getattr(exc_info.value, "__notes__", ())
     )
-    assert cache._closed is False
+    assert cache._closed is True
+    assert cache._teardown_complete is False
     assert cache._reader is None and cache._native is None
+    with pytest.raises(RuntimeError, match="closed"):
+        cache.require_complete()
+    with pytest.raises(RuntimeError, match="closed"):
+        cache.stats()
+    with pytest.raises(RuntimeError, match="closed"):
+        with cache.transaction():
+            pass
 
-    # Retry closes both cleanly without error, then marks closed.
+    # Retry closes both cleanly without error, then marks teardown complete.
     cache.close()
     assert [a.close_calls for a in allocs] == [2, 2]
     assert cache._closed is True
+    assert cache._teardown_complete is True
 
-    # Single-failure case: healthy allocation is cleared so retry does not double-close it.
+    # Single-failure case: healthy allocation and its views are cleared so operational
+    # methods reject calls immediately and retry does not double-close it.
     events.clear()
     allocs.clear()
 
@@ -288,13 +307,22 @@ def test_disk_row_cache_close_isolates_errors_and_retries_without_double_close(
     cache2 = _new_cache()
     with pytest.raises(RuntimeError, match="scale close failure #1"):
         cache2.close()
-    # weight succeeded and must not be double-closed on retry.
+    # weight succeeded and must not be double-closed on retry; operational calls reject.
     assert events == ["close:scale:1", "close:weight:1"]
+    assert cache2._closed is True
+    assert cache2._teardown_complete is False
     assert cache2._weight_allocation is None
+    assert cache2.weight is None
     assert cache2._scale_allocation is not None
+    with pytest.raises(RuntimeError, match="closed"):
+        cache2.add_shard(0, "/tmp/unused", 0)
+    with pytest.raises(RuntimeError, match="closed"):
+        with cache2.transaction():
+            pass
     cache2.close()
     assert events == ["close:scale:1", "close:weight:1", "close:scale:2"]
-    assert cache2._closed is True
+    assert cache2._teardown_complete is True
+    assert cache2.scale is None
 
 
 def _fake_engram_state(*, resident_scales: bool = True):
@@ -353,6 +381,7 @@ def test_engram_disk_table_close_isolates_cache_and_scale_owner_and_retries_safe
     table = DiskTable(_fake_engram_state(resident_scales=True), resident_scales=True)
 
     # First close: both fail; scale_owner still executes, primary error preserves secondary note.
+    # Table is immediately operationally closed while teardown remains retryable.
     with pytest.raises(RuntimeError, match="cache close failure #1") as exc_info:
         table.close()
     assert events == ["cache:1", "close:scale_owner:1"]
@@ -360,9 +389,17 @@ def test_engram_disk_table_close_isolates_cache_and_scale_owner_and_retries_safe
         "scale_owner close failure #1" in note
         for note in getattr(exc_info.value, "__notes__", ())
     )
-    assert table._closed is False
+    assert table._closed is True
+    assert table._teardown_complete is False
+    with pytest.raises(RuntimeError, match="closed"):
+        table.require_complete()
+    with pytest.raises(RuntimeError, match="closed"):
+        table.stats()
+    with pytest.raises(RuntimeError, match="closed"):
+        with table:
+            pass
 
-    # Second close retries both and marks closed.
+    # Second close retries both and marks teardown complete.
     table.close()
     assert events == [
         "cache:1",
@@ -371,6 +408,7 @@ def test_engram_disk_table_close_isolates_cache_and_scale_owner_and_retries_safe
         "close:scale_owner:2",
     ]
     assert table._closed is True
+    assert table._teardown_complete is True
 
     # Third close is a no-op.
     table.close()
@@ -419,12 +457,19 @@ def test_engram_disk_table_close_does_not_double_close_completed_resource_on_ret
     with pytest.raises(RuntimeError, match="scale_owner close failure #1"):
         table.close()
     assert events == ["cache:1", "close:scale_owner:1"]
-    assert table._closed is False
+    assert table._closed is True
+    assert table._teardown_complete is False
+    assert table.weight is None
+    with pytest.raises(RuntimeError, match="closed"):
+        table.require_complete()
+    with pytest.raises(RuntimeError, match="closed"):
+        table.freeze()
 
     # Retry must ONLY close scale_owner, never double-closing cache.
     table.close()
     assert events == ["cache:1", "close:scale_owner:1", "close:scale_owner:2"]
-    assert table._closed is True
+    assert table._teardown_complete is True
+    assert table.scale_bytes is None
 
 
 def test_engram_disk_table_close_rejects_active_transaction_without_freeing_scale_owner(
@@ -457,11 +502,13 @@ def test_engram_disk_table_close_rejects_active_transaction_without_freeing_scal
 
     assert events == []
     assert table._closed is False
+    assert table._teardown_complete is False
 
     table._cache._transaction_thread = None
     table.close()
     assert events == ["cache:close", "close:scale_owner:1"]
     assert table._closed is True
+    assert table._teardown_complete is True
 
 
 def test_engram_disk_table_init_rolls_back_cache_and_scale_owner_on_zero_error(

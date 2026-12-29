@@ -50,6 +50,7 @@ class DiskTable:
         from ._impl import _State
 
         self._closed = True
+        self._teardown_complete = True
         self._cache = None
         self._cache_closed = False
         self._scale_sources: set[int] = set()
@@ -68,6 +69,7 @@ class DiskTable:
             )
         self.resident_scales = resident_scales
         self._closed = False
+        self._teardown_complete = False
         try:
             self._cache = DiskRowCache(
                 device=state.caps.device,
@@ -109,20 +111,21 @@ class DiskTable:
         """No-op; synchronous lookup owns its entire transaction."""
 
     def close(self) -> None:
-        if getattr(self, "_closed", True):
+        if getattr(self, "_teardown_complete", getattr(self, "_closed", True)):
             return
         cache = getattr(self, "_cache", None)
         lock = getattr(cache, "_lock", None)
         if lock is not None:
             lock.acquire()
         try:
-            if getattr(self, "_closed", True):
+            if getattr(self, "_teardown_complete", getattr(self, "_closed", True)):
                 return
             if (
                 cache is not None
                 and getattr(cache, "_transaction_thread", None) is not None
             ):
                 raise RuntimeError("cannot close a disk row cache during a transaction")
+            self._closed = True
             primary: Exception | None = None
             if cache is not None and not getattr(self, "_cache_closed", False):
                 try:
@@ -131,6 +134,9 @@ class DiskTable:
                     primary = exc
                 else:
                     self._cache_closed = True
+                    self.weight = None
+                    if not getattr(self, "resident_scales", False):
+                        self.scale_bytes = None
             scale_owner = getattr(self, "_scale_owner", None)
             if scale_owner is not None:
                 try:
@@ -144,9 +150,10 @@ class DiskTable:
                         )
                 else:
                     self._scale_owner = None
+                    self.scale_bytes = None
             if primary is not None:
                 raise primary
-            self._closed = True
+            self._teardown_complete = True
         finally:
             if lock is not None:
                 lock.release()
