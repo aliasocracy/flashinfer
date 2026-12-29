@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import torch
+
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.pdl import sm120_small_grid_pdl_enabled
 from ._tuning import MlaCompressQuery, TUNING
@@ -52,8 +54,19 @@ def make_plan(caps: Caps, *, invocation=FrozenMapping(), override=None):
         return MemoryRequirements()
 
     def materialize(selection, device):
-        compiled = compile_mla_compress(TUNING.encode_query(query), device.ordinal)
-        load_programs(compiled)
+        del selection
+        ordinal = getattr(device, "ordinal", None)
+        if type(ordinal) is not int or ordinal < 0:
+            raise ValueError(
+                f"MLA compression materialize requires a valid CUDA ordinal, got {ordinal!r}"
+            )
+        if caps.device.index != ordinal:
+            raise ValueError(
+                f"MLA compression plan targets {caps.device}, not cuda:{ordinal}"
+            )
+        with torch.cuda.device(ordinal):
+            compiled = compile_mla_compress(TUNING.encode_query(query), ordinal)
+            load_programs(compiled)
         return _State(caps, compiled)
 
     return Plan(
