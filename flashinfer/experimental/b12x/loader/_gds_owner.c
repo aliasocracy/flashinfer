@@ -325,6 +325,8 @@ static PyObject* owner_execute(PyObject* self, PyObject* args) {
   uint64_t destination_bytes = 0, peer_bytes = 0;
   double read_seconds = 0, idle_seconds = 0;
   double started = seconds();
+  int previous = -1;
+  bool had_previous = false, device_scoped = false;
   Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&e->mutex);
   if (e->closed || e->poisoned || e->active || e->stopping) {
     snprintf(failure.message, sizeof(failure.message),
@@ -341,6 +343,9 @@ static PyObject* owner_execute(PyObject* self, PyObject* args) {
     snprintf(failure.message, sizeof(failure.message), "invalid shared read descriptor sizes");
     goto done;
   }
+  had_previous = save_cuda_device(&previous);
+  if (!gpu_ok(cudaSetDevice(e->files.device), "set shared execute device", &failure)) goto done;
+  device_scoped = true;
   jobs = calloc(count ? count : 1, sizeof(*jobs));
   copies = malloc(fragments.len ? (size_t)fragments.len : 1);
   if (!jobs || !copies) {
@@ -393,14 +398,9 @@ static PyObject* owner_execute(PyObject* self, PyObject* args) {
     }
   }
   if (validate_only) goto done;
-  int previous = -1;
-  bool had_previous = save_cuda_device(&previous);
-  if (!gpu_ok(cudaSetDevice(e->files.device), "set shared execute device", &failure) ||
-      !gpu_ok(cudaStreamSynchronize((cudaStream_t)(uintptr_t)stream),
-              "fence shared destination producers", &failure)) {
-    restore_cuda_device(had_previous, previous, e->files.device);
+  if (!gpu_ok(cudaStreamSynchronize((cudaStream_t)(uintptr_t)stream),
+              "fence shared destination producers", &failure))
     goto done;
-  }
   for (unsigned i = 0; i < e->workers; i++) {
     total_reads -= e->threads[i].reads;
     total_bytes -= e->threads[i].bytes;
@@ -488,8 +488,8 @@ static PyObject* owner_execute(PyObject* self, PyObject* args) {
     total_bytes += e->threads[i].bytes;
     read_seconds += e->threads[i].read_seconds;
   }
-  restore_cuda_device(had_previous, previous, e->files.device);
 done:
+  if (device_scoped) restore_cuda_device(had_previous, previous, e->files.device);
   if (failure.message[0]) e->poisoned = true;
   e->active = false;
 unlock:

@@ -395,6 +395,8 @@ static PyObject* checkpoint_execute(PyObject* self, PyObject* args) {
   failure_t failure = {{0}};
   checkpoint_job_t* jobs = NULL;
   size_t count = 0, capacity = 0, descriptors = records.len / 64;
+  int previous = -1;
+  bool had_previous = false, device_scoped = false;
   Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&e->mutex);
   if (e->closed || e->stopping || e->poisoned || e->active) {
     snprintf(failure.message, sizeof(failure.message),
@@ -405,6 +407,9 @@ static PyObject* checkpoint_execute(PyObject* self, PyObject* args) {
     snprintf(failure.message, sizeof(failure.message), "invalid read descriptor byte size");
     goto done;
   }
+  had_previous = save_cuda_device(&previous);
+  if (!gpu_ok(cudaSetDevice(e->device), "select GDS checkpoint device", &failure)) goto done;
+  device_scoped = true;
   for (size_t i = 0; i < descriptors; i++) {
     uint64_t r[8];
     memcpy(r, (char*)records.buf + i * sizeof(r), sizeof(r));
@@ -527,6 +532,7 @@ static PyObject* checkpoint_execute(PyObject* self, PyObject* args) {
   e->descriptors += descriptors;
   if (failure.message[0]) e->poisoned = true;
 done:
+  if (device_scoped) restore_cuda_device(had_previous, previous, e->device);
   pthread_mutex_unlock(&e->mutex);
   free(jobs);
   Py_END_ALLOW_THREADS PyBuffer_Release(&records);

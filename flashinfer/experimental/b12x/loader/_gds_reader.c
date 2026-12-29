@@ -256,6 +256,14 @@ static int register_files(ple_plan_t* plan, void* owner) {
   CUfileHandle_t* handles = realloc(r->handles, plan->file_count * sizeof(*handles));
   if (!handles) return -ENOMEM;
   r->handles = handles;
+  if (r->handle_count >= plan->file_count) return 0;
+  int previous = -1;
+  bool had_previous = save_cuda_device(&previous);
+  if (!gpu_ok(cudaSetDevice(r->device), "select GDS device", &plan->failure)) {
+    r->poisoned = true;
+    return -EIO;
+  }
+  int result = 0;
   while (r->handle_count < plan->file_count) {
     /* Source validation uses O_NONBLOCK to reject FIFOs without waiting. */
     int fd = plan->files[r->handle_count].fd;
@@ -263,18 +271,21 @@ static int register_files(ple_plan_t* plan, void* owner) {
     if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
       system_error(&plan->failure, "clear nonblocking source flag");
       r->poisoned = true;
-      return -EIO;
+      result = -EIO;
+      break;
     }
     CUfileDescr_t desc = {.type = CU_FILE_HANDLE_TYPE_OPAQUE_FD};
     desc.handle.fd = fd;
     if (!gds_ok(cuFileHandleRegister(&r->handles[r->handle_count], &desc),
                 "cuFileHandleRegister (direct GDS required)", &plan->failure)) {
       r->poisoned = true;
-      return -EIO;
+      result = -EIO;
+      break;
     }
     r->handle_count++;
   }
-  return 0;
+  restore_cuda_device(had_previous, previous, r->device);
+  return result;
 }
 static PyObject* add(PyObject* self, PyObject* args) {
   (void)self;
@@ -353,11 +364,17 @@ static PyObject* begin(PyObject* self, PyObject* args) {
           d[3] = f->scale;
         }
       }
-      if (p->fragment_count)
-        ok = gpu_ok(
-            cudaMemcpyAsync(r->device_desc, r->host_desc, p->fragment_count * 4 * sizeof(int64_t),
-                            cudaMemcpyHostToDevice, (cudaStream_t)(uintptr_t)stream_pointer),
-            "copy GDS gather descriptors", &p->failure);
+      if (p->fragment_count) {
+        int previous = -1;
+        bool had_previous = save_cuda_device(&previous);
+        bool switched = gpu_ok(cudaSetDevice(r->device), "select GDS device", &p->failure);
+        ok = switched &&
+             gpu_ok(cudaMemcpyAsync(r->device_desc, r->host_desc,
+                                    p->fragment_count * 4 * sizeof(int64_t),
+                                    cudaMemcpyHostToDevice, (cudaStream_t)(uintptr_t)stream_pointer),
+                    "copy GDS gather descriptors", &p->failure);
+        if (switched) restore_cuda_device(had_previous, previous, r->device);
+      }
     }
     p->execution_seconds += seconds() - start;
     job_count = p->job_count;
