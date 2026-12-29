@@ -1592,6 +1592,9 @@ def test_pcie_dma_counters_live_inside_ipc_slab(
         pcie_dma.PCIeOneshotAllReduce, "_allocate_shared_buffer", fake_alloc
     )
     monkeypatch.setattr(
+        pcie_dma, "_finish_collective_runtime_setup", lambda **kwargs: None
+    )
+    monkeypatch.setattr(
         pcie_dma, "_create_high_priority_stream", lambda _dev: _DummyStream()
     )
     monkeypatch.setattr(torch.cuda, "Event", _DummyEvent)
@@ -1696,6 +1699,9 @@ def test_pcie_dma_use_memop_sync_coordinates_rank_uniformity(
     monkeypatch.setattr(pcie_dma, "_load_kernels", lambda _ipc: SimpleNamespace())
     monkeypatch.setattr(
         pcie_dma.PCIeOneshotAllReduce, "_allocate_shared_buffer", fake_alloc
+    )
+    monkeypatch.setattr(
+        pcie_dma, "_finish_collective_runtime_setup", lambda **kwargs: None
     )
     monkeypatch.setattr(
         pcie_dma, "_create_high_priority_stream", lambda _dev: _DummyStream()

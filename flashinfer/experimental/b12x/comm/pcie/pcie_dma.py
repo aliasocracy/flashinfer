@@ -26,8 +26,12 @@ from torch.distributed import ProcessGroup
 from b12x.preparation.types import Plan, require_prepared
 
 from ._dma_kernels import DmaKernels, supports_stream_mem_ops
-from ._cuda_ipc import CudaRTLibrary
-from .pcie_oneshot import PCIeOneshotAllReduce, _normalize_device
+from ._cuda_ipc import CudaRTLibrary, cuda_runtime_device
+from .pcie_oneshot import (
+    PCIeOneshotAllReduce,
+    _finish_collective_runtime_setup,
+    _normalize_device,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -599,20 +603,30 @@ class PCIeDmaAllReduce:
             )
         if self.device.type != "cuda":
             raise ValueError("PCIe ring allreduce requires a CUDA device")
+        if sym_ag_fast_mode not in (0, 1, 2, 3):
+            raise ValueError(
+                f"sym_ag_fast_mode must be 0, 1, 2, or 3, got {sym_ag_fast_mode!r}"
+            )
         self.max_bytes = int(max_bytes)
         # Callers may supply the shared-memory allocator, e.g. VMM storage
         # that an exporter retains at recorded addresses.
         if ipc is None:
             ipc = CudaRTLibrary()
-            ipc.cudaSetDevice(self.device.index or 0)
         self._ipc = ipc
         self._kernels = _load_kernels(self._ipc)
-        self._closed = False
+        self._closed = True
         self._capture_context_depth = 0
         self._eager_replays: dict[
             torch.dtype,
             tuple[tuple[torch.Tensor, torch.Tensor, torch.cuda.CUDAGraph], ...],
         ] = {}
+        self._slab = None
+        self._flags_base: list[int] = []
+        self._scratch_base: list[int] = []
+        self._scratch_u8_views: tuple[torch.Tensor, ...] = ()
+        self._fp8_stage = None
+        self._fp8_stage_stride = 0
+        self._const_one = None
 
         self.shard_capacity = _align_up(
             (self.max_bytes + self.world_size - 1) // self.world_size, SCRATCH_ALIGN
@@ -645,200 +659,242 @@ class PCIeDmaAllReduce:
             self._use_memop_sync = False
         self._flag_slots = FLAG_SLOTS
         flags_bytes = FLAG_SLOTS * FLAG_STRIDE
-        if self.world_size == 16:
-            self._scratch_slots = 16
-            self.all_reduce_capable = True
-            self.half_slot_all_reduce = False
-            self._ar_slot_stride = self.shard_capacity
-            self.all_reduce_max_bytes = self.max_bytes
-            self._island, self._lane = divmod(self.rank, 4)
-            self._intra_nxt = 4 * self._island + (self._lane + 1) % 4
-            self._intra_prv = 4 * self._island + (self._lane - 1) % 4
-            self._cross_nxt = 4 * ((self._island + 1) % 4) + self._lane
-            self._cross_prv = 4 * ((self._island - 1) % 4) + self._lane
-            peer_ranks = (
-                self._intra_nxt,
-                self._intra_prv,
-                self._cross_nxt,
-                self._cross_prv,
-            )
-            counters_bytes = _align_up(3 * FLAG_SLOTS * 4, SCRATCH_ALIGN)
-            header_bytes = _align_up(flags_bytes + counters_bytes, SCRATCH_ALIGN)
-            slab_bytes = header_bytes + 16 * self.shard_capacity
-            self.slab_bytes = slab_bytes
-            self._slab_nbytes = slab_bytes
-            self._slab = PCIeOneshotAllReduce._allocate_shared_buffer(
-                exchange_group,
-                slab_bytes,
-                zero_fill=True,
-                ipc=self._ipc,
-                peer_ranks=peer_ranks,
-            )
-            self._flags_base = list(self._slab.peer_ptrs)
-            self._scratch_base = [
-                ptr + header_bytes if ptr else 0 for ptr in self._slab.peer_ptrs
-            ]
-            self._scratch_u8_views: tuple[torch.Tensor, ...] = ()
-            # Monotonic counters live inside the zero-initialized IPC slab so
-            # exported cores retain zero-init semantics with no extra regions.
-            self._send_counters = None
-            self._wait_counters = None
-            self._wait_done = None
-            self._send_counters_base = self._slab.local_ptr + flags_bytes
-            self._wait_counters_base = self._send_counters_base + FLAG_SLOTS * 4
-            self._wait_done_base = self._wait_counters_base + FLAG_SLOTS * 4
-            # Local-only ping-pong accumulators for RS (never IPC-exported).
-            self._local_accum = torch.empty(
-                8 * self.shard_capacity, dtype=torch.uint8, device=self.device
-            )
-            try:
-                self._copy_stream = _create_high_priority_stream(self.device)
-                self._owned_streams.append(self._copy_stream)
-                self._flag_stream = _create_high_priority_stream(self.device)
-                self._owned_streams.append(self._flag_stream)
-                self._piece_events = [torch.cuda.Event() for _ in range(MAX_PIECES)]
-                self._p2_piece_events = [torch.cuda.Event() for _ in range(MAX_PIECES)]
-                self._copied_intra = [torch.cuda.Event() for _ in range(3 * MAX_PIECES)]
-                self._copied_cross = [torch.cuda.Event() for _ in range(3 * MAX_PIECES)]
-                self._sent_intra = [torch.cuda.Event() for _ in range(3 * MAX_PIECES)]
-                self._sent_cross = [torch.cuda.Event() for _ in range(3 * MAX_PIECES)]
-                self._copied_events = []
-                self._sent_events = []
-                self._input_ready = torch.cuda.Event()
-                self._p1_done = torch.cuda.Event()
-                self._p2p_done_event = torch.cuda.Event()
-                self._ag_ready = None
-                self._a2a_qdone = []
-                self._a2a_ownq = []
-            except BaseException:
-                self._destroy_owned_streams()
-                raise
-        else:
-            min_slots = self.world_size - 1
-            full_slots = 2 * min_slots
-            fp32_ring_tp9_slots = 23
-            if scratch_slots is None:
-                if (
+        with cuda_runtime_device(self.device, self._ipc):
+            if self.world_size == 16:
+                self._scratch_slots = 16
+                self.all_reduce_capable = True
+                self.half_slot_all_reduce = False
+                self._ar_slot_stride = self.shard_capacity
+                self.all_reduce_max_bytes = self.max_bytes
+                self._island, self._lane = divmod(self.rank, 4)
+                self._intra_nxt = 4 * self._island + (self._lane + 1) % 4
+                self._intra_prv = 4 * self._island + (self._lane - 1) % 4
+                self._cross_nxt = 4 * ((self._island + 1) % 4) + self._lane
+                self._cross_prv = 4 * ((self._island - 1) % 4) + self._lane
+                peer_ranks = (
+                    self._intra_nxt,
+                    self._intra_prv,
+                    self._cross_nxt,
+                    self._cross_prv,
+                )
+                counters_bytes = _align_up(3 * FLAG_SLOTS * 4, SCRATCH_ALIGN)
+                header_bytes = _align_up(flags_bytes + counters_bytes, SCRATCH_ALIGN)
+                slab_bytes = header_bytes + 16 * self.shard_capacity
+                self.slab_bytes = slab_bytes
+                self._slab_nbytes = slab_bytes
+                self._slab = PCIeOneshotAllReduce._allocate_shared_buffer(
+                    exchange_group,
+                    slab_bytes,
+                    zero_fill=True,
+                    ipc=self._ipc,
+                    peer_ranks=peer_ranks,
+                )
+                self._flags_base = list(self._slab.peer_ptrs)
+                self._scratch_base = [
+                    ptr + header_bytes if ptr else 0 for ptr in self._slab.peer_ptrs
+                ]
+                self._scratch_u8_views = ()
+                # Monotonic counters live inside the zero-initialized IPC slab so
+                # exported cores retain zero-init semantics with no extra regions.
+                self._send_counters = None
+                self._wait_counters = None
+                self._wait_done = None
+                self._send_counters_base = self._slab.local_ptr + flags_bytes
+                self._wait_counters_base = self._send_counters_base + FLAG_SLOTS * 4
+                self._wait_done_base = self._wait_counters_base + FLAG_SLOTS * 4
+            else:
+                min_slots = self.world_size - 1
+                full_slots = 2 * min_slots
+                fp32_ring_tp9_slots = 23
+                if scratch_slots is None:
+                    if (
+                        self.world_size == 9
+                        and all_reduce_capable
+                        and not self._fp8
+                        and self._use_memop_sync
+                    ):
+                        steps = fp32_ring_tp9_slots
+                    else:
+                        steps = full_slots if all_reduce_capable else min_slots
+                else:
+                    steps = int(scratch_slots)
+                    if steps < min_slots:
+                        raise ValueError(
+                            f"PCIe DMA scratch_slots={steps} must be at least world_size - 1 ({min_slots})"
+                        )
+                    if all_reduce_capable and steps < full_slots:
+                        raise ValueError(
+                            f"PCIe DMA all_reduce_capable=True requires at least {full_slots} scratch_slots, got {steps}"
+                        )
+                self._scratch_slots = steps
+                self.all_reduce_capable = (
+                    bool(all_reduce_capable) and steps >= full_slots
+                )
+                self._fp32_ring_tp9_ready = (
                     self.world_size == 9
-                    and all_reduce_capable
+                    and self.all_reduce_capable
                     and not self._fp8
                     and self._use_memop_sync
-                ):
-                    steps = fp32_ring_tp9_slots
-                else:
-                    steps = full_slots if all_reduce_capable else min_slots
-            else:
-                steps = int(scratch_slots)
-                if steps < min_slots:
-                    raise ValueError(
-                        f"PCIe DMA scratch_slots={steps} must be at least world_size - 1 ({min_slots})"
-                    )
-                if all_reduce_capable and steps < full_slots:
-                    raise ValueError(
-                        f"PCIe DMA all_reduce_capable=True requires at least {full_slots} scratch_slots, got {steps}"
-                    )
-            self._scratch_slots = steps
-            self.all_reduce_capable = bool(all_reduce_capable) and steps >= full_slots
-            self._fp32_ring_tp9_ready = (
-                self.world_size == 9
-                and self.all_reduce_capable
-                and not self._fp8
-                and self._use_memop_sync
-                and steps >= fp32_ring_tp9_slots
-            )
-            self.half_slot_all_reduce = False
-            self._ar_slot_stride = self.shard_capacity if self.all_reduce_capable else 0
-            self.all_reduce_max_bytes = self.max_bytes if self.all_reduce_capable else 0
-            counters_bytes = _align_up(3 * FLAG_SLOTS * 4, SCRATCH_ALIGN)
-            header_bytes = _align_up(flags_bytes + counters_bytes, SCRATCH_ALIGN)
-            slab_bytes = header_bytes + steps * self.shard_capacity
-            self.slab_bytes = slab_bytes
-            self._slab_nbytes = slab_bytes
-            self._slab = PCIeOneshotAllReduce._allocate_shared_buffer(
-                exchange_group, slab_bytes, zero_fill=True, ipc=self._ipc
-            )
-            self._flags_base = list(self._slab.peer_ptrs)
-            self._scratch_base = [ptr + header_bytes for ptr in self._slab.peer_ptrs]
-            # Local-only FP32 partial-sum accumulators for the TP9 0-ULP FP32
-            # reduce-scatter ring (never IPC-exported; 7 steps x 2 slots each).
-            if self._fp32_ring_tp9_ready:
-                self._local_accum = torch.empty(
-                    14 * self.shard_capacity, dtype=torch.uint8, device=self.device
+                    and steps >= fp32_ring_tp9_slots
                 )
-            # Pre-built zero-copy byte views over local scratch slots (allocated
-            # once at channel init so consumer-direct all_gather is graph-capture safe).
-            self._scratch_u8_views = tuple(
-                torch.as_tensor(
-                    _ScratchSlabView(
-                        self._scratch_base[self.rank] + step * self.shard_capacity,
-                        self.shard_capacity,
-                        self._slab,
-                    ),
-                    device=self.device,
+                self.half_slot_all_reduce = False
+                self._ar_slot_stride = (
+                    self.shard_capacity if self.all_reduce_capable else 0
                 )
-                for step in range(self._scratch_slots)
-            )
-            # Monotonic counters live inside the zero-initialized IPC slab so
-            # exported cores retain zero-init semantics with no extra regions.
-            self._send_counters = None
-            self._wait_counters = None
-            self._wait_done = None
-            self._send_counters_base = self._slab.local_ptr + flags_bytes
-            self._wait_counters_base = self._send_counters_base + FLAG_SLOTS * 4
-            self._wait_done_base = self._wait_counters_base + FLAG_SLOTS * 4
+                self.all_reduce_max_bytes = (
+                    self.max_bytes if self.all_reduce_capable else 0
+                )
+                counters_bytes = _align_up(3 * FLAG_SLOTS * 4, SCRATCH_ALIGN)
+                header_bytes = _align_up(flags_bytes + counters_bytes, SCRATCH_ALIGN)
+                slab_bytes = header_bytes + steps * self.shard_capacity
+                self.slab_bytes = slab_bytes
+                self._slab_nbytes = slab_bytes
+                self._slab = PCIeOneshotAllReduce._allocate_shared_buffer(
+                    exchange_group, slab_bytes, zero_fill=True, ipc=self._ipc
+                )
+                self._flags_base = list(self._slab.peer_ptrs)
+                self._scratch_base = [
+                    ptr + header_bytes for ptr in self._slab.peer_ptrs
+                ]
+                # Monotonic counters live inside the zero-initialized IPC slab so
+                # exported cores retain zero-init semantics with no extra regions.
+                self._send_counters = None
+                self._wait_counters = None
+                self._wait_done = None
+                self._send_counters_base = self._slab.local_ptr + flags_bytes
+                self._wait_counters_base = self._send_counters_base + FLAG_SLOTS * 4
+                self._wait_done_base = self._wait_counters_base + FLAG_SLOTS * 4
+
+            init_error: BaseException | None = None
             try:
-                self._copy_stream = _create_high_priority_stream(self.device)
-                self._owned_streams.append(self._copy_stream)
-                self._flag_stream = _create_high_priority_stream(self.device)
-                self._owned_streams.append(self._flag_stream)
-                # Separate CE/flag streams for the a2a broadcast phase (so allgather
-                # traffic overlaps reduce-scatter traffic instead of queueing behind
-                # it). Ring all_gather also reuses _ag_copy_stream for decoupled
-                # local D2D output placement so main and copy_stream never stall
-                # next-hop forwarding behind local copies.
-                self._ag_copy_stream = _create_high_priority_stream(self.device)
-                self._owned_streams.append(self._ag_copy_stream)
-                self._ag_flag_stream = _create_high_priority_stream(self.device)
-                self._owned_streams.append(self._ag_flag_stream)
-                # Persistent cross-stream events: captured graphs keep references to
-                # recorded events, so per-call temporaries must not be destroyed.
-                self._piece_events = [torch.cuda.Event() for _ in range(MAX_PIECES)]
-                self._phase_events = [torch.cuda.Event() for _ in range(2 * MAX_PIECES)]
-                self._ag_local_events = [
-                    torch.cuda.Event() for _ in range(2 * MAX_PIECES)
-                ]
-                self._copied_events = [
-                    torch.cuda.Event()
-                    for _ in range(2 * (self.world_size - 1) * MAX_PIECES)
-                ]
-                self._sent_events = [
-                    torch.cuda.Event()
-                    for _ in range(2 * (self.world_size - 1) * MAX_PIECES)
-                ]
-                self._input_ready = torch.cuda.Event()
-                self._ag_ready = torch.cuda.Event()
-                self._p2p_done_event = torch.cuda.Event()
-                self._a2a_qdone = [torch.cuda.Event() for _ in range(MAX_PIECES)]
-                self._a2a_ownq = [torch.cuda.Event() for _ in range(MAX_PIECES)]
-            except BaseException:
+                if self.world_size == 16:
+                    # Local-only ping-pong accumulators for RS (never IPC-exported).
+                    self._local_accum = torch.empty(
+                        8 * self.shard_capacity, dtype=torch.uint8, device=self.device
+                    )
+                    self._copy_stream = _create_high_priority_stream(self.device)
+                    self._owned_streams.append(self._copy_stream)
+                    self._flag_stream = _create_high_priority_stream(self.device)
+                    self._owned_streams.append(self._flag_stream)
+                    self._piece_events = [torch.cuda.Event() for _ in range(MAX_PIECES)]
+                    self._p2_piece_events = [
+                        torch.cuda.Event() for _ in range(MAX_PIECES)
+                    ]
+                    self._copied_intra = [
+                        torch.cuda.Event() for _ in range(3 * MAX_PIECES)
+                    ]
+                    self._copied_cross = [
+                        torch.cuda.Event() for _ in range(3 * MAX_PIECES)
+                    ]
+                    self._sent_intra = [
+                        torch.cuda.Event() for _ in range(3 * MAX_PIECES)
+                    ]
+                    self._sent_cross = [
+                        torch.cuda.Event() for _ in range(3 * MAX_PIECES)
+                    ]
+                    self._copied_events = []
+                    self._sent_events = []
+                    self._input_ready = torch.cuda.Event()
+                    self._p1_done = torch.cuda.Event()
+                    self._p2p_done_event = torch.cuda.Event()
+                    self._ag_ready = None
+                    self._a2a_qdone = []
+                    self._a2a_ownq = []
+                else:
+                    # Local-only FP32 partial-sum accumulators for the TP9 0-ULP FP32
+                    # reduce-scatter ring (never IPC-exported; 7 steps x 2 slots each).
+                    if self._fp32_ring_tp9_ready:
+                        self._local_accum = torch.empty(
+                            14 * self.shard_capacity,
+                            dtype=torch.uint8,
+                            device=self.device,
+                        )
+                    # Pre-built zero-copy byte views over local scratch slots (allocated
+                    # once at channel init so consumer-direct all_gather is graph-capture safe).
+                    self._scratch_u8_views = tuple(
+                        torch.as_tensor(
+                            _ScratchSlabView(
+                                self._scratch_base[self.rank]
+                                + step * self.shard_capacity,
+                                self.shard_capacity,
+                                self._slab,
+                            ),
+                            device=self.device,
+                        )
+                        for step in range(self._scratch_slots)
+                    )
+                    self._copy_stream = _create_high_priority_stream(self.device)
+                    self._owned_streams.append(self._copy_stream)
+                    self._flag_stream = _create_high_priority_stream(self.device)
+                    self._owned_streams.append(self._flag_stream)
+                    # Separate CE/flag streams for the a2a broadcast phase (so allgather
+                    # traffic overlaps reduce-scatter traffic instead of queueing behind
+                    # it). Ring all_gather also reuses _ag_copy_stream for decoupled
+                    # local D2D output placement so main and copy_stream never stall
+                    # next-hop forwarding behind local copies.
+                    self._ag_copy_stream = _create_high_priority_stream(self.device)
+                    self._owned_streams.append(self._ag_copy_stream)
+                    self._ag_flag_stream = _create_high_priority_stream(self.device)
+                    self._owned_streams.append(self._ag_flag_stream)
+                    # Persistent cross-stream events: captured graphs keep references to
+                    # recorded events, so per-call temporaries must not be destroyed.
+                    self._piece_events = [torch.cuda.Event() for _ in range(MAX_PIECES)]
+                    self._phase_events = [
+                        torch.cuda.Event() for _ in range(2 * MAX_PIECES)
+                    ]
+                    self._ag_local_events = [
+                        torch.cuda.Event() for _ in range(2 * MAX_PIECES)
+                    ]
+                    self._copied_events = [
+                        torch.cuda.Event()
+                        for _ in range(2 * (self.world_size - 1) * MAX_PIECES)
+                    ]
+                    self._sent_events = [
+                        torch.cuda.Event()
+                        for _ in range(2 * (self.world_size - 1) * MAX_PIECES)
+                    ]
+                    self._input_ready = torch.cuda.Event()
+                    self._ag_ready = torch.cuda.Event()
+                    self._p2p_done_event = torch.cuda.Event()
+                    self._a2a_qdone = [torch.cuda.Event() for _ in range(MAX_PIECES)]
+                    self._a2a_ownq = [torch.cuda.Event() for _ in range(MAX_PIECES)]
+                if self._fp8:
+                    max_shard_elems = self.max_bytes // 2 // self.world_size
+                    stride = _align_up(
+                        max_shard_elems + max_shard_elems // FP8_QUANT_BLOCK * 4,
+                        SCRATCH_ALIGN,
+                    )
+                    self._fp8_stage = torch.empty(
+                        self.world_size * stride, dtype=torch.uint8, device=self.device
+                    )
+                    self._fp8_stage_stride = stride
+                # Persistent 4-byte device constant copied via CE to peer flag slots in
+                # zero-SM stream-memop mode; kept outside zero-initialized peer storage
+                # so exported checkpoints retain the constant value 1 across reload.
+                self._const_one = torch.ones(1, dtype=torch.int32, device=self.device)
+            except BaseException as exc:
+                init_error = exc
                 self._destroy_owned_streams()
-                raise
-        self._fp8_stage = None
-        self._fp8_stage_stride = 0
-        if self._fp8:
-            max_shard_elems = self.max_bytes // 2 // self.world_size
-            stride = _align_up(
-                max_shard_elems + max_shard_elems // FP8_QUANT_BLOCK * 4,
-                SCRATCH_ALIGN,
+
+            def detach_shared_ownership() -> None:
+                self._destroy_owned_streams()
+                self._scratch_u8_views = ()
+                self._local_accum = None
+                self._fp8_stage = None
+                self._const_one = None
+                self._flags_base = []
+                self._scratch_base = []
+                self._slab = None
+
+            _finish_collective_runtime_setup(
+                owner="PCIe DMA all-reduce",
+                exchange_group=exchange_group,
+                ipc=self._ipc,
+                shared=self._slab,
+                local_error=init_error,
+                detach_shared_ownership=detach_shared_ownership,
             )
-            self._fp8_stage = torch.empty(
-                self.world_size * stride, dtype=torch.uint8, device=self.device
-            )
-            self._fp8_stage_stride = stride
-        # Persistent 4-byte device constant copied via CE to peer flag slots in
-        # zero-SM stream-memop mode; kept outside zero-initialized peer storage
-        # so exported checkpoints retain the constant value 1 across reload.
-        self._const_one = torch.ones(1, dtype=torch.int32, device=self.device)
+        self._closed = False
         self._use_ag_1hop: Optional[bool] = (
             None if use_ag_1hop is None else bool(use_ag_1hop)
         )
@@ -846,10 +902,6 @@ class PCIeDmaAllReduce:
             None if use_rs_1hop is None else bool(use_rs_1hop)
         )
         self._last_ag_scratch_1hop: Optional[bool] = None
-        if sym_ag_fast_mode not in (0, 1, 2, 3):
-            raise ValueError(
-                f"sym_ag_fast_mode must be 0, 1, 2, or 3, got {sym_ag_fast_mode!r}"
-            )
         self._use_a2a_dma_copy = bool(use_a2a_dma_copy)
         self._use_rs_p2p_done = bool(use_rs_p2p_done)
         self._use_halfslot_direct_dst = bool(use_halfslot_direct_dst)
@@ -4349,26 +4401,42 @@ class PCIeDmaAllReduce:
         if getattr(self, "_capture_context_depth", 0) != 0:
             raise RuntimeError("cannot close PCIe DMA channel during capture")
         self._closed = True
-        # Drain the main and four auxiliary streams before any rank unmaps a
-        # peer allocation.  Every importer must unmap before its owner frees
-        # the exported slab.
-        torch.cuda.synchronize(self.device)
-        for replays in self._eager_replays.values():
-            for _, _, graph in replays:
-                with suppress(Exception):
-                    graph.reset()
-        self._eager_replays.clear()
-        self._scratch_u8_views = ()
-        self._local_accum = None
-        dist.barrier(group=self.group)
-        for ptr in self._slab.remote_ptrs:
-            with suppress(Exception):
-                self._ipc.cudaIpcCloseMemHandle(ptr)
-        dist.barrier(group=self.group)
-        with suppress(Exception):
-            self._ipc.cudaFree(self._slab.local_ptr)
-        self._destroy_owned_streams()
-        dist.barrier(group=self.group)
+        with cuda_runtime_device(self.device, self._ipc):
+            # Drain the main and four auxiliary streams before any rank unmaps a
+            # peer allocation.  Every importer must unmap before its owner frees
+            # the exported slab.
+            torch.cuda.synchronize(self.device)
+            for replays in self._eager_replays.values():
+                for _, _, graph in replays:
+                    with suppress(Exception):
+                        graph.reset()
+            self._eager_replays.clear()
+            self._scratch_u8_views = ()
+            self._local_accum = None
+            dist.barrier(group=self.group)
+            slab = self._slab
+            unmap_error: Exception | None = None
+            try:
+                if slab is not None:
+                    for ptr in slab.remote_ptrs:
+                        try:
+                            self._ipc.cudaIpcCloseMemHandle(ptr)
+                        except Exception as exc:
+                            if unmap_error is None:
+                                unmap_error = exc
+                if unmap_error is not None:
+                    raise unmap_error
+            finally:
+                dist.barrier(group=self.group)
+                try:
+                    if slab is not None and slab.local_ptr:
+                        self._ipc.cudaFree(slab.local_ptr)
+                finally:
+                    self._slab = None
+                    self._flags_base = []
+                    self._scratch_base = []
+                    self._destroy_owned_streams()
+                    dist.barrier(group=self.group)
 
     def __enter__(self) -> "PCIeDmaAllReduce":
         return self

@@ -518,6 +518,11 @@ def test_tp9_dma_fp32_ring_allocation_gated_on_memop_sync(
         "_allocate_shared_buffer",
         staticmethod(_fake_alloc),
     )
+    monkeypatch.setattr(
+        pcie_dma,
+        "_finish_collective_runtime_setup",
+        lambda **kwargs: None,
+    )
     monkeypatch.setattr(pcie_dma.torch, "empty", _fake_empty)
     monkeypatch.setattr(pcie_dma.torch, "ones", _fake_ones)
     monkeypatch.setattr(pcie_dma.torch, "as_tensor", _fake_as_tensor)

@@ -541,3 +541,242 @@ def test_hierarchical_and_island_close_binds_and_restores_cuda_device(
         assert events.count("barrier") == 3
         assert ch._local_ptr == 0
         assert ch._coordinated_close_complete is True
+
+
+def test_pcie_dma_rejects_invalid_sym_ag_fast_mode_before_slab_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pcie_dma_mod.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(pcie_dma_mod.dist, "get_world_size", lambda group=None: 4)
+    monkeypatch.setattr(
+        pcie_dma_mod.PCIeOneshotAllReduce,
+        "_allocate_shared_buffer",
+        staticmethod(
+            lambda *a, **kw: pytest.fail(
+                "_allocate_shared_buffer must not run for invalid sym_ag_fast_mode"
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        pcie_dma_mod,
+        "_create_high_priority_stream",
+        lambda _dev: pytest.fail("stream creation must not run before validation"),
+    )
+
+    with pytest.raises(ValueError, match="sym_ag_fast_mode"):
+        pcie_dma_mod.PCIeDmaAllReduce(
+            exchange_group=object(),  # type: ignore[arg-type]
+            device=torch.device("cuda:0"),
+            max_bytes=4096,
+            ipc=SimpleNamespace(),
+            sym_ag_fast_mode=99,
+        )
+
+
+@pytest.mark.parametrize("failure_mode", ["none", "local_stream", "remote_peer"])
+def test_pcie_dma_init_coordinates_slab_rollback_and_restores_cuda_device(
+    monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    events: list[object] = []
+    current_device = [0]
+    released_streams: list[int] = []
+    stream_counter = [0]
+
+    class _FakeIPC:
+        def cudaGetDevice(self) -> int:
+            return current_device[0]
+
+        def cudaSetDevice(self, dev: int) -> None:
+            events.append(("set_device", dev))
+            current_device[0] = dev
+
+        def cudaIpcCloseMemHandle(self, ptr: int) -> None:
+            events.append(("unmap", current_device[0], ptr))
+
+        def cudaFree(self, ptr: int) -> None:
+            events.append(("free", current_device[0], ptr))
+
+    class _FakeStream:
+        def __init__(self, sid: int) -> None:
+            self.sid = sid
+
+        def _b12x_release(self) -> None:
+            released_streams.append(self.sid)
+
+    def fake_create_stream(_dev):
+        stream_counter[0] += 1
+        if failure_mode == "local_stream" and stream_counter[0] == 2:
+            raise RuntimeError("stream OOM")
+        return _FakeStream(stream_counter[0])
+
+    orig_empty = torch.empty
+    orig_ones = torch.ones
+    orig_as_tensor = torch.as_tensor
+    group = object()
+    monkeypatch.setattr(pcie_dma_mod.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(pcie_dma_mod.dist, "get_world_size", lambda group=None: 4)
+    monkeypatch.setattr(pcie_oneshot_mod.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(pcie_oneshot_mod.dist, "get_world_size", lambda group=None: 4)
+    monkeypatch.setattr(pcie_dma_mod, "_load_kernels", lambda _ipc: SimpleNamespace())
+    monkeypatch.setattr(
+        pcie_dma_mod, "_create_high_priority_stream", fake_create_stream
+    )
+    monkeypatch.setattr(pcie_dma_mod.torch.cuda, "Event", lambda: SimpleNamespace())
+    monkeypatch.setattr(
+        pcie_dma_mod.torch,
+        "empty",
+        lambda *size, **kw: orig_empty(*size, **{**kw, "device": "cpu"}),
+    )
+    monkeypatch.setattr(
+        pcie_dma_mod.torch,
+        "ones",
+        lambda *size, **kw: orig_ones(*size, **{**kw, "device": "cpu"}),
+    )
+    monkeypatch.setattr(
+        pcie_dma_mod.torch,
+        "as_tensor",
+        lambda obj, **kw: (
+            orig_empty(0, dtype=torch.uint8)
+            if isinstance(obj, pcie_dma_mod._ScratchSlabView)
+            else orig_as_tensor(obj, **kw)
+        ),
+    )
+
+    shared = SimpleNamespace(
+        local_ptr=0x5000,
+        remote_ptrs=(0x6000, 0x7000, 0x8000),
+        peer_ptrs=(0x5000, 0x6000, 0x7000, 0x8000),
+    )
+    monkeypatch.setattr(
+        pcie_dma_mod.PCIeOneshotAllReduce,
+        "_allocate_shared_buffer",
+        staticmethod(
+            lambda *a, **kw: (events.append(("alloc", current_device[0])) or shared)
+        ),
+    )
+
+    exchange_calls: list[object] = []
+
+    def fake_broadcast_gather(local_obj, exchange_group):
+        assert exchange_group is group
+        exchange_calls.append(local_obj)
+        # 1st call: setup statuses from _finish_collective_runtime_setup
+        if len(exchange_calls) == 1:
+            statuses = [() for _ in range(4)]
+            statuses[0] = local_obj
+            if failure_mode == "remote_peer":
+                statuses[2] = ("RuntimeError: peer stream OOM",)
+            return statuses
+        # 2nd/3rd calls: collective unmap status, then collective free status
+        return [() for _ in range(4)]
+
+    monkeypatch.setattr(
+        pcie_oneshot_mod, "_broadcast_gather_object", fake_broadcast_gather
+    )
+
+    if failure_mode == "none":
+        dma = pcie_dma_mod.PCIeDmaAllReduce(
+            exchange_group=group,  # type: ignore[arg-type]
+            device=torch.device("cuda:2"),
+            max_bytes=4096,
+            ipc=_FakeIPC(),
+        )
+        assert current_device[0] == 0
+        assert events[0] == ("set_device", 2)
+        assert events[-1] == ("set_device", 0)
+        assert dma._closed is False
+        assert dma._slab is shared
+        assert released_streams == []
+        return
+
+    with pytest.raises(RuntimeError, match="PCIe DMA all-reduce"):
+        pcie_dma_mod.PCIeDmaAllReduce(
+            exchange_group=group,  # type: ignore[arg-type]
+            device=torch.device("cuda:2"),
+            max_bytes=4096,
+            ipc=_FakeIPC(),
+        )
+    # Device was bound to cuda:2 for allocation + rollback and restored to cuda:0.
+    assert current_device[0] == 0
+    assert events[0] == ("set_device", 2)
+    assert events[-1] == ("set_device", 0)
+    # All remote IPC handles unmapped before local export freed, on device 2.
+    assert ("unmap", 2, 0x6000) in events
+    assert ("unmap", 2, 0x7000) in events
+    assert ("unmap", 2, 0x8000) in events
+    assert ("free", 2, 0x5000) in events
+    assert events.index(("unmap", 2, 0x8000)) < events.index(("free", 2, 0x5000))
+    # Owned streams created before failure (1 on local_stream, 4 on remote_peer) were destroyed.
+    expected_streams = [1] if failure_mode == "local_stream" else [1, 2, 3, 4]
+    assert released_streams == expected_streams
+
+
+@pytest.mark.parametrize("fail_phase", [None, "unmap", "free"])
+def test_pcie_dma_close_binds_and_restores_cuda_device_and_runs_all_barriers(
+    monkeypatch: pytest.MonkeyPatch, fail_phase: str | None
+) -> None:
+    events: list[object] = []
+    current_device = [0]
+
+    class _DeviceTrackingIPC:
+        def cudaGetDevice(self) -> int:
+            return current_device[0]
+
+        def cudaSetDevice(self, dev: int) -> None:
+            events.append(("set_device", dev))
+            current_device[0] = dev
+
+        def cudaIpcCloseMemHandle(self, ptr: int) -> None:
+            events.append(("unmap", current_device[0], ptr))
+            if fail_phase == "unmap" and ptr == 0x100:
+                raise RuntimeError("unmap boom")
+
+        def cudaFree(self, ptr: int) -> None:
+            events.append(("free", current_device[0], ptr))
+            if fail_phase == "free":
+                raise RuntimeError("free boom")
+
+    monkeypatch.setattr(
+        pcie_dma_mod.torch.cuda,
+        "synchronize",
+        lambda dev: events.append(("sync", current_device[0], dev.index)),
+    )
+    monkeypatch.setattr(
+        pcie_dma_mod.dist,
+        "barrier",
+        lambda group=None, device_ids=None: events.append("barrier"),
+    )
+
+    dma = object.__new__(pcie_dma_mod.PCIeDmaAllReduce)
+    dma._closed = False
+    dma._capture_context_depth = 0
+    dma.device = torch.device("cuda:3")
+    dma.group = object()
+    dma._ipc = _DeviceTrackingIPC()
+    dma._slab = SimpleNamespace(remote_ptrs=(0x100, 0x200), local_ptr=0x300)
+    dma._flags_base = [0x300, 0x100, 0x200]
+    dma._scratch_base = [0x310, 0x110, 0x210]
+    dma._scratch_u8_views = ()
+    dma._local_accum = None
+    dma._owned_streams = [
+        SimpleNamespace(_b12x_release=lambda: events.append("destroy_stream"))
+    ]
+    dma._eager_replays = {}
+
+    if fail_phase is not None:
+        with pytest.raises(RuntimeError, match=f"{fail_phase} boom"):
+            dma.close()
+    else:
+        dma.close()
+
+    assert current_device[0] == 0
+    assert events[0] == ("set_device", 3)
+    assert events[-1] == ("set_device", 0)
+    assert ("sync", 3, 3) in events
+    assert ("unmap", 3, 0x100) in events
+    assert ("unmap", 3, 0x200) in events
+    assert ("free", 3, 0x300) in events
+    assert "destroy_stream" in events
+    assert events.count("barrier") == 3
+    assert dma._slab is None
+    assert dma._owned_streams == []
