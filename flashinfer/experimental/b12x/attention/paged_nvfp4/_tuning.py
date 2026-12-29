@@ -35,6 +35,7 @@ _DEFAULT_SPLIT_WAVE_FACTOR = 2
 _DEFAULT_EFFORT_SPLIT_WAVE_FACTORS = (1, 2)
 MIN_TILES_PER_SPLIT_CHOICES = (1, 2, 4, 8, 16)
 _DEFAULT_EFFORT_MIN_TILES_PER_SPLIT = (2, 4, 8, 16)
+_MAX_MIN_TILES_PER_SPLIT = 1 << 20
 SMEM_HEADROOM_BYTES = 2048
 _SM121_CAPABILITY = (12, 1)
 _SM12X_CAPABILITIES = ((12, 0), (12, 1))
@@ -450,9 +451,10 @@ def validate_config(
             raise ValueError(
                 f"split-KV min_tiles_per_split={config.min_tiles_per_split} must be >= 1"
             )
-        if config.min_tiles_per_split > _MAX_INT32:
+        if config.min_tiles_per_split > _MAX_MIN_TILES_PER_SPLIT:
             raise ValueError(
-                f"split-KV min_tiles_per_split={config.min_tiles_per_split} exceeds int32 kernel ABI"
+                f"split-KV min_tiles_per_split={config.min_tiles_per_split} "
+                f"exceeds maximum {_MAX_MIN_TILES_PER_SPLIT}"
             )
     elif (
         config.work_slots != 0

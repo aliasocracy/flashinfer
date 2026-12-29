@@ -227,6 +227,7 @@ def test_paged_nvfp4_msa_query_config_and_supports_contracts():
                 split_kv=True,
                 work_slots=32,
                 partial_rows_capacity=512,
+                min_tiles_per_split=4,
             ),
         )
 

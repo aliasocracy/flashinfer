@@ -735,6 +735,8 @@ def _split_kv_tiles_per_split(
     tiles_per_split = (max_req_ntiles + split_budget - Int32(1)) // split_budget
     if tiles_per_split < safe_min_tiles:
         tiles_per_split = safe_min_tiles
+    if tiles_per_split > max_req_ntiles:
+        tiles_per_split = max_req_ntiles
     return tiles_per_split
 
 
@@ -1207,9 +1209,10 @@ class PagedNVFP4PrefillKernel:
         tile_end = (last_key_exclusive + Int32(STAGE - 1)) // Int32(STAGE)
         if const_expr(self.split_kv):
             split_begin = req_tile_begin + split_idx * tiles_per_split
-            split_end = split_begin + tiles_per_split
-            if split_end > req_tile_end:
-                split_end = req_tile_end
+            rem = req_tile_end - split_begin
+            split_end = split_begin + cutlass.select_(
+                tiles_per_split < rem, tiles_per_split, rem
+            )
             if split_begin > tile_begin:
                 tile_begin = split_begin
             if split_end < tile_end:
@@ -1702,7 +1705,7 @@ class PagedNVFP4SplitMergeKernel:
             self.group_size, 1, head_dim_qk=head_dim_qk, head_dim_vo=self.head_dim_vo
         )
         self.window_left = int(window_left)
-        self.page_size = int(page_size)
+        del page_size
 
     @cute.jit
     def __call__(

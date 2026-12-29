@@ -926,14 +926,12 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
                 ("group_size", query.group_size),
                 ("head_dim_qk", query.head_dim_qk),
                 ("head_dim_vo", query.head_dim_vo),
-                ("page_size", query.page_size),
                 ("stage_rows", config.stage_rows),
                 ("window_left", query.window_left),
             )
             merge_kernel = PagedNVFP4SplitMergeKernel(
                 group_size=query.group_size,
                 window_left=query.window_left,
-                page_size=query.page_size,
                 stage_rows=config.stage_rows,
                 head_dim_qk=query.head_dim_qk,
                 head_dim_vo=query.head_dim_vo,

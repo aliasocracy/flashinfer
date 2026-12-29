@@ -256,6 +256,7 @@ def test_supports_and_tuning_reject_lossy_coercions_and_int32_overflow():
                 split_kv=True,
                 work_slots=1,
                 partial_rows_capacity=1,
+                min_tiles_per_split=4,
             ),
         )
     with pytest.raises(ValueError, match="int32"):
@@ -312,6 +313,7 @@ def test_supports_and_tuning_reject_lossy_coercions_and_int32_overflow():
                 split_kv=True,
                 work_slots=2**31,
                 partial_rows_capacity=64,
+                min_tiles_per_split=4,
             ),
         )
     with pytest.raises(ValueError, match="int32"):
@@ -323,6 +325,7 @@ def test_supports_and_tuning_reject_lossy_coercions_and_int32_overflow():
                 split_kv=True,
                 work_slots=64,
                 partial_rows_capacity=2**31,
+                min_tiles_per_split=4,
             ),
         )
     with pytest.raises(ValueError, match="config fields"):

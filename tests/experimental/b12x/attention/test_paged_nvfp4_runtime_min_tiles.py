@@ -160,7 +160,7 @@ def test_min_tiles_per_split_validation_rejections():
             ),
             SM121_48,
         )
-    with pytest.raises(ValueError, match="int32"):
+    with pytest.raises(ValueError, match="exceeds maximum"):
         _tuning.validate_config(
             q,
             _tuning.PagedNVFP4Config(
@@ -169,7 +169,7 @@ def test_min_tiles_per_split_validation_rejections():
                 split_kv=True,
                 work_slots=48,
                 partial_rows_capacity=512,
-                min_tiles_per_split=2**31,
+                min_tiles_per_split=_tuning._MAX_MIN_TILES_PER_SPLIT + 1,
             ),
             SM121_48,
         )
@@ -458,7 +458,104 @@ def test_runtime_min_tiles_zero_extra_compiles_parity_and_cudagraph(
 
 
 @torch.no_grad()
-def test_preparation_session_autotunes_min_tiles_per_split_end_to_end():
+def test_windowed_split_kv_large_min_tiles_override_no_overflow(tmp_path):
+    """Windowed split-KV with max legal min_tiles_per_split must not overflow int32."""
+    device = require_b12x()
+    num_q_heads, num_kv_heads, head_dim, page_size = 16, 2, 128, 128
+    q_len, kv_len, window_left = 1, 512, 128
+    (
+        q,
+        k_cache,
+        k_scales,
+        v_cache,
+        v_scales,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+    ) = _build_kv_inputs(
+        kv_format="nvfp4_4o6k",
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        q_len=q_len,
+        kv_len=kv_len,
+        device=device,
+        seed=4321,
+    )
+    k_deq = _dequant_nvfp4_block16(k_cache, k_scales)
+    v_deq = _dequant_nvfp4_block16(v_cache, v_scales)
+    ref = _reference_attention(
+        q,
+        k_deq,
+        v_deq,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        window_left=window_left,
+    )
+    ref_norm = ref.float().norm().clamp_min(1e-6)
+
+    caps = paged_nvfp4.Caps(
+        device=device,
+        kv_format="nvfp4_4o6k",
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim_qk=head_dim,
+        head_dim_vo=head_dim,
+        page_size=page_size,
+        max_batch=1,
+        max_q_per_req=q_len,
+        window_left=window_left,
+    )
+    override = _tuning.PagedNVFP4Config(
+        stage_rows=32,
+        num_stages=3,
+        split_kv=True,
+        work_slots=16,
+        partial_rows_capacity=16,
+        min_tiles_per_split=_tuning._MAX_MIN_TILES_PER_SPLIT,
+    )
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0, cache_dir=tmp_path
+    ) as sess:
+        plan = paged_nvfp4.plan(caps, override=override)
+        sess.prepare(
+            (
+                plan.request(
+                    name="win_max_mt",
+                    prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        sess.freeze()
+        scratch = _alloc_scratch(plan, device)
+        out = torch.full_like(q, float("nan"))
+        binding = paged_nvfp4.bind(
+            plan,
+            q=q,
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            output=out,
+            scratch=scratch,
+        )
+        paged_nvfp4.run(binding)
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out).all()
+        assert out.abs().max().item() > 0.0
+        rel_l2 = ((out.float() - ref.float()).norm() / ref_norm).item()
+        assert rel_l2 < 4e-2, (
+            f"windowed large-mt rel_l2={rel_l2:.5f} exceeded tolerance"
+        )
+
+
+@torch.no_grad()
+def test_preparation_session_autotunes_min_tiles_per_split_end_to_end(tmp_path):
     device = require_b12x()
     num_q_heads, num_kv_heads, head_dim, page_size = 16, 2, 128, 128
     q_len, kv_len = 16, 2048
@@ -527,7 +624,9 @@ def test_preparation_session_autotunes_min_tiles_per_split_end_to_end():
             output=out,
         )
 
-    session = PreparationSession(device=device, autotune=True, compile_workers=1)
+    session = PreparationSession(
+        device=device, autotune=True, compile_workers=1, cache_dir=tmp_path
+    )
     prep = None
     graph = torch.cuda.CUDAGraph()
     try:
