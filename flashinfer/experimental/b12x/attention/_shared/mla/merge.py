@@ -10,15 +10,15 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 import torch
-from cutlass import Float32, Int32, Int64, Uint32
-from cutlass._mlir.dialects import llvm
+from cutlass import Float32, Int32, Uint32
 from cutlass.cute.runtime import from_dlpack
-from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics.memory import (
     elem_offset_3d_i64,
     elem_offset_4d_i64,
     get_ptr_as_int64,
+    ld_global_cs_v4_u32,
+    ld_global_f32,
     shared_ptr_to_u32,
 )
 from b12x._lib.intrinsics.atomics import ld_shared_f32, st_shared_f32, store_v4_bf16x2
@@ -41,48 +41,6 @@ from .reference import _MLA_GROUP_SIZE, _MLA_NOPE_DIM
 
 _MLA_SCALE_GROUPS = _MLA_NOPE_DIM // _MLA_GROUP_SIZE
 _MLA_WARP_THREADS = 32
-
-
-@dsl_user_op
-def _ld_global_cs_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
-    """Streaming 32-bit float global load (``ld.global.cs.f32``) for dead split partials."""
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Int64(addr).ir_value(loc=loc, ip=ip)],
-            "ld.global.cs.f32 $0, [$1];",
-            "=f,l",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _ld_global_cs_v4_u32(
-    addr: Int64, *, loc=None, ip=None
-) -> tuple[Uint32, Uint32, Uint32, Uint32]:
-    """Streaming 128-bit vector global load (``ld.global.cs.v4.u32``) for dead split partials."""
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
-        [Int64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.cs.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
-    )
 
 
 def _raise_binding_extras(api_name: str, extras: list[str]) -> None:
@@ -544,7 +502,7 @@ def _merge_accumulate_pass(
                         tmp_output,
                         elem_offset_4d_i64(tmp_output, q_idx, head_idx, slot, dim0),
                     )
-                    x0, x1, x2, x3 = _ld_global_cs_v4_u32(src)
+                    x0, x1, x2, x3 = ld_global_cs_v4_u32(src)
                     i = 0
                     for x in (x0, x1, x2, x3):
                         acc[i] = acc[i] + w * _u32_to_f32(x << Uint32(16))
@@ -629,7 +587,7 @@ def _merge_split_partials(
             ):
                 c = lane + Int32(j * _MLA_WARP_THREADS)
                 if c < num_chunks:
-                    lse_j = _ld_global_cs_f32(
+                    lse_j = ld_global_f32(
                         get_ptr_as_int64(
                             tmp_lse, elem_offset_3d_i64(tmp_lse, q_idx, head_idx, c)
                         )
@@ -684,7 +642,7 @@ def _merge_split_partials(
                         tmp_output,
                         elem_offset_4d_i64(tmp_output, q_idx, head_idx, slot, dim0),
                     )
-                    x0, x1, x2, x3 = _ld_global_cs_v4_u32(src)
+                    x0, x1, x2, x3 = ld_global_cs_v4_u32(src)
                     i = 0
                     for x in (x0, x1, x2, x3):
                         acc[i] = acc[i] + w * _u32_to_f32(x << Uint32(16))
@@ -852,7 +810,7 @@ def _merge_split_partials_reg_direct(
         if head_idx < num_heads:
             lse_val = Float32(_NEG_INF)
             if lane < Int32(s_count):
-                lse_val = _ld_global_cs_f32(
+                lse_val = ld_global_f32(
                     get_ptr_as_int64(
                         tmp_lse, elem_offset_3d_i64(tmp_lse, q_idx, head_idx, lane)
                     )
@@ -903,8 +861,8 @@ def _merge_split_partials_reg_direct(
                                 tmp_output, q_idx, head_idx, Int32(s), dim1
                             ),
                         )
-                        x0, x1, x2, x3 = _ld_global_cs_v4_u32(src0)
-                        y0, y1, y2, y3 = _ld_global_cs_v4_u32(src1)
+                        x0, x1, x2, x3 = ld_global_cs_v4_u32(src0)
+                        y0, y1, y2, y3 = ld_global_cs_v4_u32(src1)
                         i = 0
                         for x in (x0, x1, x2, x3):
                             acc0[i] = acc0[i] + ws * _u32_to_f32(x << Uint32(16))
@@ -1018,7 +976,7 @@ def _merge_split_partials_reg_direct_split_d(
         if head_idx < num_heads:
             lse_val = Float32(_NEG_INF)
             if lane < Int32(s_count):
-                lse_val = _ld_global_cs_f32(
+                lse_val = ld_global_f32(
                     get_ptr_as_int64(
                         tmp_lse, elem_offset_3d_i64(tmp_lse, q_idx, head_idx, lane)
                     )
@@ -1062,7 +1020,7 @@ def _merge_split_partials_reg_direct_split_d(
                                 tmp_output, q_idx, head_idx, Int32(s), dim0
                             ),
                         )
-                        x0, x1, x2, x3 = _ld_global_cs_v4_u32(src)
+                        x0, x1, x2, x3 = ld_global_cs_v4_u32(src)
                         i = 0
                         for x in (x0, x1, x2, x3):
                             acc[i] = acc[i] + ws * _u32_to_f32(x << Uint32(16))
@@ -1143,7 +1101,7 @@ def _merge_split_partials_reg_direct_c1_fast(
         if head_idx < num_heads:
             lse_val = Float32(_NEG_INF)
             if lane < Int32(s_count):
-                lse_val = _ld_global_cs_f32(
+                lse_val = ld_global_f32(
                     get_ptr_as_int64(
                         tmp_lse, elem_offset_3d_i64(tmp_lse, q_idx, head_idx, lane)
                     )
@@ -1189,7 +1147,7 @@ def _merge_split_partials_reg_direct_c1_fast(
                                     tmp_output, q_idx, head_idx, slot, dim0
                                 ),
                             )
-                            x0, x1, x2, x3 = _ld_global_cs_v4_u32(src)
+                            x0, x1, x2, x3 = ld_global_cs_v4_u32(src)
                             i = 0
                             for x in (x0, x1, x2, x3):
                                 acc[i] = acc[i] + ws * _u32_to_f32(x << Uint32(16))
@@ -1220,7 +1178,7 @@ def _merge_split_partials_reg_direct_c1_fast(
                                     tmp_output, q_idx, head_idx, slot, dim0
                                 ),
                             )
-                            x0, x1, x2, x3 = _ld_global_cs_v4_u32(src)
+                            x0, x1, x2, x3 = ld_global_cs_v4_u32(src)
                             i = 0
                             for x in (x0, x1, x2, x3):
                                 acc[i] = acc[i] + ws * _u32_to_f32(x << Uint32(16))

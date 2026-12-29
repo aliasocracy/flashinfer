@@ -64,41 +64,20 @@ def _reference_merge(
 
 
 def test_mla_merge_cs_streaming_contract_and_compile_versions() -> None:
-    """Verify module-local ld.global.cs helpers, all 11 partial-load sites, and bumped specs."""
+    """Verify shared ld_global_cs_v4_u32 on tmp_output, normal-cached tmp_lse, and bumped specs."""
     src = _MOD_PATH.read_text(encoding="utf-8")
     tree = ast.parse(src)
 
-    # 1. Module-local helpers emit ld.global.cs.{f32,v4.u32} with has_side_effects=True.
-    expected_asm = {
-        "_ld_global_cs_f32": "ld.global.cs.f32 $0, [$1];",
-        "_ld_global_cs_v4_u32": "ld.global.cs.v4.u32 {$0, $1, $2, $3}, [$4];",
-    }
-    for fn_name, expected_ptx in expected_asm.items():
-        fn = next(
-            (
-                n
-                for n in tree.body
-                if isinstance(n, ast.FunctionDef) and n.name == fn_name
-            ),
-            None,
-        )
-        assert fn is not None, f"Missing helper {fn_name}"
-        asm_calls = [
-            n
-            for n in ast.walk(fn)
-            if isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Attribute)
-            and n.func.attr == "inline_asm"
-        ]
-        assert len(asm_calls) == 1
-        assert ast.literal_eval(asm_calls[0].args[2]) == expected_ptx
-        side_kw = next(
-            (kw for kw in asm_calls[0].keywords if kw.arg == "has_side_effects"),
-            None,
-        )
-        assert side_kw is not None and ast.literal_eval(side_kw.value) is True
+    # 1. Uses shared ld_global_cs_v4_u32 and normal-cached ld_global_f32 from memory.py.
+    mem_imports: set[str] = set()
+    for n in tree.body:
+        if isinstance(n, ast.ImportFrom) and n.module == "b12x._lib.intrinsics.memory":
+            mem_imports.update(alias.name for alias in n.names)
+    assert "ld_global_cs_v4_u32" in mem_imports
+    assert "ld_global_f32" in mem_imports
+    assert "ld_global_v4_u32" not in mem_imports
 
-    # 2. All 5 merge routines use _ld_global_cs_* and zero legacy ld_global_{f32,v4_u32}.
+    # 2. All 5 merge routines stream tmp_output (ld_global_cs_v4_u32) and keep tmp_lse cached (ld_global_f32).
     expected_counts = {
         "_merge_accumulate_pass": (0, 1),
         "_merge_split_partials": (1, 1),
@@ -116,19 +95,19 @@ def test_mla_merge_cs_streaming_contract_and_compile_versions() -> None:
             None,
         )
         assert fn is not None, f"Missing merge routine {fn_name}"
-        cs_f32 = 0
+        lse_f32 = 0
         cs_v4 = 0
-        legacy = 0
+        legacy_v4 = 0
         for n in ast.walk(fn):
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
-                if n.func.id == "_ld_global_cs_f32":
-                    cs_f32 += 1
-                elif n.func.id == "_ld_global_cs_v4_u32":
+                if n.func.id == "ld_global_f32":
+                    lse_f32 += 1
+                elif n.func.id == "ld_global_cs_v4_u32":
                     cs_v4 += 1
-                elif n.func.id in ("ld_global_f32", "ld_global_v4_u32"):
-                    legacy += 1
-        assert (cs_f32, cs_v4, legacy) == (exp_f32, exp_v4, 0), (
-            f"{fn_name}: got cs_f32={cs_f32}, cs_v4={cs_v4}, legacy={legacy}"
+                elif n.func.id == "ld_global_v4_u32":
+                    legacy_v4 += 1
+        assert (lse_f32, cs_v4, legacy_v4) == (exp_f32, exp_v4, 0), (
+            f"{fn_name}: got lse_f32={lse_f32}, cs_v4={cs_v4}, legacy_v4={legacy_v4}"
         )
 
     # 3. Both compile specs bumped to >= 15.
@@ -332,8 +311,8 @@ def test_mla_merge_cs_streaming_sass_and_resource_audit(
                 assert m_reg is not None and int(m_reg.group(1)) <= 64, res
                 assert m_stk is not None and int(m_stk.group(1)) == 0, res
                 ldg_ef = len(re.findall(r"\bLDG\.E[^\n]*\.EF\b", sass))
-                assert ldg_ef >= 3, (
-                    f"Expected >=3 LDG.E*.EF streaming loads in {obj_path.name}, got {ldg_ef}"
+                assert ldg_ef >= 2, (
+                    f"Expected >=2 LDG.E*.EF streaming loads in {obj_path.name}, got {ldg_ef}"
                 )
         assert checked == 4, f"Expected 4 distinct merge cubins, checked {checked}"
     finally:
