@@ -629,6 +629,7 @@ def test_roce_spin_barrier_launchers_record_min_compute_sms_and_reject_undersize
     monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev=None: nullcontext())
     monkeypatch.setattr(
         device_utils,
         "_normalize_cuda_device",

@@ -31,7 +31,11 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import block_pair_barrier, _membar_sys
@@ -499,6 +503,7 @@ def _get_compiled_topk_stage(
     topk: int,
     threads: int,
     length_aware: bool = False,
+    device_index: int | None = None,
 ) -> Callable:
     """Compile and retain one owner top-k staging launcher specialization."""
     launch = _TopKOwnerStageLaunch(world_size, rank, topk, threads, length_aware)
@@ -514,24 +519,25 @@ def _get_compiled_topk_stage(
         cute.AddressSpace.gmem,
         assumed_align=4,
     )
-    raw = b12x_compile(
-        launch,
-        placeholder,
-        placeholder,
-        placeholder,
-        *(placeholder for _ in range(2 * _MAX_PEERS)),
-        1,
-        1,
-        1,
-        0,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.dcp_topk.owner_stage",
-            8,
-            key,
-            labels=("world_size", "rank", "topk", "threads", "length_aware"),
-        ),
-    )
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            placeholder,
+            placeholder,
+            placeholder,
+            *(placeholder for _ in range(2 * _MAX_PEERS)),
+            1,
+            1,
+            1,
+            0,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_topk.owner_stage",
+                8,
+                key,
+                labels=("world_size", "rank", "topk", "threads", "length_aware"),
+            ),
+        )
 
     def run(
         local_indices_ptr: int,
@@ -549,55 +555,57 @@ def _get_compiled_topk_stage(
             raise ValueError("candidate counts differ from the compiled DCP top-k mode")
         candidates = _pad_ptrs(candidate_ptrs, world_size)
         signals = _pad_ptrs(signal_ptrs, world_size)
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(blocks),
-            stream=launch_stream,
-            owner="PCIe dcp_topk.owner_stage",
-        )
-        raw(
-            make_ptr(
-                Uint32,
-                int(local_indices_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                Uint32,
-                int(local_scores_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                Uint32,
-                16 if local_counts_ptr is None else int(local_counts_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            *(
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(blocks),
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe dcp_topk.owner_stage",
+            )
+            raw(
                 make_ptr(
                     Uint32,
-                    ptr,
+                    int(local_indices_ptr),
                     cute.AddressSpace.gmem,
                     assumed_align=16,
-                )
-                for ptr in candidates
-            ),
-            *(
+                ),
                 make_ptr(
                     Uint32,
-                    ptr,
+                    int(local_scores_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint32,
+                    16 if local_counts_ptr is None else int(local_counts_ptr),
                     cute.AddressSpace.gmem,
                     assumed_align=4,
-                )
-                for ptr in signals
-            ),
-            int(rows),
-            int(candidate_plane_elems),
-            int(blocks),
-            int(bool(wait_for_prior_consumer)),
-            launch_stream,
-        )
+                ),
+                *(
+                    make_ptr(
+                        Uint32,
+                        ptr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    )
+                    for ptr in candidates
+                ),
+                *(
+                    make_ptr(
+                        Uint32,
+                        ptr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    )
+                    for ptr in signals
+                ),
+                int(rows),
+                int(candidate_plane_elems),
+                int(blocks),
+                int(bool(wait_for_prior_consumer)),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
@@ -1447,7 +1455,6 @@ def _get_compiled_fused_topk_merge(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain one fused replicated PCIe DCP top-k merge launcher."""
-    del device_index  # keep device-local program handles distinct in @program_cache
     launch = _FusedP2PTopKMergeLaunch(
         world_size=world_size,
         rank=rank,
@@ -1472,35 +1479,36 @@ def _get_compiled_fused_topk_merge(
     u32_ptr_16 = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=16)
     u32_ptr_4 = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
     u8_ptr_1 = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=1)
-    raw = b12x_compile(
-        launch,
-        u32_ptr_16,
-        u32_ptr_16,
-        u8_ptr_1,
-        u32_ptr_4,
-        u32_ptr_4,
-        *(u32_ptr_16 for _ in range(_MAX_PEERS)),
-        *(u32_ptr_4 for _ in range(_MAX_PEERS)),
-        1,
-        16,
-        1,
-        1,
-        0,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.dcp_topk.fused_merge",
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            u32_ptr_16,
+            u32_ptr_16,
+            u8_ptr_1,
+            u32_ptr_4,
+            u32_ptr_4,
+            *(u32_ptr_16 for _ in range(_MAX_PEERS)),
+            *(u32_ptr_4 for _ in range(_MAX_PEERS)),
             1,
-            key,
-            labels=(
-                "world_size",
-                "rank",
-                "topk",
-                "threads",
-                "convert_l2g",
-                "emit_owner_counts",
+            16,
+            1,
+            1,
+            0,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_topk.fused_merge",
+                1,
+                key,
+                labels=(
+                    "world_size",
+                    "rank",
+                    "topk",
+                    "threads",
+                    "convert_l2g",
+                    "emit_owner_counts",
+                ),
             ),
-        ),
-    )
+        )
 
     def run(
         local_indices_ptr: int,
@@ -1528,67 +1536,69 @@ def _get_compiled_fused_topk_merge(
             )
         candidates = _pad_ptrs(candidate_ptrs, world_size)
         signals = _pad_ptrs(signal_ptrs, world_size)
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(blocks),
-            stream=launch_stream,
-            owner="PCIe dcp_topk.fused_merge",
-        )
-        raw(
-            make_ptr(
-                Uint32,
-                int(local_indices_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                Uint32,
-                int(local_scores_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                Uint8,
-                int(active_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=1,
-            ),
-            make_ptr(
-                Uint32,
-                int(out_indices_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                Uint32,
-                16 if out_owner_counts_ptr is None else int(out_owner_counts_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            *(
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(blocks),
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe dcp_topk.fused_merge",
+            )
+            raw(
                 make_ptr(
                     Uint32,
-                    ptr,
+                    int(local_indices_ptr),
                     cute.AddressSpace.gmem,
                     assumed_align=16,
-                )
-                for ptr in candidates
-            ),
-            *(
+                ),
                 make_ptr(
                     Uint32,
-                    ptr,
+                    int(local_scores_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint8,
+                    int(active_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=1,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(out_indices_ptr),
                     cute.AddressSpace.gmem,
                     assumed_align=4,
-                )
-                for ptr in signals
-            ),
-            int(rows),
-            int(group_records),
-            int(candidate_plane_elems),
-            int(blocks),
-            int(bool(wait_for_prior_consumer)),
-            launch_stream,
-        )
+                ),
+                make_ptr(
+                    Uint32,
+                    16 if out_owner_counts_ptr is None else int(out_owner_counts_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                *(
+                    make_ptr(
+                        Uint32,
+                        ptr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    )
+                    for ptr in candidates
+                ),
+                *(
+                    make_ptr(
+                        Uint32,
+                        ptr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    )
+                    for ptr in signals
+                ),
+                int(rows),
+                int(group_records),
+                int(candidate_plane_elems),
+                int(blocks),
+                int(bool(wait_for_prior_consumer)),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)

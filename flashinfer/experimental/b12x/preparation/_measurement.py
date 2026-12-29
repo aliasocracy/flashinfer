@@ -55,47 +55,67 @@ def _collective_pair_separated(values):
     return abs(mean) > radius and mean * median_difference > 0
 
 
-def capture_benchmark_call(call, *, repetitions=1):
+def capture_benchmark_call(call, *, repetitions=1, device_ordinal=None):
     """Explicitly capture the timed operation, retaining live sample producers."""
     import torch
 
     if type(repetitions) is not int or repetitions <= 0:
         raise ValueError("benchmark repetitions must be a positive integer")
-    graph = torch.cuda.CUDAGraph()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    try:
-        with torch.cuda.stream(stream):
-            for _ in range(2):
-                _prime(call)
-        stream.synchronize()
-        context = (
-            nullcontext() if call.capture_context is None else call.capture_context()
+    if device_ordinal is not None and (
+        type(device_ordinal) is not int or device_ordinal < 0
+    ):
+        raise ValueError(
+            "capture benchmark device_ordinal must be a non-negative int or None, "
+            f"got {device_ordinal!r}"
         )
-        with context, call_scope(), torch.cuda.graph(graph, stream=stream):
-            for _ in range(repetitions):
-                call.invoke()
-    except BaseException:
+    with _cuda_device_scope(device_ordinal):
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        ambient_stream = (
+            torch.cuda.current_stream()
+            if device_ordinal is None
+            else torch.cuda.current_stream(device_ordinal)
+        )
+        stream.wait_stream(ambient_stream)
         try:
-            graph.reset()
-            with call_scope():
-                if call.restore is not None:
-                    call.restore()
-        finally:
-            if call.close is not None:
-                call.close()
-        raise
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    _prime(call)
+            stream.synchronize()
+            context = (
+                nullcontext()
+                if call.capture_context is None
+                else call.capture_context()
+            )
+            with context, call_scope(), torch.cuda.graph(graph, stream=stream):
+                for _ in range(repetitions):
+                    call.invoke()
+        except BaseException:
+            try:
+                graph.reset()
+                with call_scope():
+                    if call.restore is not None:
+                        call.restore()
+            finally:
+                if call.close is not None:
+                    call.close()
+            raise
 
     def close():
-        try:
-            graph.reset()
-        finally:
-            if call.close is not None:
-                call.close()
+        with _cuda_device_scope(device_ordinal):
+            try:
+                graph.reset()
+            finally:
+                if call.close is not None:
+                    call.close()
+
+    def replay():
+        with _cuda_device_scope(device_ordinal):
+            graph.replay()
 
     return replace(
         call,
-        run=graph.replay,
+        run=graph.replay if device_ordinal is None else replay,
         owners=(call, graph, stream),
         close=close,
         capture_safe=True,
@@ -313,20 +333,35 @@ class _TimedCall:
         gate,
         *,
         repetitions=1,
+        device_ordinal=None,
     ):
         import torch
 
+        if device_ordinal is None and gate is not None:
+            device_ordinal = getattr(gate, "device_ordinal", None)
+        if device_ordinal is not None and (
+            type(device_ordinal) is not int or device_ordinal < 0
+        ):
+            raise ValueError(
+                "timed call device_ordinal must be a non-negative int or None, "
+                f"got {device_ordinal!r}"
+            )
+        self.device_ordinal = device_ordinal
         self.repetitions = repetitions
         self.call, self.eviction = call, eviction
         self.gate = gate
         self.producers = call.benchmark_producers or (call.produce,)
-        self.events = tuple(
-            (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
-            for _ in range(samples * len(self.producers))
-        )
-        for pair in self.events:
-            for event in pair:
-                event.record()
+        with _cuda_device_scope(self.device_ordinal):
+            self.events = tuple(
+                (
+                    torch.cuda.Event(enable_timing=True),
+                    torch.cuda.Event(enable_timing=True),
+                )
+                for _ in range(samples * len(self.producers))
+            )
+            for pair in self.events:
+                for event in pair:
+                    event.record()
 
     def prepare_sample(self, index):
         from .types import call_scope
@@ -353,14 +388,20 @@ class _TimedCall:
     def replay(self, *, align=False):
         import torch
 
-        stream = torch.cuda.current_stream()
-        if align:
-            self.prepare_sample(None)
-            self.enqueue_sample(None, stream)
-        for index in range(len(self.events)):
-            self.prepare_sample(index)
-            with _collection_paused(), self.gate.hold(stream):
-                self.enqueue_sample(index, stream)
+        device_ordinal = getattr(self, "device_ordinal", None)
+        with _cuda_device_scope(device_ordinal):
+            stream = (
+                torch.cuda.current_stream()
+                if device_ordinal is None
+                else torch.cuda.current_stream(device_ordinal)
+            )
+            if align:
+                self.prepare_sample(None)
+                self.enqueue_sample(None, stream)
+            for index in range(len(self.events)):
+                self.prepare_sample(index)
+                with _collection_paused(), self.gate.hold(stream):
+                    self.enqueue_sample(index, stream)
 
     def samples(self):
         return tuple(

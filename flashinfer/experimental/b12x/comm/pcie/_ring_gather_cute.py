@@ -9,7 +9,11 @@ from cutlass._mlir.dialects import llvm
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_kernel
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from b12x._lib.intrinsics.memory import (
@@ -364,7 +368,7 @@ class VarlenRingGather(RingGather):
 
 
 @program_cache(scope="preparation")
-def compile_varlen_ring(world, rank, capacity, bank_bytes):
+def compile_varlen_ring(world, rank, capacity, bank_bytes, *, device_index=None):
     operation = VarlenRingGather(world, rank, capacity, bank_bytes)
 
     def pointer(dtype, address=16, alignment=16):
@@ -372,33 +376,36 @@ def compile_varlen_ring(world, rank, capacity, bank_bytes):
             dtype, address, mem_space=cute.AddressSpace.gmem, assumed_align=alignment
         )
 
-    raw = compile_kernel(
-        operation,
-        pointer(Uint32),
-        pointer(Int64, alignment=8),
-        tuple(pointer(Uint8) for _ in range(16)),
-        tuple(pointer(Uint32, alignment=4) for _ in range(16)),
-        Int64(256),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.varlen_ring", 4, (world, rank, capacity, bank_bytes)
-        ),
-    )
+    with cuda_device_context(device_index):
+        raw = compile_kernel(
+            operation,
+            pointer(Uint32),
+            pointer(Int64, alignment=8),
+            tuple(pointer(Uint8) for _ in range(16)),
+            tuple(pointer(Uint32, alignment=4) for _ in range(16)),
+            Int64(256),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.varlen_ring", 4, (world, rank, capacity, bank_bytes)
+            ),
+        )
 
     def run(output, counts, stages, signals, stride):
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            8,
-            stream=launch_stream,
-            owner="PCIe varlen_ring",
-        )
-        raw(
-            pointer(Uint32, output),
-            pointer(Int64, counts, 8),
-            tuple(pointer(Uint8, p) for p in (tuple(stages) * 16)[:16]),
-            tuple(pointer(Uint32, p, 4) for p in (tuple(signals) * 16)[:16]),
-            Int64(stride),
-            launch_stream,
-        )
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                8,
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe varlen_ring",
+            )
+            raw(
+                pointer(Uint32, output),
+                pointer(Int64, counts, 8),
+                tuple(pointer(Uint8, p) for p in (tuple(stages) * 16)[:16]),
+                tuple(pointer(Uint32, p, 4) for p in (tuple(signals) * 16)[:16]),
+                Int64(stride),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)

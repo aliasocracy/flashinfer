@@ -61,7 +61,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, get_visible_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    get_visible_sm_count,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_kv_dedup_compact import (
@@ -334,26 +338,26 @@ def _get_compiled_hash_clear(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain the vectorized hash-table clear launcher."""
-    del device_index
     launch = _HashClearLaunch(threads=threads)
     key = (int(threads),)
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     u64_ptr = make_ptr(Uint64, 16, cute.AddressSpace.gmem, assumed_align=16)
     u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
-    raw = b12x_compile(
-        launch,
-        u64_ptr,
-        u32_ptr,
-        32,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.dcp_kv_dedup_hash.clear",
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            u64_ptr,
+            u32_ptr,
+            32,
             1,
-            key,
-            labels=("threads",),
-        ),
-    )
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_kv_dedup_hash.clear",
+                1,
+                key,
+                labels=("threads",),
+            ),
+        )
 
     def run(
         table_ptr: int,
@@ -362,15 +366,18 @@ def _get_compiled_hash_clear(
         table_size: int,
         grid_x: int,
     ) -> None:
-        raw(
-            make_ptr(Uint64, int(table_ptr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(
-                Uint32, int(has_valid_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            int(table_size) >> 1,
-            int(grid_x),
-            current_cuda_stream(),
-        )
+        with cuda_device_context(device_index):
+            raw(
+                make_ptr(
+                    Uint64, int(table_ptr), cute.AddressSpace.gmem, assumed_align=16
+                ),
+                make_ptr(
+                    Uint32, int(has_valid_ptr), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                int(table_size) >> 1,
+                int(grid_x),
+                current_cuda_stream(),
+            )
 
     return attach_programs(run, raw)
 
@@ -674,7 +681,6 @@ def _get_compiled_hash_encode_insert(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain the physical-key encode + lock-free CAS/MIN insert launcher."""
-    del device_index
     eff_shared = bool(shared_pt_row) and not bool(has_request_ids)
     eff_req_i64 = bool(req_is_i64) and bool(has_request_ids)
     launch = _HashEncodeInsertLaunch(
@@ -700,43 +706,44 @@ def _get_compiled_hash_encode_insert(
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
     u64_ptr = make_ptr(Uint64, 16, cute.AddressSpace.gmem, assumed_align=8)
-    raw = b12x_compile(
-        launch,
-        u64_ptr if gi_is_i64 else u32_ptr,
-        u64_ptr if pt_is_i64 else u32_ptr,
-        u64_ptr if eff_req_i64 else u32_ptr,
-        u64_ptr,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        64,
-        64,
-        16,
-        128,
-        1,
-        1,
-        1,
-        64,
-        128,
-        127,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.dcp_kv_dedup_hash.encode_insert",
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            u64_ptr if gi_is_i64 else u32_ptr,
+            u64_ptr if pt_is_i64 else u32_ptr,
+            u64_ptr if eff_req_i64 else u32_ptr,
+            u64_ptr,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            64,
+            64,
+            16,
+            128,
             1,
-            key,
-            labels=(
-                "world_size",
-                "u32_wide_pages",
-                "has_request_ids",
-                "shared_pt_row",
-                "gi_is_i64",
-                "pt_is_i64",
-                "req_is_i64",
-                "threads",
+            1,
+            1,
+            64,
+            128,
+            127,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_kv_dedup_hash.encode_insert",
+                1,
+                key,
+                labels=(
+                    "world_size",
+                    "u32_wide_pages",
+                    "has_request_ids",
+                    "shared_pt_row",
+                    "gi_is_i64",
+                    "pt_is_i64",
+                    "req_is_i64",
+                    "threads",
+                ),
             ),
-        ),
-    )
+        )
 
     def run(
         global_indices_ptr: int,
@@ -762,51 +769,57 @@ def _get_compiled_hash_encode_insert(
             raise ValueError(
                 "request_ids presence differs from compiled hash insert mode"
             )
-        raw(
-            make_ptr(
-                Uint64 if gi_is_i64 else Uint32,
-                int(global_indices_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=8 if gi_is_i64 else 4,
-            ),
-            make_ptr(
-                Uint64 if pt_is_i64 else Uint32,
-                16 if int(page_table_ptr) == 0 else int(page_table_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=8 if pt_is_i64 else 4,
-            ),
-            make_ptr(
-                Uint64 if eff_req_i64 else Uint32,
-                16 if request_ids_ptr is None else int(request_ids_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=8 if eff_req_i64 else 4,
-            ),
-            make_ptr(Uint64, int(table_ptr), cute.AddressSpace.gmem, assumed_align=8),
-            make_ptr(
-                Uint32, int(pos_to_slot_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32,
-                int(scratch_indices_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                Uint32, int(has_valid_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            int(n_elements),
-            int(topk),
-            int(group_records),
-            int(local_page_records),
-            int(pt_rows),
-            int(page_width),
-            int(pt_row_stride),
-            int(num_pages),
-            int(table_size),
-            int(table_size) - 1,
-            int(grid_x),
-            current_cuda_stream(),
-        )
+        with cuda_device_context(device_index):
+            raw(
+                make_ptr(
+                    Uint64 if gi_is_i64 else Uint32,
+                    int(global_indices_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=8 if gi_is_i64 else 4,
+                ),
+                make_ptr(
+                    Uint64 if pt_is_i64 else Uint32,
+                    16 if int(page_table_ptr) == 0 else int(page_table_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=8 if pt_is_i64 else 4,
+                ),
+                make_ptr(
+                    Uint64 if eff_req_i64 else Uint32,
+                    16 if request_ids_ptr is None else int(request_ids_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=8 if eff_req_i64 else 4,
+                ),
+                make_ptr(
+                    Uint64, int(table_ptr), cute.AddressSpace.gmem, assumed_align=8
+                ),
+                make_ptr(
+                    Uint32,
+                    int(pos_to_slot_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(scratch_indices_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32, int(has_valid_ptr), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                int(n_elements),
+                int(topk),
+                int(group_records),
+                int(local_page_records),
+                int(pt_rows),
+                int(page_width),
+                int(pt_row_stride),
+                int(num_pages),
+                int(table_size),
+                int(table_size) - 1,
+                int(grid_x),
+                current_cuda_stream(),
+            )
 
     return attach_programs(run, raw)
 
@@ -990,7 +1003,6 @@ def _get_compiled_hash_block_count(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain the per-chunk per-owner representative counting launcher."""
-    del device_index
     launch = _HashBlockCountLaunch(
         world_size=world_size,
         u32_wide_pages=u32_wide_pages,
@@ -1001,27 +1013,28 @@ def _get_compiled_hash_block_count(
     u64_ptr = make_ptr(Uint64, 16, cute.AddressSpace.gmem, assumed_align=8)
     u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
     u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=1)
-    raw = b12x_compile(
-        launch,
-        u64_ptr,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        u8_ptr,
-        64,
-        1,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.dcp_kv_dedup_hash.block_count",
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            u64_ptr,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            u8_ptr,
+            64,
             1,
-            key,
-            labels=("world_size", "u32_wide_pages", "threads"),
-        ),
-    )
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_kv_dedup_hash.block_count",
+                1,
+                key,
+                labels=("world_size", "u32_wide_pages", "threads"),
+            ),
+        )
 
     def run(
         table_ptr: int,
@@ -1037,35 +1050,52 @@ def _get_compiled_hash_block_count(
         num_chunks: int,
         grid_x: int,
     ) -> None:
-        raw(
-            make_ptr(Uint64, int(table_ptr), cute.AddressSpace.gmem, assumed_align=8),
-            make_ptr(
-                Uint32, int(pos_to_slot_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32, int(has_valid_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32,
-                int(block_owner_counts_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                Uint32, int(unique_count_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32, int(total_unique_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32, int(rank_offsets_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(Uint8, int(overflow_ptr), cute.AddressSpace.gmem, assumed_align=1),
-            int(n_elements),
-            int(num_chunks),
-            int(grid_x),
-            current_cuda_stream(),
-        )
+        with cuda_device_context(device_index):
+            raw(
+                make_ptr(
+                    Uint64, int(table_ptr), cute.AddressSpace.gmem, assumed_align=8
+                ),
+                make_ptr(
+                    Uint32,
+                    int(pos_to_slot_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32, int(has_valid_ptr), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Uint32,
+                    int(block_owner_counts_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(unique_count_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(total_unique_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(rank_offsets_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint8, int(overflow_ptr), cute.AddressSpace.gmem, assumed_align=1
+                ),
+                int(n_elements),
+                int(num_chunks),
+                int(grid_x),
+                current_cuda_stream(),
+            )
 
     return attach_programs(run, raw)
 
@@ -1414,7 +1444,6 @@ def _get_compiled_hash_assign_uids(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain the deterministic owner-grouped UID assignment launcher."""
-    del device_index
     launch = _HashAssignUidsLaunch(
         world_size=world_size,
         u32_wide_pages=u32_wide_pages,
@@ -1431,36 +1460,37 @@ def _get_compiled_hash_assign_uids(
     u64_ptr = make_ptr(Uint64, 16, cute.AddressSpace.gmem, assumed_align=8)
     u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
     u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=1)
-    raw = b12x_compile(
-        launch,
-        u64_ptr,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        u64_ptr,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        u8_ptr,
-        64,
-        1,
-        64,
-        0,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.dcp_kv_dedup_hash.assign_uids",
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            u64_ptr,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            u64_ptr,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            u8_ptr,
+            64,
             1,
-            key,
-            labels=(
-                "world_size",
-                "u32_wide_pages",
-                "fill_invalid_tail",
-                "threads",
+            64,
+            0,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_kv_dedup_hash.assign_uids",
+                1,
+                key,
+                labels=(
+                    "world_size",
+                    "u32_wide_pages",
+                    "fill_invalid_tail",
+                    "threads",
+                ),
             ),
-        ),
-    )
+        )
 
     def run(
         table_ptr: int,
@@ -1480,46 +1510,63 @@ def _get_compiled_hash_assign_uids(
         slot_offset: int,
         grid_x: int,
     ) -> None:
-        raw(
-            make_ptr(Uint64, int(table_ptr), cute.AddressSpace.gmem, assumed_align=8),
-            make_ptr(
-                Uint32, int(pos_to_slot_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32, int(has_valid_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32,
-                int(block_owner_counts_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                Uint32, int(table_uid_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint64,
-                16 if int(max_unique) == 0 else int(unique_keys_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=8,
-            ),
-            make_ptr(
-                Uint32, int(unique_count_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32, int(total_unique_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32, int(rank_offsets_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(Uint8, int(overflow_ptr), cute.AddressSpace.gmem, assumed_align=1),
-            int(n_elements),
-            int(num_chunks),
-            int(max_unique),
-            int(slot_offset),
-            int(grid_x),
-            current_cuda_stream(),
-        )
+        with cuda_device_context(device_index):
+            raw(
+                make_ptr(
+                    Uint64, int(table_ptr), cute.AddressSpace.gmem, assumed_align=8
+                ),
+                make_ptr(
+                    Uint32,
+                    int(pos_to_slot_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32, int(has_valid_ptr), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Uint32,
+                    int(block_owner_counts_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32, int(table_uid_ptr), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Uint64,
+                    16 if int(max_unique) == 0 else int(unique_keys_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=8,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(unique_count_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(total_unique_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(rank_offsets_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint8, int(overflow_ptr), cute.AddressSpace.gmem, assumed_align=1
+                ),
+                int(n_elements),
+                int(num_chunks),
+                int(max_unique),
+                int(slot_offset),
+                int(grid_x),
+                current_cuda_stream(),
+            )
 
     return attach_programs(run, raw)
 
@@ -1604,27 +1651,27 @@ def _get_compiled_hash_remap_scratch(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain the scratch-index remap launcher."""
-    del device_index
     launch = _HashRemapScratchLaunch(threads=threads)
     key = (int(threads),)
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
-    raw = b12x_compile(
-        launch,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        64,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.dcp_kv_dedup_hash.remap_scratch",
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            64,
             1,
-            key,
-            labels=("threads",),
-        ),
-    )
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_kv_dedup_hash.remap_scratch",
+                1,
+                key,
+                labels=("threads",),
+            ),
+        )
 
     def run(
         pos_to_slot_ptr: int,
@@ -1635,26 +1682,30 @@ def _get_compiled_hash_remap_scratch(
         n_elements: int,
         grid_x: int,
     ) -> None:
-        raw(
-            make_ptr(
-                Uint32, int(pos_to_slot_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32, int(table_uid_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32, int(has_valid_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32,
-                int(scratch_indices_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            int(n_elements),
-            int(grid_x),
-            current_cuda_stream(),
-        )
+        with cuda_device_context(device_index):
+            raw(
+                make_ptr(
+                    Uint32,
+                    int(pos_to_slot_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32, int(table_uid_ptr), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Uint32, int(has_valid_ptr), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Uint32,
+                    int(scratch_indices_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                int(n_elements),
+                int(grid_x),
+                current_cuda_stream(),
+            )
 
     return attach_programs(run, raw)
 

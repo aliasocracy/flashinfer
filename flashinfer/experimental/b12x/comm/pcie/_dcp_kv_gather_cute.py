@@ -39,7 +39,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import block_pair_barrier, pad_ptrs
@@ -728,7 +732,6 @@ def _get_compiled_kv_gather(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain one Contiguous Per-Rank Packed DCP NVFP4 KV gather launcher."""
-    del device_index  # keep device-local program handles distinct in @program_cache
     launch = _DCPKVGatherLaunch(
         world_size=world_size,
         rank=rank,
@@ -754,41 +757,42 @@ def _get_compiled_kv_gather(
     )
     u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
     u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
-    raw = b12x_compile(
-        launch,
-        u32_ptr,
-        u8_ptr,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        *(u8_ptr for _ in range(_MAX_PEERS)),
-        *(u32_ptr for _ in range(_MAX_PEERS)),
-        1,
-        16,
-        128,
-        1,
-        1,
-        1,
-        128 * record_bytes,
-        1,
-        1,
-        0,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.dcp_kv_gather.sender_push",
-            4,
-            key,
-            labels=(
-                "world_size",
-                "rank",
-                "topk",
-                "record_bytes",
-                "threads",
-                "has_request_ids",
-                "write_scratch_indices",
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            u32_ptr,
+            u8_ptr,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            *(u8_ptr for _ in range(_MAX_PEERS)),
+            *(u32_ptr for _ in range(_MAX_PEERS)),
+            1,
+            16,
+            128,
+            1,
+            1,
+            1,
+            128 * record_bytes,
+            1,
+            1,
+            0,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_kv_gather.sender_push",
+                4,
+                key,
+                labels=(
+                    "world_size",
+                    "rank",
+                    "topk",
+                    "record_bytes",
+                    "threads",
+                    "has_request_ids",
+                    "write_scratch_indices",
+                ),
             ),
-        ),
-    )
+        )
 
     def run(
         global_indices_ptr: int,
@@ -820,54 +824,65 @@ def _get_compiled_kv_gather(
             )
         dsts = pad_ptrs(dst_ptrs, world_size, max_peers=_MAX_PEERS)
         signals = pad_ptrs(signal_ptrs, world_size, max_peers=_MAX_PEERS)
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(blocks),
-            stream=launch_stream,
-            owner="PCIe dcp_kv_gather.sender_push",
-        )
-        raw(
-            make_ptr(
-                Uint32, int(global_indices_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint8, int(latent_cache_ptr), cute.AddressSpace.gmem, assumed_align=16
-            ),
-            make_ptr(
-                Uint32, int(page_table_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32,
-                16 if request_ids_ptr is None else int(request_ids_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                Uint32,
-                16 if scratch_indices_ptr is None else int(scratch_indices_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            *(
-                make_ptr(Uint8, ptr, cute.AddressSpace.gmem, assumed_align=16)
-                for ptr in dsts
-            ),
-            *(
-                make_ptr(Uint32, ptr, cute.AddressSpace.gmem, assumed_align=4)
-                for ptr in signals
-            ),
-            int(rows),
-            int(group_records),
-            int(local_page_records),
-            int(page_rows),
-            int(page_width),
-            int(page_row_stride),
-            int(page_stride_bytes),
-            int(num_pages),
-            int(blocks),
-            int(bool(wait_for_prior_consumer)),
-            launch_stream,
-        )
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(blocks),
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe dcp_kv_gather.sender_push",
+            )
+            raw(
+                make_ptr(
+                    Uint32,
+                    int(global_indices_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint8,
+                    int(latent_cache_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(page_table_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    16 if request_ids_ptr is None else int(request_ids_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    16 if scratch_indices_ptr is None else int(scratch_indices_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                *(
+                    make_ptr(Uint8, ptr, cute.AddressSpace.gmem, assumed_align=16)
+                    for ptr in dsts
+                ),
+                *(
+                    make_ptr(Uint32, ptr, cute.AddressSpace.gmem, assumed_align=4)
+                    for ptr in signals
+                ),
+                int(rows),
+                int(group_records),
+                int(local_page_records),
+                int(page_rows),
+                int(page_width),
+                int(page_row_stride),
+                int(page_stride_bytes),
+                int(num_pages),
+                int(blocks),
+                int(bool(wait_for_prior_consumer)),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
@@ -1335,7 +1350,6 @@ def _get_compiled_kv_gather_dedup(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain one zero-scatter deduplicated DCP NVFP4 KV gather launcher."""
-    del device_index  # keep device-local program handles distinct in @program_cache
     eff_dst_i64 = bool(dst_offset_is_i64) and bool(dst_offset_from_device)
     launch = _DCPKVGatherDedupLaunch(
         world_size=world_size,
@@ -1363,40 +1377,41 @@ def _get_compiled_kv_gather_dedup(
     u64_ptr = make_ptr(Uint64, 16, cute.AddressSpace.gmem, assumed_align=8)
     u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
     u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
-    raw = b12x_compile(
-        launch,
-        u64_ptr,
-        u32_ptr,
-        u32_ptr,
-        u8_ptr,
-        u64_ptr if eff_dst_i64 else u32_ptr,
-        u32_ptr,
-        *(u8_ptr for _ in range(_MAX_PEERS)),
-        *(u32_ptr for _ in range(_MAX_PEERS)),
-        1,
-        0,
-        1,
-        128 * record_bytes,
-        1,
-        128,
-        1,
-        0,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.dcp_kv_gather.dedup_sender_push",
-            2,
-            key,
-            labels=(
-                "world_size",
-                "rank",
-                "record_bytes",
-                "threads",
-                "dst_offset_from_device",
-                "dst_offset_is_i64",
-                "wait_flag_from_device",
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            u64_ptr,
+            u32_ptr,
+            u32_ptr,
+            u8_ptr,
+            u64_ptr if eff_dst_i64 else u32_ptr,
+            u32_ptr,
+            *(u8_ptr for _ in range(_MAX_PEERS)),
+            *(u32_ptr for _ in range(_MAX_PEERS)),
+            1,
+            0,
+            1,
+            128 * record_bytes,
+            1,
+            128,
+            1,
+            0,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_kv_gather.dedup_sender_push",
+                2,
+                key,
+                labels=(
+                    "world_size",
+                    "rank",
+                    "record_bytes",
+                    "threads",
+                    "dst_offset_from_device",
+                    "dst_offset_is_i64",
+                    "wait_flag_from_device",
+                ),
             ),
-        ),
-    )
+        )
 
     def run(
         unique_keys_ptr: int,
@@ -1427,55 +1442,69 @@ def _get_compiled_kv_gather_dedup(
             )
         dsts = pad_ptrs(dst_ptrs, world_size, max_peers=_MAX_PEERS)
         signals = pad_ptrs(signal_ptrs, world_size, max_peers=_MAX_PEERS)
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(blocks),
-            stream=launch_stream,
-            owner="PCIe dcp_kv_gather.dedup_sender_push",
-        )
-        raw(
-            make_ptr(
-                Uint64, int(unique_keys_ptr), cute.AddressSpace.gmem, assumed_align=8
-            ),
-            make_ptr(
-                Uint32, int(rank_offsets_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32, int(unique_count_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint8, int(latent_cache_ptr), cute.AddressSpace.gmem, assumed_align=16
-            ),
-            make_ptr(
-                Uint64 if eff_dst_i64 else Uint32,
-                16 if dst_slot_offset_ptr is None else int(dst_slot_offset_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=8 if eff_dst_i64 else 4,
-            ),
-            make_ptr(
-                Uint32,
-                16 if wait_flag_ptr is None else int(wait_flag_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            *(
-                make_ptr(Uint8, ptr, cute.AddressSpace.gmem, assumed_align=16)
-                for ptr in dsts
-            ),
-            *(
-                make_ptr(Uint32, ptr, cute.AddressSpace.gmem, assumed_align=4)
-                for ptr in signals
-            ),
-            int(max_unique),
-            int(dst_slot_offset),
-            int(dst_capacity_records),
-            int(page_stride_bytes),
-            int(num_pages),
-            int(max_records_per_page),
-            int(blocks),
-            int(bool(wait_for_prior_consumer)),
-            launch_stream,
-        )
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(blocks),
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe dcp_kv_gather.dedup_sender_push",
+            )
+            raw(
+                make_ptr(
+                    Uint64,
+                    int(unique_keys_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=8,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(rank_offsets_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(unique_count_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint8,
+                    int(latent_cache_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint64 if eff_dst_i64 else Uint32,
+                    16 if dst_slot_offset_ptr is None else int(dst_slot_offset_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=8 if eff_dst_i64 else 4,
+                ),
+                make_ptr(
+                    Uint32,
+                    16 if wait_flag_ptr is None else int(wait_flag_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                *(
+                    make_ptr(Uint8, ptr, cute.AddressSpace.gmem, assumed_align=16)
+                    for ptr in dsts
+                ),
+                *(
+                    make_ptr(Uint32, ptr, cute.AddressSpace.gmem, assumed_align=4)
+                    for ptr in signals
+                ),
+                int(max_unique),
+                int(dst_slot_offset),
+                int(dst_capacity_records),
+                int(page_stride_bytes),
+                int(num_pages),
+                int(max_records_per_page),
+                int(blocks),
+                int(bool(wait_for_prior_consumer)),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 

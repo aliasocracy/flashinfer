@@ -639,7 +639,7 @@ def test_dedup_launcher_enforces_min_compute_sms_and_ast_hygiene(monkeypatch):
     monkeypatch.setattr(
         gather_cute_mod,
         "require_min_compute_sms",
-        lambda min_sms, *, stream=None, owner="": recorded_sms.append(
+        lambda min_sms, *, device=None, stream=None, owner="": recorded_sms.append(
             (int(min_sms), str(owner))
         ),
     )

@@ -16,7 +16,11 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v4_u32,
     st_global_v4_u32,
 )
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from ._cute_intrinsics import (
     graph_epoch_arrive_serialized,
     ld_relaxed_gpu_u32,
@@ -876,132 +880,139 @@ class GatherRouterTopKTP8(_DCPA2ABase):
 
 
 @program_cache
-def compile_row_route_tp8(rank, device_slot_selection, rows=4):
+def compile_row_route_tp8(rank, device_slot_selection, rows=4, *, device_index=None):
     rows = int(rows)
     launch = GatherRouterTopKTP8(rank, 512, device_slot_selection, rows=rows)
     words = _u32_ptr(16, align=4)
-    raw = compile_kernel(
-        launch,
-        words,
-        words,
-        words,
-        words,
-        _f32_ptr(16),
-        _f32_ptr(16),
-        _i32_ptr(16),
-        (_u8_ptr(16),) * 8,
-        (words,) * 8,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.row_gather_kimi_topk_tp8",
-            3,
-            (rank, device_slot_selection, rows, launch._mode),
-            labels=("rank", "device_slot_selection", "rows", "mode"),
-        ),
-    )
+    with cuda_device_context(device_index):
+        raw = compile_kernel(
+            launch,
+            words,
+            words,
+            words,
+            words,
+            _f32_ptr(16),
+            _f32_ptr(16),
+            _i32_ptr(16),
+            (_u8_ptr(16),) * 8,
+            (words,) * 8,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.row_gather_kimi_topk_tp8",
+                3,
+                (rank, device_slot_selection, rows, launch._mode),
+                labels=("rank", "device_slot_selection", "rows", "mode"),
+            ),
+        )
 
     def run(down, router, bias, latent, logits, weights, ids, stages, signals, delta):
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            rows,
-            stream=launch_stream,
-            owner="PCIe row_gather_kimi_topk_tp8",
-        )
-        raw(
-            _u32_ptr(down, align=4),
-            _u32_ptr(router, align=4),
-            _u32_ptr(latent, align=4),
-            _u32_ptr(logits, align=4),
-            _f32_ptr(bias),
-            _f32_ptr(weights),
-            _i32_ptr(ids),
-            tuple(_u8_ptr(v) for v in stages),
-            tuple(_u32_ptr(v, align=4) for v in signals),
-            delta,
-            launch_stream,
-        )
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                rows,
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe row_gather_kimi_topk_tp8",
+            )
+            raw(
+                _u32_ptr(down, align=4),
+                _u32_ptr(router, align=4),
+                _u32_ptr(latent, align=4),
+                _u32_ptr(logits, align=4),
+                _f32_ptr(bias),
+                _f32_ptr(weights),
+                _i32_ptr(ids),
+                tuple(_u8_ptr(v) for v in stages),
+                tuple(_u32_ptr(v, align=4) for v in signals),
+                delta,
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
 
 @program_cache
-def compile_row_route(rank, device_slot_selection, rows=4):
+def compile_row_route(rank, device_slot_selection, rows=4, *, device_index=None):
     rows = int(rows)
     launch = GatherRouterTopK(16, rank, 512, device_slot_selection, rows=rows)
     words = _u32_ptr(16, align=4)
-    raw = compile_kernel(
-        launch,
-        words,
-        words,
-        words,
-        words,
-        _f32_ptr(16),
-        _f32_ptr(16),
-        _i32_ptr(16),
-        (_u8_ptr(16),) * 16,
-        (words,) * 16,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.row_gather_kimi_topk",
-            14,
-            (rank, device_slot_selection, rows),
-            labels=("rank", "device_slot_selection", "rows"),
-        ),
-    )
+    with cuda_device_context(device_index):
+        raw = compile_kernel(
+            launch,
+            words,
+            words,
+            words,
+            words,
+            _f32_ptr(16),
+            _f32_ptr(16),
+            _i32_ptr(16),
+            (_u8_ptr(16),) * 16,
+            (words,) * 16,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.row_gather_kimi_topk",
+                14,
+                (rank, device_slot_selection, rows),
+                labels=("rank", "device_slot_selection", "rows"),
+            ),
+        )
 
     def run(down, router, bias, latent, logits, weights, ids, stages, signals, delta):
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            rows,
-            stream=launch_stream,
-            owner="PCIe row_gather_kimi_topk",
-        )
-        raw(
-            _u32_ptr(down, align=4),
-            _u32_ptr(router, align=4),
-            _u32_ptr(latent, align=4),
-            _u32_ptr(logits, align=4),
-            _f32_ptr(bias),
-            _f32_ptr(weights),
-            _i32_ptr(ids),
-            tuple(_u8_ptr(v) for v in stages),
-            tuple(_u32_ptr(v, align=4) for v in signals),
-            delta,
-            launch_stream,
-        )
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                rows,
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe row_gather_kimi_topk",
+            )
+            raw(
+                _u32_ptr(down, align=4),
+                _u32_ptr(router, align=4),
+                _u32_ptr(latent, align=4),
+                _u32_ptr(logits, align=4),
+                _f32_ptr(bias),
+                _f32_ptr(weights),
+                _i32_ptr(ids),
+                tuple(_u8_ptr(v) for v in stages),
+                tuple(_u32_ptr(v, align=4) for v in signals),
+                delta,
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
 
 @program_cache
-def compile_single_row_route(rank, device_slot_selection):
+def compile_single_row_route(rank, device_slot_selection, *, device_index=None):
     """Compile zero-fence LL2+2 single-row TP16 latent/router gather + Kimi TopK16."""
     launch = GatherRouterTopK(
         16, rank, 512, device_slot_selection, rows=1, write_logits=False
     )
     words = _u32_ptr(16, align=4)
-    raw = compile_kernel(
-        launch,
-        words,
-        words,
-        words,
-        words,
-        _f32_ptr(16),
-        _f32_ptr(16),
-        _i32_ptr(16),
-        (_u8_ptr(16),) * 16,
-        (words,) * 16,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.row_gather_kimi_topk",
-            15,
-            (rank, device_slot_selection, 1, False),
-            labels=("rank", "device_slot_selection", "rows", "write_logits"),
-        ),
-    )
+    with cuda_device_context(device_index):
+        raw = compile_kernel(
+            launch,
+            words,
+            words,
+            words,
+            words,
+            _f32_ptr(16),
+            _f32_ptr(16),
+            _i32_ptr(16),
+            (_u8_ptr(16),) * 16,
+            (words,) * 16,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.row_gather_kimi_topk",
+                15,
+                (rank, device_slot_selection, 1, False),
+                labels=("rank", "device_slot_selection", "rows", "write_logits"),
+            ),
+        )
 
     def run(
         local_down_ptr,
@@ -1026,31 +1037,40 @@ def compile_single_row_route(rank, device_slot_selection):
                 "compile_single_row_route requires first_packs == 28 and "
                 f"second_packs == 14, got ({int(first_packs)}, {int(second_packs)})"
             )
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            1,
-            stream=launch_stream,
-            owner="PCIe single_row_gather_kimi_topk",
-        )
-        raw(
-            _u32_ptr(local_down_ptr, align=4),
-            _u32_ptr(local_router_ptr, align=4),
-            _u32_ptr(output_down_ptr, align=4),
-            _u32_ptr(output_down_ptr, align=4),
-            _f32_ptr(correction_bias_ptr),
-            _f32_ptr(topk_weights_ptr),
-            _i32_ptr(topk_ids_ptr),
-            tuple(_u8_ptr(v) for v in staging_ptrs),
-            tuple(_u32_ptr(v, align=4) for v in signal_ptrs),
-            slot_delta_256b,
-            launch_stream,
-        )
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                1,
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe single_row_gather_kimi_topk",
+            )
+            raw(
+                _u32_ptr(local_down_ptr, align=4),
+                _u32_ptr(local_router_ptr, align=4),
+                _u32_ptr(output_down_ptr, align=4),
+                _u32_ptr(output_down_ptr, align=4),
+                _f32_ptr(correction_bias_ptr),
+                _f32_ptr(topk_weights_ptr),
+                _i32_ptr(topk_ids_ptr),
+                tuple(_u8_ptr(v) for v in staging_ptrs),
+                tuple(_u32_ptr(v, align=4) for v in signal_ptrs),
+                slot_delta_256b,
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
 
 def compile_four_row_route(
-    rank, device_slot_selection, fused, threads, rows=4, world_size=16
+    rank,
+    device_slot_selection,
+    fused,
+    threads,
+    rows=4,
+    world_size=16,
+    *,
+    device_index=None,
 ):
     """Compile the complete multi-row exchange, including selection and its visible logits."""
     rows = int(rows)
@@ -1059,32 +1079,38 @@ def compile_four_row_route(
         if threads != 512:
             raise ValueError("one warp per remote rank requires a 512-thread CTA")
         if world_size == 8:
-            return compile_row_route_tp8(rank, device_slot_selection, rows=rows)
-        return compile_row_route(rank, device_slot_selection, rows=rows)
+            return compile_row_route_tp8(
+                rank, device_slot_selection, rows=rows, device_index=device_index
+            )
+        return compile_row_route(
+            rank, device_slot_selection, rows=rows, device_index=device_index
+        )
     from ._dcp_a2a_cute import _get_compiled_all_gather_pair, _get_compiled_kimi_topk16
 
-    gather = _get_compiled_all_gather_pair(
-        world_size, rank, threads, device_slot_selection, False
-    )
-    select = _get_compiled_kimi_topk16(256)
+    with cuda_device_context(device_index):
+        gather = _get_compiled_all_gather_pair(
+            world_size, rank, threads, device_slot_selection, False
+        )
+        select = _get_compiled_kimi_topk16(256)
     first_packs = 3584 * 2 // (16 * world_size)
     second_packs = 896 * 4 // (16 * world_size)
 
     def run(down, router, bias, latent, logits, weights, ids, stages, signals, delta):
-        gather(
-            down,
-            router,
-            router,
-            latent,
-            logits,
-            logits,
-            stages,
-            signals,
-            rows,
-            first_packs,
-            second_packs,
-            delta,
-        )
-        select(logits, bias, weights, ids, rows)
+        with cuda_device_context(device_index):
+            gather(
+                down,
+                router,
+                router,
+                latent,
+                logits,
+                logits,
+                stages,
+                signals,
+                rows,
+                first_packs,
+                second_packs,
+                delta,
+            )
+            select(logits, bias, weights, ids, rows)
 
     return attach_programs(run, gather, select)

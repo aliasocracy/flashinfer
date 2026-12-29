@@ -16,7 +16,11 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import nanosleep_u32 as _nanosleep
@@ -537,7 +541,6 @@ def get_vocab_argmax_launcher(
 ) -> Callable[..., None]:
     """Return a rank-specialized launcher for TP8, TP12, or TP16."""
 
-    del device_index  # retained in the process-local cache key
     launch = _VocabArgmaxLaunch(
         world_size,
         rank,
@@ -557,24 +560,25 @@ def get_vocab_argmax_launcher(
         cute.AddressSpace.gmem,
         assumed_align=256,
     )
-    raw = b12x_compile(
-        launch,
-        *(slab_placeholder for _ in range(MAX_WORLD_SIZE)),
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
-        make_ptr(cutlass.Int64, 16, cute.AddressSpace.gmem, assumed_align=8),
-        1,
-        1,
-        1,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.vocab_argmax.bf16",
-            2,
-            cache_key,
-            labels=("world_size", "rank", "wait_nanosleep_cycles"),
-        ),
-    )
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            *(slab_placeholder for _ in range(MAX_WORLD_SIZE)),
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
+            make_ptr(cutlass.Int64, 16, cute.AddressSpace.gmem, assumed_align=8),
+            1,
+            1,
+            1,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.vocab_argmax.bf16",
+                2,
+                cache_key,
+                labels=("world_size", "rank", "wait_nanosleep_cycles"),
+            ),
+        )
 
     def run(
         slab_addresses: Sequence[int],
@@ -594,46 +598,48 @@ def get_vocab_argmax_launcher(
         padded_slabs = tuple(int(address) for address in slab_addresses) + (0,) * (
             MAX_WORLD_SIZE - world_size
         )
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(batch),
-            stream=launch_stream,
-            owner="PCIe vocab_argmax",
-        )
-        raw(
-            *(
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(batch),
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe vocab_argmax",
+            )
+            raw(
+                *(
+                    make_ptr(
+                        cutlass.Uint8,
+                        address,
+                        cute.AddressSpace.gmem,
+                        assumed_align=256,
+                    )
+                    for address in padded_slabs
+                ),
                 make_ptr(
-                    cutlass.Uint8,
-                    address,
+                    cutlass.BFloat16,
+                    base_address,
                     cute.AddressSpace.gmem,
-                    assumed_align=256,
-                )
-                for address in padded_slabs
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                base_address,
-                cute.AddressSpace.gmem,
-                assumed_align=2,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                bias_address,
-                cute.AddressSpace.gmem,
-                assumed_align=2,
-            ),
-            make_ptr(
-                cutlass.Int64,
-                output_address,
-                cute.AddressSpace.gmem,
-                assumed_align=8,
-            ),
-            local_elements,
-            base_row_stride,
-            bias_row_stride,
-            batch,
-            launch_stream,
-        )
+                    assumed_align=2,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    bias_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=2,
+                ),
+                make_ptr(
+                    cutlass.Int64,
+                    output_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=8,
+                ),
+                local_elements,
+                base_row_stride,
+                bias_row_stride,
+                batch,
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
