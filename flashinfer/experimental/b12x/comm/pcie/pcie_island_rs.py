@@ -26,7 +26,7 @@ from ._island_slab_layout import (
     island_env_flag,
     island_slab_layout_for_max_elements,
 )
-from ._cuda_ipc import CudaRTLibrary
+from ._cuda_ipc import CudaRTLibrary, cuda_runtime_device
 from .pcie_oneshot import (
     PCIeOneshotAllReduce,
     _finish_collective_runtime_setup,
@@ -186,43 +186,44 @@ class PCIeIslandRSAllReduce:
         self.slab_bytes = layout.slab_bytes
 
         self._ipc = CudaRTLibrary() if ipc is None else ipc
-        self._ipc.cudaSetDevice(self.device.index or 0)
         self._slab_ptrs: tuple[int, ...] = ()
         self._local_ptr = 0
         self._remote_ptrs: list[int] = []
-        self._closed = False
+        self._closed = True
         self._group_timing_records = None
         self._packet_transport = None
         self._mapped_peers = island_rs_peers(self.rank, self.world_size)
 
-        shared = PCIeOneshotAllReduce._allocate_shared_buffer(
-            exchange_group,
-            self.slab_bytes,
-            zero_fill=True,
-            ipc=self._ipc,
-            peer_ranks=self._mapped_peers,
-        )
-        self._local_ptr = shared.local_ptr
-        self._remote_ptrs = list(shared.remote_ptrs)
-        self._slab_ptrs = shared.peer_ptrs
+        with cuda_runtime_device(self.device, self._ipc):
+            shared = PCIeOneshotAllReduce._allocate_shared_buffer(
+                exchange_group,
+                self.slab_bytes,
+                zero_fill=True,
+                ipc=self._ipc,
+                peer_ranks=self._mapped_peers,
+            )
+            self._local_ptr = shared.local_ptr
+            self._remote_ptrs = list(shared.remote_ptrs)
+            self._slab_ptrs = shared.peer_ptrs
 
-        # The native launcher is resolved and retained by the prepared plan;
-        # construction allocates only the actual communicator-owned slabs.
-        init_error: BaseException | None = None
+            # The native launcher is resolved and retained by the prepared plan;
+            # construction allocates only the actual communicator-owned slabs.
+            init_error: BaseException | None = None
 
-        def detach_shared_ownership() -> None:
-            self._slab_ptrs = ()
-            self._remote_ptrs.clear()
-            self._local_ptr = 0
+            def detach_shared_ownership() -> None:
+                self._slab_ptrs = ()
+                self._remote_ptrs.clear()
+                self._local_ptr = 0
 
-        _finish_collective_runtime_setup(
-            owner="PCIe island reduce-scatter",
-            exchange_group=exchange_group,
-            ipc=self._ipc,
-            shared=shared,
-            local_error=init_error,
-            detach_shared_ownership=detach_shared_ownership,
-        )
+            _finish_collective_runtime_setup(
+                owner="PCIe island reduce-scatter",
+                exchange_group=exchange_group,
+                ipc=self._ipc,
+                shared=shared,
+                local_error=init_error,
+                detach_shared_ownership=detach_shared_ownership,
+            )
+        self._closed = False
 
     @property
     def mapped_peer_count(self) -> int:
@@ -626,33 +627,45 @@ class PCIeIslandRSAllReduce:
         if self._closed:
             return
         self._closed = True
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        self._group_timing_records = None
-        dist.barrier(group=self.group)
-        unmap_error: Exception | None = None
-        try:
-            self._slab_ptrs = ()
-            for ptr in self._remote_ptrs:
-                try:
-                    self._ipc.cudaIpcCloseMemHandle(ptr)
-                except Exception as exc:
-                    if unmap_error is None:
-                        unmap_error = exc
-            if unmap_error is not None:
-                raise unmap_error
-        finally:
-            self._remote_ptrs.clear()
+        with cuda_runtime_device(self.device, self._ipc):
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            self._group_timing_records = None
             dist.barrier(group=self.group)
+            unmap_error: Exception | None = None
             try:
-                if self._local_ptr:
-                    self._ipc.cudaFree(self._local_ptr)
+                self._slab_ptrs = ()
+                for ptr in self._remote_ptrs:
+                    try:
+                        self._ipc.cudaIpcCloseMemHandle(ptr)
+                    except Exception as exc:
+                        if unmap_error is None:
+                            unmap_error = exc
+                if unmap_error is not None:
+                    raise unmap_error
             finally:
-                self._local_ptr = 0
+                self._remote_ptrs.clear()
                 dist.barrier(group=self.group)
-                if self._packet_transport is not None:
-                    self._packet_transport.close()
-                    self._packet_transport = None
+                try:
+                    if self._local_ptr:
+                        self._ipc.cudaFree(self._local_ptr)
+                finally:
+                    self._local_ptr = 0
+                    dist.barrier(group=self.group)
+                    if self._packet_transport is not None:
+                        self._packet_transport.close()
+                        self._packet_transport = None
+
+    def __enter__(self) -> "PCIeIslandRSAllReduce":
+        return self
+
+    def __exit__(self, *_args) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        # Never enter distributed barriers from asymmetric interpreter
+        # teardown. Explicit/context-manager close owns coordinated release.
+        return None
 
 
 __all__ = [

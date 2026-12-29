@@ -11,7 +11,7 @@ into fixed IPC storage before reducing them.
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -21,8 +21,8 @@ from torch.distributed import ProcessGroup
 
 from b12x.preparation.types import Plan, require_prepared
 
-from ._cuda_ipc import CudaRTLibrary
-from .pcie_oneshot import _broadcast_gather_object, _normalize_device
+from ._cuda_ipc import CudaRTLibrary, cuda_runtime_device
+from .pcie_oneshot import PCIeOneshotAllReduce, _normalize_device
 
 
 ISLAND_SIZE = 4
@@ -219,41 +219,30 @@ class PCIeHierarchicalAllReduce:
         self.vectorized_bf16x2_max_elements = _vectorized_bf16x2_max_elements_from_env()
         self._layout = _make_layout(self.max_elements)
         self._ipc = ipc if ipc is not None else CudaRTLibrary()
-        self._ipc.cudaSetDevice(self.device.index or 0)
         self._slab_ptrs: tuple[int, ...] = ()
         self._local_ptr = 0
         self._remote_ptrs: list[int] = []
-        self._closed = False
+        self._closed = True
 
         slab_bytes = self._layout.bytes
-        peer_ptrs = [0] * self.world_size
-        try:
-            self._local_ptr = self._ipc.cudaMalloc(slab_bytes)
-            self._ipc.cudaMemset(self._local_ptr, 0, slab_bytes)
-            local_handle = self._ipc.cudaIpcGetMemHandleBytes(self._local_ptr)
-            handles = _broadcast_gather_object(local_handle, exchange_group)
-            peer_ptrs[self.rank] = self._local_ptr
-            for peer in _selected_peers(self.rank, self.world_size):
-                remote_ptr = self._ipc.cudaIpcOpenMemHandleBytes(handles[peer])
-                peer_ptrs[peer] = remote_ptr
-                self._remote_ptrs.append(remote_ptr)
+        with cuda_runtime_device(self.device, self._ipc):
+            shared = PCIeOneshotAllReduce._allocate_shared_buffer(
+                exchange_group,
+                slab_bytes,
+                zero_fill=True,
+                ipc=self._ipc,
+                peer_ranks=_selected_peers(self.rank, self.world_size),
+            )
             # Keep the fixed slab addresses in the captured kernel node's
             # parameter bank.  The CuTe rank specialization references only
             # this rank's mapped peers, so unmapped entries remain zero and
             # are dead at compile time.
-            self._slab_ptrs = tuple(peer_ptrs)
+            self._local_ptr = shared.local_ptr
+            self._remote_ptrs = list(shared.remote_ptrs)
+            self._slab_ptrs = shared.peer_ptrs
             # Launchers are session-owned prepared executable objects.  This
             # runtime owns only the caller-established IPC slabs.
-        except Exception:
-            for ptr in self._remote_ptrs:
-                with suppress(Exception):
-                    self._ipc.cudaIpcCloseMemHandle(ptr)
-            self._remote_ptrs.clear()
-            if self._local_ptr:
-                with suppress(Exception):
-                    self._ipc.cudaFree(self._local_ptr)
-                self._local_ptr = 0
-            raise
+        self._closed = False
 
     @property
     def mapped_peer_count(self) -> int:
@@ -381,29 +370,30 @@ class PCIeHierarchicalAllReduce:
         if self._closed:
             return
         self._closed = True
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        dist.barrier(group=self.group)
-        unmap_error: Exception | None = None
-        try:
-            self._slab_ptrs = ()
-            for ptr in self._remote_ptrs:
-                try:
-                    self._ipc.cudaIpcCloseMemHandle(ptr)
-                except Exception as exc:
-                    if unmap_error is None:
-                        unmap_error = exc
-            if unmap_error is not None:
-                raise unmap_error
-        finally:
-            self._remote_ptrs.clear()
+        with cuda_runtime_device(self.device, self._ipc):
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
             dist.barrier(group=self.group)
+            unmap_error: Exception | None = None
             try:
-                if self._local_ptr:
-                    self._ipc.cudaFree(self._local_ptr)
+                self._slab_ptrs = ()
+                for ptr in self._remote_ptrs:
+                    try:
+                        self._ipc.cudaIpcCloseMemHandle(ptr)
+                    except Exception as exc:
+                        if unmap_error is None:
+                            unmap_error = exc
+                if unmap_error is not None:
+                    raise unmap_error
             finally:
-                self._local_ptr = 0
+                self._remote_ptrs.clear()
                 dist.barrier(group=self.group)
+                try:
+                    if self._local_ptr:
+                        self._ipc.cudaFree(self._local_ptr)
+                finally:
+                    self._local_ptr = 0
+                    dist.barrier(group=self.group)
 
     def __enter__(self) -> "PCIeHierarchicalAllReduce":
         return self
