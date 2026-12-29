@@ -1533,8 +1533,8 @@ class PagedAttentionWorkspace:
                 req_to_token.stride(0),
                 req_to_token.numel(),
                 self.page_table.stride(0),
+                int(self.page_table.shape[1]),
                 PAGE_SIZE=self.page_size,
-                MAX_PAGES=int(self.page_table.shape[1]),
                 BLOCK_PAGES=_DECODE_BLOCK_PAGES,
             )
             update_regular_decode_graph_chunk_metadata(
