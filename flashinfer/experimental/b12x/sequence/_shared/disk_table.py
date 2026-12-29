@@ -112,10 +112,14 @@ class MappedHostAllocation:
 
         if self._closed:
             return
+        if self._host_pointer == 0:
+            self._closed = True
+            return
         torch.cuda.synchronize(self.device)
-        _check_cuda(cudart.cudaFreeHost(self._host_pointer)[0], "cudaFreeHost")
-        self._host_pointer = 0
-        self._closed = True
+        with torch.cuda.device(self.device):
+            _check_cuda(cudart.cudaFreeHost(self._host_pointer)[0], "cudaFreeHost")
+            self._host_pointer = 0
+            self._closed = True
 
     def __del__(self) -> None:
         if (
