@@ -28,6 +28,7 @@ from b12x._lib.intrinsics.memory import ld_global_v4_u32, st_global_v4_u32
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
     current_cuda_stream,
@@ -2515,6 +2516,18 @@ class _IslandRSLaunch:
                     index += stride
 
 
+def _validate_device_index(device_index: int) -> int:
+    if (
+        isinstance(device_index, bool)
+        or not isinstance(device_index, int)
+        or device_index < 0
+    ):
+        raise ValueError(
+            f"device_index must be a non-negative integer, got {device_index!r}"
+        )
+    return device_index
+
+
 @program_cache
 def get_island_rs_launcher(
     world_size: int,
@@ -2529,7 +2542,7 @@ def get_island_rs_launcher(
 ) -> Callable[..., None]:
     """Return the rank-specialized TP16 island reduce-scatter launcher."""
 
-    del device_index  # retained in the process-local cache key
+    device_index = _validate_device_index(device_index)
     launch = _IslandRSLaunch(
         world_size,
         rank,
@@ -2557,38 +2570,39 @@ def get_island_rs_launcher(
         cute.AddressSpace.gmem,
         assumed_align=256,
     )
-    raw = b12x_compile(
-        launch,
-        *(slab_placeholder for _ in range(_MAX_WORLD_SIZE)),
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        make_ptr(cutlass.Int64, 256, cute.AddressSpace.gmem, assumed_align=8),
-        1,
-        1,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.island_rs.bf16",
-            7,
-            cache_key,
-            labels=(
-                "world_size",
-                "rank",
-                "threads",
-                "wait_nanosleep_cycles",
-                "cross_island_rsag",
-                "local_push",
-                "cross_island_push",
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            *(slab_placeholder for _ in range(_MAX_WORLD_SIZE)),
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            make_ptr(cutlass.Int64, 256, cute.AddressSpace.gmem, assumed_align=8),
+            1,
+            1,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.island_rs.bf16",
+                7,
+                cache_key,
+                labels=(
+                    "world_size",
+                    "rank",
+                    "threads",
+                    "wait_nanosleep_cycles",
+                    "cross_island_rsag",
+                    "local_push",
+                    "cross_island_push",
+                ),
             ),
-        ),
-    )
+        )
 
     def run(
         slab_addresses: Sequence[int],
@@ -2632,49 +2646,54 @@ def get_island_rs_launcher(
                 or timing_slices < required_slices
             ):
                 raise ValueError("group timing storage does not cover the launch")
-        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
-        require_min_compute_sms(
-            int(blocks),
-            stream=launch_stream,
-            owner="PCIe island_rs",
-        )
-        raw(
-            *(
+        with cuda_device_context(device_index):
+            launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+            require_min_compute_sms(
+                int(blocks),
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe island_rs",
+            )
+            raw(
+                *(
+                    make_ptr(
+                        cutlass.Uint8,
+                        int(address),
+                        cute.AddressSpace.gmem,
+                        assumed_align=256,
+                    )
+                    for address in slab_addresses
+                ),
                 make_ptr(
-                    cutlass.Uint8,
-                    int(address),
+                    cutlass.BFloat16,
+                    input_address,
                     cute.AddressSpace.gmem,
-                    assumed_align=256,
-                )
-                for address in slab_addresses
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                input_address,
-                cute.AddressSpace.gmem,
-                assumed_align=2,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                output_address,
-                cute.AddressSpace.gmem,
-                assumed_align=2,
-            ),
-            stage_offset,
-            part_offset,
-            final_offset,
-            quarter_capacity,
-            elements,
-            blocks,
-            active_blocks,
-            make_ptr(
-                cutlass.Int64, timing_address, cute.AddressSpace.gmem, assumed_align=8
-            ),
-            timing_calls,
-            timing_blocks,
-            timing_slices,
-            launch_stream,
-        )
+                    assumed_align=2,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    output_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=2,
+                ),
+                stage_offset,
+                part_offset,
+                final_offset,
+                quarter_capacity,
+                elements,
+                blocks,
+                active_blocks,
+                make_ptr(
+                    cutlass.Int64,
+                    timing_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=8,
+                ),
+                timing_calls,
+                timing_blocks,
+                timing_slices,
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
@@ -3691,7 +3710,7 @@ def get_island_norm3584_launcher(
     active_blocks: int | None = None,
     use_full: bool | None = None,
 ) -> Callable[..., None]:
-    del device_index
+    device_index = _validate_device_index(device_index)
     default_ab = 4
     ab = min(default_ab if active_blocks is None else int(active_blocks), int(blocks))
     full = (int(rows) <= 15) if use_full is None else bool(use_full)
@@ -3699,27 +3718,28 @@ def get_island_norm3584_launcher(
     slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
     bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     i32_ph = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
-    raw = b12x_compile(
-        launch,
-        *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
-        bf_ph,
-        bf_ph,
-        bf_ph,
-        i32_ph,
-        1,
-        1,
-        1,
-        1,
-        Float32(1e-6),
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.island_v4_norm3584.bf16",
-            6,
-            (int(rank), int(rows), int(ab), bool(full)),
-            labels=("rank", "rows", "active_blocks", "use_full"),
-        ),
-    )
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            i32_ph,
+            1,
+            1,
+            1,
+            1,
+            Float32(1e-6),
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.island_v4_norm3584.bf16",
+                6,
+                (int(rank), int(rows), int(ab), bool(full)),
+                labels=("rank", "rows", "active_blocks", "use_full"),
+            ),
+        )
 
     def run(
         slab_addresses,
@@ -3735,51 +3755,53 @@ def get_island_norm3584_launcher(
         blocks,
         stream=None,
     ):
-        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
-        require_min_compute_sms(
-            int(blocks),
-            stream=launch_stream,
-            owner="PCIe island_v4_norm3584",
-        )
-        raw(
-            *(
+        with cuda_device_context(device_index):
+            launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+            require_min_compute_sms(
+                int(blocks),
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe island_v4_norm3584",
+            )
+            raw(
+                *(
+                    make_ptr(
+                        cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256
+                    )
+                    for a in slab_addresses
+                ),
                 make_ptr(
-                    cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256
-                )
-                for a in slab_addresses
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(input_address),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(weight_address),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(output_address),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Int32,
-                int(begin_address),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            int(stage_offset),
-            int(part_offset),
-            int(final_offset),
-            int(quarter_capacity),
-            Float32(float(eps)),
-            int(blocks),
-            launch_stream,
-        )
+                    cutlass.BFloat16,
+                    int(input_address),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(weight_address),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(output_address),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Int32,
+                    int(begin_address),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                int(stage_offset),
+                int(part_offset),
+                int(final_offset),
+                int(quarter_capacity),
+                Float32(float(eps)),
+                int(blocks),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
@@ -3794,38 +3816,39 @@ def get_island_resnorm7168_launcher(
     active_blocks: int | None = None,
     use_full: bool | None = None,
 ) -> Callable[..., None]:
-    del device_index
+    device_index = _validate_device_index(device_index)
     default_ab = 4 if int(rows) <= 4 else 8
     ab = min(default_ab if active_blocks is None else int(active_blocks), int(blocks))
     full = (int(rows) <= 8) if use_full is None else bool(use_full)
     launch = _IslandV4ResNorm7168Launch(rank, rows, ab, use_full=full)
     slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
     bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
-    raw = b12x_compile(
-        launch,
-        *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
-        bf_ph,
-        bf_ph,
-        bf_ph,
-        bf_ph,
-        bf_ph,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        Float32(1e-6),
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.island_v4_resnorm7168.bf16",
-            6,
-            (int(rank), int(rows), int(ab), bool(full)),
-            labels=("rank", "rows", "active_blocks", "use_full"),
-        ),
-    )
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            Float32(1e-6),
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.island_v4_resnorm7168.bf16",
+                6,
+                (int(rank), int(rows), int(ab), bool(full)),
+                labels=("rank", "rows", "active_blocks", "use_full"),
+            ),
+        )
 
     def run(
         slab_addresses,
@@ -3845,60 +3868,62 @@ def get_island_resnorm7168_launcher(
         blocks,
         stream=None,
     ):
-        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
-        require_min_compute_sms(
-            int(blocks),
-            stream=launch_stream,
-            owner="PCIe island_v4_resnorm7168",
-        )
-        raw(
-            *(
+        with cuda_device_context(device_index):
+            launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+            require_min_compute_sms(
+                int(blocks),
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe island_v4_resnorm7168",
+            )
+            raw(
+                *(
+                    make_ptr(
+                        cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256
+                    )
+                    for a in slab_addresses
+                ),
                 make_ptr(
-                    cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256
-                )
-                for a in slab_addresses
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(input_address),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(residual_address),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(weight_address),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(res_out_address),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(norm_out_address),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            int(stage_offset),
-            int(part_offset),
-            int(final_offset),
-            int(quarter_capacity),
-            int(res_stride),
-            int(res_out_stride),
-            int(norm_out_stride),
-            Float32(float(eps)),
-            int(blocks),
-            launch_stream,
-        )
+                    cutlass.BFloat16,
+                    int(input_address),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(residual_address),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(weight_address),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(res_out_address),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(norm_out_address),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                int(stage_offset),
+                int(part_offset),
+                int(final_offset),
+                int(quarter_capacity),
+                int(res_stride),
+                int(res_out_stride),
+                int(norm_out_stride),
+                Float32(float(eps)),
+                int(blocks),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
