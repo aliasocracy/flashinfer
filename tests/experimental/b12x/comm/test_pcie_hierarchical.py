@@ -411,6 +411,8 @@ def test_island_close_coordinates_ipc_teardown_and_is_idempotent(
         assert runtime._remote_ptrs == []
         events.append(("free", ptr))
 
+    from b12x.comm.pcie import pcie_oneshot as pcie_oneshot_mod
+
     monkeypatch.setattr(
         torch.cuda,
         "synchronize",
@@ -419,7 +421,12 @@ def test_island_close_coordinates_ipc_teardown_and_is_idempotent(
     monkeypatch.setattr(
         pcie_island_rs.dist,
         "barrier",
-        lambda *, group: events.append(("barrier", group)),
+        lambda *, group, device_ids=None: events.append(("barrier", group)),
+    )
+    monkeypatch.setattr(
+        pcie_oneshot_mod,
+        "_broadcast_gather_object",
+        lambda local_obj, group: [local_obj],
     )
     runtime._ipc.cudaIpcCloseMemHandle.side_effect = close_remote
     runtime._ipc.cudaFree.side_effect = free_local
@@ -427,8 +434,8 @@ def test_island_close_coordinates_ipc_teardown_and_is_idempotent(
     runtime.close()
     runtime.close()
 
-    assert events == [
-        ("synchronize", runtime.device),
+    assert events[0] == ("synchronize", runtime.device)
+    assert [ev for ev in events if ev[0] != "synchronize"] == [
         ("barrier", runtime.group),
         ("close", 101),
         ("close", 102),
@@ -437,6 +444,7 @@ def test_island_close_coordinates_ipc_teardown_and_is_idempotent(
         ("barrier", runtime.group),
     ]
     assert runtime._closed
+    assert runtime._coordinated_close_complete
     assert runtime._slab_ptrs == ()
     assert runtime._remote_ptrs == []
     assert runtime._local_ptr == 0

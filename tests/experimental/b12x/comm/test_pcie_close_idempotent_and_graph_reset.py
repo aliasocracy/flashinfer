@@ -120,6 +120,11 @@ def test_island_and_hierarchical_close_runs_all_barriers_on_ipc_error(
         "barrier",
         lambda group=None, device_ids=None: events.append("barrier"),
     )
+    monkeypatch.setattr(
+        pcie_oneshot_mod,
+        "_broadcast_gather_object",
+        lambda local_obj, group: [local_obj],
+    )
 
     ch = object.__new__(cls)
     ch._closed = False
@@ -139,14 +144,21 @@ def test_island_and_hierarchical_close_runs_all_barriers_on_ipc_error(
     with pytest.raises(RuntimeError, match=expected_msg):
         ch.close()
 
-    # All 3 teardown barriers must still run AND the second healthy remote handle
-    # (0x200) must still be unmapped before barrier #2 even when 0x100 raises.
-    assert events.count("barrier") == 3
-    first_barrier = events.index("barrier")
-    second_barrier = events.index("barrier", first_barrier + 1)
-    assert events[first_barrier + 1 : second_barrier] == ["unmap:256", "unmap:512"]
-    assert ch._remote_ptrs == []
-    assert ch._local_ptr == 0
+    # The second healthy remote handle (0x200) must still be unmapped when 0x100
+    # raises, while exported _local_ptr is retained fail-closed on unmap failure
+    # and on cudaFree failure without marking coordinated close complete.
+    assert "unmap:256" in events and "unmap:512" in events
+    assert ch._coordinated_close_complete is False
+    if fail_phase == "unmap":
+        assert events.count("barrier") == 1
+        assert "free:768" not in events
+        assert ch.mapped_peer_count == 1
+        assert ch._local_ptr == 0x300
+    else:
+        assert events.count("barrier") == 2
+        assert "free:768" in events
+        assert ch._remote_ptrs == []
+        assert ch._local_ptr == 0x300
     if has_packet_transport:
         assert "packet_close" in events
         assert ch._packet_transport is None
@@ -385,6 +397,11 @@ def test_island_rs_init_restores_cuda_device_and_supports_context_manager(
         "barrier",
         lambda group=None, device_ids=None: events.append("barrier"),
     )
+    monkeypatch.setattr(
+        pcie_oneshot_mod,
+        "_broadcast_gather_object",
+        lambda local_obj, group: [local_obj],
+    )
 
     def fake_alloc(*args, **kwargs):
         events.append(("alloc", current_device[0]))
@@ -428,10 +445,10 @@ def test_island_rs_init_restores_cuda_device_and_supports_context_manager(
 
     # Exiting the context manager ran coordinated close on device 2 and restored device 0.
     assert rt._closed is True
+    assert rt._coordinated_close_complete is True
     assert current_device[0] == 0
     assert ("close_handle", 2, 0x4000) in events
     assert ("free", 2, 0x3000) in events
-    assert events[-1] == ("set_device", 0)
 
     # __del__ must remain non-blocking and never enter dist.barrier.
     events.clear()
@@ -482,6 +499,11 @@ def test_hierarchical_and_island_close_binds_and_restores_cuda_device(
         "barrier",
         lambda group=None, device_ids=None: events.append("barrier"),
     )
+    monkeypatch.setattr(
+        pcie_oneshot_mod,
+        "_broadcast_gather_object",
+        lambda local_obj, group: [local_obj],
+    )
 
     ch = object.__new__(cls)
     ch._closed = False
@@ -504,6 +526,18 @@ def test_hierarchical_and_island_close_binds_and_restores_cuda_device(
     assert events[0] == ("set_device", 3)
     assert ("sync", 3, 3) in events
     assert ("unmap", 3, 0x100) in events
-    assert ("free", 3, 0x300) in events
-    assert events[-1] == ("set_device", 0)
-    assert events.count("barrier") == 3
+    if fail_phase == "unmap":
+        assert ("free", 3, 0x300) not in events
+        assert events.count("barrier") == 1
+        assert ch._local_ptr == 0x300
+        assert ch._coordinated_close_complete is False
+    elif fail_phase == "free":
+        assert ("free", 3, 0x300) in events
+        assert events.count("barrier") == 2
+        assert ch._local_ptr == 0x300
+        assert ch._coordinated_close_complete is False
+    else:
+        assert ("free", 3, 0x300) in events
+        assert events.count("barrier") == 3
+        assert ch._local_ptr == 0
+        assert ch._coordinated_close_complete is True
