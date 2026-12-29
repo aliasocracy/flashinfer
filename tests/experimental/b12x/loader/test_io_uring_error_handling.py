@@ -687,6 +687,8 @@ static void test_register_failure_poisons_subsequent_add(const char* source_path
   assert(reader->poisoned);
   assert(!reader->unsafe);
   assert(g_register_files_calls == 1);
+  assert(reader->plan.file_count == 0);
+  assert(reader->plan.source_count == 0);
 
   /* A second py_ple_reader_add must NOT retry io_uring_register_files on the poisoned ring. */
   g_register_files_rc = 0;
@@ -792,4 +794,167 @@ def test_ple_reader_wait_cqe_fatal_error_and_poisoned_add(tmp_path: Path) -> Non
     source_file.write_bytes(bytes(8192))
     _compile_and_run(
         tmp_path, "test_ple_wait_poison", _PLE_HARNESS_C, [str(source_file)]
+    )
+
+
+_ROW_PLAN_ROLLBACK_HARNESS_C = r"""
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define PY_SSIZE_T_MAX ((int64_t)(SIZE_MAX >> 1))
+
+typedef struct {
+  char message[512];
+} failure_t;
+
+static void system_error(failure_t* failure, const char* operation) {
+  snprintf(failure->message, sizeof(failure->message), "%s: %s", operation, strerror(errno));
+}
+
+static int harness_open_compat(const char* path, int flags) {
+  int fd = open(path, flags);
+  if (fd < 0 && errno == EINVAL && (flags & O_DIRECT)) {
+    fd = open(path, flags & ~O_DIRECT);
+  }
+  return fd;
+}
+#define open(path, flags) harness_open_compat((path), (flags))
+
+#include "_row_plan.h"
+#undef open
+
+typedef struct {
+  int next_rc;
+  const char* custom_message;
+  int calls;
+  int last_fd;
+  size_t last_file_count;
+} reg_mock_t;
+
+static int mock_register_files(ple_plan_t* plan, void* owner) {
+  reg_mock_t* m = (reg_mock_t*)owner;
+  m->calls++;
+  m->last_file_count = plan->file_count;
+  assert(plan->file_count > 0);
+  m->last_fd = plan->files[plan->file_count - 1].fd;
+  assert(m->last_fd >= 0);
+  assert(fcntl(m->last_fd, F_GETFD) >= 0);
+  if (m->custom_message) {
+    snprintf(plan->failure.message, sizeof(plan->failure.message), "%s", m->custom_message);
+  }
+  return m->next_rc;
+}
+
+static void assert_fd_closed(int fd) {
+  errno = 0;
+  assert(fcntl(fd, F_GETFD) == -1);
+  assert(errno == EBADF);
+}
+
+int main(int argc, char** argv) {
+  assert(argc == 3);
+  const char* path0 = argv[1];
+  const char* path1 = argv[2];
+
+  ple_plan_t plan;
+  memset(&plan, 0, sizeof(plan));
+  assert(ple_plan_init(&plan, 4, 8, 0, 8, 64, 0, 4) == 0);
+
+  /* 1. Failed register_files (-ENOMEM) rolls back file_count, closes fd, and allows retry
+   *    on the exact same (st_dev, st_ino) to re-invoke register_files instead of skipping it. */
+  reg_mock_t mock = {.next_rc = -ENOMEM, .custom_message = NULL, .calls = 0, .last_fd = -1};
+  int rc = ple_add_source(&plan, 0, path0, 0, false, mock_register_files, &mock);
+  assert(rc == EIO);
+  assert(mock.calls == 1);
+  assert(mock.last_file_count == 1);
+  assert(plan.file_count == 0);
+  assert(plan.source_count == 0);
+  assert_fd_closed(mock.last_fd);
+  assert(strstr(plan.failure.message, "row file registration failed:") != NULL);
+
+  /* 2. Failed register_files that populates a specific plan->failure.message (as _gds_reader.c
+   *    does for cuFileHandleRegister) preserves that message and still rolls back. */
+  plan.failure.message[0] = 0;
+  mock.next_rc = -EIO;
+  mock.custom_message = "cuFileHandleRegister (direct GDS required): mocked error";
+  rc = ple_add_source(&plan, 0, path0, 0, false, mock_register_files, &mock);
+  assert(rc == EIO);
+  assert(mock.calls == 2);
+  assert(plan.file_count == 0);
+  assert(plan.source_count == 0);
+  assert_fd_closed(mock.last_fd);
+  assert(strcmp(plan.failure.message,
+                "cuFileHandleRegister (direct GDS required): mocked error") == 0);
+
+  /* 3. INT_MIN return from register_files does not invoke signed overflow UB and rolls back. */
+  plan.failure.message[0] = 0;
+  mock.next_rc = INT_MIN;
+  mock.custom_message = NULL;
+  rc = ple_add_source(&plan, 0, path0, 0, false, mock_register_files, &mock);
+  assert(rc == EIO);
+  assert(mock.calls == 3);
+  assert(plan.file_count == 0);
+  assert_fd_closed(mock.last_fd);
+
+  /* 4. Retry on same path0 now succeeds and invokes register_files again. */
+  plan.failure.message[0] = 0;
+  mock.next_rc = 0;
+  rc = ple_add_source(&plan, 0, path0, 0, false, mock_register_files, &mock);
+  assert(rc == 0);
+  assert(mock.calls == 4);
+  assert(plan.file_count == 1);
+  assert(plan.source_count == 1);
+  int fd0 = plan.files[0].fd;
+  assert(fcntl(fd0, F_GETFD) >= 0);
+
+  /* 5. Adding distinct path1 fails register_files: file 0 stays open & intact, file 1 rolls back
+   *    and closes its fd, and subsequent retry on path1 re-invokes register_files and succeeds. */
+  mock.next_rc = -ENOMEM;
+  rc = ple_add_source(&plan, 1, path1, 0, false, mock_register_files, &mock);
+  assert(rc == EIO);
+  assert(mock.calls == 5);
+  assert(plan.file_count == 1);
+  assert(plan.source_count == 1);
+  assert(plan.files[0].fd == fd0);
+  assert(fcntl(fd0, F_GETFD) >= 0);
+  assert_fd_closed(mock.last_fd);
+
+  plan.failure.message[0] = 0;
+  mock.next_rc = 0;
+  rc = ple_add_source(&plan, 1, path1, 0, false, mock_register_files, &mock);
+  assert(rc == 0);
+  assert(mock.calls == 6);
+  assert(plan.file_count == 2);
+  assert(plan.source_count == 2);
+  int fd1 = plan.files[1].fd;
+  assert(fcntl(fd1, F_GETFD) >= 0);
+
+  ple_plan_release(&plan);
+  assert_fd_closed(fd0);
+  assert_fd_closed(fd1);
+  return 0;
+}
+"""
+
+
+def test_ple_add_source_rolls_back_on_register_files_failure(tmp_path: Path) -> None:
+    shard0 = tmp_path / "shard0.bin"
+    shard1 = tmp_path / "shard1.bin"
+    shard0.write_bytes(bytes(8192))
+    shard1.write_bytes(bytes(8192))
+    _compile_and_run(
+        tmp_path,
+        "test_row_plan_rollback",
+        _ROW_PLAN_ROLLBACK_HARNESS_C,
+        [str(shard0), str(shard1)],
     )
