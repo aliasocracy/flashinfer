@@ -105,6 +105,12 @@ def test_arm_key_and_compile_launch_spec_deduplicate_while_preserving_scratch() 
     for rows in (1, 16, 24, 32, P8_MAX_DIRECT_TOKENS):
         assert select_arm(direct_comp_128, rows) == (True, True)
 
+    # Non-RP2 modes also canonicalize rp2_stride so CompileJobs deduplicate.
+    non_rp2 = replace(spec, alphabet="e4m3", p8_input_rowpack=False)
+    assert compile_launch_spec(
+        non_rp2, P8LaunchConfig(rp2_stride=128)
+    ) == compile_launch_spec(non_rp2, P8LaunchConfig(rp2_stride=192))
+
 
 def test_direct_rp2_stride_race_halves_unique_compile_specs() -> None:
     dev = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")

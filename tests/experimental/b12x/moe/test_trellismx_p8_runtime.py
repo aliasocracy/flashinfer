@@ -37,7 +37,11 @@ from b12x._lib.compile_pool import CompileJob
 from b12x.moe._shared.kernels import trellismx_boundary_fused
 from b12x.moe._shared.kernels.trellismx_boundary_fused import fused_output_stage
 from b12x.moe._shared.p8.p8_native_kernel import _arm_key, _select_arm
-from b12x.moe._shared.p8.plan import p8_capacity_launch_rows, p8_launch_rows
+from b12x.moe._shared.p8.plan import (
+    compile_launch_spec,
+    p8_capacity_launch_rows,
+    p8_launch_rows,
+)
 from b12x.moe._shared.p8.tile_policy import select_tile
 from b12x.moe.fused_moe.trellismx_p8 import (
     P8_OPTION_ATTRIBUTES,
@@ -987,7 +991,10 @@ def test_the_attachment_declares_the_runtime_programs(cpu_layer3) -> None:
     assert entry.programs == runtime.program_declaration
     expected = (
         CompileJob.create(
-            P8_PROGRAM_FACTORY, runtime.program_spec, 17, CompileJob.DEVICE_ORDINAL
+            P8_PROGRAM_FACTORY,
+            compile_launch_spec(runtime.program_spec),
+            17,
+            CompileJob.DEVICE_ORDINAL,
         ),
     )
     assert entry.compile_jobs(17) == expected

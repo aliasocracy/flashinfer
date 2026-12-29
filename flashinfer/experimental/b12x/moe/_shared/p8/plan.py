@@ -300,8 +300,6 @@ def compile_launch_spec(
     """
 
     resolved = launch_spec(spec, config)
-    if not resolved.p8_input_rowpack:
-        return resolved
     canonical_stride = default_rp2_stride(P8_MAX_DIRECT_TOKENS * int(resolved.topk))
     return replace(resolved, rp2_stride=canonical_stride)
 
