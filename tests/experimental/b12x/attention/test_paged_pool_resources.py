@@ -81,7 +81,7 @@ def test_capture_rebinds_only_constant_resources(monkeypatch, resource_kind):
     )
     first = state.bind(k_cache=first_key, v_cache=first_value)
     resources = first.scratch._prepared_plane_tma_descs
-    monkeypatch.setattr(_preparation, "_capturing", lambda: True)
+    monkeypatch.setattr(_preparation, "_capturing", lambda *_args: True)
     monkeypatch.setattr(
         _preparation,
         "materialize_paged_resources",
@@ -115,7 +115,7 @@ def test_constant_resource_layout_does_not_hide_sink_conversion(monkeypatch):
     key, value = (torch.empty((2, 128, 2, 64), dtype=torch.bfloat16) for _ in range(2))
     state.bind(k_cache=key, v_cache=value)
     scratch.options["attention_sink_bias"] = torch.ones(4, dtype=torch.bfloat16)
-    monkeypatch.setattr(_preparation, "_capturing", lambda: True)
+    monkeypatch.setattr(_preparation, "_capturing", lambda *_args: True)
     with pytest.raises(ValueError, match="resources cannot be created during CUDA"):
         state.bind(_preparing=False, k_cache=key.clone(), v_cache=value.clone())
 
@@ -198,7 +198,7 @@ def test_storage_key_tracks_optional_layouts_and_kv_geometry(monkeypatch):
     )
 
     # 5. Fresh identical-geometry view over the same live storage hits cache cleanly in capture.
-    monkeypatch.setattr(_preparation, "_capturing", lambda: True)
+    monkeypatch.setattr(_preparation, "_capturing", lambda *_args: True)
     b5 = state.bind(_preparing=False, k_cache=backing_k[:2], v_cache=backing_v[:2])
     assert len(calls) == 4
     assert b5.scratch._prepared_plane_tma_descs is b4.scratch._prepared_plane_tma_descs
@@ -250,7 +250,7 @@ def test_storage_key_reuses_cache_across_dynamic_nonconverting_optional_shapes(
     scratch.options["k_descale"] = torch.ones(8, dtype=torch.float32)
     scratch.options["v_descale"] = torch.ones(8, dtype=torch.float32)
     scratch.options["attention_sink_bias"] = torch.ones((6, 4), dtype=torch.float32)
-    monkeypatch.setattr(_preparation, "_capturing", lambda: True)
+    monkeypatch.setattr(_preparation, "_capturing", lambda *_args: True)
     second = state.bind(_preparing=False, k_cache=k_cache, v_cache=v_cache)
     assert calls == 1
     assert len(state.resources) == 1

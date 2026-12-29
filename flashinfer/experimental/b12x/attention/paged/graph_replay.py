@@ -11,6 +11,7 @@ import triton.language as tl
 
 from b12x._lib.compile_plan import launch_triton
 from b12x._lib.device_constants import copy_to_device_constant
+from b12x._lib.utils.device import cuda_device_context
 
 _DECODE_BLOCK_CHUNKS = 128
 _DECODE_BLOCK_PAGES = 128
@@ -28,6 +29,15 @@ def _block_batch(batch: int) -> int:
     return max(_MIN_BLOCK_BATCH, int(triton.next_power_of_2(int(batch))))
 
 
+def _launch_device(args: Sequence[object]) -> torch.device | None:
+    """Return the first tensor device among Triton launch arguments, if any."""
+    for arg in args:
+        device = getattr(arg, "device", None)
+        if device is not None:
+            return device
+    return None
+
+
 def _metadata_launch(
     kernel: object,
     key: str,
@@ -35,19 +45,23 @@ def _metadata_launch(
     grid: tuple[int, ...],
     args: tuple[object, ...],
     constexprs: dict[str, object],
+    *,
+    device: torch.device | int | str | None = None,
 ) -> object:
     """Launch a resident replay kernel or resolve its exact Triton program."""
-    if prepared is not None:
-        try:
-            compiled = prepared[key]
-        except KeyError:
-            raise RuntimeError(
-                f"prepared graph replay metadata is missing {key!r}"
-            ) from None
-        # CompiledKernel takes runtime arguments only.  Its grid ABI is always
-        # three-dimensional even when the Triton source uses fewer axes.
-        return compiled[tuple((*grid, 1, 1)[:3])](*args)
-    return launch_triton(kernel, grid, *args, **constexprs)
+    target_device = _launch_device(args) if device is None else device
+    with cuda_device_context(target_device):
+        if prepared is not None:
+            try:
+                compiled = prepared[key]
+            except KeyError:
+                raise RuntimeError(
+                    f"prepared graph replay metadata is missing {key!r}"
+                ) from None
+            # CompiledKernel takes runtime arguments only.  Its grid ABI is always
+            # three-dimensional even when the Triton source uses fewer axes.
+            return compiled[tuple((*grid, 1, 1)[:3])](*args)
+        return launch_triton(kernel, grid, *args, **constexprs)
 
 
 @triton.jit(
@@ -1279,28 +1293,31 @@ def stage_decode_cuda_graph_metadata(
             raise ValueError("swa_index_mapping must be non-empty")
 
     page_blocks = triton.cdiv(max_pages, _DECODE_BLOCK_PAGES)
-    stage_decode_cuda_graph_metadata_triton[(bs, page_blocks)](
-        req_to_token,
-        req_pool_indices,
-        seq_lens,
-        cache_seqlens,
-        cu_seqlens_q,
-        page_table,
-        page_table if swa_page_table is None else swa_page_table,
-        req_to_token if swa_index_mapping is None else swa_index_mapping,
-        req_to_token.stride(0),
-        req_to_token.numel(),
-        page_table.stride(0),
-        page_table.stride(0) if swa_page_table is None else swa_page_table.stride(0),
-        req_pool_indices.stride(0),
-        seq_lens.stride(0),
-        1 if swa_index_mapping is None else swa_index_mapping.numel(),
-        bs,
-        max_pages,
-        PAGE_SIZE=page_size,
-        HAS_SWA=has_swa,
-        BLOCK_PAGES=_DECODE_BLOCK_PAGES,
-    )
+    with cuda_device_context(device):
+        stage_decode_cuda_graph_metadata_triton[(bs, page_blocks)](
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
+            cache_seqlens,
+            cu_seqlens_q,
+            page_table,
+            page_table if swa_page_table is None else swa_page_table,
+            req_to_token if swa_index_mapping is None else swa_index_mapping,
+            req_to_token.stride(0),
+            req_to_token.numel(),
+            page_table.stride(0),
+            page_table.stride(0)
+            if swa_page_table is None
+            else swa_page_table.stride(0),
+            req_pool_indices.stride(0),
+            seq_lens.stride(0),
+            1 if swa_index_mapping is None else swa_index_mapping.numel(),
+            bs,
+            max_pages,
+            PAGE_SIZE=page_size,
+            HAS_SWA=has_swa,
+            BLOCK_PAGES=_DECODE_BLOCK_PAGES,
+        )
 
 
 def patch_decode_cuda_graph_current_pages(
@@ -1360,27 +1377,30 @@ def patch_decode_cuda_graph_current_pages(
                 raise ValueError("swa_index_mapping must be non-empty")
 
     page_blocks = triton.cdiv(max_pages, _DECODE_BLOCK_PAGES)
-    patch_decode_cuda_graph_current_pages_triton[(bs, page_blocks)](
-        cache_seqlens,
-        page_table,
-        page_table if swa_page_table is None else swa_page_table,
-        out_cache_loc,
-        out_cache_loc if out_cache_loc_swa is None else out_cache_loc_swa,
-        page_table if swa_index_mapping is None else swa_index_mapping,
-        page_table.stride(0),
-        page_table.stride(0) if swa_page_table is None else swa_page_table.stride(0),
-        out_cache_loc.stride(0),
-        out_cache_loc.stride(0)
-        if out_cache_loc_swa is None
-        else out_cache_loc_swa.stride(0),
-        1 if swa_index_mapping is None else swa_index_mapping.numel(),
-        max_pages,
-        PAGE_SIZE=page_size,
-        FILL_VALUE=int(fill_value),
-        HAS_SWA=has_swa,
-        HAS_OUT_CACHE_LOC_SWA=has_out_cache_loc_swa,
-        BLOCK_PAGES=_DECODE_BLOCK_PAGES,
-    )
+    with cuda_device_context(device):
+        patch_decode_cuda_graph_current_pages_triton[(bs, page_blocks)](
+            cache_seqlens,
+            page_table,
+            page_table if swa_page_table is None else swa_page_table,
+            out_cache_loc,
+            out_cache_loc if out_cache_loc_swa is None else out_cache_loc_swa,
+            page_table if swa_index_mapping is None else swa_index_mapping,
+            page_table.stride(0),
+            page_table.stride(0)
+            if swa_page_table is None
+            else swa_page_table.stride(0),
+            out_cache_loc.stride(0),
+            out_cache_loc.stride(0)
+            if out_cache_loc_swa is None
+            else out_cache_loc_swa.stride(0),
+            1 if swa_index_mapping is None else swa_index_mapping.numel(),
+            max_pages,
+            PAGE_SIZE=page_size,
+            FILL_VALUE=int(fill_value),
+            HAS_SWA=has_swa,
+            HAS_OUT_CACHE_LOC_SWA=has_out_cache_loc_swa,
+            BLOCK_PAGES=_DECODE_BLOCK_PAGES,
+        )
 
 
 def update_decode_graph_chunk_metadata_fused(
@@ -1591,17 +1611,18 @@ def update_decode_graph_replay_metadata(
         )
 
     page_blocks = triton.cdiv(int(page_table.shape[1]), _DECODE_BLOCK_PAGES)
-    build_decode_graph_page_table_full_triton[(bs, page_blocks)](
-        req_to_token,
-        req_pool_indices,
-        page_table,
-        req_to_token.stride(0),
-        req_to_token.numel(),
-        page_table.stride(0),
-        int(page_table.shape[1]),
-        PAGE_SIZE=page_size,
-        BLOCK_PAGES=_DECODE_BLOCK_PAGES,
-    )
+    with cuda_device_context(page_table.device):
+        build_decode_graph_page_table_full_triton[(bs, page_blocks)](
+            req_to_token,
+            req_pool_indices,
+            page_table,
+            req_to_token.stride(0),
+            req_to_token.numel(),
+            page_table.stride(0),
+            int(page_table.shape[1]),
+            PAGE_SIZE=page_size,
+            BLOCK_PAGES=_DECODE_BLOCK_PAGES,
+        )
 
     update_decode_graph_chunk_metadata_fused(
         cache_seqlens=cache_seqlens,
@@ -1778,17 +1799,18 @@ def update_msa_decode_graph_replay_metadata(
         raise ValueError("req_pool_indices shape must match cache_seqlens batch")
 
     page_blocks = triton.cdiv(int(page_table.shape[1]), _DECODE_BLOCK_PAGES)
-    build_decode_graph_page_table_full_triton[(bs, page_blocks)](
-        req_to_token,
-        req_pool_indices,
-        page_table,
-        req_to_token.stride(0),
-        req_to_token.numel(),
-        page_table.stride(0),
-        int(page_table.shape[1]),
-        PAGE_SIZE=page_size,
-        BLOCK_PAGES=_DECODE_BLOCK_PAGES,
-    )
+    with cuda_device_context(page_table.device):
+        build_decode_graph_page_table_full_triton[(bs, page_blocks)](
+            req_to_token,
+            req_pool_indices,
+            page_table,
+            req_to_token.stride(0),
+            req_to_token.numel(),
+            page_table.stride(0),
+            int(page_table.shape[1]),
+            PAGE_SIZE=page_size,
+            BLOCK_PAGES=_DECODE_BLOCK_PAGES,
+        )
     update_msa_decode_graph_chunk_metadata(
         cache_seqlens=cache_seqlens,
         request_indices=request_indices,
@@ -1839,17 +1861,18 @@ def update_regular_decode_graph_replay_metadata(
         raise ValueError("req_pool_indices shape must match cache_seqlens batch")
 
     page_blocks = triton.cdiv(int(page_table.shape[1]), _DECODE_BLOCK_PAGES)
-    build_decode_graph_page_table_full_triton[(bs, page_blocks)](
-        req_to_token,
-        req_pool_indices,
-        page_table,
-        req_to_token.stride(0),
-        req_to_token.numel(),
-        page_table.stride(0),
-        int(page_table.shape[1]),
-        PAGE_SIZE=page_size,
-        BLOCK_PAGES=_DECODE_BLOCK_PAGES,
-    )
+    with cuda_device_context(page_table.device):
+        build_decode_graph_page_table_full_triton[(bs, page_blocks)](
+            req_to_token,
+            req_pool_indices,
+            page_table,
+            req_to_token.stride(0),
+            req_to_token.numel(),
+            page_table.stride(0),
+            int(page_table.shape[1]),
+            PAGE_SIZE=page_size,
+            BLOCK_PAGES=_DECODE_BLOCK_PAGES,
+        )
 
     update_regular_decode_graph_chunk_metadata_from_lut(
         cache_seqlens=cache_seqlens,
@@ -2446,7 +2469,8 @@ def compile_graph_replay(binding: object) -> Mapping[str, object]:
         args: tuple[object, ...],
         **constexprs: object,
     ) -> None:
-        programs[key] = launch_triton(kernel, grid, *args, **constexprs)
+        with cuda_device_context(_launch_device(args)):
+            programs[key] = launch_triton(kernel, grid, *args, **constexprs)
 
     if getattr(plan, "msa_union_tile", False):
         q2k_indices = binding.q2k_indices

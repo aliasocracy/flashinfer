@@ -20,7 +20,7 @@ from b12x._lib.compiler import (
     launch as b12x_launch,
     run_compiled,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x._lib.compile_plan import attach_programs, compile_only_launches_enabled
 from b12x._lib.device_constants import allocate_constant, copy_to_device_constant
 from ._controls import paged_control, paged_controls, snapshot_paged_controls
@@ -792,54 +792,55 @@ def _capture_decode_graph_replay_metadata_if_needed(
     scratch_device = getattr(scratch, "device", None)
     if scratch_device is not None and torch.device(scratch_device).type != "cuda":
         return
-    if not torch.cuda.is_current_stream_capturing():
-        return
-    if not (
-        getattr(scratch, "use_cuda_graph", False)
-        and getattr(scratch, "mode", None) == "decode"
-    ):
-        return
-    if getattr(scratch, "_plan", None) is None:
-        raise RuntimeError(
-            "decode CUDA graph capture requires "
-            "prepare_decode_graph_replay_state before capture"
+    with cuda_device_context(scratch_device):
+        if not torch.cuda.is_current_stream_capturing():
+            return
+        if not (
+            getattr(scratch, "use_cuda_graph", False)
+            and getattr(scratch, "mode", None) == "decode"
+        ):
+            return
+        if getattr(scratch, "_plan", None) is None:
+            raise RuntimeError(
+                "decode CUDA graph capture requires "
+                "prepare_decode_graph_replay_state before capture"
+            )
+        owner_scratch_plan = getattr(scratch, "_owner_scratch_plan", None)
+        if owner_scratch_plan is not None and not getattr(
+            scratch, "_caller_owned_replay_metadata", False
+        ):
+            # ``Plan.bind()`` may have run before capture.  In that case the graph
+            # first sees the Plan-owned schedule addresses here, in ``run()``, and
+            # the owner must be pinned before a later prepare can replace them.
+            owner_scratch_plan._mark_decode_graph_replay_state_captured(
+                getattr(scratch, "_plan_metadata_cache", None)
+            )
+        if analytic_device_schedule:
+            # This specialization derives its active split count and balanced
+            # chunk ranges directly from the persistent device cache-length
+            # tensor.  Capturing the generic metadata updater would add a launch
+            # without contributing any state consumed by the forward or merge.
+            return
+        if getattr(scratch, "_decode_graph_chunk_pages_lut", None) is None:
+            raise RuntimeError(
+                "decode CUDA graph capture requires "
+                "prepare_decode_graph_replay_state before capture"
+            )
+        update_metadata = getattr(
+            scratch,
+            "update_decode_graph_replay_metadata_from_runtime_cache_seqlens",
+            None,
         )
-    owner_scratch_plan = getattr(scratch, "_owner_scratch_plan", None)
-    if owner_scratch_plan is not None and not getattr(
-        scratch, "_caller_owned_replay_metadata", False
-    ):
-        # ``Plan.bind()`` may have run before capture.  In that case the graph
-        # first sees the Plan-owned schedule addresses here, in ``run()``, and
-        # the owner must be pinned before a later prepare can replace them.
-        owner_scratch_plan._mark_decode_graph_replay_state_captured(
-            getattr(scratch, "_plan_metadata_cache", None)
-        )
-    if analytic_device_schedule:
-        # This specialization derives its active split count and balanced
-        # chunk ranges directly from the persistent device cache-length
-        # tensor.  Capturing the generic metadata updater would add a launch
-        # without contributing any state consumed by the forward or merge.
-        return
-    if getattr(scratch, "_decode_graph_chunk_pages_lut", None) is None:
-        raise RuntimeError(
-            "decode CUDA graph capture requires "
-            "prepare_decode_graph_replay_state before capture"
-        )
-    update_metadata = getattr(
-        scratch,
-        "update_decode_graph_replay_metadata_from_runtime_cache_seqlens",
-        None,
-    )
-    if update_metadata is None:
-        raise RuntimeError(
-            "decode CUDA graph scratch does not expose a replay metadata updater"
-        )
-    # Capture one device updater for every forward invocation.  The lifetime
-    # flag below records that fixed addresses escaped into at least one graph;
-    # it must not suppress the updater when the same prepared state is captured
-    # into a second graph.
-    update_metadata()
-    scratch._decode_graph_metadata_captured_in_graph = True
+        if update_metadata is None:
+            raise RuntimeError(
+                "decode CUDA graph scratch does not expose a replay metadata updater"
+            )
+        # Capture one device updater for every forward invocation.  The lifetime
+        # flag below records that fixed addresses escaped into at least one graph;
+        # it must not suppress the updater when the same prepared state is captured
+        # into a second graph.
+        update_metadata()
+        scratch._decode_graph_metadata_captured_in_graph = True
 
 
 def paged_attention_forward(
@@ -860,20 +861,7 @@ def paged_attention_forward(
     _launchers: _PagedLaunchers | None = None,
     _collect_launchers: _PagedLaunchers | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    (
-        q,
-        k_cache,
-        v_cache,
-        workspace,
-        output,
-        q2k_indices,
-        k_descale,
-        v_descale,
-        attention_sink_bias,
-        relative_attention_bias,
-        relative_bias_factors,
-        relative_bias_projection,
-    ) = _resolve_paged_attention_binding(
+    resolved = _resolve_paged_attention_binding(
         binding=binding,
         q=q,
         k_cache=k_cache,
@@ -887,6 +875,35 @@ def paged_attention_forward(
         relative_bias_factors=relative_bias_factors,
         relative_bias_projection=relative_bias_projection,
     )
+    with cuda_device_context(getattr(resolved[0], "device", None)):
+        return _paged_attention_forward_impl(
+            *resolved,
+            binding=binding,
+            _compile_only=_compile_only,
+            _launchers=_launchers,
+            _collect_launchers=_collect_launchers,
+        )
+
+
+def _paged_attention_forward_impl(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    workspace: object,
+    output: torch.Tensor,
+    q2k_indices: torch.Tensor | None,
+    k_descale: torch.Tensor | None,
+    v_descale: torch.Tensor | None,
+    attention_sink_bias: torch.Tensor | None,
+    relative_attention_bias: torch.Tensor | None,
+    relative_bias_factors: torch.Tensor | None,
+    relative_bias_projection: torch.Tensor | None,
+    *,
+    binding=None,
+    _compile_only: bool = False,
+    _launchers: _PagedLaunchers | None = None,
+    _collect_launchers: _PagedLaunchers | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     plan = workspace.plan
     page_table = workspace.page_table
     cache_seqlens = workspace.cache_seqlens

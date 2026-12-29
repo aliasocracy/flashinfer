@@ -18,6 +18,7 @@ import torch
 
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compile_plan import load_programs, program_keys
+from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation import (
     DetectedDevice,
     DeviceIdentity,
@@ -71,12 +72,13 @@ _OPERANDS = (
 )
 
 
-def _capturing() -> bool:
+def _capturing(device: torch.device | int | str | None = None) -> bool:
     """Report stream capture without assuming a usable CUDA context."""
     if not torch.cuda.is_available():
         return False
     try:
-        return bool(torch.cuda.is_current_stream_capturing())
+        with cuda_device_context(device):
+            return bool(torch.cuda.is_current_stream_capturing())
     except RuntimeError:
         return False
 
@@ -538,7 +540,7 @@ class _PagedState:
         if resources is None:
             # Materialize outside capture, including any address-dependent TMA
             # descriptors or mutable scale/sink conversion destinations.
-            if not _preparing and _capturing():
+            if not _preparing and _capturing(binding.k_cache.device):
                 raise ValueError(
                     "a paged KV pool's resources cannot be created during CUDA "
                     "graph capture"
