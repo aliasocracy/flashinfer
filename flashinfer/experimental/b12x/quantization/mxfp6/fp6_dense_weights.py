@@ -355,7 +355,9 @@ def _quantize_matrix_fp6_bytes_small_m(
     )
 
     m, k = mat_bf16.shape
-    launch = compile_bf16_to_fp6_small_m(m, k, fmt=fmt, per_row=per_row)
+    launch = compile_bf16_to_fp6_small_m(
+        m, k, fmt=fmt, per_row=per_row, device=mat_bf16.device
+    )
     # The persistent stream-local scratch is safe because the kernel overwrites
     # every real row and the GEMM consumes the result before return, so the
     # buffers are safely reused across layers/steps on the compute stream.

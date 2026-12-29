@@ -37,7 +37,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
 from ._tuning import KEY_HEAD_DIM, VALUE_HEAD_DIM, _tile_geometry_valid
@@ -1388,6 +1388,11 @@ class _GdpMultiLayerCommitKernel:
 
 def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
     """Compile the GDP decode kernel and, when recovery is enabled, its commit kernels."""
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(
+            f"GDP decode ordinal must be a non-negative int, got {ordinal!r}"
+        )
+    target_device = torch.device("cuda", ordinal)
     a_type = _numeric_type(getattr(torch, query.a_dtype))
     b_type = _numeric_type(getattr(torch, query.b_dtype))
     a_log_type = _numeric_type(getattr(torch, query.a_log_dtype))
@@ -1431,39 +1436,44 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
         raise_if_kernel_resolution_frozen(
             "cute.compile", target=kernel, cache_key=cache_key
         )
-        raw_decode = b12x_compile(
-            kernel,
-            _fake_pointer(BFloat16),
-            _fake_pointer(BFloat16),
-            _fake_pointer(BFloat16),
-            _fake_pointer(a_type),
-            _fake_pointer(b_type),
-            _fake_pointer(a_log_type),
-            _fake_pointer(dt_bias_type),
-            _fake_pointer(Float32),
-            _fake_pointer(Int32),
-            _fake_pointer(idx_type),
-            _fake_pointer(idx_type),
-            _fake_pointer(Int32),
-            _fake_pointer(BFloat16),
-            _fake_pointer(Float32),
-            _fake_pointer(Float32),
-            _fake_pointer(Float32),
-            *(Int64(1) for _ in range(12)),
-            Int32(1),
-            Float32(1.0),
-            Float32(1e-6),
-            Int32(0),
-            Float32(0.0),
-            current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdp_decode.recurrent", 3, decode_key
-            ),
-        )
+        with cuda_device_context(ordinal):
+            raw_decode = b12x_compile(
+                kernel,
+                _fake_pointer(BFloat16),
+                _fake_pointer(BFloat16),
+                _fake_pointer(BFloat16),
+                _fake_pointer(a_type),
+                _fake_pointer(b_type),
+                _fake_pointer(a_log_type),
+                _fake_pointer(dt_bias_type),
+                _fake_pointer(Float32),
+                _fake_pointer(Int32),
+                _fake_pointer(idx_type),
+                _fake_pointer(idx_type),
+                _fake_pointer(Int32),
+                _fake_pointer(BFloat16),
+                _fake_pointer(Float32),
+                _fake_pointer(Float32),
+                _fake_pointer(Float32),
+                *(Int64(1) for _ in range(12)),
+                Int32(1),
+                Float32(1.0),
+                Float32(1e-6),
+                Int32(0),
+                Float32(0.0),
+                current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key(
+                    "sequence.gdp_decode.recurrent", 3, decode_key
+                ),
+            )
 
         def launch_decode(
             binding, *, scale: float, eps: float, decay_lower_bound: float | None
         ) -> None:
+            if binding.q.device != target_device:
+                raise ValueError(
+                    f"GDP decode binding.q must be on {target_device}, got {binding.q.device}"
+                )
             has_lb = 1 if decay_lower_bound is not None else 0
             lb_val = 0.0 if decay_lower_bound is None else float(decay_lower_bound)
             a_log_ptr = (
@@ -1500,42 +1510,43 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
             decay_stride = (
                 binding.decay_cache.stride(0) if binding.decay_cache is not None else 0
             )
-            raw_decode(
-                _pointer(binding.q, BFloat16),
-                _pointer(binding.k, BFloat16),
-                _pointer(binding.v, BFloat16),
-                _pointer(binding.a, a_type),
-                _pointer(binding.b, b_type),
-                a_log_ptr,
-                dt_bias_ptr,
-                _pointer(binding.recurrent_state, Float32),
-                _pointer(binding.query_start_loc, Int32),
-                _pointer(binding.state_indices, idx_type),
-                _pointer(binding.final_state_indices, idx_type),
-                _pointer(binding.num_seqs, Int32),
-                _pointer(binding.output, BFloat16),
-                delta_ptr,
-                k_cache_ptr,
-                decay_ptr,
-                binding.q.stride(0),
-                binding.k.stride(0),
-                binding.v.stride(0),
-                binding.a.stride(0),
-                binding.b.stride(0),
-                binding.output.stride(0),
-                binding.recurrent_state.stride(0),
-                binding.state_indices.stride(0),
-                binding.final_state_indices.stride(0),
-                delta_stride,
-                k_cache_stride,
-                decay_stride,
-                binding.state_indices.shape[0],
-                float(scale),
-                float(eps),
-                has_lb,
-                lb_val,
-                current_cuda_stream(),
-            )
+            with cuda_device_context(ordinal):
+                raw_decode(
+                    _pointer(binding.q, BFloat16),
+                    _pointer(binding.k, BFloat16),
+                    _pointer(binding.v, BFloat16),
+                    _pointer(binding.a, a_type),
+                    _pointer(binding.b, b_type),
+                    a_log_ptr,
+                    dt_bias_ptr,
+                    _pointer(binding.recurrent_state, Float32),
+                    _pointer(binding.query_start_loc, Int32),
+                    _pointer(binding.state_indices, idx_type),
+                    _pointer(binding.final_state_indices, idx_type),
+                    _pointer(binding.num_seqs, Int32),
+                    _pointer(binding.output, BFloat16),
+                    delta_ptr,
+                    k_cache_ptr,
+                    decay_ptr,
+                    binding.q.stride(0),
+                    binding.k.stride(0),
+                    binding.v.stride(0),
+                    binding.a.stride(0),
+                    binding.b.stride(0),
+                    binding.output.stride(0),
+                    binding.recurrent_state.stride(0),
+                    binding.state_indices.stride(0),
+                    binding.final_state_indices.stride(0),
+                    delta_stride,
+                    k_cache_stride,
+                    decay_stride,
+                    binding.state_indices.shape[0],
+                    float(scale),
+                    float(eps),
+                    has_lb,
+                    lb_val,
+                    current_cuda_stream(),
+                )
 
         attach_programs(launch_decode, raw_decode)
         _DECODE_CACHE[cache_key] = launch_decode
@@ -1569,28 +1580,34 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
             raise_if_kernel_resolution_frozen(
                 "cute.compile", target=ckernel, cache_key=c_cache_key
             )
-            raw_commit = b12x_compile(
-                ckernel,
-                _fake_pointer(Float32),
-                _fake_pointer(Float32),
-                _fake_pointer(Float32),
-                _fake_pointer(Float32),
-                _fake_pointer(idx_type),
-                _fake_pointer(idx_type),
-                _fake_pointer(Int32),
-                _fake_pointer(idx_type),
-                _fake_pointer(Int32),
-                _fake_pointer(Int32),
-                *(Int64(1) for _ in range(7)),
-                Int32(0),
-                Int32(1),
-                current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdp_decode.commit", 3, commit_key
-                ),
-            )
+            with cuda_device_context(ordinal):
+                raw_commit = b12x_compile(
+                    ckernel,
+                    _fake_pointer(Float32),
+                    _fake_pointer(Float32),
+                    _fake_pointer(Float32),
+                    _fake_pointer(Float32),
+                    _fake_pointer(idx_type),
+                    _fake_pointer(idx_type),
+                    _fake_pointer(Int32),
+                    _fake_pointer(idx_type),
+                    _fake_pointer(Int32),
+                    _fake_pointer(Int32),
+                    *(Int64(1) for _ in range(7)),
+                    Int32(0),
+                    Int32(1),
+                    current_cuda_stream(),
+                    compile_spec=KernelCompileSpec.from_key(
+                        "sequence.gdp_decode.commit", 3, commit_key
+                    ),
+                )
 
             def launch_commit(binding) -> None:
+                if binding.recurrent_state.device != target_device:
+                    raise ValueError(
+                        f"GDP commit binding.recurrent_state must be on {target_device}, "
+                        f"got {binding.recurrent_state.device}"
+                    )
                 has_bnd = 1 if binding.boundary_state_indices is not None else 0
                 bnd_idx_ptr = (
                     _pointer(binding.boundary_state_indices, idx_type)
@@ -1607,28 +1624,29 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
                     if binding.boundary_state_indices is not None
                     else 1
                 )
-                raw_commit(
-                    _pointer(binding.recurrent_state, Float32),
-                    _pointer(binding.delta_cache, Float32),
-                    _pointer(binding.k_cache, Float32),
-                    _pointer(binding.decay_cache, Float32),
-                    _pointer(binding.source_state_indices, idx_type),
-                    _pointer(binding.final_state_indices, idx_type),
-                    _pointer(binding.accepted_lens, Int32),
-                    bnd_idx_ptr,
-                    bnd_len_ptr,
-                    _pointer(binding.num_seqs, Int32),
-                    binding.recurrent_state.stride(0),
-                    binding.delta_cache.stride(0),
-                    binding.k_cache.stride(0),
-                    binding.decay_cache.stride(0),
-                    binding.source_state_indices.stride(0),
-                    binding.final_state_indices.stride(0),
-                    bnd_stride,
-                    has_bnd,
-                    binding.batch,
-                    current_cuda_stream(),
-                )
+                with cuda_device_context(ordinal):
+                    raw_commit(
+                        _pointer(binding.recurrent_state, Float32),
+                        _pointer(binding.delta_cache, Float32),
+                        _pointer(binding.k_cache, Float32),
+                        _pointer(binding.decay_cache, Float32),
+                        _pointer(binding.source_state_indices, idx_type),
+                        _pointer(binding.final_state_indices, idx_type),
+                        _pointer(binding.accepted_lens, Int32),
+                        bnd_idx_ptr,
+                        bnd_len_ptr,
+                        _pointer(binding.num_seqs, Int32),
+                        binding.recurrent_state.stride(0),
+                        binding.delta_cache.stride(0),
+                        binding.k_cache.stride(0),
+                        binding.decay_cache.stride(0),
+                        binding.source_state_indices.stride(0),
+                        binding.final_state_indices.stride(0),
+                        bnd_stride,
+                        has_bnd,
+                        binding.batch,
+                        current_cuda_stream(),
+                    )
 
             attach_programs(launch_commit, raw_commit)
             _COMMIT_CACHE[c_cache_key] = launch_commit
@@ -1648,30 +1666,36 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
             raise_if_kernel_resolution_frozen(
                 "cute.compile", target=mkernel, cache_key=c_cache_key
             )
-            raw_multi = b12x_compile(
-                mkernel,
-                _fake_pointer(Int64),
-                _fake_pointer(Int64),
-                _fake_pointer(Float32),
-                _fake_pointer(Float32),
-                _fake_pointer(Float32),
-                _fake_pointer(idx_type),
-                _fake_pointer(idx_type),
-                _fake_pointer(Int32),
-                _fake_pointer(idx_type),
-                _fake_pointer(Int32),
-                _fake_pointer(Int32),
-                *(Int64(1) for _ in range(9)),
-                Int32(0),
-                Int32(1),
-                Int32(1),
-                current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdp_decode.multi_layer_commit", 3, commit_key
-                ),
-            )
+            with cuda_device_context(ordinal):
+                raw_multi = b12x_compile(
+                    mkernel,
+                    _fake_pointer(Int64),
+                    _fake_pointer(Int64),
+                    _fake_pointer(Float32),
+                    _fake_pointer(Float32),
+                    _fake_pointer(Float32),
+                    _fake_pointer(idx_type),
+                    _fake_pointer(idx_type),
+                    _fake_pointer(Int32),
+                    _fake_pointer(idx_type),
+                    _fake_pointer(Int32),
+                    _fake_pointer(Int32),
+                    *(Int64(1) for _ in range(9)),
+                    Int32(0),
+                    Int32(1),
+                    Int32(1),
+                    current_cuda_stream(),
+                    compile_spec=KernelCompileSpec.from_key(
+                        "sequence.gdp_decode.multi_layer_commit", 3, commit_key
+                    ),
+                )
 
             def launch_multi_commit(binding) -> None:
+                if binding.state_base_addrs.device != target_device:
+                    raise ValueError(
+                        f"GDP multi-commit binding.state_base_addrs must be on {target_device}, "
+                        f"got {binding.state_base_addrs.device}"
+                    )
                 has_bnd = 1 if binding.boundary_state_indices is not None else 0
                 bnd_idx_ptr = (
                     _pointer(binding.boundary_state_indices, idx_type)
@@ -1688,32 +1712,33 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
                     if binding.boundary_state_indices is not None
                     else 1
                 )
-                raw_multi(
-                    _pointer(binding.state_base_addrs, Int64),
-                    _pointer(binding.state_slot_strides, Int64),
-                    _pointer(binding.delta_cache, Float32),
-                    _pointer(binding.k_cache, Float32),
-                    _pointer(binding.decay_cache, Float32),
-                    _pointer(binding.source_state_indices, idx_type),
-                    _pointer(binding.final_state_indices, idx_type),
-                    _pointer(binding.accepted_lens, Int32),
-                    bnd_idx_ptr,
-                    bnd_len_ptr,
-                    _pointer(binding.num_seqs, Int32),
-                    binding.delta_cache.stride(0),
-                    binding.delta_cache.stride(1),
-                    binding.k_cache.stride(0),
-                    binding.k_cache.stride(1),
-                    binding.decay_cache.stride(0),
-                    binding.decay_cache.stride(1),
-                    binding.source_state_indices.stride(0),
-                    binding.final_state_indices.stride(0),
-                    bnd_stride,
-                    has_bnd,
-                    binding.batch,
-                    binding.layers,
-                    current_cuda_stream(),
-                )
+                with cuda_device_context(ordinal):
+                    raw_multi(
+                        _pointer(binding.state_base_addrs, Int64),
+                        _pointer(binding.state_slot_strides, Int64),
+                        _pointer(binding.delta_cache, Float32),
+                        _pointer(binding.k_cache, Float32),
+                        _pointer(binding.decay_cache, Float32),
+                        _pointer(binding.source_state_indices, idx_type),
+                        _pointer(binding.final_state_indices, idx_type),
+                        _pointer(binding.accepted_lens, Int32),
+                        bnd_idx_ptr,
+                        bnd_len_ptr,
+                        _pointer(binding.num_seqs, Int32),
+                        binding.delta_cache.stride(0),
+                        binding.delta_cache.stride(1),
+                        binding.k_cache.stride(0),
+                        binding.k_cache.stride(1),
+                        binding.decay_cache.stride(0),
+                        binding.decay_cache.stride(1),
+                        binding.source_state_indices.stride(0),
+                        binding.final_state_indices.stride(0),
+                        bnd_stride,
+                        has_bnd,
+                        binding.batch,
+                        binding.layers,
+                        current_cuda_stream(),
+                    )
 
             attach_programs(launch_multi_commit, raw_multi)
             _MULTI_COMMIT_CACHE[c_cache_key] = launch_multi_commit

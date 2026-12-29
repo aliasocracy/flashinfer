@@ -40,7 +40,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import mma_m16n8k32_f32_e4m3
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
-from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    effective_cooperative_sms,
+)
 from b12x._lib.utils.l2 import _offline_compile_ordinal, resolve_l2_cache_bytes
 from b12x.attention.dsa_indexer.contiguous_kernel import (
     _INDEX_HEAD_DIM,
@@ -2166,6 +2170,23 @@ def run_fp8_prefill_fused(
             "fp8 prefill fused indexer requires 16-byte-aligned q_fp8 storage, "
             f"got data_ptr={q_fp8.data_ptr()}"
         )
+    dev = q_fp8.device
+    if dev.type != "cuda":
+        raise ValueError(f"fp8 prefill fused indexer requires CUDA tensors, got {dev}")
+    for name, tensor in (
+        ("weights", weights),
+        ("index_k_cache", index_k_cache),
+        ("real_page_table", real_page_table),
+        ("seqlens", seqlens),
+        ("carry_pairs", carry_pairs),
+        ("out_indices", out_indices),
+        ("out_scores", out_scores),
+        ("active_width", active_width),
+    ):
+        if tensor is not None and tensor.device != dev:
+            raise ValueError(
+                f"{name} device {tensor.device} must match q_fp8 device {dev}"
+            )
 
     if weights.ndim == 3 and weights.shape[2] == 1:
         weights_2d = weights.squeeze(-1)
@@ -2334,73 +2355,74 @@ def run_fp8_prefill_fused(
 
     w_cutlass_dtype = cutlass.BFloat16 if weights_bf16 else cutlass.Float32
     w_align = 2 if weights_bf16 else 4
-    cute_args = (
-        _to_kernel_tensor(q_flat, cutlass.Uint8, assumed_align=16),
-        _to_kernel_tensor(w_flat, w_cutlass_dtype, assumed_align=w_align),
-        _to_kernel_tensor(k_flat, cutlass.Uint8, assumed_align=16),
-        _to_kernel_tensor(pt_flat, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(seq_flat, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(aw_flat, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(carry_u32, cutlass.Uint32, assumed_align=8),
-        _to_kernel_tensor(oi_flat, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(os_flat, cutlass.Float32, assumed_align=4),
-        Int32(q_rows),
-        Int32(page_table_width),
-        Int32(num_cache_pages),
-        Int64(k_cache_row_stride),
-        Int32(has_active_width),
-        Int32(num_ctas),
-        current_cuda_stream(),
-    )
+    with cuda_device_context(dev):
+        cute_args = (
+            _to_kernel_tensor(q_flat, cutlass.Uint8, assumed_align=16),
+            _to_kernel_tensor(w_flat, w_cutlass_dtype, assumed_align=w_align),
+            _to_kernel_tensor(k_flat, cutlass.Uint8, assumed_align=16),
+            _to_kernel_tensor(pt_flat, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(seq_flat, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(aw_flat, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(carry_u32, cutlass.Uint32, assumed_align=8),
+            _to_kernel_tensor(oi_flat, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(os_flat, cutlass.Float32, assumed_align=4),
+            Int32(q_rows),
+            Int32(page_table_width),
+            Int32(num_cache_pages),
+            Int64(k_cache_row_stride),
+            Int32(has_active_width),
+            Int32(num_ctas),
+            current_cuda_stream(),
+        )
 
-    if compiled_launcher is not None:
-        from b12x._lib.compiler import run_compiled
+        if compiled_launcher is not None:
+            from b12x._lib.compiler import run_compiled
 
-        run_compiled(compiled_launcher, cute_args)
-        return out_indices, out_scores
+            run_compiled(compiled_launcher, cute_args)
+            return out_indices, out_scores
 
-    kernel = _build_fp8_prefill_fused_kernel(
-        num_heads=num_heads,
-        topk=topk_val,
-        q_tile=qt,
-        carry_cap=ccap,
-        output_physical_slots=bool(output_physical_slots),
-        write_scores=write_scores,
-        weights_bf16=weights_bf16,
-    )
+        kernel = _build_fp8_prefill_fused_kernel(
+            num_heads=num_heads,
+            topk=topk_val,
+            q_tile=qt,
+            carry_cap=ccap,
+            output_physical_slots=bool(output_physical_slots),
+            write_scores=write_scores,
+            weights_bf16=weights_bf16,
+        )
 
-    key_tensors = (
-        ("q_flat", q_flat),
-        ("w_flat", w_flat),
-        ("k_flat", k_flat),
-        ("pt_flat", pt_flat),
-        ("seq_flat", seq_flat),
-        ("aw_flat", aw_flat),
-        ("carry_u32", carry_u32),
-        ("oi_flat", oi_flat),
-        ("os_flat", os_flat),
-    )
-    policy = (
-        "fp8_prefill_fused",
-        num_heads,
-        topk_val,
-        qt,
-        ccap,
-        bool(output_physical_slots),
-        write_scores,
-        weights_bf16,
-    )
-    cache_key = tuple(
-        tensor_compile_fact(name, t, dynamic_dims=(0,)) for name, t in key_tensors
-    ) + (policy,)
-    labels = tuple(name for name, _ in key_tensors) + ("policy",)
-    compile_spec = KernelCompileSpec.from_key(
-        "attention.indexer.fp8_prefill_fused", 3, cache_key, labels=labels
-    )
-    b12x_launch(
-        kernel,
-        compile_spec=compile_spec,
-        compile_args=cute_args,
-        runtime_args=cute_args,
-    )
+        key_tensors = (
+            ("q_flat", q_flat),
+            ("w_flat", w_flat),
+            ("k_flat", k_flat),
+            ("pt_flat", pt_flat),
+            ("seq_flat", seq_flat),
+            ("aw_flat", aw_flat),
+            ("carry_u32", carry_u32),
+            ("oi_flat", oi_flat),
+            ("os_flat", os_flat),
+        )
+        policy = (
+            "fp8_prefill_fused",
+            num_heads,
+            topk_val,
+            qt,
+            ccap,
+            bool(output_physical_slots),
+            write_scores,
+            weights_bf16,
+        )
+        cache_key = tuple(
+            tensor_compile_fact(name, t, dynamic_dims=(0,)) for name, t in key_tensors
+        ) + (policy,)
+        labels = tuple(name for name, _ in key_tensors) + ("policy",)
+        compile_spec = KernelCompileSpec.from_key(
+            "attention.indexer.fp8_prefill_fused", 3, cache_key, labels=labels
+        )
+        b12x_launch(
+            kernel,
+            compile_spec=compile_spec,
+            compile_args=cute_args,
+            runtime_args=cute_args,
+        )
     return out_indices, out_scores
