@@ -860,17 +860,17 @@ class RoceOneshotAllReduce:
                 device=self.device,
             )
             self._counters_u64 = self._counters[:32].view(torch.uint64)
-        host_ptr = self._region.data_ptr()
-        if host_ptr % 8 != 0 or self._region.storage_offset() % 8 != 0:
-            raise ValueError(
-                "RoCE region must be 8-byte aligned for ABI 15 64-bit control words"
-            )
-        device_ptr = self._device_pointer(host_ptr)
-        if device_ptr != host_ptr:
-            raise RuntimeError(
-                "RoCE all-reduce needs host pointers that are directly device "
-                "accessible (integrated GPU with unified addressing)"
-            )
+            host_ptr = self._region.data_ptr()
+            if host_ptr % 8 != 0 or self._region.storage_offset() % 8 != 0:
+                raise ValueError(
+                    "RoCE region must be 8-byte aligned for ABI 15 64-bit control words"
+                )
+            device_ptr = self._device_pointer(host_ptr)
+            if device_ptr != host_ptr:
+                raise RuntimeError(
+                    "RoCE all-reduce needs host pointers that are directly device "
+                    "accessible (integrated GPU with unified addressing)"
+                )
         self._recv_base = host_ptr + self._layout.recv_off
         self._flag_base = host_ptr + self._layout.flag_off
         self._send_base = host_ptr + self._layout.send_off
@@ -1039,11 +1039,20 @@ class RoceOneshotAllReduce:
         )
 
     @staticmethod
-    def _device_pointer(host_ptr: int) -> int:
+    def _device_pointer(
+        host_ptr: int,
+        device: Optional[torch.device | int | str] = None,
+    ) -> int:
         """Device address of pinned host memory (``cudaHostGetDevicePointer``)."""
         from cuda.bindings import runtime as cudart
 
-        err, ptr = cudart.cudaHostGetDevicePointer(host_ptr, 0)
+        ctx = (
+            torch.cuda.device(device)
+            if device is not None
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            err, ptr = cudart.cudaHostGetDevicePointer(host_ptr, 0)
         if err != cudart.cudaError_t.cudaSuccess:
             raise RuntimeError(f"cudaHostGetDevicePointer failed: {err}")
         return int(ptr)

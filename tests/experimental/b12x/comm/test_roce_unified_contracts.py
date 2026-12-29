@@ -193,3 +193,144 @@ def test_preparation_plan_resource_scope_wraps_prepare_resources(monkeypatch):
         ("prepare_resources", (torch.bfloat16,), True),
         ("exit_scope",),
     ]
+
+
+def test_roce_oneshot_init_and_device_pointer_scope_cuda_device(monkeypatch):
+    import sys
+    import types
+
+    from b12x.comm.roce import roce_oneshot
+
+    active_device = [0]
+    observed_devices = []
+
+    @contextmanager
+    def fake_cuda_device(device):
+        previous = active_device[0]
+        target = torch.device(device)
+        active_device[0] = target.index if target.index is not None else 0
+        try:
+            yield
+        finally:
+            active_device[0] = previous
+
+    class _FakeCudaError:
+        cudaSuccess = 0
+
+    fake_cudart = types.ModuleType("cuda.bindings.runtime")
+    fake_cudart.cudaError_t = _FakeCudaError
+
+    def fake_host_get_device_pointer(host_ptr, flags):
+        assert flags == 0
+        observed_devices.append((host_ptr, active_device[0]))
+        return (_FakeCudaError.cudaSuccess, host_ptr)
+
+    fake_cudart.cudaHostGetDevicePointer = fake_host_get_device_pointer
+    fake_bindings = types.ModuleType("cuda.bindings")
+    fake_bindings.runtime = fake_cudart
+    fake_cuda = types.ModuleType("cuda")
+    fake_cuda.bindings = fake_bindings
+
+    monkeypatch.setitem(sys.modules, "cuda", fake_cuda)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", fake_bindings)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.runtime", fake_cudart)
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(torch.cuda, "Event", lambda: object())
+
+    # Direct _device_pointer(ptr, device=...) binds the target device and restores active device.
+    assert (
+        roce_oneshot.RoceOneshotAllReduce._device_pointer(
+            0x4000, device=torch.device("cuda:3")
+        )
+        == 0x4000
+    )
+    assert observed_devices == [(0x4000, 3)]
+    assert active_device[0] == 0
+
+    # RoceOneshotAllReduce.__init__ invokes _device_pointer while torch.cuda.device(self.device)
+    # is still active, not after exiting the context manager.
+    observed_devices.clear()
+    orig_zeros = torch.zeros
+
+    def cpu_zeros(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        if kwargs.get("device") is not None:
+            kwargs["device"] = torch.device("cpu")
+        return orig_zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", cpu_zeros)
+    monkeypatch.setattr(roce_oneshot.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(roce_oneshot.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(
+        roce_oneshot,
+        "_resolve_hcas_and_gids",
+        lambda **kw: (("mlx5_0",), (3,)),
+    )
+    monkeypatch.setattr(
+        roce_oneshot,
+        "_exchange",
+        lambda item, group: [item, item],
+    )
+    monkeypatch.setattr(
+        roce_oneshot,
+        "local_endpoints",
+        lambda hcas, gids, root=None: [(("mlx5_0", 0), ("fe80::1",))],
+    )
+    monkeypatch.setattr(
+        roce_oneshot,
+        "plan_routes",
+        lambda *args, **kw: [[], [(0, 0)]],
+    )
+
+    class _FakeProxy:
+        traffic_class = 0
+
+        def __init__(self, **kw):
+            pass
+
+        def local_blob(self):
+            return b"blob"
+
+        def connect(self, blobs, routes):
+            pass
+
+        def start(self):
+            pass
+
+        def close(self):
+            pass
+
+    class _FakeLayout:
+        def __init__(self, *_args, **_kw):
+            self.total_bytes = 16384
+            self.recv_off = 0
+            self.flag_off = 4096
+            self.send_off = 8192
+            self.ctrl_off = 12288
+            self.slots = 2
+            self.flag_stride = 128
+            self.pipe_bytes = 0
+            self.max_chunks = 1
+            self.varlen_bytes = 0
+            self.varlen_max_chunks = 1
+
+    fake_backend = SimpleNamespace(
+        Proxy=_FakeProxy,
+        Layout=_FakeLayout,
+        load=lambda: SimpleNamespace(roce_abi_version=lambda: 15),
+    )
+
+    rt = roce_oneshot.RoceOneshotAllReduce(
+        exchange_group=object(),
+        device=torch.device("cuda:2"),
+        max_size=4096,
+        max_gather_bytes=4096,
+        pipe_bytes=0,
+        max_varlen_bytes=0,
+        use_env=False,
+        proxy_backend=fake_backend,
+    )
+    assert len(observed_devices) == 1
+    assert observed_devices[0] == (rt._region.data_ptr(), 2)
+    assert active_device[0] == 0
+    rt.close()
