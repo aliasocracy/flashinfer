@@ -56,7 +56,8 @@ def _gather_records(
 
 
 @triton.jit(
-    do_not_specialize_on_alignment=["peer_bases", "owners", "slots", "counts", "out"]
+    do_not_specialize=["total"],
+    do_not_specialize_on_alignment=["peer_bases", "owners", "slots", "counts", "out"],
 )
 def _gather_records_words(
     peer_bases,
@@ -64,7 +65,7 @@ def _gather_records_words(
     slots,
     counts,
     out,
-    TOTAL: tl.constexpr,
+    total,
     TOPK: tl.constexpr,
     WORLD: tl.constexpr,
     PEER_RECORDS: tl.constexpr,
@@ -72,13 +73,14 @@ def _gather_records_words(
     TILE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    total_i64 = total.to(tl.int64)
     column = tl.arange(0, BLOCK).to(tl.int64)
     col_valid = column < WORDS
     start = tl.program_id(0).to(tl.int64) * TILE
     step = tl.num_programs(0).to(tl.int64) * TILE
-    while start < TOTAL:
+    while start < total_i64:
         record = start + tl.arange(0, TILE).to(tl.int64)
-        in_bounds = record < TOTAL
+        in_bounds = record < total_i64
         row = record // TOPK
         col = record % TOPK
         owner = tl.load(owners + record, mask=in_bounds, other=-1)
@@ -152,7 +154,7 @@ def _gather_records_words_chunked(
 
 
 @triton.jit(
-    do_not_specialize=["first"],
+    do_not_specialize=["first", "rows", "capacity"],
     do_not_specialize_on_alignment=[
         "Peers",
         "Table",
@@ -172,19 +174,19 @@ def _stage_interleaved(
     Counts,
     Out,
     first,
-    ROWS: tl.constexpr,
+    rows,
     TOPK: tl.constexpr,
     WORLD: tl.constexpr,
     PAGE: tl.constexpr,
     COLUMNS: tl.constexpr,
     PEER_PAGES: tl.constexpr,
-    CAPACITY: tl.constexpr,
+    capacity,
     WORDS: tl.constexpr,
     TILE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     end = tl.maximum(tl.load(End), 0)
-    prefix = end <= CAPACITY
+    prefix = end <= capacity.to(tl.int64)
     if not prefix or first != 0:
         column = tl.arange(0, BLOCK).to(tl.int64)
         col_mask = column < WORDS
@@ -222,7 +224,7 @@ def _stage_interleaved(
                 )
                 bid += step
         else:
-            limit = ROWS * TOPK
+            limit = rows.to(tl.int64) * TOPK
             start = tl.program_id(0).to(tl.int64) * TILE
             step = tl.num_programs(0).to(tl.int64) * TILE
             while start < limit:
