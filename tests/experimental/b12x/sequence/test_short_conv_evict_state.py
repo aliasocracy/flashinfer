@@ -83,7 +83,7 @@ def _choices(
 def test_evict_state_contract_metadata_and_source_invariants() -> None:
     """Verify TuningContract versions, knob metadata, and module-local PTX helpers."""
     assert TUNING.config_schema_version == 24
-    assert TUNING.candidate_contract_version == 3
+    assert TUNING.candidate_contract_version == 4
     assert TUNING.config_fields == frozenset(
         {"backend", "block_c", "token_block", "num_warps", "evict_state"}
     )
