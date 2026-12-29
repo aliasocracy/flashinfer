@@ -428,6 +428,50 @@ def test_run_lookups_lock_order_duplicate_fallback_and_worker_drain(monkeypatch)
     assert worker_saw_active == [True]
     assert not t_a._cache.active and not t_b._cache.active and not t_c._cache.active
 
+    # 6b. Post-enqueue submit failures (CPython enqueues _WorkItem before _adjust_thread_count):
+    # (i) if a worker already started the failing submission, run_lookups drains it before exit;
+    # (ii) if the failing submission is still queued, run_lookups cancels it so later dequeue is a no-op.
+    worker_started.clear()
+    release_worker.clear()
+    worker_saw_active.clear()
+    spawned.clear()
+
+    class StartedThenFailPool:
+        def submit(self, fn, *args):
+            thread = threading.Thread(target=fn, args=args)
+            spawned.append(thread)
+            thread.start()
+            assert worker_started.wait(timeout=5.0)
+            threading.Timer(0.05, release_worker.set).start()
+            raise RuntimeError("post-enqueue worker-started failure")
+
+    monkeypatch.setattr(_impl, "_READ_POOL", StartedThenFailPool())
+    with pytest.raises(RuntimeError, match="post-enqueue worker-started failure"):
+        engram.run_lookups([b_a, b_b], [2, 2])
+    for thread in spawned:
+        thread.join(timeout=5.0)
+    assert worker_saw_active == [True]
+    assert not t_a._cache.active and not t_b._cache.active
+
+    queued_items: list[tuple] = []
+    late_read_called = [False]
+    t_b._cache.read_hook = lambda _c, _n: late_read_called.__setitem__(0, True)
+
+    class QueuedThenFailPool:
+        def submit(self, fn, *args):
+            queued_items.append((fn, args))
+            raise RuntimeError("post-enqueue queued failure")
+
+    monkeypatch.setattr(_impl, "_READ_POOL", QueuedThenFailPool())
+    with pytest.raises(RuntimeError, match="post-enqueue queued failure"):
+        engram.run_lookups([b_a, b_b], [2, 2])
+    assert len(queued_items) == 1
+    assert not t_a._cache.active and not t_b._cache.active
+    # Dequeuing the stale _WorkItem later must exit without touching the closed transaction.
+    queued_fn, queued_args = queued_items[0]
+    queued_fn(*queued_args)
+    assert not late_read_called[0]
+
     # 7. Worker read exception propagates and closes all transactions cleanly.
     monkeypatch.undo()
     monkeypatch.setitem(

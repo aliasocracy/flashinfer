@@ -442,18 +442,14 @@ def run_lookups(bindings, token_counts, *, clear_tail=True):
         for i in disk:
             caches[i]._stage_ids(bindings[i].hash_ids, counts[i] * 24)
         futures: list[Future | None] = []
-        errors: list[BaseException] = []
+        first_error: BaseException | None = None
         deferred_interrupt: BaseException | None = None
         body_ok = False
         try:
             for i in disk[1:]:
                 future: Future = Future()
                 futures.append(future)
-                try:
-                    pool.submit(_read_into, future, caches[i], counts[i] * 24)
-                except BaseException:
-                    futures.pop()
-                    raise
+                pool.submit(_read_into, future, caches[i], counts[i] * 24)
             caches[disk[0]]._read_staged(counts[disk[0]] * 24)
             body_ok = True
         finally:
@@ -470,16 +466,16 @@ def run_lookups(bindings, token_counts, *, clear_tail=True):
                             continue
                         err = f.exception()
                         futures[idx] = None
-                        if err is not None:
-                            errors.append(err)
+                        if err is not None and first_error is None:
+                            first_error = err
                     break
                 except BaseException as exc:
                     if deferred_interrupt is None:
                         deferred_interrupt = exc
             if deferred_interrupt is not None:
                 raise deferred_interrupt
-        for error in errors:
-            raise error
+        if first_error is not None:
+            raise first_error
         for b, n in zip(bindings, counts):
             lookup_op(
                 b.plan.handle,
