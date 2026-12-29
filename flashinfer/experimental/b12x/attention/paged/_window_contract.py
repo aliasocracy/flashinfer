@@ -249,7 +249,7 @@ def compile_window_stage(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "attention.window_stage",
-                3,
+                4,
                 (
                     heads,
                     dim,
