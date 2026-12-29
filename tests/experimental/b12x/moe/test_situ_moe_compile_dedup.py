@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,6 +28,11 @@ from b12x.moe.situ_moe._tuning import (
 from b12x.preparation import DeviceIdentity, PreparationSession, PreparedCall
 
 SM121_48 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+_HAS_SM120 = torch.cuda.is_available() and situ_moe.is_supported()
+_requires_sm120 = pytest.mark.skipif(
+    not _HAS_SM120,
+    reason="b12x.moe.situ_moe requires SM120/SM121 CUDA device with CUTLASS DSL",
+)
 
 
 @pytest.mark.parametrize("weight_format", ("nvfp4", "mxfp8"))
@@ -166,39 +170,41 @@ def test_situ_moe_compile_spec_keys_deduplicate_aux_and_fc_kernels_cpu(
 
     cfg = SituMoeConfig(use_decode_kernel=True, prefill_tile_m=0, fused_route_sum=False)
     compile_situ_moe.cache_clear()
-    with PreparationProgramCache().activate():
-        for m in (1, 2, 4, 5, 8, 12, 16):
-            q = SituMoeQuery(
-                weight_format="nvfp4",
-                hidden=2048,
-                intermediate=1024,
-                num_experts=64,
-                top_k=4,
-                max_tokens=m,
-                has_csf=False,
-                sm_count=48,
-            )
-            compile_situ_moe(
-                _compile_query_payload(q, cfg),
-                prep.FrozenMapping(cfg.to_dict()),
-                0,
-                True,
-            )
+    try:
+        with PreparationProgramCache().activate():
+            for m in (1, 2, 4, 5, 8, 12, 16):
+                q = SituMoeQuery(
+                    weight_format="nvfp4",
+                    hidden=2048,
+                    intermediate=1024,
+                    num_experts=64,
+                    top_k=4,
+                    max_tokens=m,
+                    has_csf=False,
+                    sm_count=48,
+                )
+                compile_situ_moe(
+                    _compile_query_payload(q, cfg),
+                    prep.FrozenMapping(cfg.to_dict()),
+                    0,
+                    True,
+                )
 
-    by_id: dict[str, set[str]] = {}
-    for kid, jkey in specs:
-        by_id.setdefault(kid, set()).add(jkey)
-    # 7 buckets -> 1 unique key for quant_fc1, quant_fc2, route_sum, small_pack;
-    # 4 unique keys (1, 2, 4, 5) for decode_fc1 and decode_fc2 (5, 8, 12, 16 share 1!).
-    assert len(by_id["moe.situ_moe.quant_nvfp4_fc1"]) == 1
-    assert len(by_id["moe.situ_moe.quant_nvfp4_fc2"]) == 1
-    assert len(by_id["moe.situ_moe.route_sum"]) == 1
-    assert len(by_id["moe.situ_moe.small_pack"]) == 1
-    assert len(by_id["moe.situ_moe.decode_fc1_nvfp4"]) == 4
-    assert len(by_id["moe.situ_moe.decode_fc2_nvfp4"]) == 4
-    # Program cache collapsed {5, 8, 12, 16} so b12x_compile was only called for 4 buckets (4 * 6 = 24).
-    assert len(specs) == 24
-    compile_situ_moe.cache_clear()
+        by_id: dict[str, set[str]] = {}
+        for kid, jkey in specs:
+            by_id.setdefault(kid, set()).add(jkey)
+        # 7 buckets -> 1 unique key for quant_fc1, quant_fc2, route_sum, small_pack;
+        # 4 unique keys (1, 2, 4, 5) for decode_fc1 and decode_fc2 (5, 8, 12, 16 share 1!).
+        assert len(by_id["moe.situ_moe.quant_nvfp4_fc1"]) == 1
+        assert len(by_id["moe.situ_moe.quant_nvfp4_fc2"]) == 1
+        assert len(by_id["moe.situ_moe.route_sum"]) == 1
+        assert len(by_id["moe.situ_moe.small_pack"]) == 1
+        assert len(by_id["moe.situ_moe.decode_fc1_nvfp4"]) == 4
+        assert len(by_id["moe.situ_moe.decode_fc2_nvfp4"]) == 4
+        # Program cache collapsed {5, 8, 12, 16} so b12x_compile was only called for 4 buckets (4 * 6 = 24).
+        assert len(specs) == 24
+    finally:
+        compile_situ_moe.cache_clear()
 
 
 class _NullCtx:
@@ -213,18 +219,20 @@ def _count_o_files(root: Path) -> int:
     return sum(1 for _ in root.rglob("*.o"))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@_requires_sm120
 @pytest.mark.parametrize("weight_format", ("nvfp4", "mxfp8"))
 def test_situ_moe_decode_shared_cubins_multi_bucket_cuda_graph_parity(
     tmp_path, monkeypatch, weight_format: str
 ) -> None:
+    from b12x._lib.compiler import clear_compile_cache
     from b12x.moe.situ_moe import prepare_mxfp8_scale
 
     cache_dir = tmp_path / f"compile_cache_{weight_format}"
     monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(cache_dir))
+    clear_compile_cache()
     compile_situ_moe.cache_clear()
 
-    device = torch.device("cuda", 0)
+    device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(123)
     hidden, inter, num_experts, top_k = 512, 256, 16, 4
     cfg = SituMoeConfig(use_decode_kernel=True, prefill_tile_m=0, fused_route_sum=False)
@@ -275,123 +283,126 @@ def test_situ_moe_decode_shared_cubins_multi_bucket_cuda_graph_parity(
         g2 = None
 
     buckets = (5, 8, 12, 16)
-    plans = []
     requests = []
     inputs = {}
-    with PreparationSession(
-        device=device, autotune=False, compile_workers=0
-    ) as session:
-        for m in buckets:
-            caps = Caps(
-                device=device,
-                weight_format=weight_format,
-                hidden=hidden,
-                intermediate=inter,
-                num_experts=num_experts,
-                top_k=top_k,
-                max_tokens=m,
-                has_csf=False,
-            )
-            plan = situ_moe.plan(caps, override=cfg)
-            x = torch.randn((m, hidden), device=device, dtype=torch.bfloat16) * 0.5
-            ids = (
-                torch.arange(m * top_k, device=device, dtype=torch.int32)
-                .remainder(num_experts)
-                .view(m, top_k)
-                .contiguous()
-            )
-            weights = torch.full(
-                (m, top_k), 1.0 / top_k, device=device, dtype=torch.float32
-            )
-            out = torch.empty_like(x)
-            (spec,) = plan.scratch_specs()
-            scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
-            inputs[m] = (plan, x, ids, weights, out, scratch)
-            requests.append(
-                plan.request(
-                    name=f"situ_{weight_format}_m{m}",
-                    prepare_call=lambda state,
-                    p=plan,
-                    x=x,
-                    ids=ids,
-                    w=weights,
-                    o=out,
-                    s=scratch: PreparedCall(
-                        run=lambda: state.run(
-                            state.bind(
-                                plan=p,
-                                x=x,
-                                ids=ids,
-                                weights=w,
-                                w13=w13,
-                                s13=s13,
-                                w2=w2,
-                                s2=s2,
-                                output=o,
-                                scratch=s,
-                                g13=g13,
-                                g2=g2,
-                            )
-                        )
-                    ),
+    try:
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=0
+        ) as session:
+            for m in buckets:
+                caps = Caps(
+                    device=device,
+                    weight_format=weight_format,
+                    hidden=hidden,
+                    intermediate=inter,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    max_tokens=m,
+                    has_csf=False,
                 )
+                plan = situ_moe.plan(caps, override=cfg)
+                x = torch.randn((m, hidden), device=device, dtype=torch.bfloat16) * 0.5
+                ids = (
+                    torch.arange(m * top_k, device=device, dtype=torch.int32)
+                    .remainder(num_experts)
+                    .view(m, top_k)
+                    .contiguous()
+                )
+                weights = torch.full(
+                    (m, top_k), 1.0 / top_k, device=device, dtype=torch.float32
+                )
+                out = torch.full_like(x, float("nan"))
+                (spec,) = plan.scratch_specs()
+                scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+                inputs[m] = (plan, x, ids, weights, out, scratch)
+                requests.append(
+                    plan.request(
+                        name=f"situ_{weight_format}_m{m}",
+                        prepare_call=lambda state,
+                        p=plan,
+                        x=x,
+                        ids=ids,
+                        w=weights,
+                        o=out,
+                        s=scratch: PreparedCall(
+                            run=lambda: state.run(
+                                state.bind(
+                                    plan=p,
+                                    x=x,
+                                    ids=ids,
+                                    weights=w,
+                                    w13=w13,
+                                    s13=s13,
+                                    w2=w2,
+                                    s2=s2,
+                                    output=o,
+                                    scratch=s,
+                                    g13=g13,
+                                    g2=g2,
+                                )
+                            )
+                        ),
+                    )
+                )
+            session.prepare(tuple(requests))
+
+            # All 4 multi-chunk buckets {5, 8, 12, 16} compile only ONE set of 6 kernels!
+            assert _count_o_files(cache_dir) == 6
+
+            # Run M=16 via CUDAGraph replay and verify every token row matches M=5..16
+            # (including routes beyond 5*top_k so small_pack cannot truncate!).
+            plan16, x16, ids16, w16, out16, scr16 = inputs[16]
+            b16 = situ_moe.bind(
+                plan16,
+                x=x16,
+                ids=ids16,
+                weights=w16,
+                w13=w13,
+                s13=s13,
+                w2=w2,
+                s2=s2,
+                output=out16,
+                scratch=scr16,
+                g13=g13,
+                g2=g2,
             )
-            plans.append(plan)
-        session.prepare(tuple(requests))
-
-        # All 4 multi-chunk buckets {5, 8, 12, 16} compile only ONE set of 6 kernels!
-        assert _count_o_files(cache_dir) == 6
-
-        # Run M=16 via CUDAGraph replay and verify every token row matches M=5..16
-        # (including routes beyond 5*top_k so small_pack cannot truncate!).
-        plan16, x16, ids16, w16, out16, scr16 = inputs[16]
-        b16 = situ_moe.bind(
-            plan16,
-            x=x16,
-            ids=ids16,
-            weights=w16,
-            w13=w13,
-            s13=s13,
-            w2=w2,
-            s2=s2,
-            output=out16,
-            scratch=scr16,
-            g13=g13,
-            g2=g2,
-        )
-        situ_moe.run(b16)
-        torch.cuda.synchronize()
-        ref16 = out16.clone()
-
-        out16.zero_()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
             situ_moe.run(b16)
-        out16.zero_()
-        g.replay()
-        torch.cuda.synchronize()
-        assert torch.isfinite(out16).all()
-        assert torch.equal(out16, ref16)
-        # Verify tail rows (tokens 5..15, routes >= 5*top_k) are non-zero (no small_pack truncation!)
-        assert out16[5:].abs().max().item() > 0.0
-        g.reset()
+            torch.cuda.synchronize()
+            ref16 = out16.clone()
 
-        # Verify M=16 prefix matches M=8 when fed identical first 8 tokens/routes.
-        plan8, _, _, _, out8, scr8 = inputs[8]
-        b8 = situ_moe.bind(
-            plan8,
-            x=x16[:8].contiguous(),
-            ids=ids16[:8].contiguous(),
-            weights=w16[:8].contiguous(),
-            w13=w13,
-            s13=s13,
-            w2=w2,
-            s2=s2,
-            output=out8,
-            scratch=scr8,
-            g13=g13,
-            g2=g2,
-        )
-        situ_moe.run(b8)
-        torch.cuda.synchronize()
-        torch.testing.assert_close(out8, out16[:8], rtol=1e-2, atol=1e-2)
+            out16.fill_(float("nan"))
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                situ_moe.run(b16)
+            out16.fill_(float("nan"))
+            g.replay()
+            torch.cuda.synchronize()
+            assert torch.isfinite(out16).all()
+            assert torch.equal(out16, ref16)
+            # Verify tail rows (tokens 5..15, routes >= 5*top_k) are non-zero (no small_pack truncation!)
+            assert out16[5:].abs().max().item() > 0.0
+            g.reset()
+
+            # Verify M=16 prefix matches M=8 when fed identical first 8 tokens/routes.
+            plan8, _, _, _, out8, scr8 = inputs[8]
+            out8.fill_(float("nan"))
+            b8 = situ_moe.bind(
+                plan8,
+                x=x16[:8].contiguous(),
+                ids=ids16[:8].contiguous(),
+                weights=w16[:8].contiguous(),
+                w13=w13,
+                s13=s13,
+                w2=w2,
+                s2=s2,
+                output=out8,
+                scratch=scr8,
+                g13=g13,
+                g2=g2,
+            )
+            situ_moe.run(b8)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(out8, out16[:8], rtol=1e-2, atol=1e-2)
+    finally:
+        clear_compile_cache()
+        compile_situ_moe.cache_clear()
