@@ -4474,11 +4474,11 @@ class PCIeDmaAllReduce:
             raise RuntimeError("cannot close PCIe DMA channel during capture")
         self._closed = True
         with cuda_runtime_device(self.device, self._ipc):
-            # Drain queued work before resetting cached eager replay graphs so
-            # graph teardown never races live kernels; _coordinated_close_channels
-            # also synchronizes before the first teardown barrier.
+            # Drain the main and auxiliary streams before resetting eager replay
+            # graphs or dropping channel-owned CUDA tensors accessed via raw
+            # data pointers on non-blocking auxiliary streams.
+            torch.cuda.synchronize(self.device)
             if self._eager_replays:
-                torch.cuda.synchronize(self.device)
                 for replays in self._eager_replays.values():
                     for _, _, graph in replays:
                         with suppress(Exception):

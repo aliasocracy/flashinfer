@@ -991,6 +991,13 @@ def test_pcie_dma_close_peer_failure_retry_completes_coordinated_protocol(
         lambda local_status, group: next(peer_statuses)(local_status),
     )
 
+    class _DropTracker:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+
+        def __del__(self) -> None:
+            events.append(("drop", self._tag))
+
     dma = object.__new__(pcie_dma_mod.PCIeDmaAllReduce)
     dma._closed = False
     dma._ipc_imports_closed = False
@@ -1008,9 +1015,9 @@ def test_pcie_dma_close_peer_failure_retry_completes_coordinated_protocol(
     dma._wait_counters_base = 0x330
     dma._wait_done_base = 0x340
     dma._scratch_u8_views = ()
-    dma._local_accum = None
-    dma._fp8_stage = None
-    dma._const_one = None
+    dma._local_accum = _DropTracker("local_accum")
+    dma._fp8_stage = _DropTracker("fp8_stage")
+    dma._const_one = _DropTracker("const_one")
     dma._owned_streams = [
         SimpleNamespace(_b12x_release=lambda: events.append("destroy_stream"))
     ]
@@ -1020,6 +1027,11 @@ def test_pcie_dma_close_peer_failure_retry_completes_coordinated_protocol(
         with pytest.raises(RuntimeError, match="group rank 1: peer close failed"):
             dma.close()
         assert current_device[0] == 0
+        # Even with _eager_replays empty, synchronize MUST precede dropping channel tensors.
+        first_sync = events.index(("sync", 2, 2))
+        assert first_sync < events.index(("drop", "local_accum"))
+        assert first_sync < events.index(("drop", "fp8_stage"))
+        assert first_sync < events.index(("drop", "const_one"))
         assert ("free", 2, 0x300) not in events
         assert dma._slab is not None
         assert dma._ipc_imports_closed is True
@@ -1032,12 +1044,16 @@ def test_pcie_dma_close_peer_failure_retry_completes_coordinated_protocol(
         assert not any(isinstance(e, tuple) and e[0] == "unmap" for e in events)
         assert ("free", 2, 0x300) in events
         assert events.count(("barrier", [2])) == 3
-        assert events.count(("sync", 2, 2)) == 1
+        assert ("sync", 2, 2) in events
         assert dma._coordinated_close_complete is True
     else:
         with pytest.raises(RuntimeError, match="group rank 1: peer export free failed"):
             dma.close()
         assert current_device[0] == 0
+        first_sync = events.index(("sync", 2, 2))
+        assert first_sync < events.index(("drop", "local_accum"))
+        assert first_sync < events.index(("drop", "fp8_stage"))
+        assert first_sync < events.index(("drop", "const_one"))
         assert dma._slab is None
         assert dma._ipc_exports_freed is True
         assert dma._owned_streams == []
@@ -1051,7 +1067,7 @@ def test_pcie_dma_close_peer_failure_retry_completes_coordinated_protocol(
         assert not any(isinstance(e, tuple) and e[0] == "unmap" for e in events)
         assert not any(isinstance(e, tuple) and e[0] == "free" for e in events)
         assert events.count(("barrier", [2])) == 3
-        assert events.count(("sync", 2, 2)) == 1
+        assert ("sync", 2, 2) in events
         assert dma._coordinated_close_complete is True
 
         # Once coordinated close completes, subsequent close() calls are no-ops.
