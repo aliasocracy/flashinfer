@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import functools
 import math
 from dataclasses import dataclass
@@ -125,20 +126,26 @@ class IsoIndexGauge:
             raise ValueError(
                 "IsoIndexGauge.GQ_nope and GK_nope must be 16-byte aligned"
             )
-        capturing = (
-            self.GQ_nope.is_cuda or self.GK_nope.is_cuda
-        ) and torch.cuda.is_current_stream_capturing()
-        if not capturing:
-            if not torch.equal(
-                self.GQ_nope.view(torch.int32),
-                self.GQ_nope.T.contiguous().view(torch.int32),
-            ):
-                raise ValueError("IsoIndexGauge.GQ_nope must be bitwise symmetric")
-            if not torch.equal(
-                self.GK_nope.view(torch.int32),
-                self.GK_nope.T.contiguous().view(torch.int32),
-            ):
-                raise ValueError("IsoIndexGauge.GK_nope must be bitwise symmetric")
+        dev_ctx = (
+            torch.cuda.device(dev0)
+            if (dev0.type == "cuda" and torch.cuda.is_available())
+            else nullcontext()
+        )
+        with dev_ctx:
+            capturing = (
+                self.GQ_nope.is_cuda or self.GK_nope.is_cuda
+            ) and torch.cuda.is_current_stream_capturing()
+            if not capturing:
+                if not torch.equal(
+                    self.GQ_nope.view(torch.int32),
+                    self.GQ_nope.T.contiguous().view(torch.int32),
+                ):
+                    raise ValueError("IsoIndexGauge.GQ_nope must be bitwise symmetric")
+                if not torch.equal(
+                    self.GK_nope.view(torch.int32),
+                    self.GK_nope.T.contiguous().view(torch.int32),
+                ):
+                    raise ValueError("IsoIndexGauge.GK_nope must be bitwise symmetric")
 
     @classmethod
     def identity(

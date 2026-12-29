@@ -38,7 +38,7 @@ from b12x._lib.compiler import compile as compile_cute
 from b12x._lib.gating import default_is_supported
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
 _THREADS = 256
@@ -693,10 +693,6 @@ class FusedMoeCombineResidualNormKernel:
                 "FakeTensor or meta inputs outside compile_only_launches(); "
                 "use b12x.moe.combine_norm.run for compiler tracing"
             )
-        if not compile_only and device.index != torch.cuda.current_device():
-            raise ValueError(
-                "select the input CUDA device before launching the MoE exit"
-            )
 
         key = (
             shared_expert is not None,
@@ -709,56 +705,64 @@ class FusedMoeCombineResidualNormKernel:
             self.fast_math,
             self.num_warps,
         )
-        ordinal = 0 if device.index is None else int(device.index)
-        cache_key = (ordinal, key)
-        capturing = (
-            False
-            if (compile_only and not torch.cuda.is_available())
-            else torch.cuda.is_current_stream_capturing()
+        ordinal = (
+            (0 if not torch.cuda.is_available() else int(torch.cuda.current_device()))
+            if device.index is None
+            else int(device.index)
         )
-        with _LOCK:
-            compiled = _CACHE.get(cache_key)
-            warmed = compiled is not None and _WARMED.get(cache_key) is compiled
-            if compiled is not None:
-                retain_program_carriers(compiled)
-        if compiled is None:
-            if not is_supported(device):
-                raise RuntimeError(
-                    "FusedMoeCombineResidualNormKernel requires SM120/SM121"
-                )
-            if capturing:
+        target_device = torch.device("cuda", ordinal)
+        cache_key = (ordinal, key)
+        with cuda_device_context(target_device):
+            capturing = (
+                False
+                if (compile_only and not torch.cuda.is_available())
+                else torch.cuda.is_current_stream_capturing()
+            )
+            with _LOCK:
+                compiled = _CACHE.get(cache_key)
+                warmed = compiled is not None and _WARMED.get(cache_key) is compiled
+                if compiled is not None:
+                    retain_program_carriers(compiled)
+            if compiled is None:
+                if not is_supported(target_device):
+                    raise RuntimeError(
+                        "FusedMoeCombineResidualNormKernel requires SM120/SM121"
+                    )
+                if capturing:
+                    raise RuntimeError(
+                        "compile and warm-run the MoE exit before graph capture"
+                    )
+                compiled = self._compile(target_device, norm_weight_dtype, key)
+            elif capturing and not warmed:
                 raise RuntimeError(
                     "compile and warm-run the MoE exit before graph capture"
                 )
-            compiled = self._compile(device, norm_weight_dtype, key)
-        elif capturing and not warmed:
-            raise RuntimeError("compile and warm-run the MoE exit before graph capture")
-        if compile_only:
-            for program in program_keys(compiled):
-                record_program(program, compiled)
-            return output
+            if compile_only:
+                for program in program_keys(compiled):
+                    record_program(program, compiled)
+                return output
 
-        shared = output if shared_expert is None else shared_expert
-        residual_tensor = output if residual is None else residual
-        weight = output if norm_weight is None else norm_weight
-        run_compiled(
-            compiled,
-            (
-                _pointer(expert_outputs, BFloat16),
-                _pointer(unpermute_indices, Int32),
-                _pointer(expert_weights, Float32),
-                _pointer(shared, BFloat16),
-                _pointer(residual_tensor, BFloat16),
-                _pointer(
-                    weight,
-                    Float32 if norm_weight_dtype == torch.float32 else BFloat16,
+            shared = output if shared_expert is None else shared_expert
+            residual_tensor = output if residual is None else residual
+            weight = output if norm_weight is None else norm_weight
+            run_compiled(
+                compiled,
+                (
+                    _pointer(expert_outputs, BFloat16),
+                    _pointer(unpermute_indices, Int32),
+                    _pointer(expert_weights, Float32),
+                    _pointer(shared, BFloat16),
+                    _pointer(residual_tensor, BFloat16),
+                    _pointer(
+                        weight,
+                        Float32 if norm_weight_dtype == torch.float32 else BFloat16,
+                    ),
+                    _pointer(output, BFloat16),
+                    Int32(int(rows)),
+                    Float64(float(eps_checked)),
+                    current_cuda_stream(),
                 ),
-                _pointer(output, BFloat16),
-                Int32(int(rows)),
-                Float64(float(eps_checked)),
-                current_cuda_stream(),
-            ),
-        )
+            )
         _bump_output_version(output)
         if not capturing:
             with _LOCK:
