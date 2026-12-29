@@ -22,7 +22,7 @@ from b12x._lib.utils.device import (
     require_min_compute_sms,
 )
 from b12x.preparation.types import Plan, require_prepared
-from ._cuda_ipc import CudaRTError, CudaRTLibrary
+from ._cuda_ipc import CudaRTError, CudaRTLibrary, cuda_runtime_device
 from ._oneshot_transports import (
     _PAYLOAD_READY_TRANSPORTS,
     _is_tagged_plain_transport,
@@ -593,6 +593,26 @@ class _OwnedSharedBuffer:
     nbytes: int = 0
 
 
+def _ipc_device_scope(device: Optional[torch.device], ipc: object):
+    if (
+        device is not None
+        and device.type == "cuda"
+        and ipc is not None
+        and hasattr(ipc, "cudaSetDevice")
+    ):
+        return cuda_runtime_device(device, ipc)
+    return nullcontext()
+
+
+def _infer_ipc_device(ipc: object) -> Optional[torch.device]:
+    if ipc is not None and hasattr(type(ipc), "cudaGetDevice"):
+        try:
+            return torch.device("cuda", int(ipc.cudaGetDevice()))
+        except Exception:
+            return None
+    return None
+
+
 @dataclass
 class _RetryableIPCExport:
     """Own a failed collective IPC setup until a coordinated retry succeeds.
@@ -613,6 +633,7 @@ class _RetryableIPCExport:
     remote_ptrs: list[int] = field(default_factory=list)
     local_cleanup: Optional[Callable[[], None]] = None
     state: str = "free"
+    device: Optional[torch.device] = None
     _registry_key: tuple[int, int] | None = None
 
     @property
@@ -663,14 +684,16 @@ class _RetryableIPCExport:
             failures: list[str] = []
 
             remaining_remote_ptrs: list[int] = []
-            for ptr in self.remote_ptrs:
-                try:
-                    self.ipc.cudaIpcCloseMemHandle(ptr)
-                except Exception as exc:
-                    remaining_remote_ptrs.append(ptr)
-                    failures.append(
-                        f"CUDA IPC import {ptr}: {type(exc).__name__}: {exc}"
-                    )
+            if self.remote_ptrs:
+                with _ipc_device_scope(self.device, self.ipc):
+                    for ptr in self.remote_ptrs:
+                        try:
+                            self.ipc.cudaIpcCloseMemHandle(ptr)
+                        except Exception as exc:
+                            remaining_remote_ptrs.append(ptr)
+                            failures.append(
+                                f"CUDA IPC import {ptr}: {type(exc).__name__}: {exc}"
+                            )
             self.remote_ptrs = remaining_remote_ptrs
 
             local_error = RuntimeError(" | ".join(failures)) if failures else None
@@ -700,12 +723,13 @@ class _RetryableIPCExport:
         free_error: BaseException | None = None
         if self.local_ptr:
             ptr = self.local_ptr
-            try:
-                self.ipc.cudaFree(ptr)
-            except Exception as exc:
-                free_error = exc
-            else:
-                self.local_ptr = 0
+            with _ipc_device_scope(self.device, self.ipc):
+                try:
+                    self.ipc.cudaFree(ptr)
+                except Exception as exc:
+                    free_error = exc
+                else:
+                    self.local_ptr = 0
 
         if self.exchange_group is None:
             if free_error is not None:
@@ -733,7 +757,10 @@ class _RetryableIPCExport:
 
 
 def _retain_failed_ipc_export(
-    ipc: CudaRTLibrary, local_ptr: int
+    ipc: CudaRTLibrary,
+    local_ptr: int,
+    *,
+    device: Optional[torch.device] = None,
 ) -> _RetryableIPCExport:
     key = id(ipc), int(local_ptr)
     retained = _RETAINED_FAILED_IPC_EXPORTS.get(key)
@@ -741,6 +768,7 @@ def _retain_failed_ipc_export(
         retained = _RetryableIPCExport(
             ipc=ipc,
             local_ptr=int(local_ptr),
+            device=device if device is not None else _infer_ipc_device(ipc),
             _registry_key=key,
         )
         _RETAINED_FAILED_IPC_EXPORTS[key] = retained
@@ -757,6 +785,7 @@ def _retain_failed_ipc_setup(
     remote_ptrs: Sequence[int] = (),
     local_cleanup: Optional[Callable[[], None]] = None,
     state: str = "unmap",
+    device: Optional[torch.device] = None,
 ) -> _RetryableIPCExport:
     """Retain every local resource and the rank's collective retry ticket."""
 
@@ -775,6 +804,7 @@ def _retain_failed_ipc_setup(
         remote_ptrs=list(dict.fromkeys(int(ptr) for ptr in remote_ptrs)),
         local_cleanup=local_cleanup,
         state=state,
+        device=device if device is not None else _infer_ipc_device(ipc),
         _registry_key=key,
     )
     _RETAINED_FAILED_IPC_EXPORTS[key] = retained
@@ -1144,6 +1174,7 @@ def _abort_collective_ipc_setup(
     local_error: BaseException | None,
     local_cleanup: Optional[Callable[[], None]] = None,
     direct_mapping_unavailable: bool = False,
+    device: Optional[torch.device] = None,
 ) -> None:
     """Undo a failed collective IPC setup without freeing a mapped export.
 
@@ -1153,6 +1184,7 @@ def _abort_collective_ipc_setup(
     allocation is deliberately retained until context teardown.
     """
 
+    target_device = device if device is not None else _infer_ipc_device(ipc)
     retained_cleanup = local_cleanup
     if local_cleanup is not None:
         native_error: BaseException | None = None
@@ -1217,12 +1249,16 @@ def _abort_collective_ipc_setup(
 
     unmap_failures: list[str] = []
     remaining_remote_ptrs: list[int] = []
-    for ptr in remote_ptrs:
-        try:
-            ipc.cudaIpcCloseMemHandle(ptr)
-        except Exception as exc:
-            remaining_remote_ptrs.append(ptr)
-            unmap_failures.append(f"CUDA IPC import {ptr}: {type(exc).__name__}: {exc}")
+    if remote_ptrs:
+        with _ipc_device_scope(target_device, ipc):
+            for ptr in remote_ptrs:
+                try:
+                    ipc.cudaIpcCloseMemHandle(ptr)
+                except Exception as exc:
+                    remaining_remote_ptrs.append(ptr)
+                    unmap_failures.append(
+                        f"CUDA IPC import {ptr}: {type(exc).__name__}: {exc}"
+                    )
 
     try:
         unmap_statuses = _exchange_setup_failures(
@@ -1279,12 +1315,13 @@ def _abort_collective_ipc_setup(
     free_error: BaseException | None = None
     live_local_ptr = int(local_ptr or 0)
     if local_ptr is not None:
-        try:
-            ipc.cudaFree(local_ptr)
-        except Exception as exc:
-            free_error = exc
-        else:
-            live_local_ptr = 0
+        with _ipc_device_scope(target_device, ipc):
+            try:
+                ipc.cudaFree(local_ptr)
+            except Exception as exc:
+                free_error = exc
+            else:
+                live_local_ptr = 0
     try:
         free_statuses = _exchange_setup_failures(
             free_error,
@@ -2644,9 +2681,8 @@ class PCIeOneshotAllReduce:
                 prepared_ipc = self._ipc
                 if prepared_ipc is None and (ext_module is None or owned_buffers):
                     prepared_ipc = CudaRTLibrary()
-                if prepared_ipc is not None:
-                    prepared_ipc.cudaSetDevice(_cuda_device_index(self.device))
-                return prepared_ipc, ext_module or _load_extension()
+                with _ipc_device_scope(self.device, prepared_ipc):
+                    return prepared_ipc, ext_module or _load_extension()
 
             if self.exchange_group is None:
                 self._ipc, self._ext = prepare()
@@ -2673,22 +2709,23 @@ class PCIeOneshotAllReduce:
                 ),
             )
 
-        init_error = self._initialize_native_runtime()
-        if self.device.type == "cuda" and self.exchange_group is not None:
+        with _ipc_device_scope(self.device, self._ipc):
+            init_error = self._initialize_native_runtime()
+            if self.device.type == "cuda" and self.exchange_group is not None:
 
-            def abort_native_runtime() -> None:
-                if self._ptr:
-                    self._ext.dispose(self._ptr)
-                    self._ptr = 0
+                def abort_native_runtime() -> None:
+                    if self._ptr:
+                        self._ext.dispose(self._ptr)
+                        self._ptr = 0
 
-            _finish_collective_unowned_runtime_setup(
-                owner="PCIe oneshot direct constructor",
-                exchange_group=self.exchange_group,
-                local_error=init_error,
-                local_cleanup=abort_native_runtime,
-            )
-        elif init_error is not None:
-            raise init_error
+                _finish_collective_unowned_runtime_setup(
+                    owner="PCIe oneshot direct constructor",
+                    exchange_group=self.exchange_group,
+                    local_error=init_error,
+                    local_cleanup=abort_native_runtime,
+                )
+            elif init_error is not None:
+                raise init_error
 
     def _initialize_prepared_state(
         self,
@@ -2930,9 +2967,9 @@ class PCIeOneshotAllReduce:
 
         def prepare() -> tuple[CudaRTLibrary, object, int]:
             prepared_ipc = CudaRTLibrary()
-            prepared_ipc.cudaSetDevice(_cuda_device_index(device_obj))
-            prepared_ext = ext_module or _load_extension()
-            return prepared_ipc, prepared_ext, int(prepared_ext.meta_size())
+            with _ipc_device_scope(device_obj, prepared_ipc):
+                prepared_ext = ext_module or _load_extension()
+                return prepared_ipc, prepared_ext, int(prepared_ext.meta_size())
 
         ipc, ext, signal_bytes = _run_collective_preallocation_setup(
             owner="PCIe oneshot",
@@ -2951,59 +2988,60 @@ class PCIeOneshotAllReduce:
             ),
         )
 
-        channel_buffers = cls._allocate_eager_channel_buffers(
-            exchange_group,
-            signal_bytes=signal_bytes,
-            eager_buffer_bytes=eager_buffer_bytes,
-            eager_storage_shards=_eager_storage_shards(
-                world_size,
-                transport_policy,
-                sentinel=sentinel_supported,
-            ),
-            ipc=ipc,
-        )
-        owned_buffers = [channel_buffers.owned_buffer]
-        runtime, init_error = cls._from_prepared_factory(
-            rank=rank,
-            world_size=world_size,
-            device=device_obj,
-            signal_ptrs=channel_buffers.signal_ptrs,
-            eager_buffer_ptrs0=channel_buffers.eager0_ptrs,
-            eager_buffer_ptrs1=channel_buffers.eager1_ptrs,
-            eager_buffer_bytes=eager_buffer_bytes,
-            transport_policy=transport_policy,
-            exchange_group=exchange_group,
-            ipc=ipc,
-            owned_buffers=owned_buffers,
-            max_size=max_size,
-            rank_data_bytes=rank_data_bytes,
-            ext_module=ext,
-            stream_affine=stream_affine,
-            sentinel_supported=sentinel_supported,
-            payload_ready_max_blocks=payload_ready_max_blocks,
-        )
+        with _ipc_device_scope(device_obj, ipc):
+            channel_buffers = cls._allocate_eager_channel_buffers(
+                exchange_group,
+                signal_bytes=signal_bytes,
+                eager_buffer_bytes=eager_buffer_bytes,
+                eager_storage_shards=_eager_storage_shards(
+                    world_size,
+                    transport_policy,
+                    sentinel=sentinel_supported,
+                ),
+                ipc=ipc,
+            )
+            owned_buffers = [channel_buffers.owned_buffer]
+            runtime, init_error = cls._from_prepared_factory(
+                rank=rank,
+                world_size=world_size,
+                device=device_obj,
+                signal_ptrs=channel_buffers.signal_ptrs,
+                eager_buffer_ptrs0=channel_buffers.eager0_ptrs,
+                eager_buffer_ptrs1=channel_buffers.eager1_ptrs,
+                eager_buffer_bytes=eager_buffer_bytes,
+                transport_policy=transport_policy,
+                exchange_group=exchange_group,
+                ipc=ipc,
+                owned_buffers=owned_buffers,
+                max_size=max_size,
+                rank_data_bytes=rank_data_bytes,
+                ext_module=ext,
+                stream_affine=stream_affine,
+                sentinel_supported=sentinel_supported,
+                payload_ready_max_blocks=payload_ready_max_blocks,
+            )
 
-        def abort_native_runtime() -> None:
-            pointer = getattr(runtime, "_ptr", 0)
-            if pointer:
-                ext.dispose(pointer)
-                runtime._ptr = 0
-            if hasattr(runtime, "rank_data"):
-                del runtime.rank_data
+            def abort_native_runtime() -> None:
+                pointer = getattr(runtime, "_ptr", 0)
+                if pointer:
+                    ext.dispose(pointer)
+                    runtime._ptr = 0
+                if hasattr(runtime, "rank_data"):
+                    del runtime.rank_data
 
-        def detach_shared_ownership() -> None:
-            runtime._owned_buffers.clear()
+            def detach_shared_ownership() -> None:
+                runtime._owned_buffers.clear()
 
-        _finish_collective_runtime_setup(
-            owner="PCIe oneshot",
-            exchange_group=exchange_group,
-            ipc=ipc,
-            shared=channel_buffers.owned_buffer,
-            local_error=init_error,
-            local_cleanup=abort_native_runtime,
-            detach_shared_ownership=detach_shared_ownership,
-        )
-        return runtime
+            _finish_collective_runtime_setup(
+                owner="PCIe oneshot",
+                exchange_group=exchange_group,
+                ipc=ipc,
+                shared=channel_buffers.owned_buffer,
+                local_error=init_error,
+                local_cleanup=abort_native_runtime,
+                detach_shared_ownership=detach_shared_ownership,
+            )
+            return runtime
 
     @classmethod
     def from_process_group(
@@ -3110,12 +3148,13 @@ class PCIeOneshotAllReduce:
             free_error: BaseException | None = None
             live_local_ptr = int(local_ptr or 0)
             if local_ptr is not None:
-                try:
-                    ipc.cudaFree(local_ptr)
-                except Exception as exc:
-                    free_error = exc
-                else:
-                    live_local_ptr = 0
+                with _ipc_device_scope(_infer_ipc_device(ipc), ipc):
+                    try:
+                        ipc.cudaFree(local_ptr)
+                    except Exception as exc:
+                        free_error = exc
+                    else:
+                        live_local_ptr = 0
             try:
                 free_statuses = _exchange_setup_failures(
                     free_error,
@@ -3996,17 +4035,24 @@ class PCIeOneshotAllReduce:
 
         closed = self._closed_import_indices()
         if self._ipc is not None:
-            for buffer_index, shared in enumerate(self._owned_buffers):
-                for remote_index, ptr in enumerate(shared.remote_ptrs):
-                    key = (buffer_index, remote_index)
-                    if key in closed:
-                        continue
-                    try:
-                        self._ipc.cudaIpcCloseMemHandle(ptr)
-                    except Exception as exc:
-                        failures.append((f"CUDA IPC import {ptr}", exc))
-                    else:
-                        closed.add(key)
+            has_open_imports = any(
+                (buffer_index, remote_index) not in closed
+                for buffer_index, shared in enumerate(self._owned_buffers)
+                for remote_index, _ in enumerate(shared.remote_ptrs)
+            )
+            if has_open_imports:
+                with _ipc_device_scope(self.device, self._ipc):
+                    for buffer_index, shared in enumerate(self._owned_buffers):
+                        for remote_index, ptr in enumerate(shared.remote_ptrs):
+                            key = (buffer_index, remote_index)
+                            if key in closed:
+                                continue
+                            try:
+                                self._ipc.cudaIpcCloseMemHandle(ptr)
+                            except Exception as exc:
+                                failures.append((f"CUDA IPC import {ptr}", exc))
+                            else:
+                                closed.add(key)
         elif any(shared.remote_ptrs for shared in self._owned_buffers):
             failures.append(
                 (
@@ -4031,12 +4077,16 @@ class PCIeOneshotAllReduce:
         failures: list[tuple[str, Exception]] = []
         remaining = []
         if self._ipc is not None:
-            for shared in self._owned_buffers:
-                try:
-                    self._ipc.cudaFree(shared.local_ptr)
-                except Exception as exc:
-                    remaining.append(shared)
-                    failures.append((f"CUDA IPC export {shared.local_ptr}", exc))
+            if self._owned_buffers:
+                with _ipc_device_scope(self.device, self._ipc):
+                    for shared in self._owned_buffers:
+                        try:
+                            self._ipc.cudaFree(shared.local_ptr)
+                        except Exception as exc:
+                            remaining.append(shared)
+                            failures.append(
+                                (f"CUDA IPC export {shared.local_ptr}", exc)
+                            )
         elif self._owned_buffers:
             remaining = list(self._owned_buffers)
             failures.append(
@@ -4247,13 +4297,13 @@ class PCIeOneshotAllReducePool:
 
             def prepare() -> tuple[CudaRTLibrary, object, int]:
                 prepared_ipc = self._ipc or CudaRTLibrary()
-                prepared_ipc.cudaSetDevice(_cuda_device_index(self.device))
-                prepared_ext = self._ext or _load_extension()
-                return (
-                    prepared_ipc,
-                    prepared_ext,
-                    int(prepared_ext.meta_size()),
-                )
+                with _ipc_device_scope(self.device, prepared_ipc):
+                    prepared_ext = self._ext or _load_extension()
+                    return (
+                        prepared_ipc,
+                        prepared_ext,
+                        int(prepared_ext.meta_size()),
+                    )
 
             self._ipc, self._ext, self._signal_bytes = (
                 _run_collective_preallocation_setup(
@@ -4357,59 +4407,60 @@ class PCIeOneshotAllReducePool:
         if self.exchange_group is None or self._ipc is None or self._ext is None:
             raise RuntimeError("pool is not configured to allocate channels")
 
-        channel_buffers = PCIeOneshotAllReduce._allocate_eager_channel_buffers(
-            self.exchange_group,
-            signal_bytes=self._signal_bytes,
-            eager_buffer_bytes=self.eager_buffer_bytes,
-            eager_storage_shards=self._eager_storage_shards,
-            ipc=self._ipc,
-        )
-        owned_buffers = [channel_buffers.owned_buffer]
-        channel, init_error = PCIeOneshotAllReduce._from_prepared_factory(
-            rank=self.rank,
-            world_size=self.world_size,
-            device=self.device,
-            signal_ptrs=channel_buffers.signal_ptrs,
-            eager_buffer_ptrs0=channel_buffers.eager0_ptrs,
-            eager_buffer_ptrs1=channel_buffers.eager1_ptrs,
-            eager_buffer_bytes=self.eager_buffer_bytes,
-            transport_policy=self._transport_policy,
-            exchange_group=self.exchange_group,
-            ipc=self._ipc,
-            owned_buffers=owned_buffers,
-            max_size=self.max_size,
-            rank_data_bytes=self.rank_data_bytes,
-            ext_module=self._ext,
-            stream_affine=not self.single_channel,
-            sentinel_supported=self._sentinel_supported,
-            payload_ready_max_blocks=getattr(
-                self, "_payload_ready_max_blocks", ONESHOT_REQUIRED_SMS
-            ),
-        )
+        with _ipc_device_scope(self.device, self._ipc):
+            channel_buffers = PCIeOneshotAllReduce._allocate_eager_channel_buffers(
+                self.exchange_group,
+                signal_bytes=self._signal_bytes,
+                eager_buffer_bytes=self.eager_buffer_bytes,
+                eager_storage_shards=self._eager_storage_shards,
+                ipc=self._ipc,
+            )
+            owned_buffers = [channel_buffers.owned_buffer]
+            channel, init_error = PCIeOneshotAllReduce._from_prepared_factory(
+                rank=self.rank,
+                world_size=self.world_size,
+                device=self.device,
+                signal_ptrs=channel_buffers.signal_ptrs,
+                eager_buffer_ptrs0=channel_buffers.eager0_ptrs,
+                eager_buffer_ptrs1=channel_buffers.eager1_ptrs,
+                eager_buffer_bytes=self.eager_buffer_bytes,
+                transport_policy=self._transport_policy,
+                exchange_group=self.exchange_group,
+                ipc=self._ipc,
+                owned_buffers=owned_buffers,
+                max_size=self.max_size,
+                rank_data_bytes=self.rank_data_bytes,
+                ext_module=self._ext,
+                stream_affine=not self.single_channel,
+                sentinel_supported=self._sentinel_supported,
+                payload_ready_max_blocks=getattr(
+                    self, "_payload_ready_max_blocks", ONESHOT_REQUIRED_SMS
+                ),
+            )
 
-        def abort_native_runtime() -> None:
-            pointer = getattr(channel, "_ptr", 0)
-            if pointer:
-                self._ext.dispose(pointer)
-                channel._ptr = 0
-            if hasattr(channel, "rank_data"):
-                del channel.rank_data
+            def abort_native_runtime() -> None:
+                pointer = getattr(channel, "_ptr", 0)
+                if pointer:
+                    self._ext.dispose(pointer)
+                    channel._ptr = 0
+                if hasattr(channel, "rank_data"):
+                    del channel.rank_data
 
-        def detach_shared_ownership() -> None:
-            channel._owned_buffers.clear()
+            def detach_shared_ownership() -> None:
+                channel._owned_buffers.clear()
 
-        _finish_collective_runtime_setup(
-            owner="PCIe oneshot pool channel",
-            exchange_group=self.exchange_group,
-            ipc=self._ipc,
-            shared=channel_buffers.owned_buffer,
-            local_error=init_error,
-            local_cleanup=abort_native_runtime,
-            detach_shared_ownership=detach_shared_ownership,
-        )
-        channel._bind_stream_key(stream_key)
-        self._all_channels.append(channel)
-        return channel
+            _finish_collective_runtime_setup(
+                owner="PCIe oneshot pool channel",
+                exchange_group=self.exchange_group,
+                ipc=self._ipc,
+                shared=channel_buffers.owned_buffer,
+                local_error=init_error,
+                local_cleanup=abort_native_runtime,
+                detach_shared_ownership=detach_shared_ownership,
+            )
+            channel._bind_stream_key(stream_key)
+            self._all_channels.append(channel)
+            return channel
 
     def prepare_channels(self, channel_ids: Sequence[str]) -> None:
         """Collectively allocate named channels in canonical order.
