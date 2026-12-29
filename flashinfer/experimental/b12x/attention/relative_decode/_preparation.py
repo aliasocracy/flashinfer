@@ -557,13 +557,30 @@ def _merge_kernel(query: RelativeDecodeQuery, config: RelativeDecodeConfig):
     )
 
 
-def _compile_config_payload(config: RelativeDecodeConfig) -> dict[str, object]:
+def _compile_query_payload(query: RelativeDecodeQuery) -> FrozenMapping:
+    """Canonicalize runtime-only capacity and SM-count fields ignored by compilation."""
+    return FrozenMapping(
+        TUNING.encode_query(
+            replace(
+                query,
+                max_batch=1,
+                max_total_q=1,
+                sm_count=1,
+                autotune_effort="default",
+            )
+        )
+    )
+
+
+def _compile_config_payload(config: RelativeDecodeConfig) -> FrozenMapping:
     """Canonicalize runtime-only split knobs so compile jobs and caches deduplicate."""
-    return replace(
-        config,
-        max_splits=2 if config.split_kv else 1,
-        min_tiles_per_split=2,
-    ).to_dict()
+    return FrozenMapping(
+        replace(
+            config,
+            max_splits=2 if config.split_kv else 1,
+            min_tiles_per_split=2,
+        ).to_dict()
+    )
 
 
 @program_cache(scope="preparation")
@@ -1739,7 +1756,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     TUNING.validate_query(query, None)
     if override is not None:
         TUNING.validate_config(query, override, None)
-    compile_query = TUNING.encode_query(replace(query, autotune_effort="default"))
+    compile_query = _compile_query_payload(query)
 
     def compile_jobs(config, detected):
         TUNING.validate_config(query, config, None)
