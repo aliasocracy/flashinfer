@@ -3,6 +3,11 @@
 import math
 from dataclasses import asdict, dataclass, field, fields
 
+from b12x._lib.utils.l2 import (
+    DEFAULT_L2_CACHE_BYTES,
+    DEFAULT_SM121_L2_CACHE_BYTES,
+    resolve_l2_cache_bytes,
+)
 from b12x.preparation import (
     FrozenMapping,
     Knob,
@@ -65,8 +70,8 @@ _PREFILL_VALID_TILES = tuple(
 )
 _CUDA_MAX_GRID_Y = 65535
 _PREFILL_DEFAULT_TILE_N = 64
-_BF16_PREFILL_L2_SIZE_BYTES = 96 << 20
-_BF16_PREFILL_SM121_L2_SIZE_BYTES = 24 << 20
+_BF16_PREFILL_L2_SIZE_BYTES = DEFAULT_L2_CACHE_BYTES
+_BF16_PREFILL_SM121_L2_SIZE_BYTES = DEFAULT_SM121_L2_CACHE_BYTES
 
 
 def _prefill_tile_fits_grid_y(
@@ -251,33 +256,13 @@ def _tc_dsmem_env_disabled() -> bool:
 def bf16_prefill_l2_size_bytes(device=None) -> int:
     """Return the L2 cache byte size used for automatic BF16 prefill weight eviction.
 
-    SM121 (GB10, 24 MiB L2) uses 24 MiB; SM120, SM103, other architectures, and
-    unspecified devices keep the 96 MiB L2 size.
+    Resolves device-reported L2 capacity via ``resolve_l2_cache_bytes(device)``
+    with deterministic capability fallback (24 MiB on SM121, 96 MiB otherwise).
+    Unspecified ``device=None`` always returns 96 MiB without probing CUDA.
     """
     if device is None:
         return _BF16_PREFILL_L2_SIZE_BYTES
-    cap = _device_compute_capability(device)
-    if cap is not None:
-        return (
-            _BF16_PREFILL_SM121_L2_SIZE_BYTES
-            if cap == (12, 1)
-            else _BF16_PREFILL_L2_SIZE_BYTES
-        )
-    ordinal: int | None = None
-    if type(device) is int and device >= 0:
-        ordinal = device
-    elif getattr(device, "type", None) == "cuda":
-        idx = getattr(device, "index", None)
-        if type(idx) is int and idx >= 0:
-            ordinal = idx
-    if ordinal is None:
-        return _BF16_PREFILL_L2_SIZE_BYTES
-    from b12x._lib.compiler import _device_arch_key
-
-    arch_key = _device_arch_key(ordinal)
-    if arch_key is not None and arch_key[1] == (12, 1):
-        return _BF16_PREFILL_SM121_L2_SIZE_BYTES
-    return _BF16_PREFILL_L2_SIZE_BYTES
+    return resolve_l2_cache_bytes(device)
 
 
 def bf16_prefill_default_evict_b(
@@ -290,15 +275,15 @@ def bf16_prefill_default_evict_b(
     """Resolve automatic ``evict_b`` policy for ``Bf16PrefillKernel``.
 
     Default-tile launches (``prefill_tile is None``) preserve the 4 MiB
-    threshold. Explicit tiles use ``l2_bytes // 2`` (12 MiB) on <= 24 MiB L2
-    devices (SM121) and preserve 32 MiB on larger L2 devices (SM120, SM103) and
-    unspecified devices.
+    threshold. Explicit tiles use ``min(l2_bytes // 2, 32 MiB)`` (12 MiB on
+    24 MiB SM121, 16 MiB on 32 MiB, 24 MiB on 48 MiB, and 32 MiB on >= 64 MiB
+    L2 devices and unspecified devices).
     """
     weight_bytes = int(out_features) * int(in_features) * 2
     if prefill_tile is None:
         return weight_bytes >= (4 << 20)
     l2_bytes = bf16_prefill_l2_size_bytes(device)
-    evict_thresh = (l2_bytes // 2) if l2_bytes <= (24 << 20) else (32 << 20)
+    evict_thresh = min(l2_bytes // 2, 32 << 20)
     return weight_bytes >= evict_thresh
 
 

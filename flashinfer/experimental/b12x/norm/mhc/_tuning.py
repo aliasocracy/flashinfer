@@ -5,6 +5,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 
+from b12x._lib.utils.l2 import (
+    DEFAULT_L2_CACHE_BYTES,
+    DEFAULT_SM121_L2_CACHE_BYTES,
+    resolve_l2_cache_bytes,
+)
 from b12x.preparation import DeviceIdentity, FrozenMapping
 from b12x.preparation._efficiency import AutotuneEffort
 from b12x.preparation.tuning import (
@@ -14,8 +19,8 @@ from b12x.preparation.tuning import (
     TuningContract,
 )
 
-_MHC_L2_SIZE_BYTES = 96 << 20
-_MHC_SM121_L2_SIZE_BYTES = 24 << 20
+_MHC_L2_SIZE_BYTES = DEFAULT_L2_CACHE_BYTES
+_MHC_SM121_L2_SIZE_BYTES = DEFAULT_SM121_L2_CACHE_BYTES
 _MHC_MULT = 4
 _MIXES = 24
 _DECODE_SPLIT_THREADS = 256
@@ -507,33 +512,13 @@ def _wave_aligned_k_splits(
 def mhc_l2_size_bytes(device: DeviceIdentity | object | None = None) -> int:
     """Return the L2 cache byte threshold for fused mHC streaming ``.cs`` stores.
 
-    SM121 (GB10, 24 MiB L2) uses 24 MiB; SM120, SM103, and unspecified devices
-    keep the 96 MiB threshold.
+    Resolves device-reported L2 capacity via ``resolve_l2_cache_bytes(device)``
+    with deterministic capability fallback (24 MiB on SM121, 96 MiB otherwise).
+    Unspecified ``device=None`` always returns 96 MiB without probing CUDA.
     """
     if device is None:
         return _MHC_L2_SIZE_BYTES
-    identity = getattr(device, "identity", None)
-    if isinstance(identity, DeviceIdentity):
-        device = identity
-    if isinstance(device, DeviceIdentity):
-        return _MHC_SM121_L2_SIZE_BYTES if _is_sm121(device) else _MHC_L2_SIZE_BYTES
-    capability = getattr(device, "compute_capability", None)
-    if capability is not None:
-        return _MHC_SM121_L2_SIZE_BYTES if capability == (12, 1) else _MHC_L2_SIZE_BYTES
-    from b12x._lib.intrinsics.arch import get_sm_version
-    from b12x._lib.utils.pdl import _normalize_cuda_ordinal
-
-    try:
-        ordinal = _normalize_cuda_ordinal(device)
-    except (RuntimeError, TypeError, ValueError):
-        return _MHC_L2_SIZE_BYTES
-    if ordinal is None:
-        return _MHC_L2_SIZE_BYTES
-    try:
-        sm = get_sm_version(ordinal)
-    except (RuntimeError, TypeError, ValueError):
-        return _MHC_L2_SIZE_BYTES
-    return _MHC_SM121_L2_SIZE_BYTES if sm == 121 else _MHC_L2_SIZE_BYTES
+    return resolve_l2_cache_bytes(device)
 
 
 def _fused_residual_bytes(query: MhcQuery) -> int:
@@ -1258,6 +1243,20 @@ def _materialize_tuning(query, device, choice):
     return config
 
 
+def _has_explicit_l2_size(device: object | None) -> bool:
+    """Return True when ``device`` or ``device.identity`` carries a positive L2 byte count."""
+    if device is None:
+        return False
+    for obj in (device, getattr(device, "identity", None)):
+        if obj is None:
+            continue
+        for attr in ("l2_cache_size", "L2_cache_size"):
+            val = getattr(obj, attr, None)
+            if type(val) is int and val > 0:
+                return True
+    return False
+
+
 def _equivalence_key(
     query: MhcQuery,
     device: DeviceIdentity | None,
@@ -1280,9 +1279,16 @@ def _equivalence_key(
         )
     total_steps = query.hidden_size // 32
     if config.projection_k_splits == total_steps or not query.lagged_mix:
-        effective_cs: bool | None = None
+        effective_cs: bool | int | None = None
     elif config.fused_res_cs_store < 0:
-        effective_cs = _fused_residual_bytes(query) > mhc_l2_size_bytes(device)
+        if device is None or _has_explicit_l2_size(device):
+            effective_cs = _fused_residual_bytes(query) > mhc_l2_size_bytes(device)
+        else:
+            # Bare DeviceIdentity does not carry device-reported L2 capacity;
+            # keep auto (-1) distinct from explicit 0/1 so audit never drops a
+            # store policy when DetectedDevice.l2_cache_size differs from the
+            # fallback (for example 48/64/128 MiB SM120 GPUs).
+            effective_cs = -1
     else:
         effective_cs = bool(config.fused_res_cs_store)
     return (

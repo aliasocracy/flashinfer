@@ -138,17 +138,37 @@ def _is_unpatched_torch_get_device_properties(fn: object) -> bool:
     )
 
 
+def _offline_arch_key_capability(
+    ordinal: int | None,
+) -> tuple[int, int] | None:
+    offline_idx = _offline_compile_ordinal()
+    if offline_idx is None:
+        return None
+    idx = offline_idx if ordinal is None else int(ordinal)
+    compiler = sys.modules.get("b12x._lib.compiler") or sys.modules.get(
+        "flashinfer.experimental.b12x._lib.compiler"
+    )
+    arch_keys = (
+        getattr(compiler, "_DEVICE_ARCH_KEYS", None) if compiler is not None else None
+    )
+    if isinstance(arch_keys, dict) and idx in arch_keys:
+        entry = arch_keys[idx]
+        if isinstance(entry, tuple) and len(entry) >= 2:
+            return _parse_compute_capability(entry[1])
+    return None
+
+
 def _query_cuda_l2_cache_bytes(
     ordinal: int | None,
 ) -> tuple[int | None, tuple[int, int] | None]:
     try:
         import torch
     except ImportError:
-        return None, None
+        return None, _offline_arch_key_capability(ordinal)
 
     try:
         if not torch.cuda.is_available():
-            return None, None
+            return None, _offline_arch_key_capability(ordinal)
         idx = _default_cuda_ordinal(torch) if ordinal is None else int(ordinal)
         if idx is None:
             return None, None
@@ -160,7 +180,7 @@ def _query_cuda_l2_cache_bytes(
                 return cached
         props = get_props(idx)
     except (AssertionError, RuntimeError, ValueError, TypeError, AttributeError):
-        return None, None
+        return None, _offline_arch_key_capability(ordinal)
 
     prop_cap: tuple[int, int] | None = None
     major = getattr(props, "major", None)

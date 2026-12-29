@@ -108,7 +108,7 @@ def _lower_native(query, config, device):
             fused_res_cs_store = _fused_tf32.mhc_default_res_cs_store(
                 residual_bytes,
                 is_decode=config.projection_k_splits == total_steps,
-                device=device.identity,
+                device=device,
             )
         else:
             fused_res_cs_store = bool(config.fused_res_cs_store)
@@ -1055,11 +1055,22 @@ def plan_mhc(caps, *, invocation=FrozenMapping(), override=None):
 
     def native(config, device):
         # Candidates reuse their config objects; identity avoids hashing configs.
+        l2_size = getattr(device, "l2_cache_size", None)
         entry = lowered.get(id(config))
-        if entry is None or entry[0] is not config or entry[1] is not device.identity:
-            entry = (config, device.identity, _lower_native(query, config, device))
+        if (
+            entry is None
+            or entry[0] is not config
+            or entry[1] is not device.identity
+            or entry[2] != l2_size
+        ):
+            entry = (
+                config,
+                device.identity,
+                l2_size,
+                _lower_native(query, config, device),
+            )
             lowered[id(config)] = entry
-        return entry[2]
+        return entry[3]
 
     def memory(config, device):
         if query.operation in ("post", "collapse") or query.output_mode == "functional":

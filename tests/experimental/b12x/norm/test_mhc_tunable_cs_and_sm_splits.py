@@ -281,15 +281,17 @@ def test_sm121_cs_race_band_and_no_duplicate_default_trials_cpu() -> None:
 
 
 def test_audit_equivalence_key_deduplicates_fused_res_cs_store_cpu() -> None:
-    """TUNING.equivalence_key removes duplicate .cs/.wb trials under audit while preserving default_cfgs < audit_cfgs."""
+    """TUNING.equivalence_key deduplicates .cs/.wb when L2 size is known and preserves both policies across DetectedDevice L2 sizes."""
+    from b12x.preparation import DetectedDevice
+
     for dev in (_SM121_48, _SM121_40, _SM120, _SM103, None):
         fake_dev = SimpleNamespace(identity=dev)
         for hidden in (4096, 5120):
             total_steps = hidden // 32
             for tokens in (512, 1024, 3072):
-                # 1. Lagged: audit keeps one .wb and one .cs per prefill geometry,
-                #    one decode (k_splits == total_steps) per tile_m, and strictly
-                #    contains default_cfgs.
+                # 1. Lagged: audit keeps one decode (k_splits == total_steps) per
+                #    tile_m, strictly contains default_cfgs, and never drops False
+                #    or True across any real DetectedDevice.l2_cache_size.
                 q_def = _query(
                     tokens=tokens, hidden=hidden, lagged_mix=True, effort="default"
                 )
@@ -319,10 +321,49 @@ def test_audit_equivalence_key_deduplicates_fused_res_cs_store_cpu() -> None:
                             ).fused_res_cs_store
                             for c in group
                         ]
-                        assert len(resolved) == 2
                         assert set(resolved) == {False, True}
+                        if dev is None:
+                            assert len(resolved) == 2
+                        else:
+                            # Bare DeviceIdentity keeps -1 distinct from 0/1 so
+                            # lowering against any DetectedDevice.l2_cache_size
+                            # (48/64/96/128 MiB SM120 or 24 MiB SM121) covers both.
+                            for l2_mib in (24, 48, 64, 96, 128):
+                                det = DetectedDevice(0, dev, l2_cache_size=l2_mib << 20)
+                                det_resolved = {
+                                    _preparation._lower_native(
+                                        q_aud, c, det
+                                    ).fused_res_cs_store
+                                    for c in group
+                                }
+                                assert det_resolved == {False, True}
 
-                # 2. Non-lagged: _FusedPartial ignores res_cs_store, so audit emits
+                # 2. Explicit l2_cache_size on DetectedDevice folds -1 to its
+                #    resolved boolean policy in TUNING.equivalence_key.
+                if dev is not None:
+                    sample_cfg = next(
+                        c for c in fused_aud if c.projection_k_splits != total_steps
+                    )
+                    for l2_mib in (24, 48, 64, 96, 128):
+                        det = DetectedDevice(0, dev, l2_cache_size=l2_mib << 20)
+                        cfg_auto = replace(sample_cfg, fused_res_cs_store=-1)
+                        expected_bool = _preparation._lower_native(
+                            q_aud, cfg_auto, det
+                        ).fused_res_cs_store
+                        cfg_match = replace(
+                            sample_cfg, fused_res_cs_store=int(expected_bool)
+                        )
+                        cfg_other = replace(
+                            sample_cfg, fused_res_cs_store=int(not expected_bool)
+                        )
+                        assert TUNING.equivalence_key(
+                            q_aud, det, cfg_auto
+                        ) == TUNING.equivalence_key(q_aud, det, cfg_match)
+                        assert TUNING.equivalence_key(
+                            q_aud, det, cfg_auto
+                        ) != TUNING.equivalence_key(q_aud, det, cfg_other)
+
+                # 3. Non-lagged: _FusedPartial ignores res_cs_store, so audit emits
                 #    exactly 1 config per (tile_m, k_splits) geometry.
                 q_nonlag_def = _query(
                     tokens=tokens, hidden=hidden, lagged_mix=False, effort="default"
