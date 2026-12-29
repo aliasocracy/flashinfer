@@ -75,7 +75,6 @@ from ._tuning import (
     MAX_Q_PER_REQ,
     _MAX_GRID_YZ,
     _MAX_INT32,
-    _MAX_MIN_TILES_PER_SPLIT,
     _require_exact_bool,
     _require_exact_int,
 )
@@ -375,7 +374,6 @@ class RelativeDecodeKernel:
         stage_rows: int = 16,
         num_stages: int = 6,
         num_consumer_warps: int = 4,
-        min_tiles_per_split: int = 2,
     ):
         group_size = _require_exact_int("group_size", group_size)
         max_q_per_req = _require_exact_int("max_q_per_req", max_q_per_req)
@@ -390,9 +388,6 @@ class RelativeDecodeKernel:
         num_stages = _require_exact_int("num_stages", num_stages)
         num_consumer_warps = _require_exact_int(
             "num_consumer_warps", num_consumer_warps
-        )
-        min_tiles_per_split = _require_exact_int(
-            "min_tiles_per_split", min_tiles_per_split
         )
         if head_dim != 128:
             raise ValueError("RelativeDecodeKernel requires head_dim == 128")
@@ -423,10 +418,6 @@ class RelativeDecodeKernel:
             raise ValueError("num_stages must be >= 1")
         if not 1 <= num_consumer_warps <= 8:
             raise ValueError("num_consumer_warps must be in [1, 8]")
-        if not 1 <= min_tiles_per_split <= _MAX_MIN_TILES_PER_SPLIT:
-            raise ValueError(
-                f"min_tiles_per_split must be in [1, {_MAX_MIN_TILES_PER_SPLIT}]"
-            )
         rows_cap = group_size * max_q_per_req
         if (rows_cap + 15) // 16 > num_consumer_warps:
             raise ValueError(
@@ -445,7 +436,6 @@ class RelativeDecodeKernel:
         self.num_stages = num_stages
         self.ncw = num_consumer_warps
         self.num_warps = self.ncw + 1
-        self.min_tiles_per_split = min_tiles_per_split
         self.kv_plane_stage_bytes = self.stage_rows * 128
         self.kv_plane_total_bytes = self.num_stages * self.kv_plane_stage_bytes
         self.k_bytes = self.kv_plane_total_bytes
@@ -498,6 +488,7 @@ class RelativeDecodeKernel:
         mOPart: cute.Tensor,  # [T, Hq, S, 128] f32
         mLsePart: cute.Tensor,  # [T, Hq, S] f32
         sm_scale: Float32,
+        min_tiles_per_split: Int32,
         stream: cuda.CUstream,
     ):
         mQ = _assume_tensor_aligned(mQ)
@@ -535,6 +526,7 @@ class RelativeDecodeKernel:
             tma_atom_K,
             tma_atom_V,
             sm_scale,
+            min_tiles_per_split,
         ).launch(
             grid=(mStarts.shape[0], mNewK.shape[1], num_splits),
             block=[32, self.num_warps, 1],
@@ -567,6 +559,7 @@ class RelativeDecodeKernel:
         tma_atom_K: cute.CopyAtom,
         tma_atom_V: cute.CopyAtom,
         sm_scale: Float32,
+        min_tiles_per_split: Int32,
     ):
         STAGE = self.stage_rows
         S = self.num_stages
@@ -695,8 +688,8 @@ class RelativeDecodeKernel:
                     split_hist_tiles + num_splits - Int32(1)
                 ) // num_splits
                 tiles_per_split = cutlass.select_(
-                    tiles_per_split < Int32(self.min_tiles_per_split),
-                    Int32(self.min_tiles_per_split),
+                    tiles_per_split < min_tiles_per_split,
+                    min_tiles_per_split,
                     tiles_per_split,
                 )
                 active_splits = (
@@ -1662,7 +1655,6 @@ class RelativeDecodeMergeKernel:
         page_or_window: int = 1024,
         window_left: int = 1023,
         stage_rows: int = 16,
-        min_tiles_per_split: int = 2,
         warps_per_row: int = 4,
     ):
         num_q_heads = _require_exact_int("num_q_heads", num_q_heads)
@@ -1672,9 +1664,6 @@ class RelativeDecodeMergeKernel:
         page_or_window = _require_exact_int("page_or_window", page_or_window)
         window_left = _require_exact_int("window_left", window_left)
         stage_rows = _require_exact_int("stage_rows", stage_rows)
-        min_tiles_per_split = _require_exact_int(
-            "min_tiles_per_split", min_tiles_per_split
-        )
         warps_per_row = _require_exact_int("warps_per_row", warps_per_row)
         if not 1 <= num_q_heads <= _MAX_GRID_YZ:
             raise ValueError(f"num_q_heads must be in [1, {_MAX_GRID_YZ}]")
@@ -1697,10 +1686,6 @@ class RelativeDecodeMergeKernel:
                 )
         elif window_left != -1:
             raise ValueError("window_left must be -1 for paged full-attention layers")
-        if not 1 <= min_tiles_per_split <= _MAX_MIN_TILES_PER_SPLIT:
-            raise ValueError(
-                f"min_tiles_per_split must be in [1, {_MAX_MIN_TILES_PER_SPLIT}]"
-            )
         if not 1 <= warps_per_row <= 32:
             raise ValueError("warps_per_row must be in [1, 32]")
         self.num_q_heads = num_q_heads
@@ -1710,7 +1695,6 @@ class RelativeDecodeMergeKernel:
         self.page_or_window = page_or_window
         self.window_left = window_left
         self.stage_rows = stage_rows
-        self.min_tiles_per_split = min_tiles_per_split
         self.warps_per_row = warps_per_row
 
     def _get_shared_storage_cls(self):
@@ -1732,10 +1716,18 @@ class RelativeDecodeMergeKernel:
         mGate: cute.Tensor,  # [T, Hq, 128] bf16
         mSink: cute.Tensor,  # [1|T, Hq] bf16
         mGated: cute.Tensor,  # [T, Hq, 128] bf16
+        min_tiles_per_split: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
-            mOPart, mLsePart, mStarts, mCuSeqlensQ, mGate, mSink, mGated
+            mOPart,
+            mLsePart,
+            mStarts,
+            mCuSeqlensQ,
+            mGate,
+            mSink,
+            mGated,
+            min_tiles_per_split,
         ).launch(
             grid=(mStarts.shape[0], self.max_q_per_req, self.num_q_heads),
             block=[32, self.warps_per_row, 1],
@@ -1752,6 +1744,7 @@ class RelativeDecodeMergeKernel:
         mGate: cute.Tensor,
         mSink: cute.Tensor,
         mGated: cute.Tensor,
+        min_tiles_per_split: Int32,
     ):
         STAGE = self.stage_rows
         WPR = self.warps_per_row
@@ -1819,8 +1812,8 @@ class RelativeDecodeMergeKernel:
             split_hist_tiles = tile_end - split_tile_begin
             tiles_per_split = (split_hist_tiles + num_splits - Int32(1)) // num_splits
             tiles_per_split = cutlass.select_(
-                tiles_per_split < Int32(self.min_tiles_per_split),
-                Int32(self.min_tiles_per_split),
+                tiles_per_split < min_tiles_per_split,
+                min_tiles_per_split,
                 tiles_per_split,
             )
             active = (split_hist_tiles + tiles_per_split - Int32(1)) // tiles_per_split
