@@ -8,6 +8,8 @@ from dataclasses import dataclass, replace
 from b12x._lib.utils.l2 import (
     DEFAULT_L2_CACHE_BYTES,
     DEFAULT_SM121_L2_CACHE_BYTES,
+    _extract_capability_and_l2,
+    default_l2_cache_bytes_for_capability,
     resolve_l2_cache_bytes,
 )
 from b12x.preparation import DeviceIdentity, FrozenMapping
@@ -145,10 +147,11 @@ def _enough_split_work(query, splits):
 
 def _grid_filling_splits(query, device, *, m_warps, tile_n, tile_k):
     """Largest legal K split whose grid fits the resident SMs."""
-    if device is None:
+    ident = _device_identity(device)
+    if ident is None:
         return 1
     total_k = _MHC_MULT * query.hidden_size
-    sms = device.sm_count
+    sms = ident.sm_count
     m_tiles = (query.max_tokens + 16 * m_warps - 1) // (16 * m_warps)
     n_tiles = (_MIXES + tile_n - 1) // tile_n
     legal = [
@@ -248,12 +251,20 @@ def _gram_proj_config(tile_m: int = 16, k_splits: int = 1) -> MhcConfig:
     )
 
 
-def _is_sm121(device: DeviceIdentity | None) -> bool:
-    return getattr(device, "compute_capability", None) == (12, 1)
+def _device_identity(device: DeviceIdentity | object | None):
+    if device is None:
+        return None
+    return getattr(device, "identity", None) or device
 
 
-def _device_sm_count(device: DeviceIdentity | None) -> int | None:
-    raw = None if device is None else getattr(device, "sm_count", None)
+def _is_sm121(device: DeviceIdentity | object | None) -> bool:
+    ident = _device_identity(device)
+    return getattr(ident, "compute_capability", None) == (12, 1)
+
+
+def _device_sm_count(device: DeviceIdentity | object | None) -> int | None:
+    ident = _device_identity(device)
+    raw = None if ident is None else getattr(ident, "sm_count", None)
     return raw if type(raw) is int and raw > 0 else None
 
 
@@ -302,7 +313,7 @@ def _default_config(query, device):
                 or (query.max_tokens >= 1024 and mhc_wave_align_enabled(query, device))
             ):
                 tile_m = 64 if query.max_tokens >= 1024 else 16
-                return _fused_config(query, tile_m=tile_m)
+                return _fused_config(query, tile_m=tile_m, device=device)
             if not query.lagged_mix and query.max_tokens >= _TF32_MIN_TOKENS:
                 tile_m = (
                     64
@@ -311,7 +322,7 @@ def _default_config(query, device):
                     if query.max_tokens >= 128
                     else 16
                 )
-                return _fused_config(query, tile_m=tile_m)
+                return _fused_config(query, tile_m=tile_m, device=device)
     config = _projection_default_config(query, device)
     threshold = int(query.controls.get("B12X_MHC_PREFILL_MIN_TOKENS", "96"))
     prepared = query.lagged_mix and config.backend == "native"
@@ -331,10 +342,7 @@ def _default_config(query, device):
         if raw not in (None, ""):
             partials = int(raw)
         elif (
-            query.operation == "pre"
-            and device is not None
-            and device.compute_capability == (12, 1)
-            and query.hidden_size == 4096
+            query.operation == "pre" and _is_sm121(device) and query.hidden_size == 4096
         ):
             partials = (
                 25 if query.max_tokens >= 8 else 9 if query.max_tokens >= 4 else 4
@@ -407,6 +415,7 @@ def _validate(
                 config.projection_tile_m,
                 config.projection_k_splits,
                 config.fused_res_cs_store,
+                device=device,
             )
         ):
             raise ValueError(
@@ -469,8 +478,8 @@ def mhc_wave_align_enabled(query: MhcQuery | None = None, device=None) -> bool:
     """Return True when prefill fused mHC races wave-aligned k_splits on >=128-SM GPUs."""
     if query is not None and query.max_tokens < 1024:
         return False
-    sms = None if device is None else getattr(device, "sm_count", None)
-    if sms is not None and int(sms) < 128:
+    sms = _device_sm_count(device)
+    if sms is not None and sms < 128:
         return False
     return True
 
@@ -525,36 +534,66 @@ def _fused_residual_bytes(query: MhcQuery) -> int:
     return int(query.max_tokens) * _MHC_MULT * int(query.hidden_size) * 2
 
 
+def _query_l2_size_bytes(
+    query: MhcQuery,
+    device: DeviceIdentity | object | None = None,
+) -> int:
+    """Return the L2 cache byte threshold for ``query`` on ``device``.
+
+    Uses explicit device-reported L2 when ``device`` carries one (for example
+    a ``DetectedDevice`` or test descriptor), then the
+    ``B12X_MHC_L2_SIZE_BYTES_RESOLVED`` control captured by ``plan_mhc`` from
+    ``caps.device`` so bare ``DeviceIdentity`` sessions retain the target GPU's
+    L2 capacity, and otherwise falls back to ``mhc_l2_size_bytes(device)``.
+    """
+    if device is not None:
+        dev_cap, explicit_l2, saw_l2_attr = _extract_capability_and_l2(device)
+        if explicit_l2 is not None:
+            return explicit_l2
+        if saw_l2_attr:
+            return default_l2_cache_bytes_for_capability(dev_cap)
+    raw = query.controls.get("B12X_MHC_L2_SIZE_BYTES_RESOLVED")
+    if raw not in (None, ""):
+        resolved = _parse_int_control(
+            raw, "B12X_MHC_L2_SIZE_BYTES_RESOLVED must be a positive integer"
+        )
+        if resolved <= 0:
+            raise ValueError(
+                "B12X_MHC_L2_SIZE_BYTES_RESOLVED must be a positive integer"
+            )
+        return resolved
+    return mhc_l2_size_bytes(device)
+
+
 def _fused_res_cs_store_in_sm121_race_band(
     query: MhcQuery,
-    device: DeviceIdentity | None,
+    device: DeviceIdentity | object | None,
 ) -> bool:
     """Return True when SM121 lagged prefill residual bytes lie in [L2/2, 4*L2]."""
     if not _is_sm121(device) or not query.lagged_mix:
         return False
-    l2_bytes = mhc_l2_size_bytes(device)
+    l2_bytes = _query_l2_size_bytes(query, device)
     residual_bytes = _fused_residual_bytes(query)
     return (l2_bytes // 2) <= residual_bytes <= (4 * l2_bytes)
 
 
 def _fused_res_cs_store_candidates(
     query: MhcQuery,
-    device: DeviceIdentity | None = None,
+    device: DeviceIdentity | object | None = None,
 ) -> tuple[int, ...]:
     """Return default-effort fused_res_cs_store knob values (-1=auto, 0=off, 1=on).
 
     The first element defines `_fused_config(..., res_cs_store=None)`:
     - On SM121 (24 MiB L2), `-1` (auto, enabling `.cs` once
-      `residual_bytes > 24 MiB`) stays first so `default_config` is unchanged
-      under `autotune_effort="off"`. For lagged prefill in the `[12 MiB, 96 MiB]`
+      `residual_bytes > L2`) stays first so `default_config` is unchanged
+      under `autotune_effort="off"`. For lagged prefill in the `[L2/2, 4*L2]`
       L2 crossover band, the opposite explicit policy (`1` when auto is `.wb`,
       `0` when auto is `.cs`) is paired with `-1` so `autotune_effort="default"`
       races both `.wb` and `.cs` without duplicate trials.
-    - On non-SM121 devices (96 MiB threshold), `T >= 1024` with
-      `residual_bytes <= 96 MiB` races `(0, 1)` (default `0`), and otherwise
-      returns `(-1,)`.
+    - On non-SM121 devices, `T >= 1024` with `residual_bytes <= L2` races
+      `(0, 1)` (default `0`), and otherwise returns `(-1,)`.
     """
-    l2_bytes = mhc_l2_size_bytes(device)
+    l2_bytes = _query_l2_size_bytes(query, device)
     residual_bytes = _fused_residual_bytes(query)
     if _is_sm121(device):
         if query.lagged_mix and (l2_bytes // 2) <= residual_bytes <= (4 * l2_bytes):
@@ -909,13 +948,15 @@ def _validate_query(query, device):
             raise ValueError(
                 "decode bf16x2 requires hidden_size/source_splits divisible by 512"
             )
+    _query_l2_size_bytes(query, device)
     if query.operation in ("pre", "post_pre") and not query.lagged_mix:
+        ident = _device_identity(device)
         _resolve_decode_finalize_geometry(
             query.controls,
             hidden_size=query.hidden_size,
             max_tokens=query.max_tokens,
             has_norm_weight=query.has_norm_weight,
-            capability=None if device is None else device.compute_capability,
+            capability=None if ident is None else ident.compute_capability,
         )
 
 
@@ -1243,23 +1284,9 @@ def _materialize_tuning(query, device, choice):
     return config
 
 
-def _has_explicit_l2_size(device: object | None) -> bool:
-    """Return True when ``device`` or ``device.identity`` carries a positive L2 byte count."""
-    if device is None:
-        return False
-    for obj in (device, getattr(device, "identity", None)):
-        if obj is None:
-            continue
-        for attr in ("l2_cache_size", "L2_cache_size"):
-            val = getattr(obj, attr, None)
-            if type(val) is int and val > 0:
-                return True
-    return False
-
-
 def _equivalence_key(
     query: MhcQuery,
-    device: DeviceIdentity | None,
+    device: DeviceIdentity | object | None,
     config: MhcConfig,
 ) -> tuple[object, ...]:
     """Fold fused_res_cs_store assignments that lower to identical store policy."""
@@ -1279,16 +1306,11 @@ def _equivalence_key(
         )
     total_steps = query.hidden_size // 32
     if config.projection_k_splits == total_steps or not query.lagged_mix:
-        effective_cs: bool | int | None = None
+        effective_cs: bool | None = None
     elif config.fused_res_cs_store < 0:
-        if device is None or _has_explicit_l2_size(device):
-            effective_cs = _fused_residual_bytes(query) > mhc_l2_size_bytes(device)
-        else:
-            # Bare DeviceIdentity does not carry device-reported L2 capacity;
-            # keep auto (-1) distinct from explicit 0/1 so audit never drops a
-            # store policy when DetectedDevice.l2_cache_size differs from the
-            # fallback (for example 48/64/128 MiB SM120 GPUs).
-            effective_cs = -1
+        effective_cs = _fused_residual_bytes(query) > _query_l2_size_bytes(
+            query, device
+        )
     else:
         effective_cs = bool(config.fused_res_cs_store)
     return (
