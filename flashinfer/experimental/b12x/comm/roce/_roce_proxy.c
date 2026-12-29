@@ -121,6 +121,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <infiniband/verbs.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -425,6 +426,22 @@ static void set_err(roce_ctx_t* c, const char* what, int e) {
   snprintf(c->err, sizeof(c->err), "%s: %s", what, e ? strerror(e) : "failed");
 }
 
+static void set_rc_err(roce_ctx_t* c, const char* what, int rc, int saved_errno) {
+  int err = 0;
+  if (rc > 0) {
+    err = rc;
+  } else if (rc < -1 && rc != INT_MIN) {
+    err = -rc;
+  } else if (saved_errno > 0) {
+    err = saved_errno;
+  }
+  if (err > 0) {
+    set_err(c, what, err);
+  } else {
+    snprintf(c->err, sizeof(c->err), "%s failed (rc=%d)", what, rc);
+  }
+}
+
 int roce_abi_version(void) { return ROCE_ABI_VERSION; }
 
 int roce_layout(int world, uint64_t slot_bytes, uint64_t pipe_bytes, uint64_t varlen_bytes,
@@ -519,8 +536,10 @@ static int open_hca(roce_ctx_t* c, int h, const char* name, int gid_index) {
     return -1;
   }
   struct ibv_port_attr port;
-  if (ibv_query_port(hca->ctx, ROCE_PORT, &port) != 0) {
-    set_err(c, "ibv_query_port", errno);
+  errno = 0;
+  int port_rc = ibv_query_port(hca->ctx, ROCE_PORT, &port);
+  if (port_rc != 0) {
+    set_rc_err(c, "ibv_query_port", port_rc, errno);
     return -1;
   }
   if (port.state != IBV_PORT_ACTIVE) {
@@ -530,8 +549,10 @@ static int open_hca(roce_ctx_t* c, int h, const char* name, int gid_index) {
   hca->lid = port.lid;
   hca->mtu = port.active_mtu;
   hca->gid_index = gid_index;
-  if (ibv_query_gid(hca->ctx, ROCE_PORT, hca->gid_index, &hca->gid) != 0) {
-    set_err(c, "ibv_query_gid", errno);
+  errno = 0;
+  int gid_rc = ibv_query_gid(hca->ctx, ROCE_PORT, hca->gid_index, &hca->gid);
+  if (gid_rc != 0) {
+    set_rc_err(c, "ibv_query_gid", gid_rc, errno);
     return -1;
   }
   hca->pd = ibv_alloc_pd(hca->ctx);
@@ -961,9 +982,10 @@ int roce_set_hairpin_peers(roce_ctx_t* c, const uint8_t* peers, int n) {
 
 static int drain_cq(roce_ctx_t* c, int h) {
   struct ibv_wc wc[32];
+  errno = 0;
   int n = ibv_poll_cq(c->hca[h].cq, 32, wc);
   if (n < 0) {
-    set_err(c, "ibv_poll_cq", errno);
+    set_rc_err(c, "ibv_poll_cq", n, errno);
     return -1;
   }
   for (int i = 0; i < n; i++) {

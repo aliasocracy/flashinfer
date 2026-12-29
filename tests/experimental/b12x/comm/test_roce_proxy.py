@@ -1543,3 +1543,205 @@ int main(void) {
     assert proc.returncode == 0, proc.stderr
     run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
     assert run.stdout.strip() == "OK"
+
+
+def test_roce_proxy_ibv_error_reporting_uses_rc_and_avoids_stale_errno(tmp_path):
+    """open_hca and drain_cq report libibverbs return codes without leaking stale errno."""
+    import subprocess
+    from pathlib import Path
+
+    from b12x.comm.roce import _proxy
+
+    try:
+        compiler = _proxy._compiler()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    proxy_src = Path(_proxy.__file__).with_name("_roce_proxy.c")
+    harness = tmp_path / "check_ibv_errors.c"
+    binary = tmp_path / "check_ibv_errors"
+    harness.write_text(
+        r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <infiniband/verbs.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static struct ibv_device fake_dev;
+static struct ibv_device* fake_list[2] = {&fake_dev, NULL};
+static struct ibv_context fake_ctx;
+static int fake_port_rc = 0;
+static int fake_port_errno = 0;
+static int fake_gid_rc = 0;
+static int fake_gid_errno = 0;
+static int fake_poll_rc = 0;
+static int fake_poll_errno = 0;
+
+static struct ibv_device** fake_ibv_get_device_list(int* num_devices) {
+  if (num_devices != NULL) *num_devices = 1;
+  return fake_list;
+}
+static const char* fake_ibv_get_device_name(struct ibv_device* dev) {
+  (void)dev;
+  return "mlx5_test0";
+}
+static void fake_ibv_free_device_list(struct ibv_device** list) { (void)list; }
+static struct ibv_context* fake_ibv_open_device(struct ibv_device* dev) {
+  (void)dev;
+  return &fake_ctx;
+}
+static int fake_ibv_query_port(struct ibv_context* ctx, uint8_t port_num,
+                               struct ibv_port_attr* port_attr) {
+  (void)ctx;
+  (void)port_num;
+  memset(port_attr, 0, sizeof(*port_attr));
+  port_attr->state = IBV_PORT_ACTIVE;
+  port_attr->lid = 1;
+  port_attr->active_mtu = IBV_MTU_4096;
+  if (fake_port_errno != 0) errno = fake_port_errno;
+  return fake_port_rc;
+}
+static int fake_ibv_query_gid(struct ibv_context* ctx, uint8_t port_num, int index,
+                              union ibv_gid* gid) {
+  (void)ctx;
+  (void)port_num;
+  (void)index;
+  memset(gid, 0, sizeof(*gid));
+  if (fake_gid_errno != 0) errno = fake_gid_errno;
+  return fake_gid_rc;
+}
+static int fake_poll_cq(struct ibv_cq* cq, int num_entries, struct ibv_wc* wc) {
+  (void)cq;
+  (void)num_entries;
+  (void)wc;
+  if (fake_poll_errno != 0) errno = fake_poll_errno;
+  return fake_poll_rc;
+}
+
+#undef ibv_query_port
+#define ibv_query_port fake_ibv_query_port
+#define ibv_query_gid fake_ibv_query_gid
+#define ibv_get_device_list fake_ibv_get_device_list
+#define ibv_get_device_name fake_ibv_get_device_name
+#define ibv_free_device_list fake_ibv_free_device_list
+#define ibv_open_device fake_ibv_open_device
+
+#include ROCE_PROXY_SOURCE
+#undef NDEBUG
+#include <assert.h>
+
+int main(void) {
+  roce_ctx_t c = {0};
+
+  // 1. ibv_query_port returns positive errno directly without touching thread errno.
+  fake_port_rc = EACCES;
+  fake_port_errno = 0;
+  errno = ENOENT;
+  assert(open_hca(&c, 0, "mlx5_test0", 0) == -1);
+  assert(strstr(c.err, "ibv_query_port") != NULL);
+  assert(strstr(c.err, strerror(EACCES)) != NULL);
+  assert(strstr(c.err, strerror(ENOENT)) == NULL);
+
+  // 2. ibv_query_port returns -1 without setting errno: must not report stale errno.
+  memset(&c, 0, sizeof(c));
+  fake_port_rc = -1;
+  fake_port_errno = 0;
+  errno = ENOENT;
+  assert(open_hca(&c, 0, "mlx5_test0", 0) == -1);
+  assert(strcmp(c.err, "ibv_query_port failed (rc=-1)") == 0);
+
+  // 3. ibv_query_gid returns positive errno directly without touching thread errno.
+  memset(&c, 0, sizeof(c));
+  fake_port_rc = 0;
+  fake_gid_rc = EINVAL;
+  fake_gid_errno = 0;
+  errno = ENOENT;
+  assert(open_hca(&c, 0, "mlx5_test0", 0) == -1);
+  assert(strstr(c.err, "ibv_query_gid") != NULL);
+  assert(strstr(c.err, strerror(EINVAL)) != NULL);
+  assert(strstr(c.err, strerror(ENOENT)) == NULL);
+
+  // 4. ibv_query_gid returns -1 without setting errno: must not report stale errno.
+  memset(&c, 0, sizeof(c));
+  fake_gid_rc = -1;
+  fake_gid_errno = 0;
+  errno = ENOENT;
+  assert(open_hca(&c, 0, "mlx5_test0", 0) == -1);
+  assert(strcmp(c.err, "ibv_query_gid failed (rc=-1)") == 0);
+
+  // 5. ibv_query_gid returns -1 and sets errno.
+  memset(&c, 0, sizeof(c));
+  fake_gid_rc = -1;
+  fake_gid_errno = ENOMEM;
+  errno = ENOENT;
+  assert(open_hca(&c, 0, "mlx5_test0", 0) == -1);
+  assert(strstr(c.err, "ibv_query_gid") != NULL);
+  assert(strstr(c.err, strerror(ENOMEM)) != NULL);
+
+  // 6. drain_cq with ibv_poll_cq returning -1 without setting errno.
+  memset(&c, 0, sizeof(c));
+  struct ibv_context cq_ctx = {0};
+  cq_ctx.ops.poll_cq = fake_poll_cq;
+  struct ibv_cq cq = {.context = &cq_ctx};
+  c.hca[0].cq = &cq;
+  fake_poll_rc = -1;
+  fake_poll_errno = 0;
+  errno = ENOENT;
+  assert(drain_cq(&c, 0) == -1);
+  assert(strcmp(c.err, "ibv_poll_cq failed (rc=-1)") == 0);
+
+  // 7. drain_cq with ibv_poll_cq returning -EIO without setting errno.
+  fake_poll_rc = -EIO;
+  fake_poll_errno = 0;
+  errno = ENOENT;
+  assert(drain_cq(&c, 0) == -1);
+  assert(strstr(c.err, "ibv_poll_cq") != NULL);
+  assert(strstr(c.err, strerror(EIO)) != NULL);
+  assert(strstr(c.err, strerror(ENOENT)) == NULL);
+
+  // 8. drain_cq with ibv_poll_cq returning -1 and setting errno = EPIPE.
+  fake_poll_rc = -1;
+  fake_poll_errno = EPIPE;
+  errno = ENOENT;
+  assert(drain_cq(&c, 0) == -1);
+  assert(strstr(c.err, "ibv_poll_cq") != NULL);
+  assert(strstr(c.err, strerror(EPIPE)) != NULL);
+
+  // 9. drain_cq with ibv_poll_cq returning INT_MIN avoids signed negation UB.
+  fake_poll_rc = INT_MIN;
+  fake_poll_errno = 0;
+  errno = 0;
+  assert(drain_cq(&c, 0) == -1);
+  assert(strstr(c.err, "ibv_poll_cq failed (rc=") != NULL);
+
+  printf("OK\n");
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            compiler,
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            f'-DROCE_PROXY_SOURCE="{proxy_src}"',
+            str(harness),
+            "-libverbs",
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 and "infiniband/verbs.h" in proc.stderr:
+        pytest.skip("libibverbs headers not available")
+    assert proc.returncode == 0, proc.stderr
+    run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+    assert run.stdout.strip() == "OK"
