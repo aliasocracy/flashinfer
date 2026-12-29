@@ -104,8 +104,6 @@ def _forward_cache_key(binding: Binding) -> tuple[object, ...]:
         str(binding.q.dtype),
         scratch.num_q_heads,
         scratch.page_size,
-        scratch.max_total_q,
-        scratch.max_batch,
         scratch.query_tile,
         scratch.num_splits > 1,
         scratch.physical_record_width,
@@ -131,7 +129,6 @@ def _merge_cache_key(binding: Binding) -> tuple[object, ...]:
     return (
         device_index,
         scratch.num_q_heads,
-        scratch.max_total_q,
         scratch.v_head_dim,
         scratch.merge_weight_capacity,
         str(scratch.partial_dtype),
@@ -300,7 +297,7 @@ def _forward_launch_args(binding: Binding) -> tuple[object, ...]:
             align=16,
             dynamic_layout=True,
         ),
-        _to_cute(final_lse, cutlass.Float32, align=4),
+        _to_cute(final_lse, cutlass.Float32, align=4, dynamic_layout=True),
         _to_cute(
             partial_output,
             _partial_cute_dtype(scratch),
@@ -349,12 +346,10 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
     args = _forward_launch_args(binding)
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.forward",
-        17,
+        18,
         key_field("dtype", "fp8" if fp8 else "bf16"),
         key_field("heads", scratch.num_q_heads),
         key_field("page_size", scratch.page_size),
-        key_field("max_total_q", scratch.max_total_q),
-        key_field("max_batch", scratch.max_batch),
         key_field("query_tile", scratch.query_tile),
         key_field("split_kv", split_kv),
         key_field("physical_record_width", scratch.physical_record_width),
@@ -419,7 +414,7 @@ def _merge_launch_args(binding: Binding) -> tuple[object, ...]:
             align=16,
             dynamic_layout=True,
         ),
-        _to_cute(scratch.final_lse, cutlass.Float32, align=4),
+        _to_cute(scratch.final_lse, cutlass.Float32, align=4, dynamic_layout=True),
         Int32(binding.active_splits),
         stream,
     )
@@ -439,7 +434,7 @@ def _merge_launch(binding: Binding) -> _MergeLaunch | None:
     args = _merge_launch_args(binding)
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.merge",
-        7,
+        8,
         key_field("weight_capacity", scratch.merge_weight_capacity),
         key_field("heads", scratch.num_q_heads),
         key_field("v_head_dim", scratch.v_head_dim),
@@ -450,7 +445,7 @@ def _merge_launch(binding: Binding) -> _MergeLaunch | None:
                 "partial_output",
                 scratch.partial_output,
                 dims=(
-                    DimKey.capacity(scratch.max_total_q),
+                    DimKey.dynamic(),
                     DimKey.exact(scratch.num_q_heads),
                     DimKey.dynamic(),
                     DimKey.exact(scratch.v_head_dim),
@@ -613,9 +608,9 @@ def run_dense_mla(
         )
     compiled_quant = None
     if binding.query_quant is not None:
-        quant_sig = static_fp8_quant._signature(binding.query_quant)
+        quant_key = static_fp8_quant._cache_key(binding.query_quant)
         with static_fp8_quant._LOCK:
-            compiled_quant = static_fp8_quant._CACHE.get(quant_sig)
+            compiled_quant = static_fp8_quant._CACHE.get(quant_key)
         if compiled_quant is None:
             raise RuntimeError(
                 "static FP8 quantizer is not prepared; prepare its execution before run"

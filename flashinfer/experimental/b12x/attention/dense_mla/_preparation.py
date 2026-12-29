@@ -24,9 +24,12 @@ from b12x.preparation.types import (
 from ._scratch import (
     Binding,
     Caps,
+    _caps_split_capacity,
     _dense_mla_scratch_layout,
     _is_fake_tensor,
     _materialize,
+    _merge_weight_capacity,
+    _query_tile,
     _tensor_byte_offset,
     _validate_cuda_ordinal,
     plan_dense_mla_scratch,
@@ -396,6 +399,106 @@ def _compile_config(config: DenseMlaConfig) -> DenseMlaConfig:
     return DenseMlaConfig(max_splits=2 if config.max_splits > 1 else 1)
 
 
+def _compile_query(query: DenseMlaQuery, config: DenseMlaConfig) -> DenseMlaQuery:
+    """Canonicalize runtime-only capacities out of a dense MLA compile query.
+
+    ``DenseMlaForwardKernel``, ``DenseMlaMergeKernel``, and ``static_fp8_quant``
+    receive batch/query lengths and capacities dynamically. Preserving the
+    resolved ``query_tile``, ``merge_weight_capacity`` bucket, and static
+    ``q``/``kv_cache``/``output`` strides lets distinct batch/row/pool buckets
+    share one compiled program set and one ``CompileJob``.
+    """
+    compile_cfg = _compile_config(config)
+    probe_caps = replace(
+        _caps(query, compile_cfg, torch.device("cpu")),
+        budget=Budget(
+            max_splits=query.max_splits,
+            max_partial_rows=query.max_partial_rows,
+        ),
+    )
+    query_tile = _query_tile(probe_caps)
+    if query_tile == 1:
+        canon_mode, canon_q_rows = "decode", 1
+    elif query_tile == 4:
+        canon_mode, canon_q_rows = "extend", 4
+    else:
+        canon_mode, canon_q_rows = "extend", 2
+
+    if compile_cfg.max_splits > 1:
+        merge_cap = _merge_weight_capacity(max(2, _caps_split_capacity(probe_caps)))
+        canon_cache_tokens = merge_cap * 64
+        canon_max_splits = merge_cap
+    else:
+        canon_cache_tokens = 64
+        canon_max_splits = 1
+
+    canon_page_table_width = (
+        canon_cache_tokens + query.page_size - 1
+    ) // query.page_size
+    abi = query.abi
+    canon_abi = {}
+    for name in ("q", "kv_cache", "output"):
+        meta = abi[name]
+        assert isinstance(meta, FrozenMapping)
+        shape = tuple(int(v) for v in meta["shape"])
+        first_dim = 1 if name == "kv_cache" else canon_q_rows
+        canon_abi[name] = {
+            "shape": (first_dim, *shape[1:]),
+            "strides": tuple(int(v) for v in meta["strides"]),
+            "dtype": str(meta["dtype"]),
+            "alignment": int(meta["alignment"]),
+        }
+    canon_abi["page_table"] = {
+        "shape": (1, canon_page_table_width),
+        "strides": (canon_page_table_width, 1),
+        "dtype": "int32",
+        "alignment": 16,
+    }
+    canon_abi["cache_seqlens"] = {
+        "shape": (1,),
+        "strides": (1,),
+        "dtype": "int32",
+        "alignment": 16,
+    }
+    canon_abi["cu_seqlens_q"] = {
+        "shape": (2,),
+        "strides": (1,),
+        "dtype": "int32",
+        "alignment": 16,
+    }
+    for name in ("kv_scale", "q_scale"):
+        meta = abi[name]
+        canon_abi[name] = (
+            None
+            if meta is None
+            else {"shape": (1,), "strides": (1,), "dtype": "float32", "alignment": 16}
+        )
+
+    return DenseMlaQuery(
+        mode=canon_mode,
+        q_dtype=query.q_dtype,
+        kv_dtype=query.kv_dtype,
+        num_q_heads=query.num_q_heads,
+        qk_head_dim=query.qk_head_dim,
+        v_head_dim=query.v_head_dim,
+        page_size=query.page_size,
+        query_rows=canon_q_rows,
+        max_batch=1,
+        cache_tokens=canon_cache_tokens,
+        physical_record_width=query.physical_record_width,
+        window_size=query.window_size,
+        causal=query.causal,
+        use_cuda_graph=False,
+        max_page_table_width=canon_page_table_width,
+        num_cache_pages=1,
+        abi=FrozenMapping(canon_abi),
+        partial_dtype=query.partial_dtype,
+        max_splits=canon_max_splits,
+        max_partial_rows=None,
+        autotune_effort="default",
+    )
+
+
 @program_cache(scope="preparation")
 def compile_dense_mla(query_payload, config_payload, ordinal):
     """Compile selected forward/merge/quantizer entries from FakeTensor metadata."""
@@ -653,8 +756,12 @@ def plan(
             target_device = torch.device("cuda", idx)
             with torch.cuda.device(idx):
                 compiled = compile_dense_mla(
-                    TUNING.encode_query(replace(query, autotune_effort="default")),
-                    TUNING.encode_config(_compile_config(selection.config)),
+                    FrozenMapping(
+                        TUNING.encode_query(_compile_query(query, selection.config))
+                    ),
+                    FrozenMapping(
+                        TUNING.encode_config(_compile_config(selection.config))
+                    ),
                     idx,
                 )
                 load_programs(compiled)
@@ -672,8 +779,8 @@ def plan(
         _compile_jobs=lambda config, device: (
             CompileJob.create(
                 "b12x.attention.dense_mla._preparation:compile_dense_mla",
-                TUNING.encode_query(replace(query, autotune_effort="default")),
-                TUNING.encode_config(_compile_config(config)),
+                FrozenMapping(TUNING.encode_query(_compile_query(query, config))),
+                FrozenMapping(TUNING.encode_config(_compile_config(config))),
                 CompileJob.DEVICE_ORDINAL,
             ),
         ),

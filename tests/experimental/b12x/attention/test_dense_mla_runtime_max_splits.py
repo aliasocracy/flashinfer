@@ -227,7 +227,7 @@ def test_compile_spec_hashes_are_invariant_across_split_counts() -> None:
         assert scratch.partial_output.shape[2] == ms
         spec = dm_kernel.KernelCompileSpec.from_fields(
             "attention.dense_mla.merge",
-            7,
+            8,
             dm_kernel.key_field("weight_capacity", scratch.merge_weight_capacity),
             dm_kernel.key_field("heads", scratch.num_q_heads),
             dm_kernel.key_field("v_head_dim", scratch.v_head_dim),
@@ -238,7 +238,7 @@ def test_compile_spec_hashes_are_invariant_across_split_counts() -> None:
                     "partial_output",
                     scratch.partial_output,
                     dims=(
-                        dm_kernel.DimKey.capacity(scratch.max_total_q),
+                        dm_kernel.DimKey.dynamic(),
                         dm_kernel.DimKey.exact(scratch.num_q_heads),
                         dm_kernel.DimKey.dynamic(),
                         dm_kernel.DimKey.exact(scratch.v_head_dim),
