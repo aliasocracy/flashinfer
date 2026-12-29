@@ -226,6 +226,13 @@ def test_fusion_trio_and_wire_mxfp8_registry_and_pdl_cpu(monkeypatch) -> None:
             "quantization.mxfp8_fused_rmsnorm",
             op_name="fused_rmsnorm_mxfp8",
         )
+    for bad_handle in ("123", None, 1.5):
+        with pytest.raises(TypeError, match="integer"):
+            validate_fake_plan_handle(
+                bad_handle,
+                "quantization.mxfp8_fused_rmsnorm",
+                op_name="fused_rmsnorm_mxfp8",
+            )
     with pytest.raises(ValueError, match="requires a"):
         validate_fake_plan_handle(
             p_rms.handle,

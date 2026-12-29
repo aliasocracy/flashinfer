@@ -583,21 +583,22 @@ def validate_fake_plan_handle(
 ) -> Plan | None:
     """Resolve and validate a concrete ``Plan`` handle inside ``register_fake``.
 
-    Returns ``None`` for symbolic handles (e.g., ``torch.SymInt``) so fake
-    tracing avoids concretizing unbacked symbols. Rejects ``bool`` handles and
-    verifies component ownership and liveness for concrete integer handles.
+    Delegates to :func:`b12x.preparation._tracing.resolve_fake_plan_handle` so
+    symbolic handles (e.g., ``torch.SymInt``) return ``None`` without
+    concretizing unbacked symbols, while rejecting ``bool`` and non-integer
+    handles and verifying component ownership and liveness for concrete handles.
     """
+    from ._tracing import resolve_fake_plan_handle
+
     label = op_name or component_id
-    if type(plan_handle) is not int:
-        if isinstance(plan_handle, bool):
-            raise TypeError(f"{label} plan_handle must be an int, not bool")
-        return None
-    plan = plan_from_handle(plan_handle)
-    if not isinstance(plan, Plan) or plan.component_id != component_id:
-        raise ValueError(f"{label} requires a {component_id} Plan")
-    if plan._prepared is not None and plan._prepared.closed:
-        raise RuntimeError(f"{label} plan has been closed")
-    return plan
+    if isinstance(plan_handle, bool):
+        raise TypeError(f"{label} plan_handle must be an int, not bool")
+    return resolve_fake_plan_handle(
+        plan_handle,
+        component_id=component_id,
+        component_mismatch_message=f"{label} requires a {component_id} Plan",
+        closed_message=f"{label} plan has been closed",
+    )
 
 
 class _PreparedSlot:

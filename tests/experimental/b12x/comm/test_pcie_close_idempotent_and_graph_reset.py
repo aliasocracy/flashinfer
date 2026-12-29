@@ -66,6 +66,7 @@ def test_ipc_channel_subclasses_close_is_idempotent(
     )
     ch._capture_context_depth = 0
     ch._prepared_launchers = {}
+    ch._prepared_dedup_launchers = {}
     ch._prepared_launcher = None
     ch._scratch_views = ()
 
