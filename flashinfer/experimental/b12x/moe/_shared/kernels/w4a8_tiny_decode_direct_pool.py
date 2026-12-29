@@ -37,13 +37,15 @@ from b12x._lib.compiler import (
     run_compiled,
 )
 from b12x._lib.intrinsics.arch import get_sm_version
-from b12x._lib.intrinsics.conversion import cvt_e8m0_to_f32
+from b12x._lib.intrinsics.conversion import (
+    cvt_e8m0_to_f32,
+    pack_f32x2_to_bf16x2,
+    pack_f32x2_to_f16x2,
+)
 from b12x._lib.intrinsics.dot import fp4_dot4_sum_f32acc
 from b12x._lib.intrinsics.mma import e2m1x8_unsplit_nibbles
 from b12x._lib.intrinsics.atomics import (
     cvt_bf16x2_to_f16x2,
-    red_add_global_f32,
-    scatter_add_bf16x2,
     st_shared_u32,
 )
 from b12x._lib.intrinsics.memory import (
@@ -52,11 +54,15 @@ from b12x._lib.intrinsics.memory import (
     ld_global_nc_noalloc_evict_first_v4_u32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
+    ld_global_u32,
+    ld_global_v4_f32,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     prefetch_global_l2,
     shared_ptr_to_u32,
     st_global_f32,
+    st_global_u32,
+    u32_as_f32,
 )
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.utils.device import current_cuda_stream
@@ -71,6 +77,8 @@ from b12x.moe._shared.kernels.routing_ids import local_expert_id
 from b12x.moe._shared.kernels.tiny_decode import (
     MoETinyDecodeKernelBackend,
     _BLOCK_THREADS,
+    _FC1_KT_PER_TASK,
+    _FC2_KT_PER_TASK,
     tiny_decode_max_tokens,
 )
 from b12x.moe._shared.kernels.w4a8.weights import (
@@ -151,13 +159,36 @@ def w4a8_tiny_decode_direct_pool_supported(
     return True
 
 
-def w4a8_tiny_decode_direct_pool_scratch_nbytes(
-    m: int, inter: int, top_k: int, activation: str
-) -> int:
+def _direct_pool_split_counts(k: int, inter: int) -> tuple[int, int]:
+    kt13 = int(k) // 128
+    fc1_kt_per_task = _FC1_KT_PER_TASK if kt13 % _FC1_KT_PER_TASK == 0 else 2
+    fc1_ktg = kt13 // fc1_kt_per_task
+    kt2 = -(-int(inter) // 128)
+    fc2_kt_per_task = _FC2_KT_PER_TASK if kt2 % _FC2_KT_PER_TASK == 0 else 1
+    fc2_ktg = kt2 // fc2_kt_per_task
+    return fc1_ktg, fc2_ktg
+
+
+def w4a8_tiny_decode_direct_pool_scratch_layout(
+    m: int, k: int, inter: int, top_k: int, activation: str
+) -> tuple[int, int]:
+    """Return ``(inter_part_nbytes, total_scratch_nbytes)`` for deterministic split-K staging."""
     inter_stride = (
         (2 * int(inter)) if is_gated_moe_activation(activation) else int(inter)
     )
-    return int(m) * int(top_k) * inter_stride * 4
+    fc1_ktg, fc2_ktg = _direct_pool_split_counts(k, inter)
+    inter_part_nbytes = int(m) * int(top_k) * fc1_ktg * inter_stride * 4
+    out_part_nbytes = int(m) * int(top_k) * fc2_ktg * int(k) * 4
+    return inter_part_nbytes, inter_part_nbytes + out_part_nbytes
+
+
+def w4a8_tiny_decode_direct_pool_scratch_nbytes(
+    m: int, inter: int, top_k: int, activation: str, *, k: int
+) -> int:
+    _, total_nbytes = w4a8_tiny_decode_direct_pool_scratch_layout(
+        m, k, inter, top_k, activation
+    )
+    return total_nbytes
 
 
 def w4a8_tiny_decode_direct_pool_payload_nbytes(
@@ -213,7 +244,45 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
 
     @property
     def __cache_key__(self):
-        return super().__cache_key__ + (("direct_pool", True),)
+        return super().__cache_key__ + (("direct_pool", True), ("det_splitk", 1))
+
+    @cute.jit
+    def _stage_fc2_quad_splitk(self, g_addr0: Int64, rw: Float32):
+        """Deterministically reduce fc1_ktg split-K partials in ascending order and activate."""
+        c = self._c
+        split_bytes = Int64(c["inter_stride"] * 4)
+        g0 = Float32(0.0)
+        g1 = Float32(0.0)
+        g2 = Float32(0.0)
+        g3 = Float32(0.0)
+        for s in cutlass.range_constexpr(c["fc1_ktg"]):
+            p0, p1, p2, p3 = ld_global_v4_f32(g_addr0 + Int64(s) * split_bytes)
+            g0 = g0 + p0
+            g1 = g1 + p1
+            g2 = g2 + p2
+            g3 = g3 + p3
+        if cutlass.const_expr(self.is_gated):
+            u_addr0 = g_addr0 + Int64(c["n"] * 4)
+            u0 = Float32(0.0)
+            u1 = Float32(0.0)
+            u2 = Float32(0.0)
+            u3 = Float32(0.0)
+            for s in cutlass.range_constexpr(c["fc1_ktg"]):
+                q0, q1, q2, q3 = ld_global_v4_f32(u_addr0 + Int64(s) * split_bytes)
+                u0 = u0 + q0
+                u1 = u1 + q1
+                u2 = u2 + q2
+                u3 = u3 + q3
+            a0 = self._activate_gated_elem(g0, u0, rw)
+            a1 = self._activate_gated_elem(g1, u1, rw)
+            a2 = self._activate_gated_elem(g2, u2, rw)
+            a3 = self._activate_gated_elem(g3, u3, rw)
+        else:
+            a0 = self._clamped_relu2(g0)
+            a1 = self._clamped_relu2(g1)
+            a2 = self._clamped_relu2(g2)
+            a3 = self._clamped_relu2(g3)
+        return pack_f32x2_to_f16x2(a0, a1), pack_f32x2_to_f16x2(a2, a3)
 
     @cute.jit
     def _row_block_dot_k32_streaming(
@@ -259,7 +328,7 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
         active_count: cute.Tensor,  # i32 [1]
         gather_src_slots: cute.Tensor,  # i32 [slot_limit]
         wait_comp_slots: cute.Tensor,  # i32 [slot_limit]
-        inter: cute.Tensor,  # f32 [rt * inter_stride]
+        inter: cute.Tensor,  # f32 [rt * fc1_ktg * inter_stride]
         topk_ids: cute.Tensor,  # i32 or i64 [rt]
         topk_weights: cute.Tensor,  # f32 [rt]
         slab_bytes: Int64,
@@ -389,17 +458,16 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                 cute.arch.sync_threads()
                 cute.arch.griddepcontrol_launch_dependents()
             if cgrp == Int32(0):
-                ibase_rt = inter_base + Int64(rt_idx) * Int64(c["inter_stride"] * 4)
+                ibase_rt = inter_base + (
+                    Int64(rt_idx) * Int64(c["fc1_ktg"]) + Int64(ktg)
+                ) * Int64(c["inter_stride"] * 4)
                 accs = (acc0, acc1, acc2, acc3)
                 for v in cutlass.range_constexpr(4):
                     p = nt * Int32(256) + n8c * Int32(32) + Int32(v * 8) + r8
                     if cutlass.const_expr(not self.is_gated):
                         if p < Int32(c["n"]):
                             addr = ibase_rt + Int64(p) * Int64(4)
-                            if cutlass.const_expr(c["fc1_ktg"] == 1):
-                                st_global_f32(addr, accs[v])
-                            else:
-                                red_add_global_f32(addr, accs[v])
+                            st_global_f32(addr, accs[v])
                     elif cutlass.const_expr(c["k2_tail_g32"] > 0):
                         is_gate = p >= Int32(c["n_pad128"])
                         half_dst = p
@@ -409,19 +477,13 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                             r_log = half_dst
                         if half_dst < Int32(c["n"]):
                             addr = ibase_rt + Int64(r_log) * Int64(4)
-                            if cutlass.const_expr(c["fc1_ktg"] == 1):
-                                st_global_f32(addr, accs[v])
-                            else:
-                                red_add_global_f32(addr, accs[v])
+                            st_global_f32(addr, accs[v])
                     else:
                         r_log = p + Int32(c["n"])
                         if r_log >= Int32(c["two_n"]):
                             r_log -= Int32(c["two_n"])
                         addr = ibase_rt + Int64(r_log) * Int64(4)
-                        if cutlass.const_expr(c["fc1_ktg"] == 1):
-                            st_global_f32(addr, accs[v])
-                        else:
-                            red_add_global_f32(addr, accs[v])
+                        st_global_f32(addr, accs[v])
         if cutlass.const_expr(self.use_pdl):
             if not route_active:
                 cute.arch.griddepcontrol_launch_dependents()
@@ -429,14 +491,14 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
     @cute.kernel
     def kernel_phase2_dp(
         self,
-        inter: cute.Tensor,  # f32 [rt * inter_stride]
+        inter: cute.Tensor,  # f32 [rt * fc1_ktg * inter_stride]
         device_pool: cute.Tensor,  # u8 [1]
         active_count: cute.Tensor,  # i32 [1]
         gather_src_slots: cute.Tensor,  # i32 [slot_limit]
         wait_comp_slots: cute.Tensor,  # i32 [slot_limit]
         topk_ids: cute.Tensor,  # i32 or i64 [rt]
         topk_weights: cute.Tensor,  # f32 [rt]
-        out: cute.Tensor,  # bf16 [m*k]
+        out: cute.Tensor,  # f32 [m * top_k * fc2_ktg * k]
         slab_bytes: Int64,
         off_w: Int64,
         off_s: Int64,
@@ -495,7 +557,7 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
         se_base = slot_base + off_s
         srow_base = se_base + Int64(r8 * Int32(4) + n8c * Int32(128))
         word_off = Int64(n8c * Int32(128) + r8 * Int32(16) + cgrp * Int32(4)) * Int64(4)
-        ibase = rt_idx * Int32(c["inter_stride"])
+        ibase = Int64(rt_idx) * Int64(c["fc1_ktg"] * c["inter_stride"])
 
         smem = cutlass.utils.SmemAllocator()
 
@@ -521,6 +583,10 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                     prefetch_global_l2(srow0)
             cute.arch.griddepcontrol_wait()
 
+        acc0 = Float32(0.0)
+        acc1 = Float32(0.0)
+        acc2 = Float32(0.0)
+        acc3 = Float32(0.0)
         if route_active:
             if tidx < Int32(32 * c["fc2_kt_per_task"]):
                 kt_i_stage = tidx // Int32(32)
@@ -528,7 +594,7 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                 kt_stage = ktg * Int32(c["fc2_kt_per_task"]) + kt_i_stage
                 elem_off = lane_stage * Int32(4)
                 g_addr = inter_base + (
-                    Int64(ibase) + Int64(kt_stage * Int32(128) + elem_off)
+                    ibase + Int64(kt_stage * Int32(128) + elem_off)
                 ) * Int64(4)
                 p01 = Uint32(0)
                 p23 = Uint32(0)
@@ -537,19 +603,15 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                         (lane_stage // Int32(8)) < Int32(c["k2_tail_g32"])
                     )
                     if in_bounds:
-                        p01, p23 = self._stage_fc2_quad(g_addr, rw)
+                        p01, p23 = self._stage_fc2_quad_splitk(g_addr, rw)
                 else:
-                    p01, p23 = self._stage_fc2_quad(g_addr, rw)
+                    p01, p23 = self._stage_fc2_quad_splitk(g_addr, rw)
                 smem_off = tidx * Int32(8)
                 st_shared_u32(act_smem_base + smem_off, p01)
                 st_shared_u32(act_smem_base + smem_off + Int32(4), p23)
             cute.arch.sync_threads()
 
             w_policy = create_l2_evict_first_policy()
-            acc0 = Float32(0.0)
-            acc1 = Float32(0.0)
-            acc2 = Float32(0.0)
-            acc3 = Float32(0.0)
             for kt_i in cutlass.range_constexpr(c["fc2_kt_per_task"]):
                 kt = ktg * Int32(c["fc2_kt_per_task"]) + Int32(kt_i)
                 col_tile = nt * Int32(c["kt2"]) + kt
@@ -603,20 +665,16 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                 acc1 = acc1 * rw
                 acc2 = acc2 * rw
                 acc3 = acc3 * rw
-            o0 = cute.arch.shuffle_sync_bfly(acc0, offset=4)
-            o1 = cute.arch.shuffle_sync_bfly(acc1, offset=4)
-            o2 = cute.arch.shuffle_sync_bfly(acc2, offset=4)
-            o3 = cute.arch.shuffle_sync_bfly(acc3, offset=4)
-            if cgrp == Int32(0):
-                if (r8 % Int32(2)) == Int32(0):
-                    ob = out_base + Int64(tok) * Int64(c["k"] * 2)
-                    accs = (acc0, acc1, acc2, acc3)
-                    others = (o0, o1, o2, o3)
-                    for v in cutlass.range_constexpr(4):
-                        p2 = nt * Int32(256) + n8c * Int32(32) + Int32(v * 8) + r8
-                        scatter_add_bf16x2(
-                            ob + Int64(p2) * Int64(2), accs[v], others[v]
-                        )
+
+        if rt_idx < runtime_rt and cgrp == Int32(0):
+            slot_idx = (rt_idx % Int32(c["num_topk"])) * Int32(c["fc2_ktg"]) + ktg
+            ob = out_base + (
+                Int64(tok) * Int64(c["num_topk"] * c["fc2_ktg"]) + Int64(slot_idx)
+            ) * Int64(c["k"] * 4)
+            accs = (acc0, acc1, acc2, acc3)
+            for v in cutlass.range_constexpr(4):
+                p2 = nt * Int32(256) + n8c * Int32(32) + Int32(v * 8) + r8
+                st_global_f32(ob + Int64(p2) * Int64(4), accs[v])
 
         if cutlass.const_expr(self.use_pdl):
             cute.arch.sync_threads()
@@ -652,7 +710,8 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
             wcs_ptr, cute.make_layout(Int32(c["weight_E"]))
         )
         inter = cute.make_tensor(
-            inter_ptr, cute.make_layout(Int32(c["rt"] * c["inter_stride"]))
+            inter_ptr,
+            cute.make_layout(Int32(c["rt"] * c["fc1_ktg"] * c["inter_stride"])),
         )
         topk_ids = cute.make_tensor(tid_ptr, cute.make_layout(Int32(c["rt"])))
         topk_weights = cute.make_tensor(tw_ptr, cute.make_layout(Int32(c["rt"])))
@@ -680,7 +739,10 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                 stream=stream,
             )
         else:
-            out = cute.make_tensor(out_ptr, cute.make_layout(Int32(c["m"] * c["k"])))
+            out_part = cute.make_tensor(
+                out_ptr,
+                cute.make_layout(Int32(c["m"] * c["num_topk"] * c["fc2_ktg"] * c["k"])),
+            )
             self.kernel_phase2_dp(
                 inter,
                 device_pool,
@@ -689,7 +751,7 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                 wait_comp_slots,
                 topk_ids,
                 topk_weights,
-                out,
+                out_part,
                 slab_bytes,
                 off_w,
                 off_s,
@@ -702,6 +764,104 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                 stream=stream,
                 use_pdl=self.use_pdl,
             )
+
+
+class MoETinyDecodeDirectPoolReduce:
+    """Deterministic FP32->BF16 reduction over [m, top_k * fc2_ktg, k] partials."""
+
+    def __init__(
+        self,
+        *,
+        m: int,
+        k: int,
+        inter: int,
+        top_k: int,
+        use_pdl: bool = False,
+    ):
+        self.compile_time_phase = 3
+        self.m = int(m)
+        self.k = int(k)
+        self.inter = int(inter)
+        self.top_k = int(top_k)
+        _, self.fc2_ktg = _direct_pool_split_counts(k, inter)
+        self.total_slots = self.top_k * self.fc2_ktg
+        self.nt2 = self.k // 256
+        self.grid_x = self.m * self.nt2
+        self.use_pdl = bool(use_pdl)
+
+    @property
+    def __cache_key__(self):
+        return (
+            "w4a8_tiny_decode_dp_reduce",
+            self.m,
+            self.k,
+            self.total_slots,
+            self.use_pdl,
+        )
+
+    @cute.kernel
+    def kernel_phase3_reduce_dp(
+        self,
+        out_part: cute.Tensor,  # f32 [m * total_slots * k]
+        out: cute.Tensor,  # bf16 [m * k]
+        runtime_m: Int32,
+        accumulate_out: Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+        tok = bidx // Int32(self.nt2)
+        nt = bidx % Int32(self.nt2)
+        if tok < runtime_m:
+            col0 = nt * Int32(256) + tidx * Int32(4)
+            out_part_base = get_ptr_as_int64(out_part, Int32(0))
+            tok_base = out_part_base + (
+                Int64(tok) * Int64(self.total_slots * self.k) + Int64(col0)
+            ) * Int64(4)
+            slot_bytes = Int64(self.k * 4)
+            s0 = Float32(0.0)
+            s1 = Float32(0.0)
+            s2 = Float32(0.0)
+            s3 = Float32(0.0)
+            for s in cutlass.range(self.total_slots, unroll=1):
+                v0, v1, v2, v3 = ld_global_v4_f32(tok_base + Int64(s) * slot_bytes)
+                s0 = s0 + v0
+                s1 = s1 + v1
+                s2 = s2 + v2
+                s3 = s3 + v3
+            out_base = get_ptr_as_int64(out, Int32(0))
+            out_addr = out_base + (Int64(tok) * Int64(self.k) + Int64(col0)) * Int64(2)
+            if accumulate_out != Int32(0):
+                w01 = ld_global_u32(out_addr)
+                w23 = ld_global_u32(out_addr + Int64(4))
+                s0 = s0 + u32_as_f32((w01 & Uint32(0xFFFF)) << Uint32(16))
+                s1 = s1 + u32_as_f32(w01 & Uint32(0xFFFF0000))
+                s2 = s2 + u32_as_f32((w23 & Uint32(0xFFFF)) << Uint32(16))
+                s3 = s3 + u32_as_f32(w23 & Uint32(0xFFFF0000))
+            st_global_u32(out_addr, pack_f32x2_to_bf16x2(s0, s1))
+            st_global_u32(out_addr + Int64(4), pack_f32x2_to_bf16x2(s2, s3))
+
+    @cute.jit
+    def __call__(
+        self,
+        out_part_ptr: cute.Pointer,
+        out_ptr: cute.Pointer,
+        runtime_m: Int32,
+        accumulate_out: Int32,
+        stream,
+    ):
+        out_part = cute.make_tensor(
+            out_part_ptr,
+            cute.make_layout(Int32(self.m * self.total_slots * self.k)),
+        )
+        out = cute.make_tensor(out_ptr, cute.make_layout(Int32(self.m * self.k)))
+        self.kernel_phase3_reduce_dp(out_part, out, runtime_m, accumulate_out).launch(
+            grid=(Int32(self.grid_x), Int32(1), Int32(1)),
+            block=(64, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
 
 
 class MoETinyDecodeDirectPoolPhase1(MoETinyDecodeDirectPoolBackend):
@@ -758,10 +918,11 @@ def _require_int_param(name: str, value: int, *, min_value: int, align: int = 1)
 
 @dataclass(frozen=True)
 class W4a8TinyDecodeDirectPoolBundle:
-    """Compiled 2-phase W4A8 tiny-decode direct-pool bundle with validated geometry metadata."""
+    """Compiled 3-phase deterministic W4A8 tiny-decode direct-pool bundle."""
 
     fc1: object
     fc2: object
+    reduce: object
     max_tokens: int
     k: int
     inter: int
@@ -771,28 +932,30 @@ class W4a8TinyDecodeDirectPoolBundle:
     activation: str
     weight_pack: str
     inter_nbytes: int
+    inter_part_nbytes: int
     w13_bytes: int
     w2_bytes: int
     sfb13_bytes: int
     sfb2_bytes: int
 
     @property
-    def __b12x_dependencies__(self) -> tuple[object, object]:
-        return (self.fc1, self.fc2)
+    def __b12x_dependencies__(self) -> tuple[object, object, object]:
+        return (self.fc1, self.fc2, self.reduce)
 
     @property
     def __b12x_programs__(self):
-        return program_keys((self.fc1, self.fc2))
+        return program_keys((self.fc1, self.fc2, self.reduce))
 
     def __len__(self) -> int:
-        return 2
+        return 3
 
     def __iter__(self):
         yield self.fc1
         yield self.fc2
+        yield self.reduce
 
     def __getitem__(self, index: int):
-        return (self.fc1, self.fc2)[index]
+        return (self.fc1, self.fc2, self.reduce)[index]
 
 
 def compile_w4a8_tiny_decode_direct_pool(
@@ -879,7 +1042,7 @@ def compile_w4a8_tiny_decode_direct_pool(
                 dummy(cutlass.Float32),
                 dummy(ids_type, ids_align),
                 dummy(cutlass.Float32, 4),
-                dummy(cutlass.BFloat16, 4),
+                dummy(cutlass.Float32, 16),
                 Int64(0),
                 Int64(0),
                 Int64(0),
@@ -889,19 +1052,40 @@ def compile_w4a8_tiny_decode_direct_pool(
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "integration.tp_moe.w4a8_tiny_decode_dp",
-                    2,
+                    3,
                     cache_key,
                 ),
             )
             tag_compiled_w4a8_weight_pack(compiled, resolved_pack)
             compiled_phases.append(compiled)
+        reduce_kernel = MoETinyDecodeDirectPoolReduce(
+            m=m,
+            k=k,
+            inter=inter,
+            top_k=top_k,
+            use_pdl=resolved_pdl,
+        )
+        compiled_reduce = b12x_compile(
+            reduce_kernel,
+            dummy(cutlass.Float32, 16),
+            dummy(cutlass.BFloat16, 4),
+            Int32(0),
+            Int32(0),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "integration.tp_moe.w4a8_tiny_decode_dp",
+                3,
+                reduce_kernel.__cache_key__,
+            ),
+        )
     assert phase1_cfg is not None
-    inter_nbytes = w4a8_tiny_decode_direct_pool_scratch_nbytes(
-        m, inter, top_k, activation
+    inter_part_nbytes, inter_nbytes = w4a8_tiny_decode_direct_pool_scratch_layout(
+        m, k, inter, top_k, activation
     )
     return W4a8TinyDecodeDirectPoolBundle(
         fc1=compiled_phases[0],
         fc2=compiled_phases[1],
+        reduce=compiled_reduce,
         max_tokens=int(m),
         k=int(k),
         inter=int(inter),
@@ -911,6 +1095,7 @@ def compile_w4a8_tiny_decode_direct_pool(
         activation=str(activation),
         weight_pack=resolved_pack,
         inter_nbytes=int(inter_nbytes),
+        inter_part_nbytes=int(inter_part_nbytes),
         w13_bytes=int(phase1_cfg["w13_words"]) * 4,
         w2_bytes=int(phase1_cfg["w2_words"]) * 4,
         sfb13_bytes=int(phase1_cfg["sfb13_bytes"]),
@@ -967,8 +1152,16 @@ def launch_w4a8_tiny_decode_direct_pool(
     off_w1s_i = _require_int_param("off_w1s", off_w1s, min_value=0, align=4)
     off_w2s_i = _require_int_param("off_w2s", off_w2s, min_value=0, align=4)
     inter_nbytes_i = _require_int_param(
-        "inter_nbytes", compiled.inter_nbytes, min_value=0, align=4
+        "inter_nbytes", compiled.inter_nbytes, min_value=0, align=16
     )
+    inter_part_nbytes_i = _require_int_param(
+        "inter_part_nbytes", compiled.inter_part_nbytes, min_value=0, align=16
+    )
+    if inter_part_nbytes_i > inter_nbytes_i:
+        raise ValueError(
+            f"W4A8 tiny decode direct-pool inter_part_nbytes {inter_part_nbytes_i} "
+            f"exceeds inter_nbytes {inter_nbytes_i}"
+        )
 
     for sec_name, off_i, payload_bytes in (
         ("off_w1", off_w1_i, int(compiled.w13_bytes)),
@@ -1119,11 +1312,6 @@ def launch_w4a8_tiny_decode_direct_pool(
     runtime_rt = expected_rt
 
     with torch.cuda.device(x.device):
-        inter_bytes = scratch.reshape(-1).view(torch.uint8)[:inter_nbytes_i]
-        inter_fp32 = inter_bytes.view(torch.float32)
-        inter_fp32.zero_()
-        if zero_output:
-            out.zero_()
         stream = current_cuda_stream()
         ids_dt = cutlass.Int32 if topk_ids.dtype == torch.int32 else cutlass.Int64
         x_p = ptr(cutlass.BFloat16, x)
@@ -1131,7 +1319,18 @@ def launch_w4a8_tiny_decode_direct_pool(
         ac_p = ptr(cutlass.Int32, active_count, 4)
         slots_p = ptr(cutlass.Int32, gather_src_slots, 4)
         wcs_p = ptr(cutlass.Int32, wait_comp_slots, 4)
-        inter_p = ptr(cutlass.Float32, inter_fp32)
+        inter_p = make_ptr(
+            cutlass.Float32,
+            scratch.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        )
+        out_part_p = make_ptr(
+            cutlass.Float32,
+            scratch.data_ptr() + inter_part_nbytes_i,
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        )
         tid_p = ptr(ids_dt, topk_ids, ids_align)
         tw_p = ptr(cutlass.Float32, topk_weights, 4)
         out_p = ptr(cutlass.BFloat16, out, 4)
@@ -1150,7 +1349,7 @@ def launch_w4a8_tiny_decode_direct_pool(
                 inter_p,
                 tid_p,
                 tw_p,
-                out_p,
+                out_part_p,
                 Int64(slab_bytes_i),
                 Int64(off_w1_i),
                 Int64(off_w1s_i),
@@ -1171,13 +1370,23 @@ def launch_w4a8_tiny_decode_direct_pool(
                 inter_p,
                 tid_p,
                 tw_p,
-                out_p,
+                out_part_p,
                 Int64(slab_bytes_i),
                 Int64(off_w2_i),
                 Int64(off_w2s_i),
                 fm,
                 sl,
                 rt,
+                stream,
+            ),
+        )
+        run_compiled(
+            compiled.reduce,
+            (
+                out_part_p,
+                out_p,
+                Int32(m),
+                Int32(0 if zero_output else 1),
                 stream,
             ),
         )

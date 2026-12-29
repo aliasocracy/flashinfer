@@ -32,6 +32,7 @@ from b12x.moe._shared.kernels.w4a8_tiny_decode_direct_pool import (
     launch_w4a8_tiny_decode_direct_pool,
     w4a8_tiny_decode_direct_pool_max_tokens,
     w4a8_tiny_decode_direct_pool_payload_nbytes,
+    w4a8_tiny_decode_direct_pool_scratch_layout,
     w4a8_tiny_decode_direct_pool_scratch_nbytes,
     w4a8_tiny_decode_direct_pool_supported,
 )
@@ -85,17 +86,22 @@ def _make_dummy_compiled_bundle(
         name="fc2",
         __b12x_programs__=(ProgramKey("cutedsl", "dummy-fc2", "fc2"),),
     )
+    reduce = SimpleNamespace(
+        name="reduce",
+        __b12x_programs__=(ProgramKey("cutedsl", "dummy-reduce", "reduce"),),
+    )
     tag_compiled_w4a8_weight_pack(fc1, weight_pack if fc1_tag is None else fc1_tag)
     tag_compiled_w4a8_weight_pack(fc2, weight_pack if fc2_tag is None else fc2_tag)
     w13_bytes, w2_bytes, sfb13_bytes, sfb2_bytes = (
         w4a8_tiny_decode_direct_pool_payload_nbytes(k, inter, activation)
     )
-    inter_nbytes = w4a8_tiny_decode_direct_pool_scratch_nbytes(
-        max_tokens, inter, top_k, activation
+    inter_part_nbytes, inter_nbytes = w4a8_tiny_decode_direct_pool_scratch_layout(
+        max_tokens, k, inter, top_k, activation
     )
     return W4a8TinyDecodeDirectPoolBundle(
         fc1=fc1,
         fc2=fc2,
+        reduce=reduce,
         max_tokens=max_tokens,
         k=k,
         inter=inter,
@@ -105,6 +111,7 @@ def _make_dummy_compiled_bundle(
         activation=activation,
         weight_pack=weight_pack,
         inter_nbytes=inter_nbytes,
+        inter_part_nbytes=inter_part_nbytes,
         w13_bytes=w13_bytes,
         w2_bytes=w2_bytes,
         sfb13_bytes=sfb13_bytes,
@@ -138,7 +145,7 @@ def _make_cpu_launch_kwargs(
     activation: str = "silu",
 ):
     inter_nbytes = w4a8_tiny_decode_direct_pool_scratch_nbytes(
-        max_tokens, inter, top_k, activation
+        max_tokens, inter, top_k, activation, k=k
     )
     slab_bytes, off_w1, off_w2, off_w1s, off_w2s = _slab_layout_for(
         k, inter, activation
@@ -473,7 +480,9 @@ def test_plan_and_query_validation():
     )
     reqs = plan_silu.memory_requirements()
     assert len(reqs.scratch) == 1
-    assert reqs.scratch[0].nbytes == 4 * 2 * (2 * 128) * 4
+    assert reqs.scratch[0].nbytes == w4a8_tiny_decode_direct_pool_scratch_nbytes(
+        4, 128, 2, "silu", k=512
+    )
 
     plan_relu2 = plan_w4a8_tiny_decode_direct_pool(
         W4a8TinyDecodeDirectPoolInvocation(
@@ -486,7 +495,11 @@ def test_plan_and_query_validation():
             relu2_clamp_scale=12.0,
         )
     )
-    assert plan_relu2.memory_requirements().scratch[0].nbytes == 16 * 8 * 128 * 4
+    assert plan_relu2.memory_requirements().scratch[
+        0
+    ].nbytes == w4a8_tiny_decode_direct_pool_scratch_nbytes(
+        16, 128, 8, "clamped_relu2", k=512
+    )
 
     sm90 = DeviceIdentity(
         vendor="nvidia",
@@ -605,12 +618,12 @@ def test_compile_device_scoping_alignments_version_and_tags(
     )
 
     assert isinstance(bundle, W4a8TinyDecodeDirectPoolBundle)
-    fc1, fc2 = bundle
-    assert len(bundle) == 2
-    assert bundle[0] is fc1 and bundle[1] is fc2
-    assert bundle.fc1 is fc1 and bundle.fc2 is fc2
-    assert bundle.__b12x_dependencies__ == (fc1, fc2)
-    assert len(program_keys(bundle)) == 2
+    fc1, fc2, reduce = bundle
+    assert len(bundle) == 3
+    assert bundle[0] is fc1 and bundle[1] is fc2 and bundle[2] is reduce
+    assert bundle.fc1 is fc1 and bundle.fc2 is fc2 and bundle.reduce is reduce
+    assert bundle.__b12x_dependencies__ == (fc1, fc2, reduce)
+    assert len(program_keys(bundle)) == 3
     assert bundle.max_tokens == 2
     assert bundle.k == 512
     assert bundle.inter == 128
@@ -619,9 +632,11 @@ def test_compile_device_scoping_alignments_version_and_tags(
     assert bundle.ids_dtype == ids_dtype
     assert bundle.activation == "silu"
     assert bundle.weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
-    assert bundle.inter_nbytes == w4a8_tiny_decode_direct_pool_scratch_nbytes(
-        2, 128, 2, "silu"
+    expected_inter_part, expected_total = w4a8_tiny_decode_direct_pool_scratch_layout(
+        2, 512, 128, 2, "silu"
     )
+    assert bundle.inter_part_nbytes == expected_inter_part
+    assert bundle.inter_nbytes == expected_total
     assert (
         bundle.w13_bytes,
         bundle.w2_bytes,
@@ -630,16 +645,23 @@ def test_compile_device_scoping_alignments_version_and_tags(
     ) == w4a8_tiny_decode_direct_pool_payload_nbytes(512, 128, "silu")
 
     assert seen_devices == [3]
-    assert len(seen_calls) == 2
+    assert len(seen_calls) == 3
     assert get_compiled_w4a8_weight_pack(fc1) == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
     assert get_compiled_w4a8_weight_pack(fc2) == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
-    for _kernel, args, spec in seen_calls:
-        # args: x, pool, ac, slots, wcs, inter, tid, tw, out, slab, off_w, off_s, fm, slot_limit, runtime_rt, stream
+    assert get_compiled_w4a8_weight_pack(reduce) is None
+    for _kernel, args, spec in seen_calls[:2]:
+        # args: x, pool, ac, slots, wcs, inter, tid, tw, out_part, slab, off_w, off_s, fm, slot_limit, runtime_rt, stream
         assert len(args) == 16
         assert args[6]._assumed_align == expected_align
-        assert args[8]._assumed_align == 4
+        assert args[8]._assumed_align == 16
         assert spec.kernel_id == "integration.tp_moe.w4a8_tiny_decode_dp"
-        assert spec.version == 2
+        assert spec.version == 3
+    _reduce_kernel, reduce_args, reduce_spec = seen_calls[2]
+    assert len(reduce_args) == 5
+    assert reduce_args[0]._assumed_align == 16
+    assert reduce_args[1]._assumed_align == 4
+    assert reduce_spec.kernel_id == "integration.tp_moe.w4a8_tiny_decode_dp"
+    assert reduce_spec.version == 3
 
     with pytest.raises(TypeError, match="ids_dtype"):
         compile_w4a8_tiny_decode_direct_pool(
@@ -896,6 +918,17 @@ def test_launch_validation_and_m0_early_return():
     with pytest.raises(ValueError, match="weight_pack"):
         launch_w4a8_tiny_decode_direct_pool(bad_pack_bundle, **kw0)
 
+    # Scratch partition metadata validation (inter_part_nbytes alignment and bounds)
+    from dataclasses import replace
+
+    bad_align_bundle = replace(bundle, inter_part_nbytes=bundle.inter_part_nbytes - 4)
+    with pytest.raises(ValueError, match="inter_part_nbytes must be 16-byte aligned"):
+        launch_w4a8_tiny_decode_direct_pool(bad_align_bundle, **kw0)
+
+    bad_bounds_bundle = replace(bundle, inter_part_nbytes=bundle.inter_nbytes + 16)
+    with pytest.raises(ValueError, match="inter_part_nbytes .* exceeds inter_nbytes"):
+        launch_w4a8_tiny_decode_direct_pool(bad_bounds_bundle, **kw0)
+
 
 def test_prepared_state_and_run_api_plumbing(monkeypatch):
     import b12x.moe.fused_moe.api as fused_moe_api
@@ -1084,17 +1117,18 @@ def test_launch_uses_run_compiled_device_scope_slot_limit_and_runtime_rt(
     )
 
     assert ret._t is out_raw
-    # Scratch prefix was zeroed; output was preserved because zero_output=False.
-    assert torch.all(scratch_raw == 0)
+    # Deterministic split-K overwrites its disjoint scratch/output slots; neither is host-zeroed.
+    assert torch.all(scratch_raw == 7)
     assert torch.all(out_raw == 1)
     assert seen_devices == [dev]
-    assert len(seen_runs) == 2
+    assert len(seen_runs) == 3
     assert seen_runs[0][0] is bundle.fc1
     assert seen_runs[1][0] is bundle.fc2
-    for idx, (_compiled, args) in enumerate(seen_runs):
+    assert seen_runs[2][0] is bundle.reduce
+    for idx, (_compiled, args) in enumerate(seen_runs[:2]):
         assert len(args) == 16
         assert args[6]._assumed_align == expected_id_align
-        assert args[8]._assumed_align == 4
+        assert args[8]._assumed_align == 16
         assert int(args[9]) == slab_bytes
         assert int(args[10]) == (off_w1 if idx == 0 else off_w2)
         assert int(args[11]) == (off_w1s if idx == 0 else off_w2s)
@@ -1102,6 +1136,40 @@ def test_launch_uses_run_compiled_device_scope_slot_limit_and_runtime_rt(
         assert int(args[13]) == 3  # slot_limit = min(5, 3, 8)
         assert int(args[14]) == 4  # runtime_rt = m(2) * top_k(2)
         assert args[15] == "fake-stream"
+    _reduce_compiled, reduce_args = seen_runs[2]
+    assert len(reduce_args) == 5
+    assert reduce_args[0]._assumed_align == 16
+    assert reduce_args[1]._assumed_align == 4
+    assert int(reduce_args[2]) == 2  # runtime_m
+    assert int(reduce_args[3]) == 1  # accumulate_out (zero_output=False)
+    assert reduce_args[4] == "fake-stream"
+
+    # zero_output=True passes accumulate_out=0 without calling out.zero_().
+    seen_runs.clear()
+    launch_w4a8_tiny_decode_direct_pool(
+        bundle,
+        x=_FakeCudaTensor(torch.zeros((2, 512), dtype=torch.bfloat16), dev),
+        device_pool=_FakeCudaTensor(
+            torch.zeros((slab_bytes * 2,), dtype=torch.uint8), dev
+        ),
+        active_count=_FakeCudaTensor(torch.tensor([999], dtype=torch.int32), dev),
+        gather_src_slots=_FakeCudaTensor(gather_slots_raw, dev),
+        wait_comp_slots=_FakeCudaTensor(wait_slots_raw, dev),
+        scratch=_FakeCudaTensor(scratch_raw, dev),
+        topk_ids=_FakeCudaTensor(torch.zeros((2, 2), dtype=ids_dtype), dev),
+        topk_weights=_FakeCudaTensor(torch.ones((2, 2), dtype=torch.float32), dev),
+        out=_FakeCudaTensor(out_raw, dev),
+        slab_bytes=slab_bytes,
+        off_w1=off_w1,
+        off_w2=off_w2,
+        off_w1s=off_w1s,
+        off_w2s=off_w2s,
+        filter_mode=0,
+        zero_output=True,
+    )
+    assert torch.all(out_raw == 1)
+    assert len(seen_runs) == 3
+    assert int(seen_runs[2][1][3]) == 0  # accumulate_out=0
 
 
 # ---------------------------------------------------------------------------
@@ -1206,6 +1274,10 @@ def _make_w4a8_direct_pool_fixture(
 
     return SimpleNamespace(
         prepared=prepared,
+        w1_fp4=w1_fp4,
+        w1_scale=w1_scale,
+        w2_fp4=w2_fp4,
+        w2_scale=w2_scale,
         device_pool=device_pool.reshape(-1),
         slot_order=slot_order,
         slab_bytes=slab_bytes,
@@ -1214,6 +1286,78 @@ def _make_w4a8_direct_pool_fixture(
         off_w1s=off_w1s,
         off_w2s=off_w2s,
     )
+
+
+def _fp64_direct_pool_oracle(
+    *,
+    fixture,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    activation: str,
+    swiglu_limit: float | None,
+    relu2_clamp_scale: float | None,
+) -> torch.Tensor:
+    """Exact FP64-accumulating W4A8 direct-pool oracle matching FP16 input/activation rounding."""
+    from tests.experimental.b12x.moe.test_w4a8_tiny_decode_swiglu_limit import (
+        _make_fp4_lut,
+        _w4a8_effective_weight,
+    )
+
+    m, k = int(x.shape[0]), int(x.shape[1])
+    inter = int(fixture.prepared.intermediate_size)
+    num_experts = int(fixture.prepared.num_experts)
+    w1_rows = 2 * inter if activation == "silu" else inter
+    lut = _make_fp4_lut(x.device)
+    xf = x.to(torch.float16).double()
+    out = torch.zeros((m, k), dtype=torch.float64, device=x.device)
+    dequant: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    for tok in range(m):
+        for r in range(int(topk_ids.shape[1])):
+            e = int(topk_ids[tok, r])
+            rw = float(topk_weights[tok, r])
+            if not (0 <= e < num_experts) or rw == 0.0:
+                continue
+            if e not in dequant:
+                w13 = _w4a8_effective_weight(
+                    fixture.w1_fp4[e], fixture.w1_scale[e], None, w1_rows, k, lut
+                ).double()
+                w2 = _w4a8_effective_weight(
+                    fixture.w2_fp4[e], fixture.w2_scale[e], None, k, inter, lut
+                ).double()
+                dequant[e] = (w13, w2)
+            w13, w2 = dequant[e]
+            proj = w13 @ xf[tok]
+            if activation == "silu":
+                up, gate = proj[:inter], proj[inter:]
+                if swiglu_limit is not None:
+                    gate = gate.clamp(max=float(swiglu_limit))
+                    up = up.clamp(-float(swiglu_limit), float(swiglu_limit))
+                act = (gate * torch.sigmoid(gate) * up * rw).to(torch.float16).double()
+                out[tok] += w2 @ act
+            else:
+                assert relu2_clamp_scale is not None
+                scale = float(relu2_clamp_scale)
+                clamped = (scale * torch.tanh(proj / scale)).to(torch.bfloat16).double()
+                act = (
+                    torch.where(proj > 0.0, clamped * clamped, torch.zeros_like(proj))
+                    .to(torch.float16)
+                    .double()
+                )
+                out[tok] += (w2 @ act) * rw
+    return out
+
+
+def _assert_dense_compat(out: torch.Tensor, ref: torch.Tensor, *, ctx: str) -> None:
+    """Assert direct-pool output agrees closely with the BF16-atomic dense reference."""
+    of, rf = out.float().flatten(), ref.float().flatten()
+    if rf.norm().item() == 0.0:
+        assert of.norm().item() == 0.0, f"{ctx}: expected zero output"
+        return
+    cos = torch.nn.functional.cosine_similarity(of, rf, dim=0).item()
+    rel_l2 = ((of - rf).norm() / rf.norm().clamp_min(1e-6)).item()
+    assert cos > 0.9999, f"{ctx}: cos={cos}"
+    assert rel_l2 < 1e-2, f"{ctx}: rel_l2={rel_l2}"
 
 
 def _run_dense_tiny_decode_reference(
@@ -1343,6 +1487,15 @@ def test_gpu_single_pass_and_dynamic_m_parity(
                 relu2_clamp_scale=relu2_clamp_scale,
                 weight_pack=weight_pack,
             )
+            oracle = _fp64_direct_pool_oracle(
+                fixture=fixture,
+                x=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                activation=activation,
+                swiglu_limit=swiglu_limit,
+                relu2_clamp_scale=relu2_clamp_scale,
+            ).to(torch.bfloat16)
             out = torch.empty_like(x)
             fused_moe.run_w4a8_tiny_decode_direct_pool(
                 plan,
@@ -1364,7 +1517,8 @@ def test_gpu_single_pass_and_dynamic_m_parity(
                 zero_output=True,
             )
             torch.cuda.synchronize(device)
-            torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(out, oracle, atol=1e-2, rtol=1e-2)
+            _assert_dense_compat(out, ref, ctx=f"single-pass {activation} m={m}")
     finally:
         result.close()
         session.close()
@@ -1465,6 +1619,41 @@ def test_gpu_two_pass_filter_mode_and_inactive_rows_and_slot_limit_clamp():
             weight_pack=W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
         )
 
+        oracle_hits = _fp64_direct_pool_oracle(
+            fixture=fixture,
+            x=x,
+            topk_ids=torch.tensor(
+                [[0, -1], [2, -1], [4, -1], [-1, -1]], dtype=torch.int32, device=device
+            ),
+            topk_weights=torch.tensor(
+                [[0.6, 0.0], [0.5, 0.0], [0.7, 0.0], [0.0, 0.0]],
+                dtype=torch.float32,
+                device=device,
+            ),
+            activation="clamped_relu2",
+            swiglu_limit=None,
+            relu2_clamp_scale=12.0,
+        )
+        oracle_misses = _fp64_direct_pool_oracle(
+            fixture=fixture,
+            x=x,
+            topk_ids=torch.tensor(
+                [[-1, 1], [-1, 3], [-1, -1], [-1, -1]], dtype=torch.int32, device=device
+            ),
+            topk_weights=torch.tensor(
+                [[0.0, 0.4], [0.0, 0.5], [0.0, 0.0], [0.0, 0.0]],
+                dtype=torch.float32,
+                device=device,
+            ),
+            activation="clamped_relu2",
+            swiglu_limit=None,
+            relu2_clamp_scale=12.0,
+        )
+        oracle_full = (oracle_hits + oracle_misses).to(torch.bfloat16)
+        oracle_twopass = (oracle_hits.to(torch.bfloat16).double() + oracle_misses).to(
+            torch.bfloat16
+        )
+
         # Single-pass filter_mode=0
         out_single = torch.empty_like(x)
         fused_moe.run_w4a8_tiny_decode_direct_pool(
@@ -1511,8 +1700,11 @@ def test_gpu_two_pass_filter_mode_and_inactive_rows_and_slot_limit_clamp():
         torch.cuda.synchronize(device)
         out_pass1 = out_twopass.clone()
 
-        # Pass 1 must exactly match hit-only reference and must exclude misses on tokens 0 and 1.
-        torch.testing.assert_close(out_pass1, ref_hits_only, atol=1e-2, rtol=1e-2)
+        # Pass 1 must match hit-only oracle and exclude misses on tokens 0 and 1.
+        torch.testing.assert_close(
+            out_pass1, oracle_hits.to(torch.bfloat16), atol=1e-2, rtol=1e-2
+        )
+        _assert_dense_compat(out_pass1, ref_hits_only, ctx="two-pass hit-only")
         assert torch.all(out_pass1[3] == 0)
         assert not torch.allclose(out_pass1[:2], out_single[:2], atol=1e-2, rtol=1e-2)
 
@@ -1541,8 +1733,10 @@ def test_gpu_two_pass_filter_mode_and_inactive_rows_and_slot_limit_clamp():
         # Token 3 has only inactive routes (-1 and OOB 7 >= slot_cap), so it must remain exact 0.
         assert torch.all(out_single[3] == 0)
         assert torch.all(out_twopass[3] == 0)
-        torch.testing.assert_close(out_single, ref_full, atol=1e-2, rtol=1e-2)
-        torch.testing.assert_close(out_twopass, out_single, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(out_single, oracle_full, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(out_twopass, oracle_twopass, atol=1e-2, rtol=1e-2)
+        _assert_dense_compat(out_single, ref_full, ctx="two-pass single vs dense")
+        _assert_dense_compat(out_twopass, out_single, ctx="two-pass vs single-pass")
     finally:
         result.close()
         session.close()
@@ -1745,6 +1939,15 @@ def test_gpu_k2_tail_and_int64_ids_parity(activation, swiglu_limit, relu2_clamp_
                 relu2_clamp_scale=relu2_clamp_scale,
                 weight_pack=weight_pack,
             )
+            oracle = _fp64_direct_pool_oracle(
+                fixture=fixture,
+                x=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                activation=activation,
+                swiglu_limit=swiglu_limit,
+                relu2_clamp_scale=relu2_clamp_scale,
+            ).to(torch.bfloat16)
             out = torch.empty_like(x)
             fused_moe.run_w4a8_tiny_decode_direct_pool(
                 plan,
@@ -1766,7 +1969,8 @@ def test_gpu_k2_tail_and_int64_ids_parity(activation, swiglu_limit, relu2_clamp_
                 zero_output=True,
             )
             torch.cuda.synchronize(device)
-            torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(out, oracle, atol=1e-2, rtol=1e-2)
+            _assert_dense_compat(out, ref, ctx=f"k2-tail {activation} m={m}")
     finally:
         result.close()
         session.close()
@@ -1910,6 +2114,45 @@ def test_gpu_cuda_graph_capture_and_replay():
         graph.replay()
         torch.cuda.synchronize(device)
 
+        out_eager_twopass = torch.empty_like(x)
+        fused_moe.run_w4a8_tiny_decode_direct_pool(
+            plan,
+            a=x,
+            local_ids=local_ids,
+            local_weights=local_weights,
+            device_pool=fixture.device_pool,
+            active_count=active_count,
+            gather_src_slots=gather_src_slots,
+            wait_comp_slots=wait_comp_slots,
+            scratch=scratch,
+            output=out_eager_twopass,
+            slab_bytes=fixture.slab_bytes,
+            off_w1=fixture.off_w1,
+            off_w2=fixture.off_w2,
+            off_w1s=fixture.off_w1s,
+            off_w2s=fixture.off_w2s,
+            filter_mode=1,
+            zero_output=True,
+        )
+        fused_moe.run_w4a8_tiny_decode_direct_pool(
+            plan,
+            a=x,
+            local_ids=local_ids,
+            local_weights=local_weights,
+            device_pool=fixture.device_pool,
+            active_count=active_count,
+            gather_src_slots=gather_src_slots,
+            wait_comp_slots=wait_comp_slots,
+            scratch=scratch,
+            output=out_eager_twopass,
+            slab_bytes=fixture.slab_bytes,
+            off_w1=fixture.off_w1,
+            off_w2=fixture.off_w2,
+            off_w1s=fixture.off_w1s,
+            off_w2s=fixture.off_w2s,
+            filter_mode=2,
+            zero_output=False,
+        )
         out_eager = torch.empty_like(x)
         fused_moe.run_w4a8_tiny_decode_direct_pool(
             plan,
@@ -1931,7 +2174,196 @@ def test_gpu_cuda_graph_capture_and_replay():
             zero_output=True,
         )
         torch.cuda.synchronize(device)
-        torch.testing.assert_close(out_graph, out_eager, atol=1e-2, rtol=1e-2)
+        assert torch.equal(out_graph, out_eager_twopass)
+        _assert_dense_compat(out_graph, out_eager, ctx="cuda-graph two-pass vs single")
+    finally:
+        result.close()
+        session.close()
+
+
+@_REQUIRE_SM120
+@pytest.mark.parametrize(
+    "activation,inter,relu2_clamp_scale",
+    [
+        ("silu", 1024, None),
+        ("clamped_relu2", 1536, 12.0),
+    ],
+)
+def test_gpu_deterministic_repeatability_and_poisoned_buffers(
+    activation, inter, relu2_clamp_scale
+):
+    """Verify bitwise run-to-run determinism across split-K CTAs and poisoned scratch/output."""
+    device = torch.device("cuda", 0)
+    num_experts, k, top_k, m = 16, 4096, 8, 1
+    weight_pack = W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+    fixture = _make_w4a8_direct_pool_fixture(
+        device,
+        num_experts=num_experts,
+        k=k,
+        inter=inter,
+        activation=activation,
+        weight_pack=weight_pack,
+        seed=2027,
+    )
+    inv = W4a8TinyDecodeDirectPoolInvocation(
+        max_tokens=m,
+        hidden_size=k,
+        intermediate_size=inter,
+        top_k=top_k,
+        num_experts=num_experts,
+        activation=activation,
+        relu2_clamp_scale=relu2_clamp_scale,
+        weight_pack=weight_pack,
+    )
+    plan = plan_w4a8_tiny_decode_direct_pool(inv, device=device)
+    req = plan.request(
+        name=f"w4a8-dp-det-{activation}",
+        prepare_call=lambda _state: PreparedCall(
+            run=lambda: None, produce=lambda: None
+        ),
+    )
+    session = PreparationSession(device=device, autotune=False, compile_workers=1)
+    result = session.prepare((req,))
+    try:
+        scratch_bytes = plan.memory_requirements().scratch[0].nbytes
+        scratch = torch.empty((scratch_bytes,), dtype=torch.uint8, device=device)
+        active_count = torch.tensor([num_experts], dtype=torch.int32, device=device)
+        gather_src_slots = torch.tensor(
+            fixture.slot_order, dtype=torch.int32, device=device
+        )
+        wait_comp_slots = torch.tensor(
+            [-1 if (e % 2 == 0) else e for e in range(num_experts)],
+            dtype=torch.int32,
+            device=device,
+        )
+        gen = torch.Generator(device=device).manual_seed(4242)
+        x = (
+            torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=gen)
+            * 0.25
+        )
+        topk_ids = torch.tensor(
+            [[0, 1, 2, 3, 4, 5, 6, 7]], dtype=torch.int32, device=device
+        )
+        topk_weights = torch.full(
+            (m, top_k), 1.0 / top_k, dtype=torch.float32, device=device
+        )
+
+        # Single-pass: 30 consecutive launches with poisoned scratch (0xFF -> NaN) and NaN out.
+        out_ref: torch.Tensor | None = None
+        out = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+        for run_idx in range(30):
+            scratch.fill_(0xFF)
+            out.fill_(float("nan"))
+            fused_moe.run_w4a8_tiny_decode_direct_pool(
+                plan,
+                a=x,
+                local_ids=topk_ids,
+                local_weights=topk_weights,
+                device_pool=fixture.device_pool,
+                active_count=active_count,
+                gather_src_slots=gather_src_slots,
+                wait_comp_slots=wait_comp_slots,
+                scratch=scratch,
+                output=out,
+                slab_bytes=fixture.slab_bytes,
+                off_w1=fixture.off_w1,
+                off_w2=fixture.off_w2,
+                off_w1s=fixture.off_w1s,
+                off_w2s=fixture.off_w2s,
+                filter_mode=0,
+                zero_output=True,
+            )
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(out).all(), f"non-finite output on run {run_idx}"
+            if out_ref is None:
+                out_ref = out.clone()
+            else:
+                assert torch.equal(out, out_ref), (
+                    f"non-deterministic single-pass output on run {run_idx}: "
+                    f"max_diff={(out.float() - out_ref.float()).abs().max().item()}"
+                )
+
+        # Two-pass (filter_mode=1 then filter_mode=2 with zero_output=False): 10 consecutive runs.
+        twopass_ref: torch.Tensor | None = None
+        for run_idx in range(10):
+            scratch.fill_(0xFF)
+            out.fill_(float("nan"))
+            fused_moe.run_w4a8_tiny_decode_direct_pool(
+                plan,
+                a=x,
+                local_ids=topk_ids,
+                local_weights=topk_weights,
+                device_pool=fixture.device_pool,
+                active_count=active_count,
+                gather_src_slots=gather_src_slots,
+                wait_comp_slots=wait_comp_slots,
+                scratch=scratch,
+                output=out,
+                slab_bytes=fixture.slab_bytes,
+                off_w1=fixture.off_w1,
+                off_w2=fixture.off_w2,
+                off_w1s=fixture.off_w1s,
+                off_w2s=fixture.off_w2s,
+                filter_mode=1,
+                zero_output=True,
+            )
+            scratch.fill_(0xFF)
+            fused_moe.run_w4a8_tiny_decode_direct_pool(
+                plan,
+                a=x,
+                local_ids=topk_ids,
+                local_weights=topk_weights,
+                device_pool=fixture.device_pool,
+                active_count=active_count,
+                gather_src_slots=gather_src_slots,
+                wait_comp_slots=wait_comp_slots,
+                scratch=scratch,
+                output=out,
+                slab_bytes=fixture.slab_bytes,
+                off_w1=fixture.off_w1,
+                off_w2=fixture.off_w2,
+                off_w1s=fixture.off_w1s,
+                off_w2s=fixture.off_w2s,
+                filter_mode=2,
+                zero_output=False,
+            )
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(out).all(), (
+                f"non-finite two-pass output on run {run_idx}"
+            )
+            if twopass_ref is None:
+                twopass_ref = out.clone()
+            else:
+                assert torch.equal(out, twopass_ref), (
+                    f"non-deterministic two-pass output on run {run_idx}: "
+                    f"max_diff={(out.float() - twopass_ref.float()).abs().max().item()}"
+                )
+        assert out_ref is not None and twopass_ref is not None
+        oracle_hits = _fp64_direct_pool_oracle(
+            fixture=fixture,
+            x=x,
+            topk_ids=topk_ids[:, 0::2],
+            topk_weights=topk_weights[:, 0::2],
+            activation=activation,
+            swiglu_limit=None,
+            relu2_clamp_scale=relu2_clamp_scale,
+        )
+        oracle_misses = _fp64_direct_pool_oracle(
+            fixture=fixture,
+            x=x,
+            topk_ids=topk_ids[:, 1::2],
+            topk_weights=topk_weights[:, 1::2],
+            activation=activation,
+            swiglu_limit=None,
+            relu2_clamp_scale=relu2_clamp_scale,
+        )
+        oracle_single = (oracle_hits + oracle_misses).to(torch.bfloat16)
+        oracle_twopass = (oracle_hits.to(torch.bfloat16).double() + oracle_misses).to(
+            torch.bfloat16
+        )
+        torch.testing.assert_close(out_ref, oracle_single, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(twopass_ref, oracle_twopass, atol=2e-2, rtol=2e-2)
+        _assert_dense_compat(twopass_ref, out_ref, ctx=f"det-twopass {activation}")
     finally:
         result.close()
         session.close()

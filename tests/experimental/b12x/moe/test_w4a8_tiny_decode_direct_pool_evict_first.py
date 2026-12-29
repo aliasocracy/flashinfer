@@ -88,6 +88,8 @@ def test_direct_pool_streams_weights_and_scales_while_caching_activations():
     )
     assert "ld_global_nc_v2_u32" in p1_calls
     assert "ld_global_nc_v4_u32" in p1_calls
+    assert "red_add_global_f32" not in source
+    assert "scatter_add_bf16x2" not in source
 
 
 @pytest.mark.parametrize(
@@ -130,7 +132,7 @@ def test_direct_pool_compiled_sass_emits_evict_first_weights_and_scales(
             use_pdl=use_pdl,
         )
         objs = sorted(tmp_path.rglob("*.o"))
-        assert len(objs) == 2, f"Expected 2 compiled phase objects, got {len(objs)}"
+        assert len(objs) == 3, f"Expected 3 compiled phase objects, got {len(objs)}"
         seen_phases: set[str] = set()
         for obj in objs:
             cubins = _extract_em_cuda_cubins(obj)
@@ -150,8 +152,20 @@ def test_direct_pool_compiled_sass_emits_evict_first_weights_and_scales(
                 finally:
                     cubin_path.unlink(missing_ok=True)
                 assert "STACK:0" in res, f"Unexpected stack usage:\n{res}"
-                phase = "phase1" if "kernel_phase1_dp" in sass else "phase2"
+                assert not re.search(r"\b(?:RED|ATOM)\.E\.(?:ADD|INC|CAS)\b", sass), (
+                    f"Unexpected global reduction atomic in SASS for {obj}"
+                )
+                if "kernel_phase1_dp" in sass:
+                    phase = "phase1"
+                elif "kernel_phase2_dp" in sass:
+                    phase = "phase2"
+                elif "kernel_phase3_reduce_dp" in sass:
+                    phase = "phase3"
+                else:
+                    raise AssertionError(f"Unrecognized direct-pool kernel in {obj}")
                 seen_phases.add(phase)
+                if phase == "phase3":
+                    continue
                 min_loads = 16 if phase == "phase1" else 8
                 na_weight_loads = [
                     line
@@ -172,7 +186,7 @@ def test_direct_pool_compiled_sass_emits_evict_first_weights_and_scales(
                     f"{phase} expected >={min_loads} LDG.E.CONSTANT desc[UR] scale loads, "
                     f"got {len(ef_scale_loads)}"
                 )
-        assert seen_phases == {"phase1", "phase2"}
+        assert seen_phases == {"phase1", "phase2", "phase3"}
     finally:
         clear_compile_cache()
 
@@ -259,8 +273,13 @@ def test_direct_pool_streaming_cudagraph_and_dense_parity(
         weight_pack=weight_pack,
         use_pdl=use_pdl,
     )
-    scratch = torch.empty(
-        w4a8_tiny_decode_direct_pool_scratch_nbytes(m, inter, top_k, activation),
+    scratch = torch.full(
+        (
+            w4a8_tiny_decode_direct_pool_scratch_nbytes(
+                m, inter, top_k, activation, k=k
+            ),
+        ),
+        0xFF,
         device=device,
         dtype=torch.uint8,
     )
