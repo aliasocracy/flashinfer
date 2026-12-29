@@ -108,8 +108,20 @@ def _choices(q: ShortConvQuery, device=SM121) -> set[ShortConvConfig]:
         {"mode": "prefill", "max_tokens": 64, "max_speculative_tokens": 3},
         {"mode": "prefill", "max_tokens": 128, "max_speculative_tokens": 3},
         {"mode": "prefill", "max_tokens": 512, "max_speculative_tokens": 3},
+        {
+            "mode": "prefill",
+            "max_tokens": 256,
+            "max_speculative_tokens": 0,
+            "channels": 9_000_000,
+        },
         {"mode": "mixed", "max_tokens": 32, "max_speculative_tokens": 3},
         {"mode": "mixed", "max_tokens": 256, "max_speculative_tokens": 3},
+        {
+            "mode": "mixed",
+            "max_tokens": 256,
+            "max_speculative_tokens": 3,
+            "channels": 9_000_000,
+        },
     ],
 )
 def test_nested_search_levels_and_default_membership(device, changes):
@@ -596,23 +608,44 @@ def test_tiled_short_conv_max_ept_boundary_sm120_ptx_zero_spills():
     if os.environ.get("TRITON_INTERPRET") == "1":
         pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
 
-    ptxas_blackwell = (
-        Path(triton.__file__).resolve().parent / "backends/nvidia/bin/ptxas-blackwell"
-    )
-    ptxas = (
-        str(ptxas_blackwell)
-        if ptxas_blackwell.is_file()
-        else (shutil.which("ptxas") or "/usr/local/cuda/bin/ptxas")
-    )
-    if not os.path.isfile(ptxas):
-        pytest.skip("ptxas-blackwell/ptxas not available")
+    triton_bin = Path(triton.__file__).resolve().parent / "backends/nvidia/bin"
+    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    candidates = [
+        shutil.which("ptxas-blackwell"),
+        str(triton_bin / "ptxas-blackwell"),
+        str(triton_bin / "ptxas"),
+        str(Path(cuda_home) / "bin/ptxas") if cuda_home else None,
+        shutil.which("ptxas"),
+        "/usr/local/cuda/bin/ptxas",
+    ]
+    ptxas = None
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen or not os.access(candidate, os.X_OK):
+            continue
+        seen.add(candidate)
+        try:
+            ver = subprocess.run(
+                [candidate, "--version"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        m_ver = re.search(r"release\s+(\d+)\.(\d+)", ver.stdout + "\n" + ver.stderr)
+        if m_ver and (int(m_ver.group(1)), int(m_ver.group(2))) >= (12, 8):
+            ptxas = candidate
+            break
+    if ptxas is None:
+        pytest.skip("Blackwell-capable ptxas (>= 12.8) not available")
     sig = {
         "input_ptr": "*bf16",
         "gathered_state_ptr": "*bf16",
         "conv_weight_ptr": "*bf16",
         "query_start_loc_ptr": "*i32",
         "request_ids_ptr": "*i32",
-        "state_slot_ids_ptr": "*i32",
+        "state_slot_ids_ptr": "*i64",
         "num_tokens_ptr": "*i32",
         "out_ptr": "*bf16",
         "max_tokens": "i32",

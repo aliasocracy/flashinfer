@@ -516,7 +516,7 @@ def test_short_conv_tiled_ept32_boundary_sass_zero_spills(block_c, block_t, num_
     weight = torch.zeros((channels, kernel_size), dtype=torch.bfloat16, device=device)
     qsl = torch.tensor([0, tokens], dtype=torch.int32, device=device)
     rids = torch.zeros((tokens,), dtype=torch.int32, device=device)
-    sids = torch.zeros((1,), dtype=torch.int32, device=device)
+    sids = torch.zeros((1,), dtype=torch.int64, device=device)
     ntok = torch.tensor([tokens], dtype=torch.int32, device=device)
     out = torch.empty((tokens, channels), dtype=torch.bfloat16, device=device)
     grid = (triton.cdiv(tokens, block_t), triton.cdiv(channels, block_c))
@@ -559,6 +559,7 @@ def test_short_conv_tiled_ept32_boundary_sass_zero_spills(block_c, block_t, num_
         ).stdout
     m_stk = re.search(r"STACK:(\d+)", ru)
     assert m_stk is not None and int(m_stk.group(1)) == 0, ru
-    ops = re.findall(r"\*/\s*(?:@!?P\d+\s+)?([A-Z0-9_.]+)", sass)
+    ops = re.findall(r"\*/\s*(?:@!?U?P\d+\s+|@!?U?PT\s+)?([A-Z0-9_.]+)", sass)
+    assert ops, sass
     assert sum(1 for o in ops if o.startswith("LDL")) == 0
     assert sum(1 for o in ops if o.startswith("STL")) == 0

@@ -256,11 +256,13 @@ def default_config(
             token_block=1,
             num_warps=0,
         )
+    block_c = _default_block_c(query)
+    token_block = _default_token_block(query)
     return ShortConvConfig(
         backend="triton",
-        block_c=_default_block_c(query),
-        token_block=_default_token_block(query),
-        num_warps=4,
+        block_c=block_c,
+        token_block=token_block,
+        num_warps=8 if block_c == 256 and token_block > 8 else 4,
     )
 
 
