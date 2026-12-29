@@ -258,14 +258,14 @@ class DiskRowCache:
                 with torch.cuda.device(self.device):
                     self._cache_done.synchronize()
                 self._cache_used = False
-            primary: Exception | None = None
+            primary: BaseException | None = None
             for attr in ("_gds", "_scale_allocation", "_weight_allocation"):
                 resource = getattr(self, attr, None)
                 if resource is None:
                     continue
                 try:
                     resource.close()
-                except Exception as exc:
+                except BaseException as exc:
                     if primary is None:
                         primary = exc
                     else:
@@ -399,8 +399,8 @@ class DiskRowCache:
             )
 
     def stats(self) -> dict[str, int | float]:
-        self._require_open()
         with self._lock:
+            self._require_open()
             result = dict(
                 self._gds.native.stats(self._gds.reader)
                 if self._gds is not None

@@ -45,11 +45,23 @@ class _FakeAllocation:
 def _patch_io_uring_init(monkeypatch, *, alloc_factory, event_factory):
     from b12x.loader import _native
 
-    fake_native = SimpleNamespace(ple_reader=lambda *args: SimpleNamespace(args=args))
+    entered_devices: list[object] = []
+
+    def record_device(dev):
+        entered_devices.append(dev)
+        return nullcontext()
+
+    fake_native = SimpleNamespace(
+        ple_reader=lambda *args: SimpleNamespace(args=args),
+        ple_reader_stats=lambda _reader: {
+            "staging_bytes": 0,
+            "metadata_bytes": 0,
+        },
+    )
     monkeypatch.setattr(_native, "load", lambda: fake_native)
     monkeypatch.setattr(disk_table, "MappedHostAllocation", alloc_factory)
     monkeypatch.setattr(torch.cuda, "Event", event_factory)
-    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
+    monkeypatch.setattr(torch.cuda, "device", record_device)
     orig_empty = torch.empty
 
     def cpu_empty(*args, **kwargs):
@@ -58,6 +70,7 @@ def _patch_io_uring_init(monkeypatch, *, alloc_factory, event_factory):
 
     monkeypatch.setattr(torch, "empty", cpu_empty)
     monkeypatch.delenv("B12X_DISK_BACKEND", raising=False)
+    return entered_devices
 
 
 def _new_cache(**overrides) -> DiskRowCache:
@@ -196,7 +209,7 @@ def test_disk_row_cache_close_preserves_fail_closed_gpu_drain_before_freeing(
             if sync_calls == 1:
                 raise RuntimeError("gpu drain failed")
 
-    _patch_io_uring_init(
+    entered_devices = _patch_io_uring_init(
         monkeypatch,
         alloc_factory=alloc_factory,
         event_factory=_FakeEvent,
@@ -206,6 +219,8 @@ def test_disk_row_cache_close_preserves_fail_closed_gpu_drain_before_freeing(
 
     with pytest.raises(RuntimeError, match="gpu drain failed"):
         cache.close()
+
+    assert entered_devices == [torch.device("cuda", 0)]
 
     # Host allocations must NOT be freed while GPU drain failed, yet the cache is
     # operationally closed to new work while remaining retryable for teardown.
@@ -601,3 +616,203 @@ def test_engram_disk_table_close_preserves_resident_scale_on_gpu_drain_failure(
     assert table._scale_owner is None
     assert table.weight is None
     assert table.scale_bytes is None
+
+
+def test_stats_checks_open_state_under_lock_against_concurrent_close(
+    monkeypatch,
+) -> None:
+    """stats() on both DiskRowCache and engram.DiskTable checks _require_open under _lock."""
+    events: list[str] = []
+    allocs: list[_FakeAllocation] = []
+
+    def alloc_factory(shape, dtype, device):
+        name = "weight" if not allocs else "scale"
+        alloc = _FakeAllocation(shape, dtype, device, name=name, events=events)
+        allocs.append(alloc)
+        return alloc
+
+    _patch_io_uring_init(
+        monkeypatch,
+        alloc_factory=alloc_factory,
+        event_factory=lambda: SimpleNamespace(synchronize=lambda: None),
+    )
+    cache = _new_cache()
+
+    # Deterministic lock wrapper: simulate close() completing on another thread right
+    # as stats() acquires _lock (no AttributeError on cleared _native / weight).
+    real_lock = cache._lock
+    close_on_enter = True
+
+    class _ClosingOnEnterLock:
+        def __enter__(self):
+            nonlocal close_on_enter
+            real_lock.acquire()
+            if close_on_enter:
+                close_on_enter = False
+                cache.close()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            real_lock.release()
+            return False
+
+        def acquire(self, *args, **kwargs):
+            return real_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            return real_lock.release()
+
+    cache._lock = _ClosingOnEnterLock()
+    with pytest.raises(RuntimeError, match="disk row cache is closed"):
+        cache.stats()
+
+    # Same TOCTOU check on engram.DiskTable.stats() with resident scales: close()
+    # running just as stats() acquires _cache._lock must raise RuntimeError("closed"),
+    # never AttributeError on cleared _scale_owner / _cache views.
+    table_lock = threading.RLock()
+    table_close_on_enter = True
+    table_holder: list[DiskTable] = []
+
+    class _TableClosingLock:
+        def __enter__(self):
+            nonlocal table_close_on_enter
+            table_lock.acquire()
+            if table_close_on_enter and table_holder:
+                table_close_on_enter = False
+                table_holder[0].close()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            table_lock.release()
+            return False
+
+        def acquire(self, *args, **kwargs):
+            return table_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            return table_lock.release()
+
+    class _HealthyTableCache:
+        def __init__(self, **kwargs):
+            del kwargs
+            self._lock = _TableClosingLock()
+            self._transaction_thread = None
+            self._cache_used = False
+            self.weight = torch.zeros((48, 256), dtype=torch.uint8)
+            self.scale = None
+            self._closed = False
+
+        def close(self) -> None:
+            self._closed = True
+            self.weight = None
+
+        def stats(self) -> dict[str, int | float]:
+            if self._closed:
+                raise RuntimeError("disk row cache is closed")
+            return {"owned_host_bytes": 128}
+
+    class _SizedScaleAlloc(_FakeAllocation):
+        def __init__(self, shape, dtype, device):
+            super().__init__(shape, dtype, device, name="scale_owner", events=events)
+            self.nbytes = 64
+
+    monkeypatch.setattr(disk_table, "DiskRowCache", _HealthyTableCache)
+    monkeypatch.setattr(disk_table, "MappedHostAllocation", _SizedScaleAlloc)
+    monkeypatch.setattr(engram_disk, "_require_disk_eager", lambda _dev: None)
+
+    table = DiskTable(_fake_engram_state(resident_scales=True), resident_scales=True)
+    table_holder.append(table)
+    with pytest.raises(RuntimeError, match="disk Engram table is closed"):
+        table.stats()
+
+
+def test_close_isolates_base_exception_across_remaining_resources(
+    monkeypatch,
+) -> None:
+    """KeyboardInterrupt mid-close() still releases remaining resources and clears views."""
+    events: list[str] = []
+    allocs: list[_FakeAllocation] = []
+
+    class _InterruptingAllocation(_FakeAllocation):
+        def close(self) -> None:
+            self.close_calls += 1
+            self._events.append(f"close:{self.name}:{self.close_calls}")
+            if f"{self.name}:{self.close_calls}" in self._fail_on:
+                raise KeyboardInterrupt(f"{self.name} interrupt #{self.close_calls}")
+
+    def alloc_factory(shape, dtype, device):
+        name = "weight" if not allocs else "scale"
+        alloc = _InterruptingAllocation(
+            shape,
+            dtype,
+            device,
+            name=name,
+            events=events,
+            fail_on={"scale:1"},
+        )
+        allocs.append(alloc)
+        return alloc
+
+    _patch_io_uring_init(
+        monkeypatch,
+        alloc_factory=alloc_factory,
+        event_factory=lambda: SimpleNamespace(synchronize=lambda: None),
+    )
+    cache = _new_cache()
+    with pytest.raises(KeyboardInterrupt, match="scale interrupt #1"):
+        cache.close()
+
+    assert events == ["close:scale:1", "close:weight:1"]
+    assert cache._closed is True
+    assert cache._teardown_complete is False
+    assert cache._weight_allocation is None
+    assert cache.weight is None
+    assert cache._reader is None and cache._native is None
+    cache.close()
+    assert events == ["close:scale:1", "close:weight:1", "close:scale:2"]
+    assert cache._teardown_complete is True
+
+    # Engram DiskTable: KeyboardInterrupt in cache.close() after GPU drain cleared
+    # still closes _scale_owner and clears table.weight immediately if cache.weight cleared.
+    events.clear()
+
+    class _InterruptingCache:
+        def __init__(self, **kwargs):
+            del kwargs
+            self._lock = threading.RLock()
+            self._transaction_thread = None
+            self._cache_used = False
+            self.weight = torch.zeros((48, 256), dtype=torch.uint8)
+            self.scale = None
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            events.append(f"cache:{self.close_calls}")
+            self.weight = None
+            if self.close_calls == 1:
+                raise KeyboardInterrupt("cache close interrupt #1")
+
+    monkeypatch.setattr(disk_table, "DiskRowCache", _InterruptingCache)
+    monkeypatch.setattr(
+        disk_table,
+        "MappedHostAllocation",
+        lambda shape, dtype, device: _FakeAllocation(
+            shape, dtype, device, name="scale_owner", events=events
+        ),
+    )
+    monkeypatch.setattr(engram_disk, "_require_disk_eager", lambda _dev: None)
+
+    table = DiskTable(_fake_engram_state(resident_scales=True), resident_scales=True)
+    with pytest.raises(KeyboardInterrupt, match="cache close interrupt #1"):
+        table.close()
+
+    assert events == ["cache:1", "close:scale_owner:1"]
+    assert table._closed is True
+    assert table._teardown_complete is False
+    assert table.weight is None
+    assert table._scale_owner is None
+    assert table.scale_bytes is None
+    table.close()
+    assert events == ["cache:1", "close:scale_owner:1", "cache:2"]
+    assert table._teardown_complete is True

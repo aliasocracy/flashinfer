@@ -126,12 +126,19 @@ class DiskTable:
             ):
                 raise RuntimeError("cannot close a disk row cache during a transaction")
             self._closed = True
-            primary: Exception | None = None
+            primary: BaseException | None = None
             if cache is not None and not getattr(self, "_cache_closed", False):
                 try:
                     cache.close()
-                except Exception as exc:
+                except BaseException as exc:
                     primary = exc
+                    if getattr(cache, "weight", None) is None:
+                        self.weight = None
+                    if (
+                        not getattr(self, "resident_scales", False)
+                        and getattr(cache, "scale", None) is None
+                    ):
+                        self.scale_bytes = None
                 else:
                     self._cache_closed = True
                     self.weight = None
@@ -143,7 +150,7 @@ class DiskTable:
             ):
                 try:
                     scale_owner.close()
-                except Exception as exc:
+                except BaseException as exc:
                     if primary is None:
                         primary = exc
                     else:
@@ -239,12 +246,17 @@ class DiskTable:
 
     def stats(self) -> dict[str, int | float]:
         """Return shared reader counters and batch-bounded staging sizes."""
-        self._require_open()
-        result = self._cache.stats()
-        result["resident_scale_bytes"] = (
-            self._scale_owner.nbytes if self._scale_owner else 0
-        )
-        result["owned_host_bytes"] = (
-            result["owned_host_bytes"] + result["resident_scale_bytes"]
-        )
-        return result
+        cache = self._cache
+        if cache is None:
+            self._require_open()
+            raise RuntimeError("disk Engram table is closed")
+        with cache._lock:
+            self._require_open()
+            result = cache.stats()
+            result["resident_scale_bytes"] = (
+                self._scale_owner.nbytes if self._scale_owner else 0
+            )
+            result["owned_host_bytes"] = (
+                result["owned_host_bytes"] + result["resident_scale_bytes"]
+            )
+            return result
