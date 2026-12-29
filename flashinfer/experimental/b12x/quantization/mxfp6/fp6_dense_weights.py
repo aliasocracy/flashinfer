@@ -76,7 +76,29 @@ _CAPTURE_ASSIGNED: dict[tuple, tuple] = {}
 _CAPTURE_CLAIMED: dict[tuple, list[int]] = {}
 
 
-def _small_m_quant_scratch(m_pad: int, k: int, device: torch.device) -> tuple:
+def _active_capture_id(stream: int) -> int:
+    """Return the CUDA driver's unique capture ID for an active stream capture, or 0."""
+    if not stream:
+        return 0
+    try:
+        from cuda.bindings import driver as cuda
+    except Exception:
+        return 0
+    try:
+        info = cuda.cuStreamGetCaptureInfo(cuda.CUstream(stream))
+    except Exception:
+        return 0
+    if (
+        not info
+        or len(info) < 3
+        or info[0] != cuda.CUresult.CUDA_SUCCESS
+        or info[1] != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+    ):
+        return 0
+    return int(info[2])
+
+
+def _small_m_quant_scratch(m_pad: int, k: int, device: torch.device | str) -> tuple:
     """Return stream-local decode scratch with capture-stable ownership.
 
     Capture claims a prewarmed eager bucket and fails if none is available;
@@ -84,26 +106,45 @@ def _small_m_quant_scratch(m_pad: int, k: int, device: torch.device) -> tuple:
     """
     from b12x.quantization.mxfp6 import allocate_bf16_to_fp6_tma_outputs
 
-    capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-    # Stream ownership permits independent main and side-stream execution.
-    stream = (
-        torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else 0
-    )
-    key = (device.type, device.index or 0, stream, m_pad, k)
-    bucket_key = (device.type, device.index or 0, m_pad, k)
+    target_device = torch.device(device)
+    if target_device.type == "cuda":
+        dev_idx = (
+            torch.cuda.current_device()
+            if target_device.index is None
+            else target_device.index
+        )
+        target_device = torch.device("cuda", dev_idx)
+        with torch.cuda.device(dev_idx):
+            capturing = bool(torch.cuda.is_current_stream_capturing())
+            # Stream ownership permits independent main and side-stream execution.
+            stream = int(torch.cuda.current_stream(target_device).cuda_stream)
+            capture_id = _active_capture_id(stream) if capturing else 0
+    else:
+        dev_idx = 0 if target_device.index is None else target_device.index
+        capturing = False
+        stream = 0
+        capture_id = 0
+    key = (target_device.type, dev_idx, stream, m_pad, k)
+    capture_key = (target_device.type, dev_idx, stream, capture_id, m_pad, k)
+    bucket_key = (target_device.type, dev_idx, m_pad, k)
     if _PERSISTENT_SCRATCH and not capturing:
         entry = _QUANT_SCRATCH.get(key)
         claimed = _CAPTURE_CLAIMED.get(bucket_key, ())
         if entry is not None and id(entry) not in claimed:
             return entry
     if capturing:
-        assigned = _CAPTURE_ASSIGNED.get(key)
+        assigned = _CAPTURE_ASSIGNED.get(capture_key)
         if assigned is not None:
             return assigned
         claimed = _CAPTURE_CLAIMED.setdefault(bucket_key, [])
+        own = _QUANT_SCRATCH.get(key)
+        if own is not None and id(own) not in claimed:
+            _CAPTURE_ASSIGNED[capture_key] = own
+            claimed.append(id(own))
+            return own
         for (dt, di, _s, mp, kk), entry in _QUANT_SCRATCH.items():
             if (dt, di, mp, kk) == bucket_key and id(entry) not in claimed:
-                _CAPTURE_ASSIGNED[key] = entry
+                _CAPTURE_ASSIGNED[capture_key] = entry
                 claimed.append(id(entry))
                 return entry
         raise RuntimeError(
@@ -111,11 +152,11 @@ def _small_m_quant_scratch(m_pad: int, k: int, device: torch.device) -> tuple:
             "CUDA graph capture. Run an eager forward on each capture stream "
             "at the required shape before capture."
         )
-    out = allocate_bf16_to_fp6_tma_outputs(m_pad, k, device=device, emit="bytes")
-    alpha = torch.zeros(1, dtype=torch.float32, device=device)
+    out = allocate_bf16_to_fp6_tma_outputs(m_pad, k, device=target_device, emit="bytes")
+    alpha = torch.zeros(1, dtype=torch.float32, device=target_device)
     # Per-row output-correction buffer for the in-kernel per-row path: sized
     # at the small-M ceiling so every m <= 16 shares the (m_pad, k) bucket.
-    inv_gs = torch.ones(_SMALL_M_QUANT_MAX, dtype=torch.bfloat16, device=device)
+    inv_gs = torch.ones(_SMALL_M_QUANT_MAX, dtype=torch.bfloat16, device=target_device)
     entry = (out, alpha, inv_gs)
     if _PERSISTENT_SCRATCH and not capturing:
         _QUANT_SCRATCH[key] = entry
