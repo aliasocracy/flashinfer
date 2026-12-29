@@ -11,6 +11,7 @@ from __future__ import annotations
 from b12x._lib.program_cache import program_cache
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields, replace
+import weakref
 
 import torch
 
@@ -82,6 +83,62 @@ def _capturing() -> bool:
 def _alignment(tensor) -> int:
     pointer = int(tensor.data_ptr())
     return min(16, pointer & -pointer) if pointer else 16
+
+
+def _tensor_layout_key(tensor: torch.Tensor) -> tuple[object, ...]:
+    """Capture address, storage identity, and layout baked into TMA descriptors."""
+    get_storage = getattr(tensor, "untyped_storage", None)
+    storage = get_storage() if get_storage is not None else None
+    storage_id = getattr(storage, "_cdata", None)
+    return (
+        int(tensor.data_ptr()),
+        storage_id,
+        tuple(tensor.shape),
+        tensor.stride(),
+        tensor.dtype,
+        tensor.device,
+    )
+
+
+def _evict_paged_resource(
+    state_ref: weakref.ReferenceType[_PagedState],
+    entry_key: tuple[object, ...],
+    expected_id: int,
+) -> None:
+    state = state_ref()
+    if state is not None and id(state.resources.get(entry_key)) == expected_id:
+        state.resources.pop(entry_key, None)
+
+
+def _attach_storage_eviction(
+    state: _PagedState,
+    entry_key: tuple[object, ...],
+    resources: object,
+    *tensors: torch.Tensor,
+) -> None:
+    state_ref = weakref.ref(state)
+    expected_id = id(resources)
+    seen_storages: set[int] = set()
+    for tensor in tensors:
+        get_storage = getattr(tensor, "untyped_storage", None)
+        if get_storage is None:
+            continue
+        storage = get_storage()
+        storage_obj_id = id(storage)
+        if storage_obj_id in seen_storages:
+            continue
+        seen_storages.add(storage_obj_id)
+        try:
+            finalizer = weakref.finalize(
+                storage,
+                _evict_paged_resource,
+                state_ref,
+                entry_key,
+                expected_id,
+            )
+            finalizer.atexit = False
+        except TypeError:
+            continue
 
 
 def invocation_from_descriptors(
@@ -408,14 +465,21 @@ class _PagedState:
             raise ValueError(
                 "paged binding requests an undeclared native specialization"
             )
-        storage_key = (key, binding.k_cache.data_ptr(), binding.v_cache.data_ptr())
         optional_layouts = tuple(
-            None if value is None else (tuple(value.shape), value.stride(), value.dtype)
+            None
+            if value is None
+            else (tuple(value.shape), value.stride(), value.dtype, value.device)
             for value in (
                 binding.k_descale,
                 binding.v_descale,
                 binding.attention_sink_bias,
             )
+        )
+        storage_key = (
+            key,
+            _tensor_layout_key(binding.k_cache),
+            _tensor_layout_key(binding.v_cache),
+            optional_layouts,
         )
         constant_key = (key, None, None, optional_layouts)
         resources = self.resources.get(constant_key, self.resources.get(storage_key))
@@ -441,7 +505,12 @@ class _PagedState:
             constants_only = all(value is None for value in descriptors) and all(
                 value.numel() == 0 for value in conversions
             )
-            self.resources[constant_key if constants_only else storage_key] = resources
+            cache_key = constant_key if constants_only else storage_key
+            self.resources[cache_key] = resources
+            if not constants_only:
+                _attach_storage_eviction(
+                    self, cache_key, resources, binding.k_cache, binding.v_cache
+                )
         install_paged_resources(binding, resources)
         return binding
 
