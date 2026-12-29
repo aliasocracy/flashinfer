@@ -434,7 +434,7 @@ def _merge_launch(binding: Binding) -> _MergeLaunch | None:
     args = _merge_launch_args(binding)
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.merge",
-        8,
+        9,
         key_field("weight_capacity", scratch.merge_weight_capacity),
         key_field("heads", scratch.num_q_heads),
         key_field("v_head_dim", scratch.v_head_dim),
