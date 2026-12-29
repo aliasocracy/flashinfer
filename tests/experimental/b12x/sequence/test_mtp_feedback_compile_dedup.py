@@ -9,7 +9,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from b12x.preparation import DeviceIdentity, PreparationSession, PreparedCall
+from b12x.preparation import (
+    AutotuneEffort,
+    DetectedDevice,
+    DeviceIdentity,
+    PreparationSession,
+    PreparedCall,
+    autotune_effort,
+)
 from b12x.sequence import mtp_feedback as mtp
 from b12x.sequence.mtp_feedback import (
     _cute_prefill_config as prefill_cfg,
@@ -312,3 +319,209 @@ def test_mtp_feedback_shared_cubins_multi_bucket_cuda_graph_parity(
         clear_compile_cache()
         mp._KERNEL_CACHE.clear()
         _preparation.compile_feedback.cache_clear()
+
+
+@pytest.mark.parametrize("hidden_size", prefill_cfg.QWEN_HIDDEN_SIZES)
+@pytest.mark.parametrize(
+    "device",
+    [
+        None,
+        SM121_48,
+        DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA RTX 5090"),
+        DetectedDevice(0, SM121_48),
+        DetectedDevice(None, None),
+    ],
+)
+def test_mtp_feedback_autotune_effort_pruning_and_audit_exhaustiveness(
+    hidden_size: int, device
+) -> None:
+    h = 1 << (hidden_size - 1).bit_length()
+    s = 4
+
+    q_off = _tuning.MtpFeedbackQuery(
+        dtype="bfloat16",
+        max_tokens=64,
+        hidden_size=hidden_size,
+        streams=s,
+        autotune_effort=AutotuneEffort.OFF,
+    )
+    q_def = _tuning.MtpFeedbackQuery(
+        dtype="bfloat16",
+        max_tokens=64,
+        hidden_size=hidden_size,
+        streams=s,
+        autotune_effort="default",
+    )
+    q_audit = _tuning.MtpFeedbackQuery(
+        dtype="bfloat16",
+        max_tokens=64,
+        hidden_size=hidden_size,
+        streams=s,
+        autotune_effort="audit",
+    )
+
+    default_cfg = _tuning.TUNING.default_config(q_def, device)
+    assert default_cfg == _tuning.MtpFeedbackConfig(
+        backend="cutedsl", norm_block_h=h, norm_block_s=s, norm_num_warps=8
+    )
+
+    off_choices = [c for _, c in _tuning.TUNING.eligible_plan(q_off, device).candidates]
+    def_choices = [c for _, c in _tuning.TUNING.eligible_plan(q_def, device).candidates]
+    audit_choices = [
+        c for _, c in _tuning.TUNING.eligible_plan(q_audit, device).candidates
+    ]
+
+    assert off_choices == [default_cfg]
+    assert def_choices == [
+        _tuning.MtpFeedbackConfig(
+            backend="cutedsl", norm_block_h=h, norm_block_s=s, norm_num_warps=8
+        ),
+        _tuning.MtpFeedbackConfig(
+            backend="cutedsl", norm_block_h=h, norm_block_s=s, norm_num_warps=4
+        ),
+    ]
+    assert len(audit_choices) == 16
+    assert default_cfg in def_choices
+    assert set(def_choices) < set(audit_choices)
+
+    # Pruned choices are rejected at default effort, accepted at audit, and allowed as explicit overrides.
+    for pruned in (
+        {
+            "backend": "cutedsl",
+            "norm_block_h": 2 * h,
+            "norm_block_s": s,
+            "norm_num_warps": 8,
+        },
+        {
+            "backend": "cutedsl",
+            "norm_block_h": h,
+            "norm_block_s": 2 * s,
+            "norm_num_warps": 8,
+        },
+        {
+            "backend": "cutedsl",
+            "norm_block_h": h,
+            "norm_block_s": s,
+            "norm_num_warps": 1,
+        },
+        {
+            "backend": "cutedsl",
+            "norm_block_h": h,
+            "norm_block_s": s,
+            "norm_num_warps": 2,
+        },
+    ):
+        with pytest.raises(ValueError, match="efficiency predicates"):
+            _tuning.TUNING.lower(q_def, device, pruned)
+        cfg = _tuning.TUNING.lower(q_audit, device, pruned)
+        assert (
+            _tuning.TUNING.configure(q_def, device=device, override=cfg).pinned == cfg
+        )
+
+    # Context manager captures effort automatically.
+    with autotune_effort("audit"):
+        q_ctx = _tuning.MtpFeedbackQuery(
+            dtype="bfloat16", max_tokens=64, hidden_size=hidden_size, streams=s
+        )
+    assert q_ctx.autotune_effort == "audit"
+
+    # Invalid autotune_effort values are rejected.
+    for bad_effort in ("bogus", 1, True):
+        bad_q = _tuning.MtpFeedbackQuery(
+            dtype="bfloat16",
+            max_tokens=64,
+            hidden_size=hidden_size,
+            streams=s,
+            autotune_effort=bad_effort,  # type: ignore[arg-type]
+        )
+        with pytest.raises(ValueError, match="autotune_effort"):
+            _tuning.TUNING.validate_query(bad_q, device)
+
+
+def test_mtp_feedback_compile_jobs_strip_effort_and_dedup_norm_warmups(
+    monkeypatch,
+) -> None:
+    from b12x._lib.program_cache import PreparationProgramCache
+    from b12x.sequence.mtp_feedback import _cute_prefill, _kernels
+
+    detected = DetectedDevice(0, SM121_48)
+    caps = mtp.Caps(device="cuda:0", max_tokens=64, hidden_size=2048, streams=4)
+
+    with autotune_effort("off"):
+        p_off = mtp.plan(caps)
+    with autotune_effort("default"):
+        p_def = mtp.plan(caps)
+    with autotune_effort("audit"):
+        p_audit = mtp.plan(caps)
+
+    cfg = _tuning.TUNING.default_config(p_def.query, SM121_48)
+    assert (
+        p_off._compile_jobs(cfg, detected)
+        == p_def._compile_jobs(cfg, detected)
+        == p_audit._compile_jobs(cfg, detected)
+    )
+    assert "autotune_effort" not in _preparation._compile_query_payload(p_def.query)
+
+    # Verify per-kernel @program_cache deduplicates Triton warmups across max_tokens and norm_block_s.
+    counts = {"proj": 0, "token": 0, "partial": 0, "state": 0}
+
+    def _fake_proj(*_a, **_kw):
+        counts["proj"] += 1
+        return ("tok_proj", "state_proj")
+
+    def _fake_tok(*_a, **_kw):
+        counts["token"] += 1
+        return "tok_norm"
+
+    def _fake_partial(*_a, **_kw):
+        counts["partial"] += 1
+        return "partial"
+
+    def _fake_state(*_a, **_kw):
+        counts["state"] += 1
+        return "state_norm"
+
+    monkeypatch.setattr(_cute_prefill, "compile_mtp_prefill_capacity", _fake_proj)
+    monkeypatch.setattr(_kernels._token_norm_kernel, "warmup", _fake_tok)
+    monkeypatch.setattr(_kernels._state_partial_sum_kernel, "warmup", _fake_partial)
+    monkeypatch.setattr(_kernels._state_norm_kernel, "warmup", _fake_state)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
+
+    for fn in (
+        _preparation.compile_feedback,
+        _preparation._compile_token_norm,
+        _preparation._compile_state_partial_sum,
+        _preparation._compile_state_norm,
+    ):
+        fn.cache_clear()
+    prep_cache = PreparationProgramCache()
+    try:
+        with prep_cache.activate():
+            for m in (1, 64, 1024):
+                q = _tuning.MtpFeedbackQuery(
+                    dtype="bfloat16", max_tokens=m, hidden_size=2048, streams=4
+                )
+                qp = _preparation._compile_query_payload(q)
+                for bs in (4, 8):
+                    c = _tuning.MtpFeedbackConfig(
+                        backend="cutedsl",
+                        norm_block_h=2048,
+                        norm_block_s=bs,
+                        norm_num_warps=8,
+                    )
+                    _preparation.compile_feedback(qp, c.to_dict(), 0)
+        # 3 distinct canonical max_tokens x 2 norm_block_s = 6 compile_feedback calls,
+        # but token_norm and state_partial_sum warm up ONCE total (invariant to max_tokens & norm_block_s)
+        # and state_norm warms up TWICE total (invariant to max_tokens, distinct across norm_block_s).
+        assert counts["token"] == 1
+        assert counts["partial"] == 1
+        assert counts["state"] == 2
+    finally:
+        prep_cache.clear()
+        for fn in (
+            _preparation.compile_feedback,
+            _preparation._compile_token_norm,
+            _preparation._compile_state_partial_sum,
+            _preparation._compile_state_norm,
+        ):
+            fn.cache_clear()
