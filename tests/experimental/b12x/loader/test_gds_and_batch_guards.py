@@ -227,6 +227,9 @@ static __thread int g_stream_sync_calls = 0;
 static int g_memcpy_async_rc = cudaSuccess;
 static __thread int g_memcpy_async_device = -1;
 static __thread int g_memcpy_async_calls = 0;
+static CUfunction g_last_launch_fn = NULL;
+static unsigned g_last_launch_grid_x = 0;
+static int g_launch_calls = 0;
 
 static void cuda_stub_reset(int initial_device) {
   g_current_device = initial_device;
@@ -257,6 +260,9 @@ static void cuda_stub_reset(int initial_device) {
   g_memcpy_async_rc = cudaSuccess;
   g_memcpy_async_device = -1;
   g_memcpy_async_calls = 0;
+  g_last_launch_fn = NULL;
+  g_last_launch_grid_x = 0;
+  g_launch_calls = 0;
 }
 
 static inline const char* cudaGetErrorString(cudaError_t s) { return s == 0 ? "ok" : "cuda_err"; }
@@ -396,8 +402,11 @@ static inline CUresult cuFuncGetParamInfo(CUfunction fn, size_t idx, size_t* off
 static inline CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
                                       unsigned bx, unsigned by, unsigned bz, unsigned smem,
                                       CUstream st, void** params, void** extra) {
-  (void)f; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
+  (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
   (void)smem; (void)st; (void)params; (void)extra;
+  g_last_launch_fn = f;
+  g_last_launch_grid_x = gx;
+  __sync_fetch_and_add(&g_launch_calls, 1);
   return CUDA_SUCCESS;
 }
 #endif
@@ -571,7 +580,7 @@ static struct {
   long long l0, l1, l2, l3, l4, l5, l6;
   int i0, i1;
   unsigned u0, u1;
-  unsigned long long ull0, ull1, ull2;
+  unsigned long long ull0, ull1, ull2, ull3;
   PyObject* obj0;
   Py_ssize_t s0;
   Py_buffer buf0, buf1;
@@ -612,18 +621,26 @@ static int g_parse_args_fn(PyObject* args, const char* fmt, va_list ap) {
     *va_arg(ap, unsigned long long*) = g_args.ull0;
     return 1;
   }
-  if (strcmp(fmt, "iIKK") == 0) {
+  if (strcmp(fmt, "iIKK") == 0 || strcmp(fmt, "iIKK|KK") == 0) {
     *va_arg(ap, int*) = g_args.i0;
     *va_arg(ap, unsigned*) = g_args.u0;
     *va_arg(ap, unsigned long long*) = g_args.ull0;
     *va_arg(ap, unsigned long long*) = g_args.ull1;
+    if (strcmp(fmt, "iIKK|KK") == 0) {
+      *va_arg(ap, unsigned long long*) = g_args.ull2;
+      *va_arg(ap, unsigned long long*) = g_args.ull3;
+    }
     return 1;
   }
-  if (strcmp(fmt, "iiKK") == 0) {
+  if (strcmp(fmt, "iiKK") == 0 || strcmp(fmt, "iiKK|KK") == 0) {
     *va_arg(ap, int*) = g_args.i0;
     *va_arg(ap, int*) = g_args.i1;
     *va_arg(ap, unsigned long long*) = g_args.ull0;
     *va_arg(ap, unsigned long long*) = g_args.ull1;
+    if (strcmp(fmt, "iiKK|KK") == 0) {
+      *va_arg(ap, unsigned long long*) = g_args.ull2;
+      *va_arg(ap, unsigned long long*) = g_args.ull3;
+    }
     return 1;
   }
   if (strcmp(fmt, "OKK") == 0) {
@@ -1080,11 +1097,14 @@ static void test_gds_reader_device_restore_and_locking(void) {
 }
 
 static void test_gds_owner_device_restore_and_close_toctou(void) {
+  g_func_param_count = 6;
   cuda_stub_reset(0);
   g_args.i0 = 1;
   g_args.u0 = 4;
   g_args.ull0 = 0x1000;
   g_args.ull1 = 0x2000;
+  g_args.ull2 = 0;
+  g_args.ull3 = 0;
   PyObject* cap = owner_create(NULL, NULL);
   assert(cap != NULL);
   assert(g_current_device == 0);
@@ -1591,12 +1611,97 @@ static void test_gds_checkpoint_device_restore_and_locking(void) {
   g_func_param_count = 4;
 }
 
+static void test_gds_copy_aligned_dispatch(void) {
+  /* Verify aligned-16 copy and 8B->16B BF16 expand selection, grid sizing, and unaligned fallback. */
+  g_func_param_count = 6;
+  cuda_stub_reset(0);
+  cufile_stub_reset();
+  g_args.i0 = 0;
+  g_args.i1 = 1;
+  g_args.ull0 = 0x1000; /* unaligned copy */
+  g_args.ull1 = 0x2000; /* unaligned expand */
+  g_args.ull2 = 0x3000; /* aligned copy */
+  g_args.ull3 = 0x4000; /* aligned expand */
+  PyObject* cap = checkpoint_create(NULL, NULL);
+  assert(cap != NULL);
+  checkpoint_executor_t* e = PyCapsule_GetPointer(cap, CHECKPOINT_CAPSULE);
+  assert(e != NULL);
+  assert(e->copy == (CUfunction)(uintptr_t)0x1000);
+  assert(e->expand == (CUfunction)(uintptr_t)0x2000);
+  assert(e->copy_aligned == (CUfunction)(uintptr_t)0x3000);
+  assert(e->expand_aligned == (CUfunction)(uintptr_t)0x4000);
+  /* 4 non-null kernels * 7 cuFuncGetParamInfo probes (indices 0..6, index 6 hits INVALID_VALUE). */
+  assert(g_func_param_calls == 28);
+
+  unsigned grid_x = 0;
+  void* p16a = (void*)(uintptr_t)0x10000;
+  void* p16b = (void*)(uintptr_t)0x20000;
+  void* p8 = (void*)(uintptr_t)0x10008;
+  void* p4 = (void*)(uintptr_t)0x10004;
+
+  /* 1. Aligned 16B copy: 4096 rows * 4096 B -> elements = 4096 * 1024 uint32 -> grid_x = 4096. */
+  CUfunction fn = checkpoint_copy_select(e, p16a, p16b, 4096, 4096, 8192, 4096, false, &grid_x);
+  assert(fn == e->copy_aligned && grid_x == 4096u);
+
+  /* 2. Unaligned copy cases must fall back to byte copy (4x grid_x). */
+  assert(checkpoint_copy_select(e, p8, p16b, 4096, 4096, 8192, 4096, false, &grid_x) == e->copy);
+  assert(grid_x == 16384u);
+  assert(checkpoint_copy_select(e, p16a, p8, 4096, 4096, 8192, 4096, false, &grid_x) == e->copy);
+  assert(checkpoint_copy_select(e, p16a, p16b, 24, 4, 32, 32, false, &grid_x) == e->copy);
+  assert(checkpoint_copy_select(e, p16a, p16b, 16, 4, 24, 16, false, &grid_x) == e->copy);
+  assert(checkpoint_copy_select(e, p16a, p16b, 16, 4, 16, 24, false, &grid_x) == e->copy);
+  assert(checkpoint_copy_select(e, p16a, p16b, 8, 4, 16, 16, false, &grid_x) == e->copy);
+
+  /* 3. Aligned expand: 16B-aligned src/dst/dst_stride + 8B-aligned bytes/src_stride. */
+  fn = checkpoint_copy_select(e, p16a, p16b, 2048, 4096, 4088, 4096, true, &grid_x);
+  assert(fn == e->expand_aligned && grid_x == 4096u);
+  fn = checkpoint_copy_select(e, p16a, p16b, 8, 1, 8, 16, true, &grid_x);
+  assert(fn == e->expand_aligned && grid_x == 1u);
+
+  /* 4. Unaligned expand cases (8-mod-16 src, 4-mod-8 src, 8-mod-16 dst, <8B row) fall back. */
+  assert(checkpoint_copy_select(e, p8, p16b, 2048, 4, 4096, 4096, true, &grid_x) == e->expand);
+  assert(checkpoint_copy_select(e, p4, p16b, 2048, 4, 4096, 4096, true, &grid_x) == e->expand);
+  assert(checkpoint_copy_select(e, p16a, p8, 2048, 4, 4096, 4096, true, &grid_x) == e->expand);
+  assert(checkpoint_copy_select(e, p16a, p16b, 2048, 4, 4096, 4088, true, &grid_x) == e->expand);
+  assert(checkpoint_copy_select(e, p16a, p16b, 4, 4, 8, 16, true, &grid_x) == e->expand);
+
+  /* 5. Live checkpoint_copy() launches aligned kernels and falls back cleanly on unaligned inputs. */
+  failure_t failure = {{0}};
+  g_last_launch_fn = NULL;
+  g_last_launch_grid_x = 0;
+  assert(checkpoint_copy(&e->workers[0], p16a, p16b, 4096, 2, 8192, 4096, false, &failure));
+  assert(g_last_launch_fn == e->copy_aligned && g_last_launch_grid_x == 2u);
+
+  assert(checkpoint_copy(&e->workers[0], p8, p16b, 4096, 2, 8192, 4096, false, &failure));
+  assert(g_last_launch_fn == e->copy && g_last_launch_grid_x == 8u);
+
+  assert(checkpoint_copy(&e->workers[0], p16a, p16b, 2048, 2, 2056, 4096, true, &failure));
+  assert(g_last_launch_fn == e->expand_aligned && g_last_launch_grid_x == 2u);
+
+  assert(checkpoint_copy(&e->workers[0], p8, p16b, 2048, 2, 2056, 4096, true, &failure));
+  assert(g_last_launch_fn == e->expand && g_last_launch_grid_x == 2u);
+
+  /* Legacy executor without aligned kernels (copy_aligned == NULL) falls back cleanly. */
+  e->copy_aligned = NULL;
+  e->expand_aligned = NULL;
+  assert(checkpoint_copy_select(e, p16a, p16b, 4096, 4096, 8192, 4096, false, &grid_x) == e->copy);
+  assert(grid_x == 16384u);
+  assert(checkpoint_copy_select(e, p16a, p16b, 2048, 4096, 4096, 4096, true, &grid_x) == e->expand);
+
+  checkpoint_delete(cap);
+  free(cap);
+  g_args.ull2 = 0;
+  g_args.ull3 = 0;
+  g_func_param_count = 4;
+}
+
 int main(void) {
   (void)PyInit__b12x_gds_reader;
   test_gds_reader_device_restore_and_locking();
   test_gds_owner_device_restore_and_close_toctou();
   test_gds_owner_concurrent_close_serialization();
   test_gds_checkpoint_device_restore_and_locking();
+  test_gds_copy_aligned_dispatch();
   return 0;
 }
 """

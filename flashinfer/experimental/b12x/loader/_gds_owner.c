@@ -251,8 +251,10 @@ static PyObject* owner_create(PyObject* self, PyObject* args) {
   (void)self;
   int device;
   unsigned threads;
-  unsigned long long copy, expand;
-  if (!PyArg_ParseTuple(args, "iIKK", &device, &threads, &copy, &expand)) return NULL;
+  unsigned long long copy, expand, copy_aligned = 0, expand_aligned = 0;
+  if (!PyArg_ParseTuple(args, "iIKK|KK", &device, &threads, &copy, &expand, &copy_aligned,
+                        &expand_aligned))
+    return NULL;
   if (threads < OWNER_SLOTS || threads > 16 || threads % OWNER_SLOTS || !copy || !expand)
     return PyErr_Format(PyExc_ValueError,
                         "shared reader needs 4, 8, 12 or 16 workers and copy kernels");
@@ -261,6 +263,8 @@ static PyObject* owner_create(PyObject* self, PyObject* args) {
   e->files.device = device;
   e->files.copy = (CUfunction)(uintptr_t)copy;
   e->files.expand = (CUfunction)(uintptr_t)expand;
+  e->files.copy_aligned = (CUfunction)(uintptr_t)copy_aligned;
+  e->files.expand_aligned = (CUfunction)(uintptr_t)expand_aligned;
   e->workers = threads;
   e->parts = threads / OWNER_SLOTS;
   pthread_mutex_init(&e->mutex, NULL);
@@ -279,6 +283,11 @@ static PyObject* owner_create(PyObject* self, PyObject* args) {
   if (!gpu_ok(cudaSetDevice(device), "set shared reader device", &failure)) goto done;
   device_scoped = true;
   if (!open_driver(&failure, &e->files.version)) goto done;
+  {
+    CUfunction kernels[] = {e->files.copy, e->files.expand, e->files.copy_aligned,
+                            e->files.expand_aligned};
+    if (!validate_copy_kernels_abi(kernels, 4, &failure)) goto done;
+  }
   size_t capacity = OWNER_SLOTS * OWNER_SLOT_BYTES;
   if (!gpu_ok(cudaMalloc(&e->allocation, capacity + OWNER_ALIGNMENT), "allocate shared read arena",
               &failure))
@@ -446,10 +455,12 @@ static PyObject* owner_execute(PyObject* self, PyObject* args) {
           void *destination = (void*)(uintptr_t)f->destination, *scratch = NULL;
           void* parameters[] = {&source,           &destination,           &f->bytes, &f->rows,
                                 &f->source_stride, &f->destination_stride, &scratch,  &scratch};
-          uint64_t elements = f->rows * f->bytes / (1 + f->expand);
-          if (!driver_ok(cuLaunchKernel(f->expand ? e->files.expand : e->files.copy,
-                                        (unsigned)((elements + 1023) / 1024), 1, 1, 128, 1, 1, 0,
-                                        (CUstream)slot->stream, parameters, NULL),
+          unsigned grid_x = 0;
+          CUfunction kernel = checkpoint_copy_select(
+              &e->files, source, destination, (int64_t)f->bytes, (int64_t)f->rows,
+              (int64_t)f->source_stride, (int64_t)f->destination_stride, f->expand != 0, &grid_x);
+          if (!driver_ok(cuLaunchKernel(kernel, grid_x, 1, 1, 128, 1, 1, 0, (CUstream)slot->stream,
+                                        parameters, NULL),
                          "launch shared weight scatter", &failure))
             break;
         }

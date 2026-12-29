@@ -45,9 +45,60 @@ struct checkpoint_executor {
   size_t file_count;
   checkpoint_job_t* jobs;
   size_t job_count, next_job;
-  CUfunction copy, expand;
+  CUfunction copy, expand, copy_aligned, expand_aligned;
   failure_t failure;
 };
+
+static inline bool checkpoint_copy_is_aligned(const void* source, const void* destination,
+                                              int64_t bytes, int64_t rows, int64_t source_stride,
+                                              int64_t destination_stride, bool expand) {
+  if (rows <= 0 || source_stride < 0 || destination_stride < 0) return false;
+  if (expand) {
+    if (bytes < 8) return false;
+    return ((((uintptr_t)source | (uintptr_t)destination | (uint64_t)destination_stride) & 15u) ==
+            0u) &&
+           ((((uint64_t)bytes | (uint64_t)source_stride) & 7u) == 0u);
+  }
+  if (bytes < 16) return false;
+  return ((((uintptr_t)source | (uintptr_t)destination | (uint64_t)bytes |
+            (uint64_t)source_stride | (uint64_t)destination_stride) &
+           15u) == 0u);
+}
+
+static inline CUfunction checkpoint_copy_select(const checkpoint_executor_t* e, const void* source,
+                                                const void* destination, int64_t bytes,
+                                                int64_t rows, int64_t source_stride,
+                                                int64_t destination_stride, bool expand,
+                                                unsigned* grid_x) {
+  CUfunction aligned_fn = expand ? e->expand_aligned : e->copy_aligned;
+  if (aligned_fn && checkpoint_copy_is_aligned(source, destination, bytes, rows, source_stride,
+                                               destination_stride, expand)) {
+    uint64_t elements = (uint64_t)rows * ((uint64_t)bytes >> (expand ? 1u : 2u));
+    *grid_x = (unsigned)((elements + 1023u) / 1024u);
+    return aligned_fn;
+  }
+  uint64_t elements = (uint64_t)rows * (uint64_t)bytes / (expand ? 2u : 1u);
+  *grid_x = (unsigned)((elements + 1023u) / 1024u);
+  return expand ? e->expand : e->copy;
+}
+
+static bool validate_copy_kernels_abi(CUfunction* kernels, size_t count, failure_t* failure) {
+  for (size_t k = 0; k < count && !failure->message[0]; k++) {
+    if (!kernels[k]) continue;
+    for (unsigned i = 0; i <= 8; i++) {
+      size_t offset, size;
+      CUresult status = cuFuncGetParamInfo(kernels[k], i, &offset, &size);
+      if (i >= 6 && status == CUDA_ERROR_INVALID_VALUE) break;
+      if (!driver_ok(status, "query checkpoint copy parameter", failure)) return false;
+      if (i == 8 || size != 8 || offset != i * 8) {
+        snprintf(failure->message, sizeof(failure->message),
+                 "GDS checkpoint copy parameter ABI is unsupported");
+        return false;
+      }
+    }
+  }
+  return !failure->message[0];
+}
 
 static bool checkpoint_read(checkpoint_worker_t* w, const checkpoint_job_t* job, void* target,
                             int64_t offset, size_t length, failure_t* failure) {
@@ -77,10 +128,11 @@ static bool checkpoint_copy(checkpoint_worker_t* w, void* source, void* destinat
     void* scratch = NULL;
     void* args[] = {&source,        &destination,        &bytes,   &rows,
                     &source_stride, &destination_stride, &scratch, &scratch};
-    uint64_t elements = (uint64_t)rows * bytes / (expand ? 2 : 1);
-    if (!driver_ok(cuLaunchKernel(expand ? w->executor->expand : w->executor->copy,
-                                  (unsigned)((elements + 1023) / 1024), 1, 1, 128, 1, 1, 0,
-                                  (CUstream)w->stream, args, NULL),
+    unsigned grid_x = 0;
+    CUfunction kernel = checkpoint_copy_select(w->executor, source, destination, bytes, rows,
+                                               source_stride, destination_stride, expand, &grid_x);
+    if (!driver_ok(cuLaunchKernel(kernel, grid_x, 1, 1, 128, 1, 1, 0, (CUstream)w->stream, args,
+                                  NULL),
                    "launch GDS checkpoint copy", failure))
       return false;
   }
@@ -286,8 +338,10 @@ static void checkpoint_delete(PyObject* capsule) {
 static PyObject* checkpoint_create(PyObject* self, PyObject* args) {
   (void)self;
   int device, workers;
-  unsigned long long copy, expand;
-  if (!PyArg_ParseTuple(args, "iiKK", &device, &workers, &copy, &expand)) return NULL;
+  unsigned long long copy, expand, copy_aligned = 0, expand_aligned = 0;
+  if (!PyArg_ParseTuple(args, "iiKK|KK", &device, &workers, &copy, &expand, &copy_aligned,
+                        &expand_aligned))
+    return NULL;
   if (workers < 1 || workers > 16)
     return PyErr_Format(PyExc_ValueError, "io_threads must be between 1 and 16");
   checkpoint_executor_t* e = calloc(1, sizeof(*e));
@@ -295,6 +349,8 @@ static PyObject* checkpoint_create(PyObject* self, PyObject* args) {
   e->device = device;
   e->copy = (CUfunction)(uintptr_t)copy;
   e->expand = (CUfunction)(uintptr_t)expand;
+  e->copy_aligned = (CUfunction)(uintptr_t)copy_aligned;
+  e->expand_aligned = (CUfunction)(uintptr_t)expand_aligned;
   pthread_mutex_init(&e->mutex, NULL);
   pthread_cond_init(&e->ready, NULL);
   pthread_cond_init(&e->done, NULL);
@@ -306,20 +362,8 @@ static PyObject* checkpoint_create(PyObject* self, PyObject* args) {
     device_scoped = true;
     open_driver(&failure, &e->version);
   }
-  CUfunction kernels[] = {e->copy, e->expand};
-  for (int k = 0; k < 2 && !failure.message[0]; k++) {
-    for (unsigned i = 0; i <= 8; i++) {
-      size_t offset, size;
-      CUresult status = cuFuncGetParamInfo(kernels[k], i, &offset, &size);
-      if (i >= 6 && status == CUDA_ERROR_INVALID_VALUE) break;
-      if (!driver_ok(status, "query checkpoint copy parameter", &failure)) break;
-      if (i == 8 || size != 8 || offset != i * 8) {
-        snprintf(failure.message, sizeof(failure.message),
-                 "GDS checkpoint copy parameter ABI is unsupported");
-        break;
-      }
-    }
-  }
+  CUfunction kernels[] = {e->copy, e->expand, e->copy_aligned, e->expand_aligned};
+  if (!failure.message[0]) validate_copy_kernels_abi(kernels, 4, &failure);
   for (int i = 0; i < workers && !failure.message[0]; i++) {
     checkpoint_worker_t* w = &e->workers[i];
     w->executor = e;
