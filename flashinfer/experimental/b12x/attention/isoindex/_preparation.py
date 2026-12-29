@@ -1331,22 +1331,32 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     validate_query(query)
     if override is not None:
         validate_config(query, override)
-    compile_query = replace(query, autotune_effort="default")
+    # Use max_batch=4 so canonical compile queries satisfy validate_config for pass1_quad=True as well.
+    compile_query = replace(
+        query,
+        max_batch=4,
+        max_groups=1,
+        include_pack=False,
+        autotune_effort="default",
+    )
+    compile_query_payload = FrozenMapping(TUNING.encode_query(compile_query))
 
-    def _compile_config_payload(config: IsoIndexConfig) -> dict[str, object]:
+    def _compile_config_payload(config: IsoIndexConfig) -> FrozenMapping:
         # Wave multipliers are runtime launch knobs and do not alter compiled cubins.
-        return IsoIndexConfig(
-            pass1_quad=config.pass1_quad,
-            filter_vec4=config.filter_vec4,
-            refine_cache_nc=config.refine_cache_nc,
-        ).to_dict()
+        return FrozenMapping(
+            IsoIndexConfig(
+                pass1_quad=config.pass1_quad,
+                filter_vec4=config.filter_vec4,
+                refine_cache_nc=config.refine_cache_nc,
+            ).to_dict()
+        )
 
     def jobs(config: IsoIndexConfig, detected):
         del detected
         out = [
             CompileJob.create(
                 "b12x.attention.isoindex._preparation:compile_isoindex_select",
-                TUNING.encode_query(compile_query),
+                compile_query_payload,
                 _compile_config_payload(config),
                 CompileJob.DEVICE_ORDINAL,
             )
@@ -1370,7 +1380,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     def materialize(selection, detected):
         cfg = selection.config
         sel_progs = compile_isoindex_select(
-            TUNING.encode_query(compile_query),
+            compile_query_payload,
             _compile_config_payload(cfg),
             detected.ordinal,
         )

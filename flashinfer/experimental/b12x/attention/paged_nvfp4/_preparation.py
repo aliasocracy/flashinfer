@@ -1915,7 +1915,22 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         caller_owned_placeholders=caps.caller_owned_placeholders,
     )
     validate_query(query)
-    compile_query = replace(query, autotune_effort="default")
+
+    def _compile_query(config: PagedNVFP4Config) -> PagedNVFP4Query:
+        canonical_q = (
+            1
+            if not config.split_kv
+            or query.window_left < 0
+            or (query.window_left + 1) > query.page_size
+            else (query.page_size - query.window_left + 1)
+        )
+        return replace(
+            query,
+            max_batch=1,
+            max_q_per_req=canonical_q,
+            caller_owned_placeholders=False,
+            autotune_effort="default",
+        )
 
     def _validated_detected_ordinal(detected) -> int:
         ordinal = _resolve_cuda_ordinal(getattr(detected, "ordinal", None))
@@ -1926,11 +1941,12 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         return ordinal
 
     def jobs(config, detected):
+        compile_query = _compile_query(config)
         return (
             CompileJob.create(
                 "b12x.attention.paged_nvfp4._preparation:compile_paged_nvfp4",
-                TUNING.encode_query(compile_query),
-                _compile_config(compile_query, config).to_dict(),
+                FrozenMapping(TUNING.encode_query(compile_query)),
+                FrozenMapping(_compile_config(compile_query, config).to_dict()),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -1945,11 +1961,12 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     def materialize(selection, detected):
         ordinal = _validated_detected_ordinal(detected)
         cfg = selection.config
+        compile_query = _compile_query(cfg)
         dev = torch.device("cuda", ordinal)
         with torch.cuda.device(ordinal):
             programs = compile_paged_nvfp4(
-                TUNING.encode_query(compile_query),
-                _compile_config(compile_query, cfg).to_dict(),
+                FrozenMapping(TUNING.encode_query(compile_query)),
+                FrozenMapping(_compile_config(compile_query, cfg).to_dict()),
                 ordinal,
             )
             load_programs(programs)
