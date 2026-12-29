@@ -790,7 +790,11 @@ static int connect_qp(roce_ctx_t* c, int h, int r, int p, int lane, const roce_b
 // entries for this rank are ignored).  Both ends must pass mirrored routes.
 int roce_connect(roce_ctx_t* c, const void* blobs, uint64_t blobs_len, const int32_t* routes,
                  int n_rail) {
-  if (c == NULL || blobs == NULL || routes == NULL) {
+  if (c == NULL) {
+    return -1;
+  }
+  if (blobs == NULL || routes == NULL) {
+    snprintf(c->err, sizeof(c->err), "peer blobs and routes must be non-NULL");
     return -1;
   }
   if (blobs_len < sizeof(roce_blob_t) * (uint64_t)c->world) {
@@ -888,7 +892,11 @@ int roce_connect(roce_ctx_t* c, const void* blobs, uint64_t blobs_len, const int
 // none).  Call after roce_connect and before roce_start.  Every rank must pass the plan derived
 // from the same topology: a chunk nobody forwards stops its receiver's kernel at its wait timeout.
 int roce_set_relay(roce_ctx_t* c, const int32_t* plan, int n) {
-  if (c == NULL || plan == NULL) {
+  if (c == NULL) {
+    return -1;
+  }
+  if (plan == NULL) {
+    snprintf(c->err, sizeof(c->err), "all-gather relay plan must be non-NULL");
     return -1;
   }
   if (c->started || c->n_rail == 0 || c->ring != NULL || n != 2 * c->world) {
@@ -2495,8 +2503,8 @@ int roce_start(roce_ctx_t* c) {
     c->last_seq = __atomic_load_n(ctrl_u64(ctrl, CTRL_SEQ), __ATOMIC_ACQUIRE);
     c->started = 1;
   }
-  c->err[0] = '\0';
   atomic_store(&c->failed, 0);
+  c->err[0] = '\0';
   atomic_store(&c->running, 1);
   int rc = pthread_create(&c->thread, NULL, proxy_main, c);
   if (rc != 0) {

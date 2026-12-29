@@ -1481,12 +1481,11 @@ int main(void) {
   assert(roce_hca_stat(NULL, 0, 0) == (uint64_t)-1);
 
   // 2. proxy_main exits on unknown op kind; roce_start must join and respawn.
-  uint8_t region[ROCE_CTRL_BYTES] = {0};
+  // Keep n_hca == 0 so idle drain_cqs() never dereferences a NULL ibv_cq*.
+  _Alignas(8) uint8_t region[ROCE_CTRL_BYTES] = {0};
   roce_ctx_t ctx = {0};
   ctx.world = 2;
   ctx.rank = 0;
-  ctx.n_hca = 1;
-  ctx.n_lane = 1;
   ctx.region = region;
   ctx.ctrl_off = 0;
   ctx.slot_bytes = 4096;
