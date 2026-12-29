@@ -2886,6 +2886,7 @@ class MoEDynamicKernelBackend:
         sfa_row_stride_bytes: cutlass.Int32 | None = None,
         w13_prefill_global: cute.Tensor | None = None,
         w2_prefill_global: cute.Tensor | None = None,
+        rp2_stride: cutlass.Int32 | None = None,
     ):
         """Build TMA descriptors for the bound tensors and launch the persistent
         kernel.
@@ -3373,6 +3374,7 @@ class MoEDynamicKernelBackend:
                 sfb_down_ptr,
                 w13_prefill_global,
                 w2_prefill_global,
+                rp2_stride,
             ).launch(
                 grid=grid,
                 block=[self.threads_per_cta, 1, 1],
@@ -3440,29 +3442,55 @@ class MoEDynamicKernelBackend:
                     or (self.p8_full_coupled and self.w4a8_m64_materialized)
                     or (self.p8_small_m and self.p8_scale_sandwich)
                 ):
-                    self.materialized_phase1_kernel(
-                        packed_a_storage,
-                        scale_storage,
-                        w13_rp,
-                        w13_sfb_rp,
-                        intermediate_u32,
-                        token_map,
-                        token_weights,
-                        phase1_experts,
-                        task_valid_rows,
-                        expert_tile_base,
-                        alpha,
-                        input_global_scale,
-                        trellis_lut,
-                        expert_rate,
-                        w13_expert_base,
-                        trellis_rotations,
-                        Int32(a_input.shape[1]) // Int32(128),
-                        gate_tile_cnt,
-                        Int32(b_w13.shape[0]) // Int32(256),
-                        phase1_clusters,
-                        stream,
-                    )
+                    if cutlass.const_expr(rp2_stride is not None):
+                        self.materialized_phase1_kernel(
+                            packed_a_storage,
+                            scale_storage,
+                            w13_rp,
+                            w13_sfb_rp,
+                            intermediate_u32,
+                            token_map,
+                            token_weights,
+                            phase1_experts,
+                            task_valid_rows,
+                            expert_tile_base,
+                            alpha,
+                            input_global_scale,
+                            trellis_lut,
+                            expert_rate,
+                            w13_expert_base,
+                            trellis_rotations,
+                            Int32(a_input.shape[1]) // Int32(128),
+                            gate_tile_cnt,
+                            Int32(b_w13.shape[0]) // Int32(256),
+                            phase1_clusters,
+                            stream,
+                            rp2_stride=rp2_stride,
+                        )
+                    else:
+                        self.materialized_phase1_kernel(
+                            packed_a_storage,
+                            scale_storage,
+                            w13_rp,
+                            w13_sfb_rp,
+                            intermediate_u32,
+                            token_map,
+                            token_weights,
+                            phase1_experts,
+                            task_valid_rows,
+                            expert_tile_base,
+                            alpha,
+                            input_global_scale,
+                            trellis_lut,
+                            expert_rate,
+                            w13_expert_base,
+                            trellis_rotations,
+                            Int32(a_input.shape[1]) // Int32(128),
+                            gate_tile_cnt,
+                            Int32(b_w13.shape[0]) // Int32(256),
+                            phase1_clusters,
+                            stream,
+                        )
                 elif cutlass.const_expr(self.p8_small_m or self.p8_full_coupled):
                     self.materialized_phase1_kernel(
                         packed_a_storage,
@@ -3689,6 +3717,7 @@ class MoEDynamicKernelBackend:
         compressed_down: cute.Pointer,
         w13_prefill_global: cute.Tensor,
         w2_prefill_global: cute.Tensor,
+        rp2_stride: cutlass.Int32 | None = None,
     ):
         """Kernel entry point."""
         from cutlass.cute.nvgpu.warp.mma import Field as WarpField
@@ -4206,6 +4235,7 @@ class MoEDynamicKernelBackend:
                         flat_stride,
                         num_tokens,
                         mx_blocks_per_row,
+                        rp2_stride=rp2_stride,
                     )
                 elif cutlass.const_expr(self.p8_scale_sandwich):
                     self._store_p8_m1_scaled_input(

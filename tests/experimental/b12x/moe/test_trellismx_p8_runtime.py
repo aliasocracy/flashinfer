@@ -262,18 +262,26 @@ def test_options_reject_wrong_types_and_values(field, value, error) -> None:
 
 
 def test_direct_rp2_auto_selection_is_one_tile_policy_arm() -> None:
-    """Direct RP2 keeps one fixed geometry across its enabled row counts."""
+    """Direct RP2 keeps one fixed geometry across its enabled row counts and strides."""
 
-    spec = SimpleNamespace(
-        rp2_direct_tile_m=0,
-        grouped_tile_m=0,
-        rp2_stride=192,
-        fc1_pipeline_stages=2,
-        fc1_warps=4,
-    )
     rows = range(1, int(P8RuntimeOptions().rp2_direct_max_tokens) + 1)
-    keys = {_arm_key(spec, True, True, row) for row in rows}
-    assert keys == {(True, True, select_tile(1)[0], 192, 2, 4)}
+    keys = {
+        _arm_key(
+            SimpleNamespace(
+                rp2_direct_tile_m=0,
+                grouped_tile_m=0,
+                rp2_stride=stride,
+                fc1_pipeline_stages=2,
+                fc1_warps=4,
+            ),
+            True,
+            True,
+            row,
+        )
+        for stride in (128, 192, 256)
+        for row in rows
+    }
+    assert keys == {(True, True, select_tile(1)[0], 0, 2, 4)}
 
 
 @pytest.mark.parametrize(

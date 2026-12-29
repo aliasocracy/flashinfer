@@ -453,8 +453,9 @@ The launch geometry is not an option. One `P8LaunchConfig` (the direct and
 grouped tile M, the direct carrier stride, the direct arm's FC1 pipeline depth
 and warp count, and the resident-grid cap) is a candidate of the component's
 tuning contract: preparation races the configurations that can change the
-capacity's own call, compiles one set of programs per configuration, and fixes
-the winner in the prepared state. The serving configuration is one of the
+capacity's own call, compiles one set of programs per unique compile geometry
+(while the runtime launch axes `rp2_stride` and `mac` race without extra
+compilations), and fixes the winner in the prepared state. The serving configuration is one of the
 candidates, and it is also what a runtime uses when a call names no
 configuration. A `P8LaunchConfig` passed to `plan_execution` pins the choice
 and skips the race. The resident-grid cap has one owner per value: a cap

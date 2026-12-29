@@ -399,8 +399,9 @@ def test_route_hoist_k5_call_threads_sm_budget_to_kernel_and_grid_z(
             assert len(recorded) == 1
             k_args, launch_kw = recorded[0]
             expected_sm = max(1, sm_budget)
-            # Final argument to kernel(...) is sm_budget so device matches host.
-            assert k_args[-1] == expected_sm
+            # Final two arguments to kernel(...) are sm_budget and rp2_stride.
+            assert k_args[-2] == expected_sm
+            assert k_args[-1] is None
             if split_k_enabled:
                 if expected_sm == 188:
                     expected_split = 5
@@ -413,14 +414,15 @@ def test_route_hoist_k5_call_threads_sm_budget_to_kernel_and_grid_z(
             else:
                 assert launch_kw["grid"] == (1, 1, expected_sm * kernel.cta_budget)
 
-    # Verify kernel() device body forwards sm_budget into _choose_split_k.
+    # Verify kernel() device body forwards sm_budget and rp2_stride into _choose_split_k.
     kernel_src = textwrap.dedent(
         inspect.getsource(rhk5.P8H128NarrowFC1Kernel.kernel.__wrapped__)
     )
     tree = ast.parse(kernel_src)
     fn_def = tree.body[0]
     assert isinstance(fn_def, ast.FunctionDef)
-    assert fn_def.args.args[-1].arg == "sm_budget"
+    assert fn_def.args.args[-2].arg == "sm_budget"
+    assert fn_def.args.args[-1].arg == "rp2_stride"
     split_k_calls = [
         node
         for node in ast.walk(fn_def)
@@ -429,9 +431,11 @@ def test_route_hoist_k5_call_threads_sm_budget_to_kernel_and_grid_z(
         and node.func.attr == "_choose_split_k"
     ]
     assert len(split_k_calls) == 1
-    assert len(split_k_calls[0].args) == 5
+    assert len(split_k_calls[0].args) == 6
     assert isinstance(split_k_calls[0].args[4], ast.Name)
     assert split_k_calls[0].args[4].id == "sm_budget"
+    assert isinstance(split_k_calls[0].args[5], ast.Name)
+    assert split_k_calls[0].args[5].id == "rp2_stride"
 
 
 def test_grouped_m64_prologue_scales_input_and_route_grids_from_sm_budget(

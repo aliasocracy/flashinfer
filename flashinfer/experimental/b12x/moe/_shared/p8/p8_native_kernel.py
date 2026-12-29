@@ -149,7 +149,7 @@ P8_PROGRAM_FACTORY = __name__ + ":compile_p8_programs"
 
 
 #: Compile-cache version of ``glm53.p8.native.tp`` arm programs.
-P8_NATIVE_COMPILE_VERSION = 51
+P8_NATIVE_COMPILE_VERSION = 52
 
 #: Maximum expert count supported by the 388-entry cooperative prefill SMEM
 #: routing headers (indices ``0..experts`` inclusive).
@@ -185,7 +185,7 @@ def _validate_p8_program_swiglu_limit(
 def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
     """Compile (or, while b12x plans compilations, describe) one arm."""
 
-    materialized, small_m, tile_m, rp2_stride, _, _ = key
+    materialized, small_m, tile_m, _, _, _ = key
     _validate_p8_program_experts(spec, small_m=bool(small_m))
     _validate_p8_program_swiglu_limit(spec, small_m=bool(small_m))
     if not materialized and spec.alphabet != "e4m3":
@@ -239,9 +239,9 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         from b12x.moe._shared.p8.kernels.p8_down_remainder import enable_rowpack
 
         enable_rowpack(kernel, input_hop=spec.p8_input_rowpack)
-        # Keep high and residual carriers disjoint for every enabled row.
-        kernel.p8_input_rowpack_stride = rp2_stride
-        kernel.materialized_phase1_kernel.p8_input_rowpack_stride = rp2_stride
+        # Runtime rp2_stride is supplied per launch; keep default 192 as fallback.
+        kernel.p8_input_rowpack_stride = 192
+        kernel.materialized_phase1_kernel.p8_input_rowpack_stride = 192
     w13_csf_reader = None
     w2_csf_reader = None
     if spec.csf_inline_scales:
@@ -430,6 +430,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         w13_expert_base_ptr=ptr(cutlass.Int64, 8, 8),
         w2_expert_base_ptr=ptr(cutlass.Int64, 8, 8),
         final_output_ptr=ptr(cutlass.BFloat16, 16),
+        rp2_stride=cutlass.Int32(192) if (spec.p8_input_rowpack and small_m) else None,
         # The compile spec is the JIT cache key and includes every specialized
         # field, especially stored rate, topology and epilogue dimensions. It
         # carries no tensor-parallel rank: no arm kernel receives one, so the
@@ -482,7 +483,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             ("dx2_input_rowpack", int(spec.p8_input_rowpack and small_m)),
             (
                 "rp2_input_row_stride",
-                rp2_stride if spec.p8_input_rowpack and small_m else 0,
+                0,
             ),
             ("epi_par", int(spec.p8_epi_par and small_m)),
         ),
@@ -1758,6 +1759,11 @@ class P8NativeTPMoE:
             w13_expert_base_ptr=_gptr(cutlass.Int64, self.w13_expert_base_upload, 8),
             w2_expert_base_ptr=_gptr(cutlass.Int64, self.w2_expert_base, 8),
             final_output_ptr=_gptr(cutlass.BFloat16, packed_a),
+            **(
+                {"rp2_stride": int(spec.rp2_stride)}
+                if (spec.p8_input_rowpack and small_m)
+                else {}
+            ),
         )
         return kernel_output, bool(arm.fp16_route_output)
 
@@ -2184,6 +2190,11 @@ class P8NativeTPMoE:
             w13_expert_base_ptr=_gptr(cutlass.Int64, self.w13_expert_base_upload, 8),
             w2_expert_base_ptr=_gptr(cutlass.Int64, self.w2_expert_base, 8),
             final_output_ptr=_gptr(cutlass.BFloat16, output),
+            **(
+                {"rp2_stride": int(spec.rp2_stride)}
+                if (spec.p8_input_rowpack and small_m)
+                else {}
+            ),
         )
         if self.deterministic_output:
             if self.full_coupled:
