@@ -1288,3 +1288,53 @@ def test_effort_nested_tiers_and_default_membership_across_devices():
                     if eff == "off":
                         assert selected == {default}
                     prev = selected
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        ("nvidia", (12, 1), 48, "NVIDIA GB10"),
+        ("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090"),
+    ],
+)
+def test_parameter_space_knobs_effort_invariant_and_admission_levels(device):
+    from b12x.gemm.hyperconnection_gate._tuning import TUNING
+    from b12x.preparation import DeviceIdentity
+    from b12x.preparation._ledger import admission_levels
+
+    dev = DeviceIdentity(*device)
+    q_def = gate.Query(
+        max_rows=16, hidden_size=4096, streams=4, rank=320, autotune_effort="default"
+    )
+    q_aud = replace(q_def, autotune_effort="audit")
+    q_off = replace(q_def, autotune_effort="off")
+
+    space_def = TUNING.parameter_space(q_def, dev)
+    space_aud = TUNING.parameter_space(q_aud, dev)
+    space_off = TUNING.parameter_space(q_off, dev)
+    assert space_def.knobs == space_aud.knobs == space_off.knobs
+
+    # Re-targeting effort via replace(space, autotune_effort=...) must restore
+    # audit-only projection backends (prefill / torch) and match direct queries.
+    promoted = replace(space_def, autotune_effort="audit")
+    assert set(promoted.configurations()) == set(space_aud.configurations())
+    promoted_impls = {c["implementation"] for c in promoted.configurations()}
+    default_impls = {c["implementation"] for c in space_def.configurations()}
+    assert "prefill" in promoted_impls and "torch" in promoted_impls
+    assert promoted_impls >= default_impls
+
+    default_entries = list(TUNING.choices(q_def, dev))
+    audit_entries = list(TUNING.choices(q_aud, dev))
+    levels, legal_by_effort = admission_levels(space_aud, audit_entries)
+    assert legal_by_effort == {
+        "default": len(default_entries),
+        "audit": len(audit_entries),
+    }
+    assert sum(lv == "default" for lv in levels) == len(default_entries)
+    assert all(lv in ("default", "audit") for lv in levels)
+    audit_only_impls = {
+        cfg.implementation
+        for (_, cfg), lv in zip(audit_entries, levels, strict=True)
+        if lv == "audit"
+    }
+    assert {"prefill", "torch"} <= audit_only_impls

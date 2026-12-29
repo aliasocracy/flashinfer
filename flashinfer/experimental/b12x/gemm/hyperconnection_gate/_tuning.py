@@ -1,6 +1,6 @@
 """Legal fused tiles and existing projection implementations for stream gating."""
 
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 
 from b12x.preparation import Knob, ParameterBinding, ParameterSpace, TuningContract
 from b12x.preparation._efficiency import AutotuneEffort, capture_autotune_effort
@@ -224,9 +224,15 @@ def validate_config(query, config, device):
 
 
 def parameters(query, device):
-    projection_space = GEMV_TUNING.parameter_space(projection_query(query), device)
+    projection_space = GEMV_TUNING.parameter_space(
+        projection_query(replace(query, autotune_effort="audit")), device
+    )
     backends = tuple(
         dict.fromkeys(c["backend"] for c in projection_space.configurations())
+    )
+    efficient_backends = frozenset(
+        c["backend"]
+        for c in replace(projection_space, autotune_effort="default").configurations()
     )
     blocks = _valid_gate_blocks(query.hidden_size)
     fused_allowed = _fused_supported(device) and any(
@@ -258,6 +264,8 @@ def parameters(query, device):
             return c["tile_m"] in (32, 64) and (
                 query.hidden_size < 1024 or c["tile_h"] in (32, 64)
             )
+        if c["implementation"] not in efficient_backends:
+            return False
         if c["gate_block"] != default_gate_block:
             return False
         if c["implementation"] == "simt":
