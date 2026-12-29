@@ -17,7 +17,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics.atomics import ld_shared_v4_f32
-from b12x._lib.intrinsics.memory import ld_shared_v4_u32
+from b12x._lib.intrinsics.memory import ld_global_cs_v4_u32, ld_shared_v4_u32
 
 from ._kernels_qsa import (
     ALPHA_2B,
@@ -35,7 +35,6 @@ from ._kernels_qsa import (
     hist_bin_to_f32_hi,
     hist_bin_to_f32_lo,
     ld_global_cs_u32,
-    ld_global_v4_u32,
     pack_f32x2_to_half2,
     popc_u32,
     rcp_approx_ftz,
@@ -1457,7 +1456,7 @@ class DSAFilterKernel:
                 p0, p1, p2, p3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                 if in_b:
                     if use_v4:
-                        p0, p1, p2, p3 = ld_global_v4_u32(
+                        p0, p1, p2, p3 = ld_global_cs_v4_u32(
                             lu_row_ptr + g0.to(Int64) * Int64(4)
                         )
                     else:

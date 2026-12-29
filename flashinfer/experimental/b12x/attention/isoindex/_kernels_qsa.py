@@ -25,6 +25,7 @@ from b12x._lib.intrinsics.atomics import (
 )
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32, fmin_f32, rcp_approx_ftz
 from b12x._lib.intrinsics.memory import (
+    ld_global_cs_v4_u32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_f32,
     ld_global_v4_u32,
@@ -1683,18 +1684,18 @@ class IsoIndexPass1QuadKernel:
                         w1_lo, w1_hi = Uint32(0), Uint32(0)
                         if (g0 < G_eff) & page_ok:
                             m0 = (p_base + p_off0) * Int64(8)
-                            w0_lo = ld_global_nc_u32(
+                            w0_lo = ld_global_cs_u32(
                                 msb_base_ptr + (m0 + t_col64) * Int64(4)
                             )
-                            w0_hi = ld_global_nc_u32(
+                            w0_hi = ld_global_cs_u32(
                                 msb_base_ptr + (m0 + Int64(4) + t_col64) * Int64(4)
                             )
                         if (g1 < G_eff) & page_ok:
                             m1 = (p_base + p_off1) * Int64(8)
-                            w1_lo = ld_global_nc_u32(
+                            w1_lo = ld_global_cs_u32(
                                 msb_base_ptr + (m1 + t_col64) * Int64(4)
                             )
-                            w1_hi = ld_global_nc_u32(
+                            w1_hi = ld_global_cs_u32(
                                 msb_base_ptr + (m1 + Int64(4) + t_col64) * Int64(4)
                             )
 
@@ -2068,7 +2069,7 @@ class IsoIndexFilterKernel:
                     g0 = base_g + lane * Int32(4)
                     p0, p1, p2, p3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                     if aligned16 & (base_g + Int32(128) <= G_b):
-                        p0, p1, p2, p3 = ld_global_v4_u32(
+                        p0, p1, p2, p3 = ld_global_cs_v4_u32(
                             lu_row_ptr + g0.to(Int64) * Int64(4)
                         )
                     else:

@@ -36,7 +36,7 @@ from ._tuning import (
 )
 from .reference import IsoIndexGauge, compute_nested_tables_cpu
 
-_COMPILE_VERSION = 3
+_COMPILE_VERSION = 4
 _TORCH_DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "uint8": torch.uint8,
     "float16": torch.float16,
