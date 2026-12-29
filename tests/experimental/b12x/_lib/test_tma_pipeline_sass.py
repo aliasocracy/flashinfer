@@ -619,8 +619,6 @@ def test_compiled_hand_rolled_b12x_tma_kernels_have_fenced_syncs_arrive_sass(
             kernel = dp._RecurrenceKernel(
                 heads=8,
                 tiles_capacity=64,
-                window_tiles=8,
-                rows=4,
                 v_split=64,
                 k_split=1,
                 stages=2,
@@ -652,9 +650,12 @@ def test_compiled_hand_rolled_b12x_tma_kernels_have_fenced_syncs_arrive_sass(
                 Int64(1),
                 Int64(1),
                 Int32(0),
+                Int32(8),
+                Int32(4),
+                Int32(8),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.delta_prefill.recurrence.sass_audit", 1, (8, 64)
+                    "sequence.delta_prefill.recurrence.sass_audit", 2, (8, 64)
                 ),
             )
         elif kernel_family == "dense_mla":

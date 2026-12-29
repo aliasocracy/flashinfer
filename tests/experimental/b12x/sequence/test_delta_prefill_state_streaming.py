@@ -122,7 +122,7 @@ def test_delta_prefill_streaming_state_ast_and_compile_spec():
     assert len(rec_specs) == 1
     assert (
         isinstance(rec_specs[0].args[1], ast.Constant)
-        and rec_specs[0].args[1].value == 5
+        and rec_specs[0].args[1].value == 6
     )
 
     parallel_tree = ast.parse(_PARALLEL_KERNELS_PATH.read_text())
@@ -478,12 +478,12 @@ def test_delta_prefill_streaming_state_gpu_parity_cudagraph_and_sass(
                         found_parallel_cached_store = True
             assert found_recurrence, "No _RecurrenceKernel cubin found"
             assert found_streaming_store, (
-                "Expected sequential single-window STG.E.EF.64"
+                "Expected sequential summary_mode == 0 cubin with STG.E.EF.64"
             )
             assert found_cached_carry, "Expected default-cached LDG.E.64/STG.E.64"
             assert found_boundary, "No _BoundaryKernel cubin found"
             assert found_parallel_cached_store, (
-                "Expected chunk_parallel/multi-window cubin with cached STG.E.64 and no STG.E.EF.64"
+                "Expected chunk_parallel cubin with cached STG.E.64 and no STG.E.EF.64"
             )
     finally:
         b12x_compiler.clear_compile_cache()

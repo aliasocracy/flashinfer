@@ -335,7 +335,7 @@ TUNING = TuningContract(
         Knob(name="v_split", values=V_SPLIT_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="k_split", values=K_SPLIT_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
-        Knob(name="window_tiles", values=None, binding=ParameterBinding.COMPILE),
+        Knob(name="window_tiles", values=None, binding=ParameterBinding.RUNTIME),
     ),
     candidate_contract_version=4,
     parameters=_tuning_parameters,

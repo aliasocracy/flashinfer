@@ -239,7 +239,7 @@ SEGMENT_TUNING = TuningContract(
         ),
         Knob(name="k_split", values=(1,), binding=ParameterBinding.COMPILE),
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
-        Knob(name="window_tiles", values=None, binding=ParameterBinding.COMPILE),
+        Knob(name="window_tiles", values=None, binding=ParameterBinding.RUNTIME),
     ),
     candidate_contract_version=2,
     parameters=_segment_tuning_parameters,
@@ -489,6 +489,14 @@ class _SegmentState:
             correct_prog(output_binding, 0)
 
 
+def _segment_compile_config_payload(
+    query: KdaPrefillQuery, config: KdaPrefillConfig
+) -> FrozenMapping:
+    payload = dict(SEGMENT_TUNING.encode_config(config))
+    payload["window_tiles"] = max(int(query.max_seqs), 1)
+    return FrozenMapping(payload)
+
+
 def segment_plan(
     caps: _impl.Caps,
     *,
@@ -514,7 +522,7 @@ def segment_plan(
             CompileJob.create(
                 "b12x.sequence.kda_prefill._segment:compile_segment",
                 FrozenMapping(replace(query, autotune_effort="default").to_dict()),
-                FrozenMapping(SEGMENT_TUNING.encode_config(config)),
+                _segment_compile_config_payload(query, config),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -572,7 +580,7 @@ def segment_plan(
         with torch.cuda.device(cuda_device):
             programs = compile_segment(
                 FrozenMapping(replace(query, autotune_effort="default").to_dict()),
-                FrozenMapping(SEGMENT_TUNING.encode_config(selection.config)),
+                _segment_compile_config_payload(query, selection.config),
                 ordinal,
             )
             load_programs(programs)

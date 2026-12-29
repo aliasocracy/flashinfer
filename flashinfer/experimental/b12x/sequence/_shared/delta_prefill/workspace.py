@@ -37,6 +37,9 @@ SM121_WINDOW_BYTES_BUDGET = 9 << 20
 SM12X_SHARED_MEMORY_LIMIT = 99 * 1024
 
 
+_BAND_CACHE_ENTRIES = 256
+
+
 def recurrence_shared_bytes(
     v_split: int,
     k_split: int,
@@ -47,14 +50,14 @@ def recurrence_shared_bytes(
     summary_mode: int = 0,
     reuse_value_buffer: bool = True,
 ) -> int:
-    """Kernel-allocated bytes for band positions, pipeline, reductions, and barriers."""
+    """Kernel-allocated bytes for band cache, pipeline stages, reductions, and barriers."""
+    del window_tiles, max_sequence_tiles
 
     def align(value, multiple):
         return -(-value // multiple) * multiple
 
-    band_tiles = min(window_tiles, max_sequence_tiles or window_tiles)
     record_skip = WorkspaceRecord.K_TILDE if summary_mode in (1, 2, 3) else 0
-    cursor = align(4 * (band_tiles + 1), 128)
+    cursor = align(4 * _BAND_CACHE_ENTRIES, 128)
     cursor += stages * (WorkspaceRecord.V - record_skip + 32 * v_split)
     if not reuse_value_buffer:
         cursor = align(cursor, 128) + 32 * v_split

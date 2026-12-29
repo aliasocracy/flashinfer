@@ -1217,3 +1217,184 @@ def test_low_occupancy_default_matches_v64_s3_bit_exact(
         atol=0.0,
         rtol=0.0,
     )
+
+
+def test_recurrence_band_base_global_fallback_matches_multi_window():
+    """Exercise idx >= 256 global band_base fallback on both linear and ring_out paths."""
+    device = require_b12x()
+    torch.manual_seed(257)
+    key_heads = 2
+    value_heads = 2
+    head_dim = 128
+    # Seq 0 has 272 tiles (> 256) and seq 1 has 2 tiles, so band_base[256..271]
+    # = 258..273 != offset and window_tiles=276 forces all_bands_cached=False.
+    case = PrefillCase(
+        recipe="gdn",
+        lengths=(4352, 32),
+        key_heads=key_heads,
+        value_heads=value_heads,
+    )
+    values = make_inputs(case, device=device)
+    args = dict(values)
+    args["a"], args["b"] = args.pop("raw_g"), args.pop("raw_beta")
+
+    caps = gdn_prefill.Caps(
+        device=device,
+        max_tokens=int(args["q"].shape[0]),
+        max_seqs=int(args["cu_seqlens"].numel() - 1),
+        max_state_slots=int(args["recurrent_state"].shape[0]),
+        key_heads=key_heads,
+        value_heads=value_heads,
+        head_dim=head_dim,
+        model_dtype=torch.bfloat16,
+        state_dtype=args["recurrent_state"].dtype,
+        intermediate_dtype=torch.bfloat16,
+        qk_l2norm=True,
+        checkpoint_export=True,
+        null_state_index=0,
+    )
+    ref_cfg = GdnPrefillConfig(
+        backend="cutedsl", v_split=64, k_split=1, stages=2, window_tiles=128
+    )
+    wide_cfg = GdnPrefillConfig(
+        backend="cutedsl", v_split=64, k_split=1, stages=2, window_tiles=276
+    )
+
+    args_ref = dict(
+        args,
+        recurrent_state=args["recurrent_state"].clone(),
+        output=torch.full_like(args["output"], float("nan")),
+    )
+    args_wide = dict(
+        args,
+        recurrent_state=args["recurrent_state"].clone(),
+        output=torch.full_like(args["output"], float("nan")),
+    )
+    plan_ref = gdn_prefill.plan(
+        caps,
+        invocation=gdn_prefill.invocation_from_tensors(**args_ref),
+        override=ref_cfg,
+    )
+    plan_wide = gdn_prefill.plan(
+        caps,
+        invocation=gdn_prefill.invocation_from_tensors(**args_wide),
+        override=wide_cfg,
+    )
+    saved = {}
+
+    def make_prepare(tag, call_args):
+        def prepare(state):
+            (spec,) = state.layout.scratch_specs()
+            scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            binding = state.bind(scratch=scratch, **call_args)
+            saved[tag] = (state, binding, scratch)
+            return PreparedCall(
+                run=lambda: state.run(binding), owners=(scratch, binding)
+            )
+
+        return prepare
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare(
+            (
+                plan_ref.request(
+                    name="ref_wt128", prepare_call=make_prepare("ref", args_ref)
+                ),
+                plan_wide.request(
+                    name="wide_wt276", prepare_call=make_prepare("wide", args_wide)
+                ),
+            )
+        )
+        state_ref, binding_ref, _ = saved["ref"]
+        state_wide, binding_wide, _ = saved["wide"]
+        assert state_wide.layout.window_tiles == 276
+        assert state_wide.layout.max_windows == 1
+
+        state_ref.run(binding_ref)
+        state_wide.run(binding_wide)
+        torch.cuda.synchronize(device)
+
+        assert torch.isfinite(args_wide["output"]).all()
+        torch.testing.assert_close(
+            args_wide["output"], args_ref["output"], atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            args_wide["recurrent_state"],
+            args_ref["recurrent_state"],
+            atol=0.0,
+            rtol=0.0,
+        )
+
+        # Also exercise the ring_out=True global band_base fallback at steps >= 256.
+        ring_tokens = (
+            min(2, int(state_wide.layout.max_windows))
+            * int(state_wide.layout.window_tiles)
+            * CHUNK_TOKENS
+        )
+        out_ring = torch.full(
+            (ring_tokens, value_heads, head_dim),
+            float("nan"),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        out_reconstructed = torch.full_like(args_ref["output"], float("nan"))
+        state_ring = args["recurrent_state"].clone()
+        binding_ring = replace(
+            binding_wide, output=out_ring, recurrent_state=state_ring
+        )
+        resources = _cute_kernels.prewarm_binding(
+            binding_ring, ring_qkv=False, ring_out=True
+        )
+        prologue, prepare_ring, recurrence_ring = _cute_kernels.compile_binding(
+            binding_ring, ring_qkv=False, ring_out=True
+        )
+
+        cu = args["cu_seqlens"]
+        chunk_offsets = torch.arange(CHUNK_TOKENS, device=device, dtype=torch.int64)
+        wt = int(state_wide.layout.window_tiles)
+
+        def on_window_output(b, window: int) -> None:
+            t0 = window * wt
+            t1 = min(t0 + wt, int(b.pos_seq.numel()))
+            tile_count = t1 - t0
+            ring_base = (window & 1) * wt
+            seqs = b.pos_seq[t0:t1].to(torch.int64)
+            locals_ = b.pos_local[t0:t1].to(torch.int64)
+            valid_tile = seqs >= 0
+            safe_seqs = seqs.clamp_min(0)
+            seq_start = cu[safe_seqs].to(torch.int64)
+            seq_end = cu[safe_seqs + 1].to(torch.int64)
+            src_tok = (
+                seq_start[:, None]
+                + locals_[:, None] * CHUNK_TOKENS
+                + chunk_offsets[None, :]
+            )
+            dst_tok = (
+                ring_base + torch.arange(tile_count, device=device, dtype=torch.int64)
+            )[:, None] * CHUNK_TOKENS + chunk_offsets[None, :]
+            valid = valid_tile[:, None] & (src_tok < seq_end[:, None])
+            src_idx = src_tok[valid]
+            dst_idx = dst_tok[valid]
+            if src_idx.numel() > 0:
+                out_reconstructed[src_idx] = out_ring[dst_idx]
+
+        _cute_kernels.run_prefill(
+            binding_ring,
+            programs=(prologue, prepare_ring, recurrence_ring),
+            resources=resources,
+            lower_bound=-1e9,
+            scale=1.0 / math.sqrt(head_dim),
+            eps=1e-6,
+            on_window_output=on_window_output,
+        )
+        torch.cuda.synchronize(device)
+
+        assert torch.isfinite(out_reconstructed).all()
+        torch.testing.assert_close(
+            out_reconstructed, args_ref["output"], atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            state_ring, args_ref["recurrent_state"], atol=0.0, rtol=0.0
+        )

@@ -54,7 +54,7 @@ from b12x._lib.program_cache import register_program_cache
 
 from ..tensors import canonical_device
 from .contract import Binding
-from .workspace import WorkspaceRecord as REC
+from .workspace import _BAND_CACHE_ENTRIES, WorkspaceRecord as REC
 
 _HEAD_DIM = 128
 _CHUNK = 16
@@ -426,15 +426,9 @@ class _PrologueKernel:
         *,
         max_seqs: int,
         tiles_capacity: int,
-        window_tiles: int,
-        max_windows: int,
-        flag_count: int,
     ) -> None:
         self.max_seqs = int(max_seqs)
         self.tiles_capacity = int(tiles_capacity)
-        self.window_tiles = int(window_tiles)
-        self.max_windows = int(max_windows)
-        self.flag_count = int(flag_count)
         self.seq_block = (self.max_seqs + _PROLOGUE_THREADS - 1) // _PROLOGUE_THREADS
         # Band tables have tiles_capacity + 2 entries (bands 0..tiles_capacity
         # plus the total).
@@ -456,6 +450,9 @@ class _PrologueKernel:
         window_table: cute.Pointer,
         ready: cute.Pointer,
         seq_capacity: Int32,
+        window_tiles: Int32,
+        max_windows: Int32,
+        flag_count: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -469,6 +466,9 @@ class _PrologueKernel:
             window_table,
             ready,
             seq_capacity,
+            window_tiles,
+            max_windows,
+            flag_count,
         ).launch(grid=(1, 1, 1), block=(_PROLOGUE_THREADS, 1, 1), stream=stream)
 
     @cute.jit
@@ -520,6 +520,9 @@ class _PrologueKernel:
         window_table: cute.Pointer,
         ready: cute.Pointer,
         seq_capacity: Int32,
+        window_tiles: Int32,
+        max_windows: Int32,
+        flag_count: Int32,
     ):
         thread, _, _ = cute.arch.thread_idx()
         thread = Int32(thread)
@@ -559,7 +562,7 @@ class _PrologueKernel:
         # Ready flags of both workspace ring slots start clear every run so a
         # recurrence launch can only match flags published by this run.
         position = thread
-        while position < Int32(self.flag_count):
+        while position < flag_count:
             ready[position] = Int32(0)
             position += Int32(_PROLOGUE_THREADS)
         entry = thread
@@ -622,8 +625,8 @@ class _PrologueKernel:
         # Per window: the band holding its first position and that position's
         # rank within the band.
         window = thread
-        while window < Int32(self.max_windows):
-            window_begin = window * Int32(self.window_tiles)
+        while window < max_windows:
+            window_begin = window * window_tiles
             low = Int32(0)
             high = Int32(self.tiles_capacity)
             while high - low > Int32(1):
@@ -666,7 +669,6 @@ class _PrepareKernel:
         key_heads: int,
         is_gdn: bool,
         tiles_capacity: int,
-        window_tiles: int,
         qk_l2norm: bool,
         a_log_type: type[cutlass.Numeric],
         dt_bias_type: type[cutlass.Numeric],
@@ -678,11 +680,6 @@ class _PrepareKernel:
         self.head_ratio = int(heads) // int(key_heads)
         self.is_gdn = bool(is_gdn)
         self.tiles_capacity = int(tiles_capacity)
-        self.window_tiles = int(window_tiles)
-        if not 1 <= self.window_tiles <= 65535:
-            raise ValueError(
-                f"delta prefill prepare grid.y requires 1 <= window_tiles <= 65535, got {self.window_tiles}"
-            )
         self.qk_l2norm = bool(qk_l2norm)
         self.a_log_type = a_log_type
         self.dt_bias_type = dt_bias_type
@@ -712,6 +709,7 @@ class _PrepareKernel:
         gate_scale: Float32,
         eps: Float32,
         window: Int32,
+        window_tiles: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -736,8 +734,9 @@ class _PrepareKernel:
             gate_scale,
             eps,
             window,
+            window_tiles,
         ).launch(
-            grid=(self.heads, self.window_tiles, 1),
+            grid=(self.heads, window_tiles, 1),
             block=(_PREPARE_THREADS, 1, 1),
             stream=stream,
         )
@@ -766,11 +765,12 @@ class _PrepareKernel:
         gate_scale: Float32,
         eps: Float32,
         window: Int32,
+        window_tiles: Int32,
     ):
         head, local_tile, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
         local_tile = Int32(local_tile)
-        tile = window * Int32(self.window_tiles) + local_tile
+        tile = window * window_tiles + local_tile
         head = Int32(head)
         column = Int32(thread)
         warp = column // Int32(32)
@@ -853,9 +853,7 @@ class _PrepareKernel:
                 col_chunk = local_chunk % Int32(16)
                 live_row = cutlass.min(row, cutlass.max(rows - Int32(1), Int32(0)))
                 if cutlass.const_expr(self.ring_qkv):
-                    prep_ring = (window & Int32(1)) * Int32(
-                        self.window_tiles
-                    ) + local_tile
+                    prep_ring = (window & Int32(1)) * window_tiles + local_tile
                     token = (prep_ring * Int32(_CHUNK) + live_row).to(Int64)
                 else:
                     token = (start + live_row).to(Int64)
@@ -991,7 +989,7 @@ class _PrepareKernel:
             ring_index = (
                 tile
                 if cutlass.const_expr(self.linear_workspace)
-                else (window & Int32(1)) * Int32(self.window_tiles) + local_tile
+                else (window & Int32(1)) * window_tiles + local_tile
             )
             record = ring_index.to(Int64) * Int64(self.heads) + head.to(Int64)
             rec_bf16 = record * Int64(REC.BYTES // 2)
@@ -1297,8 +1295,6 @@ class _RecurrenceKernel:
         *,
         heads: int,
         tiles_capacity: int,
-        window_tiles: int,
-        rows: int,
         v_split: int,
         k_split: int,
         stages: int,
@@ -1316,11 +1312,11 @@ class _RecurrenceKernel:
         self.ring_out = bool(ring_out)
         self.heads = int(heads)
         self.tiles_capacity = int(tiles_capacity)
-        self.window_tiles = int(window_tiles)
-        self.rows = int(rows)
-        self.band_tiles = min(
-            int(window_tiles), int(max_sequence_tiles) or int(window_tiles)
+        max_band_tiles = min(
+            self.tiles_capacity, int(max_sequence_tiles) or self.tiles_capacity
         )
+        self.band_cache_entries = min(max_band_tiles + 1, _BAND_CACHE_ENTRIES)
+        self.all_bands_cached = max_band_tiles <= _BAND_CACHE_ENTRIES
         self.v_split = int(v_split)
         self.k_split = int(k_split)
         self.stages = int(stages)
@@ -1376,6 +1372,9 @@ class _RecurrenceKernel:
         slot_stride: Int64,
         final_stride: Int64,
         window: Int32,
+        window_tiles: Int32,
+        rows: Int32,
+        band_tiles: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -1398,8 +1397,11 @@ class _RecurrenceKernel:
             slot_stride,
             final_stride,
             window,
+            window_tiles,
+            rows,
+            band_tiles,
         ).launch(
-            grid=(self.heads * self.splits, self.rows, 1),
+            grid=(self.heads * self.splits, rows, 1),
             block=(self.threads, 1, 1),
             min_blocks_per_mp=self.min_blocks,
             stream=stream,
@@ -1648,6 +1650,22 @@ class _RecurrenceKernel:
                 partial[1, 2] += b2
                 partial[1, 3] += b3
 
+    @cute.jit
+    def _load_band(
+        self,
+        s_band: cute.Tensor,
+        band_base: cute.Pointer,
+        l_begin: Int32,
+        offset: Int32,
+    ) -> Int32:
+        if cutlass.const_expr(self.all_bands_cached):
+            return s_band[offset]
+        return (
+            s_band[offset]
+            if offset < Int32(self.band_cache_entries)
+            else band_base[l_begin + offset].to(Int32)
+        )
+
     @cute.kernel
     def kernel(
         self,
@@ -1670,6 +1688,9 @@ class _RecurrenceKernel:
         slot_stride: Int64,
         final_stride: Int64,
         window: Int32,
+        window_tiles: Int32,
+        rows: Int32,
+        band_tiles: Int32,
     ):
         bx, by, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
@@ -1696,8 +1717,8 @@ class _RecurrenceKernel:
             group_lead = cutlass.Boolean(True)
         live_seqs = num_seqs[Int32(0)].to(Int32)
         vd = self.v_split
-        window_begin = window * Int32(self.window_tiles)
-        window_end = window_begin + Int32(self.window_tiles)
+        window_begin = window * window_tiles
+        window_end = window_begin + window_tiles
         total_tiles = band_base[Int32(self.tiles_capacity + 1)].to(Int32)
         tiled_seqs = band_base[Int32(1)].to(Int32)
         # The band holding the window's first position and the rank of
@@ -1736,10 +1757,12 @@ class _RecurrenceKernel:
             l_begin = cutlass.min(l_begin, tiles_s)
         stage_bytes = REC.V - self.record_skip + vd * 32
         allocator = cutlass.utils.SmemAllocator()
-        # Band positions of this CTA's local tiles l_begin .. l_begin + WT.
+        # Fixed-size SMEM cache of band_base[l_begin .. l_begin + 255]; larger
+        # windows fall back to global band_base past index 255 so window_tiles
+        # stays a runtime parameter without growing static shared memory.
         s_band = allocator.allocate_tensor(
             element_type=Int32,
-            layout=cute.make_layout((self.band_tiles + 1,), stride=(1,)),
+            layout=cute.make_layout((self.band_cache_entries,), stride=(1,)),
             byte_alignment=16,
         )
         s_stage = allocator.allocate_tensor(
@@ -1789,25 +1812,27 @@ class _RecurrenceKernel:
                 cute.arch.mbarrier_init(full_bar + stage_index, Int32(33))
                 cute.arch.mbarrier_init(empty_bar + stage_index, Int32(self.mma_warps))
         cute.arch.mbarrier_init_fence()
+        cached_band_entries = cutlass.min(
+            band_tiles + Int32(1), Int32(self.band_cache_entries)
+        )
         if rank >= Int32(0):
             entry = thread
-            while entry < Int32(self.band_tiles + 1):
+            while entry < cached_band_entries:
                 band = cutlass.min(l_begin + entry, Int32(self.tiles_capacity + 1))
                 s_band[entry] = band_base[band].to(Int32)
                 entry += Int32(self.threads)
         cute.arch.sync_threads()
         # Last local tile of this window: the first band whose position
-        # reaches the window end (at most WT bands lie in a window).
+        # reaches the window end (at most band_tiles bands lie in a window).
         l_end = l_begin
         if rank >= Int32(0):
-            # Smallest staged entry whose position reaches the window end;
-            # entries past the sequence's tiles are excluded by the clamp.
-            span = cutlass.min(tiles_s - l_begin, Int32(self.band_tiles))
+            span = cutlass.min(tiles_s - l_begin, band_tiles)
             low = Int32(0)
             high = span
             while high > low:
                 mid = (low + high) >> Int32(1)
-                if s_band[mid] + rank >= window_end:
+                mid_band = self._load_band(s_band, band_base, l_begin, mid)
+                if mid_band + rank >= window_end:
                     high = mid
                 else:
                     low = mid + Int32(1)
@@ -1822,7 +1847,7 @@ class _RecurrenceKernel:
         ring_base = (
             rank
             if cutlass.const_expr(self.linear_workspace)
-            else (window & Int32(1)) * Int32(self.window_tiles) - window_begin + rank
+            else (window & Int32(1)) * window_tiles - window_begin + rank
         )
         expected_flag = (
             Int32(1) if cutlass.const_expr(self.linear_workspace) else window + Int32(1)
@@ -1846,7 +1871,10 @@ class _RecurrenceKernel:
                         can_terminate = cutlass.Boolean(True)
                         item = lane
                         while item < l_end - l_begin:
-                            record_index = (ring_base + s_band[item]).to(Int64) * Int64(
+                            item_band = self._load_band(
+                                s_band, band_base, l_begin, item
+                            )
+                            record_index = (ring_base + item_band).to(Int64) * Int64(
                                 self.heads
                             ) + head.to(Int64)
                             finite_address = _pointer_address(
@@ -1875,7 +1903,8 @@ class _RecurrenceKernel:
                 while (step < l_end - l_begin) & (not skip_copy):
                     local = l_begin + step
                     stage = count % Int32(self.stages)
-                    ring_index = ring_base + s_band[step]
+                    step_band = self._load_band(s_band, band_base, l_begin, step)
+                    ring_index = ring_base + step_band
                     if lane == Int32(0):
                         cute.arch.mbarrier_wait(empty_bar + stage, phase=prod_phase)
                     if lane == Int32(0):
@@ -1935,10 +1964,12 @@ class _RecurrenceKernel:
                         )
                     if lane == Int32(0):
                         if step + Int32(1) < l_end - l_begin:
+                            next_band = self._load_band(
+                                s_band, band_base, l_begin, step + Int32(1)
+                            )
                             next_flag = _pointer_address(
                                 ready,
-                                (ring_base + s_band[step + Int32(1)]).to(Int64)
-                                * Int64(self.heads)
+                                (ring_base + next_band).to(Int64) * Int64(self.heads)
                                 + head.to(Int64),
                             )
                             seen = _ld_acquire_gpu_i32(next_flag)
@@ -1998,7 +2029,7 @@ class _RecurrenceKernel:
                 if cutlass.const_expr(self.summary_mode == 3):
                     if summary_local:
                         initial = Int64(0)
-                        final += Int64(self.rows)
+                        final += rows.to(Int64)
                 checkpoint = Int64(checkpoint_indices[seq])
                 offset = checkpoint_offsets[seq].to(Int32)
                 for nb in cutlass.range_constexpr(self.nb_blocks):
@@ -2332,15 +2363,16 @@ class _RecurrenceKernel:
                                         c0, c1, c2, c3 = ld_shared_v4_u32(
                                             output_copy_addr
                                         )
-                                        o_tok = (
-                                            (
-                                                (ring_base + s_band[step])
-                                                * Int32(_CHUNK)
+                                        if cutlass.const_expr(self.ring_out):
+                                            out_band = self._load_band(
+                                                s_band, band_base, l_begin, step
+                                            )
+                                            o_tok = (
+                                                (ring_base + out_band) * Int32(_CHUNK)
                                                 + store_row
                                             ).to(Int64)
-                                            if cutlass.const_expr(self.ring_out)
-                                            else (token_base + store_row).to(Int64)
-                                        )
+                                        else:
+                                            o_tok = (token_base + store_row).to(Int64)
                                         element = (
                                             o_tok * out_stride
                                             + head_elements
@@ -2471,9 +2503,9 @@ class _RecurrenceKernel:
                                     zero_state = cute.arch.vote_all_sync(all_zero)
                             if cutlass.const_expr(self.summary_mode in (4, 5)):
                                 if local == Int32(_CONVERGENCE_TOKENS // _CHUNK - 1):
-                                    probe_slot = Int64(2 + 3 * self.rows) + seq.to(
-                                        Int64
-                                    )
+                                    probe_slot = (
+                                        Int64(2) + Int64(3) * rows.to(Int64)
+                                    ) + seq.to(Int64)
                                     if cutlass.const_expr(self.summary_mode == 4):
                                         self._store_state(
                                             recurrent_state,
@@ -2555,7 +2587,7 @@ class _RecurrenceKernel:
                     # Final state, or the running state for the next window.
                     if cutlass.const_expr(self.summary_mode == 5):
                         if converged:
-                            local_slot = Int64(2 + self.rows) + seq.to(Int64)
+                            local_slot = (Int64(2) + rows.to(Int64)) + seq.to(Int64)
                             self._load_state(
                                 recurrent_state,
                                 acc,
@@ -2567,19 +2599,40 @@ class _RecurrenceKernel:
                                 streaming=True,
                             )
                     if not self._is_null(final):
-                        self._store_state(
-                            recurrent_state,
-                            acc,
-                            final * slot_stride + head_base,
-                            row0,
-                            row1,
-                            col_base,
-                            tid,
-                            streaming=(
-                                self.summary_mode == 0
-                                and self.tiles_capacity <= self.window_tiles
-                            ),
-                        )
+                        if cutlass.const_expr(self.summary_mode == 0):
+                            if Int32(self.tiles_capacity) <= window_tiles:
+                                self._store_state(
+                                    recurrent_state,
+                                    acc,
+                                    final * slot_stride + head_base,
+                                    row0,
+                                    row1,
+                                    col_base,
+                                    tid,
+                                    streaming=True,
+                                )
+                            else:
+                                self._store_state(
+                                    recurrent_state,
+                                    acc,
+                                    final * slot_stride + head_base,
+                                    row0,
+                                    row1,
+                                    col_base,
+                                    tid,
+                                    streaming=False,
+                                )
+                        else:
+                            self._store_state(
+                                recurrent_state,
+                                acc,
+                                final * slot_stride + head_base,
+                                row0,
+                                row1,
+                                col_base,
+                                tid,
+                                streaming=False,
+                            )
             # Empty sequences (ranks past the tiled ones) copy initial to
             # final in window 0.
             if window == Int32(0):
@@ -2617,7 +2670,7 @@ class _RecurrenceKernel:
                             tid,
                             streaming=(self.summary_mode == 0),
                         )
-                    empty_rank += Int32(self.rows)
+                    empty_rank += rows
 
 
 def _recurrence_key(binding: Binding) -> tuple[object, ...]:
@@ -2628,9 +2681,6 @@ def _recurrence_key(binding: Binding) -> tuple[object, ...]:
         binding.output.device.index,
         caps.heads,
         caps.tiles_capacity,
-        plan.window_tiles,
-        plan.max_windows,
-        plan.recurrence_rows,
         plan.v_split,
         plan.k_split,
         plan.stages,
@@ -2649,6 +2699,20 @@ def _recurrence_key(binding: Binding) -> tuple[object, ...]:
     )
 
 
+def _validate_recurrence_plan(
+    plan, caps, summary_mode: int, linear_workspace: bool
+) -> None:
+    if summary_mode and (
+        (plan.max_windows != 1 and not (summary_mode == 4 and linear_workspace))
+        or caps.null_state_index != 0
+        or plan.max_sequence_tiles <= 0
+        or plan.recurrence_rows != caps.max_seqs
+    ):
+        raise ValueError(
+            "GDN parallel recurrence requires a single-window segment plan with null slot zero"
+        )
+
+
 def _compile_recurrence(
     binding: Binding,
     summary_mode: int = 0,
@@ -2662,15 +2726,7 @@ def _compile_recurrence(
     linear_workspace = bool(getattr(plan, "linear_workspace", False))
     if summary_mode not in (0, 1, 2, 3, 4, 5):
         raise ValueError("unsupported GDN parallel recurrence mode")
-    if summary_mode and (
-        (plan.max_windows != 1 and not (summary_mode == 4 and linear_workspace))
-        or caps.null_state_index != 0
-        or plan.max_sequence_tiles <= 0
-        or plan.recurrence_rows != caps.max_seqs
-    ):
-        raise ValueError(
-            "GDN parallel recurrence requires a single-window segment plan with null slot zero"
-        )
+    _validate_recurrence_plan(plan, caps, summary_mode, linear_workspace)
     if summary_mode in (4, 5) and (
         plan.k_split != 1 or caps.max_state_slots < 2 + 4 * caps.max_seqs
     ):
@@ -2689,8 +2745,6 @@ def _compile_recurrence(
     kernel = _RecurrenceKernel(
         heads=caps.heads,
         tiles_capacity=caps.tiles_capacity,
-        window_tiles=binding._state.window_tiles,
-        rows=binding._state.recurrence_rows,
         v_split=binding._state.v_split,
         k_split=binding._state.k_split,
         stages=binding._state.stages,
@@ -2726,17 +2780,15 @@ def _compile_recurrence(
         Int64(1),
         Int64(1),
         Int32(0),
+        Int32(1),
+        Int32(1),
+        Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.delta_prefill.recurrence", 5, key[:1] + key[2:]
+            "sequence.delta_prefill.recurrence", 6, key[:1] + key[2:]
         ),
     )
 
-    ring_rows = (
-        min(2, int(binding._state.max_windows))
-        * int(binding._state.window_tiles)
-        * _CHUNK
-    )
     ring_qkv_flag = bool(ring_qkv)
     ring_out_flag = bool(ring_out)
 
@@ -2745,6 +2797,21 @@ def _compile_recurrence(
             raise ValueError(
                 "compiled delta-rule recurrence kernel does not match the binding"
             )
+        active_plan = active._state
+        active_caps = active_plan.caps
+        _validate_recurrence_plan(
+            active_plan, active_caps, summary_mode, linear_workspace
+        )
+        window_tiles = int(active_plan.window_tiles)
+        rows = int(active_plan.recurrence_rows)
+        if not 1 <= rows <= 65535:
+            raise ValueError(
+                f"delta prefill recurrence grid.y requires 1 <= rows <= 65535, got {rows}"
+            )
+        band_tiles = min(
+            window_tiles, int(active_plan.max_sequence_tiles) or window_tiles
+        )
+        ring_rows = min(2, int(active_plan.max_windows)) * window_tiles * _CHUNK
         min_v_rows = ring_rows if ring_qkv_flag else int(active.token_capacity)
         if active.v.shape[0] < min_v_rows:
             raise ValueError(
@@ -2777,6 +2844,9 @@ def _compile_recurrence(
             int(active.recurrent_state.stride(0)),
             int(active.final_state_indices.stride(0)),
             int(window),
+            window_tiles,
+            rows,
+            band_tiles,
             current_cuda_stream(),
         )
 
@@ -2802,21 +2872,11 @@ def run_recurrence(binding: Binding, *, window: int = 0) -> None:
 
 def _prologue_key(binding: Binding) -> tuple[object, ...]:
     caps = binding._state.caps
-    key = (
+    return (
         "prologue",
         binding.output.device.index,
         caps.max_seqs,
         caps.tiles_capacity,
-        binding._state.window_tiles,
-        binding._state.max_windows,
-        2 * binding._state.window_tiles * caps.heads,
-    )
-    if getattr(binding._state, "linear_workspace", False):
-        key = (*key, "linear_workspace")
-    return (
-        key
-        if binding._state.workspace_windows == 2
-        else (*key, "workspace_windows", binding._state.workspace_windows)
     )
 
 
@@ -2828,17 +2888,9 @@ def _compile_prologue(
     if cached is not None:
         return key, cached
     caps = binding._state.caps
-    flag_count = (
-        caps.tiles_capacity * caps.heads
-        if getattr(binding._state, "linear_workspace", False)
-        else binding._state.workspace_windows * binding._state.window_tiles * caps.heads
-    )
     kernel = _PrologueKernel(
         max_seqs=caps.max_seqs,
         tiles_capacity=caps.tiles_capacity,
-        window_tiles=binding._state.window_tiles,
-        max_windows=binding._state.max_windows,
-        flag_count=flag_count,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=key)
     raw = b12x_compile(
@@ -2853,15 +2905,27 @@ def _compile_prologue(
         _fake_pointer(Int32),
         _fake_pointer(Int32),
         Int32(1),
+        Int32(1),
+        Int32(1),
+        Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.delta_prefill.prologue", 5, key[:1] + key[2:]
+            "sequence.delta_prefill.prologue", 6, key[:1] + key[2:]
         ),
     )
 
     def launch(active: Binding) -> None:
         if _prologue_key(active) != key:
             raise ValueError("compiled delta-rule prologue does not match the binding")
+        active_plan = active._state
+        active_caps = active_plan.caps
+        flag_count = (
+            active_caps.tiles_capacity * active_caps.heads
+            if getattr(active_plan, "linear_workspace", False)
+            else active_plan.workspace_windows
+            * active_plan.window_tiles
+            * active_caps.heads
+        )
         raw(
             _pointer(active.cu_seqlens, Int32),
             _pointer(active.num_seqs, Int32),
@@ -2873,6 +2937,9 @@ def _compile_prologue(
             _pointer(active.window_table, Int32),
             _pointer(active.ready_flags, Int32),
             int(active.seq_capacity),
+            int(active_plan.window_tiles),
+            int(active_plan.max_windows),
+            int(flag_count),
             current_cuda_stream(),
         )
 
@@ -2890,7 +2957,6 @@ def _prepare_key(binding: Binding) -> tuple[object, ...]:
         caps.key_heads,
         caps.heads,
         caps.tiles_capacity,
-        binding._state.window_tiles,
         caps.qk_l2norm,
         binding.A_log.dtype,
         binding.dt_bias.dtype,
@@ -2908,6 +2974,11 @@ def _compile_prepare(
     caps = binding._state.caps
     if ring_qkv and not caps.is_gdn:
         raise ValueError("ring_qkv is only supported for GDN prefill")
+    window_tiles_bound = int(binding._state.window_tiles)
+    if not 1 <= window_tiles_bound <= 65535:
+        raise ValueError(
+            f"delta prefill prepare grid.y requires 1 <= window_tiles <= 65535, got {window_tiles_bound}"
+        )
     base_key = _prepare_key(binding)
     key = (*base_key, "ring_qkv") if ring_qkv else base_key
     cached = _PREPARE_CACHE.get(key)
@@ -2920,7 +2991,6 @@ def _compile_prepare(
         key_heads=caps.key_heads,
         is_gdn=caps.is_gdn,
         tiles_capacity=caps.tiles_capacity,
-        window_tiles=binding._state.window_tiles,
         qk_l2norm=caps.qk_l2norm,
         a_log_type=a_log_type,
         dt_bias_type=dt_bias_type,
@@ -2951,17 +3021,13 @@ def _compile_prepare(
         Float32(1.0),
         Float32(1.0),
         Int32(0),
+        Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.delta_prefill.prepare", 3, key[:1] + key[2:]
+            "sequence.delta_prefill.prepare", 4, key[:1] + key[2:]
         ),
     )
 
-    ring_rows = (
-        min(2, int(binding._state.max_windows))
-        * int(binding._state.window_tiles)
-        * _CHUNK
-    )
     ring_qkv_flag = bool(ring_qkv)
 
     def launch(
@@ -2971,6 +3037,13 @@ def _compile_prepare(
             raise ValueError(
                 "compiled delta-rule prepare kernel does not match the binding"
             )
+        active_plan = active._state
+        window_tiles = int(active_plan.window_tiles)
+        if not 1 <= window_tiles <= 65535:
+            raise ValueError(
+                f"delta prefill prepare grid.y requires 1 <= window_tiles <= 65535, got {window_tiles}"
+            )
+        ring_rows = min(2, int(active_plan.max_windows)) * window_tiles * _CHUNK
         min_qk_rows = ring_rows if ring_qkv_flag else int(active.token_capacity)
         if active.q.shape[0] < min_qk_rows or active.k.shape[0] < min_qk_rows:
             raise ValueError(
@@ -3006,6 +3079,7 @@ def _compile_prepare(
             float(gate_scale),
             float(eps),
             int(window),
+            window_tiles,
             current_cuda_stream(),
         )
 

@@ -244,8 +244,6 @@ class _BoundaryKernel(_RecurrenceKernel):
         super().__init__(
             heads=heads,
             tiles_capacity=1,
-            window_tiles=1,
-            rows=max_seqs,
             v_split=v_split,
             k_split=1,
             stages=2,

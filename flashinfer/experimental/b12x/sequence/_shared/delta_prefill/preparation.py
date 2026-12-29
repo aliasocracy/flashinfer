@@ -236,6 +236,17 @@ class _PrefillState:
         return binding.output
 
 
+def _compile_config_payload(component, query, config, tuning):
+    payload = dict(tuning.TUNING.encode_config(config))
+    if component == "kda_prefill" or (
+        component == "gdn_prefill"
+        and query.intermediate_dtype == "bfloat16"
+        and config.algorithm == "sequential"
+    ):
+        payload["window_tiles"] = 1
+    return payload
+
+
 def make_plan(caps, impl, tuning, *, invocation, override):
     invocation = FrozenMapping(invocation)
     if set(invocation) - _PARAMETER_FIELDS:
@@ -249,7 +260,7 @@ def make_plan(caps, impl, tuning, *, invocation, override):
                 "b12x.sequence._shared.delta_prefill.preparation:compile_prefill",
                 component,
                 replace(query, autotune_effort="default").to_dict(),
-                tuning.TUNING.encode_config(config),
+                _compile_config_payload(component, query, config, tuning),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -267,7 +278,7 @@ def make_plan(caps, impl, tuning, *, invocation, override):
         programs = compile_prefill(
             component,
             replace(query, autotune_effort="default").to_dict(),
-            tuning.TUNING.encode_config(selection.config),
+            _compile_config_payload(component, query, selection.config, tuning),
             device.ordinal,
         )
         load_programs(programs)

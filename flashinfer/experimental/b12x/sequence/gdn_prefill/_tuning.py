@@ -445,7 +445,7 @@ TUNING = TuningContract(
         Knob(
             name="window_tiles",
             values=None,
-            binding=ParameterBinding.COMPILE,
+            binding=ParameterBinding.RUNTIME,
             when=FrozenMapping({"algorithm": "sequential"}),
         ),
     ),
