@@ -29,8 +29,10 @@ from ._dma_kernels import DmaKernels, supports_stream_mem_ops
 from ._cuda_ipc import CudaRTLibrary, cuda_runtime_device
 from .pcie_oneshot import (
     PCIeOneshotAllReduce,
+    _coordinated_close_channels,
     _finish_collective_runtime_setup,
     _normalize_device,
+    _raise_local_cleanup_errors,
 )
 
 logger = logging.getLogger(__name__)
@@ -615,6 +617,10 @@ class PCIeDmaAllReduce:
         self._ipc = ipc
         self._kernels = _load_kernels(self._ipc)
         self._closed = True
+        self._ipc_imports_closed = False
+        self._ipc_exports_freed = False
+        self._coordinated_close_complete = False
+        self._closed_ipc_import_indices: set[int] = set()
         self._capture_context_depth = 0
         self._eager_replays: dict[
             torch.dtype,
@@ -623,6 +629,9 @@ class PCIeDmaAllReduce:
         self._slab = None
         self._flags_base: list[int] = []
         self._scratch_base: list[int] = []
+        self._send_counters_base = 0
+        self._wait_counters_base = 0
+        self._wait_done_base = 0
         self._scratch_u8_views: tuple[torch.Tensor, ...] = ()
         self._fp8_stage = None
         self._fp8_stage_stride = 0
@@ -650,16 +659,16 @@ class PCIeDmaAllReduce:
             and self.world_size != 16
             and self._fp8 not in ("a2a", "i8_a2a", "mx_a2a")
         )
-        if memop_requested:
-            local_supported = bool(supports_stream_mem_ops(self.device.index or 0))
-            gathered = [False] * self.world_size
-            dist.all_gather_object(gathered, local_supported, group=exchange_group)
-            self._use_memop_sync = all(gathered)
-        else:
-            self._use_memop_sync = False
         self._flag_slots = FLAG_SLOTS
         flags_bytes = FLAG_SLOTS * FLAG_STRIDE
         with cuda_runtime_device(self.device, self._ipc):
+            if memop_requested:
+                local_supported = bool(supports_stream_mem_ops(self.device.index or 0))
+                gathered = [False] * self.world_size
+                dist.all_gather_object(gathered, local_supported, group=exchange_group)
+                self._use_memop_sync = all(gathered)
+            else:
+                self._use_memop_sync = False
             if self.world_size == 16:
                 self._scratch_slots = 16
                 self.all_reduce_capable = True
@@ -872,9 +881,12 @@ class PCIeDmaAllReduce:
                 # zero-SM stream-memop mode; kept outside zero-initialized peer storage
                 # so exported checkpoints retain the constant value 1 across reload.
                 self._const_one = torch.ones(1, dtype=torch.int32, device=self.device)
-            except BaseException as exc:
+            except Exception as exc:
                 init_error = exc
                 self._destroy_owned_streams()
+            except BaseException:
+                self._destroy_owned_streams()
+                raise
 
             def detach_shared_ownership() -> None:
                 self._destroy_owned_streams()
@@ -884,6 +896,9 @@ class PCIeDmaAllReduce:
                 self._const_one = None
                 self._flags_base = []
                 self._scratch_base = []
+                self._send_counters_base = 0
+                self._wait_counters_base = 0
+                self._wait_done_base = 0
                 self._slab = None
 
             _finish_collective_runtime_setup(
@@ -4395,8 +4410,72 @@ class PCIeDmaAllReduce:
             with suppress(Exception):
                 stream._b12x_release()
 
+    def _closed_import_indices(self) -> set[int]:
+        closed = getattr(self, "_closed_ipc_import_indices", None)
+        if closed is None:
+            closed = set()
+            self._closed_ipc_import_indices = closed
+        return closed
+
+    def _close_ipc_imports_strict(self) -> None:
+        if getattr(self, "_ipc_imports_closed", False):
+            return
+        self._closed = True
+        failures: list[tuple[str, Exception]] = []
+        closed = self._closed_import_indices()
+        slab = self._slab
+        if slab is not None and slab.remote_ptrs:
+            with cuda_runtime_device(self.device, self._ipc):
+                for index, ptr in enumerate(slab.remote_ptrs):
+                    if index in closed:
+                        continue
+                    try:
+                        self._ipc.cudaIpcCloseMemHandle(ptr)
+                    except Exception as exc:
+                        failures.append((f"CUDA IPC import {ptr}", exc))
+                    else:
+                        closed.add(index)
+        if not failures and (slab is None or len(closed) >= len(slab.remote_ptrs)):
+            self._ipc_imports_closed = True
+        if failures:
+            _raise_local_cleanup_errors("PCIe DMA", "IPC import close", failures)
+
+    def _free_ipc_exports_strict(self) -> None:
+        if getattr(self, "_ipc_exports_freed", False):
+            return
+        self._close_ipc_imports_strict()
+        failures: list[tuple[str, Exception]] = []
+        slab = self._slab
+        if slab is not None and slab.local_ptr:
+            with cuda_runtime_device(self.device, self._ipc):
+                try:
+                    self._ipc.cudaFree(slab.local_ptr)
+                except Exception as exc:
+                    failures.append((f"CUDA IPC export {slab.local_ptr}", exc))
+                else:
+                    self._slab = None
+        else:
+            self._slab = None
+        if not failures:
+            self._ipc_exports_freed = True
+            self._flags_base = []
+            self._scratch_base = []
+            self._send_counters_base = 0
+            self._wait_counters_base = 0
+            self._wait_done_base = 0
+            self._destroy_owned_streams()
+        if failures:
+            _raise_local_cleanup_errors("PCIe DMA", "IPC export free", failures)
+
     def close(self) -> None:
-        if getattr(self, "_closed", False):
+        if getattr(self, "_coordinated_close_complete", False):
+            return
+        if (
+            getattr(self, "_closed", False)
+            and self._slab is None
+            and not getattr(self, "_owned_streams", ())
+        ):
+            self._coordinated_close_complete = True
             return
         if getattr(self, "_capture_context_depth", 0) != 0:
             raise RuntimeError("cannot close PCIe DMA channel during capture")
@@ -4413,30 +4492,13 @@ class PCIeDmaAllReduce:
             self._eager_replays.clear()
             self._scratch_u8_views = ()
             self._local_accum = None
-            dist.barrier(group=self.group)
-            slab = self._slab
-            unmap_error: Exception | None = None
-            try:
-                if slab is not None:
-                    for ptr in slab.remote_ptrs:
-                        try:
-                            self._ipc.cudaIpcCloseMemHandle(ptr)
-                        except Exception as exc:
-                            if unmap_error is None:
-                                unmap_error = exc
-                if unmap_error is not None:
-                    raise unmap_error
-            finally:
-                dist.barrier(group=self.group)
-                try:
-                    if slab is not None and slab.local_ptr:
-                        self._ipc.cudaFree(slab.local_ptr)
-                finally:
-                    self._slab = None
-                    self._flags_base = []
-                    self._scratch_base = []
-                    self._destroy_owned_streams()
-                    dist.barrier(group=self.group)
+            self._fp8_stage = None
+            self._const_one = None
+            _coordinated_close_channels(
+                (self,),
+                exchange_group=self.group,
+                device=self.device,
+            )
 
     def __enter__(self) -> "PCIeDmaAllReduce":
         return self

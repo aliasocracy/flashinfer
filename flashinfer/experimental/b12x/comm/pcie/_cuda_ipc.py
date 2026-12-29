@@ -193,6 +193,8 @@ def cuda_runtime_device(device: torch.device, ipc: object) -> Iterator[None]:
         yield
         return
     previous_device: int | None = None
+    # Inspect the class rather than instance attributes so MagicMock stubs do not
+    # auto-synthesize a non-integer cudaGetDevice callable.
     if hasattr(type(ipc), "cudaGetDevice"):
         try:
             previous_device = int(ipc.cudaGetDevice())
