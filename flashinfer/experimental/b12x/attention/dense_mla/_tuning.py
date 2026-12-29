@@ -535,22 +535,33 @@ def _validate_config(
 
 def _tuning_parameters(query: DenseMlaQuery, device: DeviceIdentity | None):
     capacity = _split_capacity(query)
-    splits = set(powers_of_two(capacity))
-    divisor = 1
-    while divisor <= capacity:
-        quotient = (capacity + divisor - 1) // divisor
-        splits.add(quotient)
-        if quotient == 1:
-            break
-        divisor = (capacity - 1) // (quotient - 1) + 1
+    default_splits = _default_config(query, device).max_splits
     identity = _device_identity(device)
     if getattr(identity, "compute_capability", None) == (12, 1):
-        # Expose 48-SM wave-aligned split rungs at zero extra compile cost
-        # because max_splits is runtime-bound under split_kv=True.
-        for rung in (3, 6, 12, 24, 48):
-            if rung <= capacity:
+        # On 48-SM SM121, the ~2*sqrt(capacity) ceiling-quotient domain emits
+        # 64..90 splits up to 2048 (>42x SM oversubscription), inflating
+        # autotune races and peak partial-output scratch. Restrict default
+        # effort to powers of two plus 48-SM wave-aligned multiples of 3 up to
+        # 2*sm_count (keeping default_splits and leaving full [1..capacity]
+        # reachable via effort="audit" or explicit override).
+        sm_count = max(1, int(getattr(identity, "sm_count", 48)))
+        cap = min(capacity, max(2 * sm_count, default_splits))
+        splits = set(powers_of_two(cap))
+        for mult in (1, 2, 3, 4, 5, 6, 8, 12, 16, 32):
+            rung = 3 * mult
+            if rung <= cap:
                 splits.add(rung)
-    splits.add(_default_config(query, device).max_splits)
+        splits.add(default_splits)
+    else:
+        splits = set(powers_of_two(capacity))
+        divisor = 1
+        while divisor <= capacity:
+            quotient = (capacity + divisor - 1) // divisor
+            splits.add(quotient)
+            if quotient == 1:
+                break
+            divisor = (capacity - 1) // (quotient - 1) + 1
+        splits.add(default_splits)
     if capacity <= 1:
         split_kv_values: tuple[bool, ...] = (False,)
         max_splits_values: object = (1,)
@@ -625,7 +636,7 @@ TUNING = TuningContract(
             otherwise=1,
         ),
     ),
-    candidate_contract_version=6,
+    candidate_contract_version=7,
     parameters=_tuning_parameters,
     materialize=_materialize_tuning,
 )

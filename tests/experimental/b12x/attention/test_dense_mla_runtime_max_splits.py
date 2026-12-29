@@ -77,7 +77,7 @@ def test_tuning_contract_binds_split_kv_compile_and_max_splits_runtime() -> None
     assert knobs["max_splits"].binding is ParameterBinding.RUNTIME
     assert dict(knobs["max_splits"].when) == {"split_kv": True}
     assert knobs["max_splits"].otherwise == 1
-    assert TUNING.candidate_contract_version == 6
+    assert TUNING.candidate_contract_version == 7
 
 
 def test_compile_jobs_deduplicate_all_split_configs_to_two_jobs() -> None:
