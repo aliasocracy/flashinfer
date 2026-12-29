@@ -2716,6 +2716,11 @@ def test_paged_nvfp4_tunable_stages_and_split_kv_parity_and_cuda_graph(tmp_path)
                             "num_stages": stages,
                             "split_kv": split,
                             "split_wave_factor": 2 if split else None,
+                            "min_tiles_per_split": (
+                                (page_size // (16 if d >= 256 else 32))
+                                if split
+                                else None
+                            ),
                         }
                     ),
                 ),

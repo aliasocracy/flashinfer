@@ -401,7 +401,15 @@ def test_sm12x_split_wave_factor_cuda_graph_fp32_parity(kv_format, head_dim):
                     base_plan.query,
                     sess.device.identity,
                     FrozenMapping(
-                        {"num_stages": 3, "split_kv": True, "split_wave_factor": wf}
+                        {
+                            "num_stages": 3,
+                            "split_kv": True,
+                            "split_wave_factor": wf,
+                            "min_tiles_per_split": _tuning.default_min_tiles_per_split(
+                                page_size,
+                                _tuning.default_stage_rows(head_dim, head_dim),
+                            ),
+                        }
                     ),
                 ),
             )

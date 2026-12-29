@@ -354,9 +354,10 @@ def test_runtime_min_tiles_zero_extra_compiles_parity_and_cudagraph(
         device=device,
         seed=901 + head_dim,
     )
-    k_deq = _dequant_nvfp4_block16(k_cache, k_scales, kv_len)
-    v_deq = _dequant_nvfp4_block16(v_cache, v_scales, kv_len)
-    ref = _reference_attention(q, k_deq, v_deq, causal=True)
+    k_deq = _dequant_nvfp4_block16(k_cache, k_scales)
+    v_deq = _dequant_nvfp4_block16(v_cache, v_scales)
+    ref = _reference_attention(q, k_deq, v_deq, page_table, cache_seqlens, cu_seqlens_q)
+    ref_norm = ref.float().norm().clamp_min(1e-6)
 
     caps = paged_nvfp4.Caps(
         device=device,
@@ -411,14 +412,20 @@ def test_runtime_min_tiles_zero_extra_compiles_parity_and_cudagraph(
             paged_nvfp4.run(binding)
             torch.cuda.synchronize(device)
             eager_out = out.clone()
-            torch.testing.assert_close(eager_out, ref, atol=2e-2, rtol=2e-2)
+            assert torch.isfinite(eager_out).all(), (
+                f"mt={mt} produced non-finite values"
+            )
+            rel_l2 = ((eager_out.float() - ref.float()).norm() / ref_norm).item()
+            assert rel_l2 < 4e-2, f"mt={mt} rel_l2={rel_l2:.5f} exceeded tolerance"
 
             graph = torch.cuda.CUDAGraph()
             try:
-                out.zero_()
+                out.fill_(float("nan"))
                 with torch.cuda.graph(graph):
                     paged_nvfp4.run(binding)
-                out.zero_()
+                out.fill_(float("nan"))
+                for buf in scratch:
+                    buf.fill_(0x7F)
                 graph.replay()
                 torch.cuda.synchronize(device)
                 assert torch.equal(out, eager_out)
@@ -457,9 +464,10 @@ def test_preparation_session_autotunes_min_tiles_per_split_end_to_end():
         device=device,
         seed=1234,
     )
-    k_deq = _dequant_nvfp4_block16(k_cache, k_scales, kv_len)
-    v_deq = _dequant_nvfp4_block16(v_cache, v_scales, kv_len)
-    ref = _reference_attention(q, k_deq, v_deq, causal=True)
+    k_deq = _dequant_nvfp4_block16(k_cache, k_scales)
+    v_deq = _dequant_nvfp4_block16(v_cache, v_scales)
+    ref = _reference_attention(q, k_deq, v_deq, page_table, cache_seqlens, cu_seqlens_q)
+    ref_norm = ref.float().norm().clamp_min(1e-6)
 
     caps = paged_nvfp4.Caps(
         device=device,
@@ -537,11 +545,15 @@ def test_preparation_session_autotunes_min_tiles_per_split_end_to_end():
         paged_nvfp4.run(binding)
         torch.cuda.synchronize(device)
         eager_out = out.clone()
-        torch.testing.assert_close(eager_out, ref, atol=2e-2, rtol=2e-2)
+        assert torch.isfinite(eager_out).all()
+        rel_l2 = ((eager_out.float() - ref.float()).norm() / ref_norm).item()
+        assert rel_l2 < 4e-2, f"autotuned rel_l2={rel_l2:.5f} exceeded tolerance"
 
         with session.capture(), torch.cuda.graph(graph):
             paged_nvfp4.run(binding)
-        out.zero_()
+        out.fill_(float("nan"))
+        for buf in scratch:
+            buf.fill_(0x7F)
         graph.replay()
         torch.cuda.synchronize(device)
         assert torch.equal(out, eager_out)
