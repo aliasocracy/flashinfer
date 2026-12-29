@@ -490,34 +490,103 @@ def w4a8_decode_split_k_params(
     )
 
 
+def _access_policy_window_attr_id():
+    """Return the CUDA driver stream attribute enum for ``accessPolicyWindow``.
+
+    ``cuda.bindings.driver`` (CUDA 13+) aliases ``CUstreamAttrID`` to
+    ``CUlaunchAttributeID``, where the member is
+    ``CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW``; older bindings expose
+    ``CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW``.
+    """
+    attr_id = getattr(
+        cuda.CUstreamAttrID, "CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW", None
+    )
+    if attr_id is not None:
+        return attr_id
+    return cuda.CUstreamAttrID.CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW
+
+
 def configure_l2_persistence(
     arena: torch.Tensor,
     *,
-    max_persist_bytes: int = _L2_PERSIST_DEFAULT_BYTES,
+    max_persist_bytes: int | None = None,
     stream=None,
 ) -> bool:
-    """Configure stream-level GB202 ``cudaAccessPolicyWindow`` L2 persistence on scratch.
+    """Configure stream-level ``accessPolicyWindow`` L2 persistence on scratch.
 
-    Pins up to ``max_persist_bytes`` (default 32 MiB of GB202's 128 MiB L2)
-    covering ``arena`` with ``CU_ACCESS_PROPERTY_PERSISTING`` so streaming
-    ``L2::evict_first`` weights never evict hot activations, routing tables, or
-    Lamport scratch. Used by downstream recipe wrappers (e.g.
+    Pins up to ``max_persist_bytes`` covering ``arena`` with
+    ``CU_ACCESS_PROPERTY_PERSISTING`` so streaming ``L2::evict_first`` weights
+    never evict hot activations, routing tables, or Lamport scratch. When
+    ``max_persist_bytes`` is omitted, defaults to 25% of the device's L2 cache
+    capped at 32 MiB (32 MiB on 128 MiB GB202, 6 MiB on 24 MiB GB10). Both
+    default and explicit budgets are clamped to the device's
+    ``CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`` and
+    ``CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE`` limits so
+    ``cuCtxSetLimit`` and ``cuStreamSetAttribute`` do not fail on smaller-L2
+    GPUs. Used by downstream recipe wrappers (e.g.
     ``PreparedPersistentDecodeLayer._ensure_l2_persistence``). Returns True on
     success, False if unsupported on host/driver.
     """
     if not arena.is_cuda or arena.numel() == 0:
         return False
-    nbytes = min(int(arena.numel() * arena.element_size()), int(max_persist_bytes))
-    if nbytes <= 0:
+    arena_bytes = int(arena.numel() * arena.element_size())
+    if arena_bytes <= 0:
+        return False
+    if max_persist_bytes is not None and int(max_persist_bytes) <= 0:
         return False
     try:
         dev = arena.device
         with torch.cuda.device(dev):
-            status = cuda.cuCtxSetLimit(
-                cuda.CUlimit.CU_LIMIT_PERSISTING_L2_CACHE_SIZE, nbytes
-            )[0]
+            cu_stream = cuda_stream_from_int_or_current(
+                stream.cuda_stream if hasattr(stream, "cuda_stream") else stream,
+                dev,
+            )
+            status, cu_dev = cuda.cuCtxGetDevice()
             if status != cuda.CUresult.CUDA_SUCCESS:
+                # A caller passing a raw stream handle on a fresh thread may
+                # not have bound the CUDA primary context on ``dev`` yet.
+                current_cuda_stream(dev)
+                status, cu_dev = cuda.cuCtxGetDevice()
+                if status != cuda.CUresult.CUDA_SUCCESS:
+                    return False
+            st_p, max_hw_persist = cuda.cuDeviceGetAttribute(
+                cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+                cu_dev,
+            )
+            st_w, max_hw_window = cuda.cuDeviceGetAttribute(
+                cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
+                cu_dev,
+            )
+            if (
+                st_p != cuda.CUresult.CUDA_SUCCESS
+                or st_w != cuda.CUresult.CUDA_SUCCESS
+                or int(max_hw_persist) <= 0
+                or int(max_hw_window) <= 0
+            ):
                 return False
+            if max_persist_bytes is None:
+                st_l2, l2_bytes = cuda.cuDeviceGetAttribute(
+                    cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
+                    cu_dev,
+                )
+                if st_l2 == cuda.CUresult.CUDA_SUCCESS and int(l2_bytes) > 0:
+                    budget = min(_L2_PERSIST_DEFAULT_BYTES, int(l2_bytes) // 4)
+                else:
+                    budget = _L2_PERSIST_DEFAULT_BYTES
+            else:
+                budget = int(max_persist_bytes)
+            nbytes = min(arena_bytes, budget, int(max_hw_persist), int(max_hw_window))
+            if nbytes <= 0:
+                return False
+            st_get, cur_limit = cuda.cuCtxGetLimit(
+                cuda.CUlimit.CU_LIMIT_PERSISTING_L2_CACHE_SIZE
+            )
+            if st_get != cuda.CUresult.CUDA_SUCCESS or int(cur_limit) < nbytes:
+                status = cuda.cuCtxSetLimit(
+                    cuda.CUlimit.CU_LIMIT_PERSISTING_L2_CACHE_SIZE, nbytes
+                )[0]
+                if status != cuda.CUresult.CUDA_SUCCESS:
+                    return False
             attr_val = cuda.CUstreamAttrValue()
             win = attr_val.accessPolicyWindow
             win.base_ptr = int(arena.data_ptr())
@@ -525,12 +594,9 @@ def configure_l2_persistence(
             win.hitRatio = 1.0
             win.hitProp = cuda.CUaccessProperty.CU_ACCESS_PROPERTY_PERSISTING
             win.missProp = cuda.CUaccessProperty.CU_ACCESS_PROPERTY_STREAMING
-            cu_stream = cuda_stream_from_int_or_current(
-                stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
-            )
             status = cuda.cuStreamSetAttribute(
                 cu_stream,
-                cuda.CUstreamAttrID.CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                _access_policy_window_attr_id(),
                 attr_val,
             )[0]
             return status == cuda.CUresult.CUDA_SUCCESS
