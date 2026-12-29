@@ -500,6 +500,7 @@ def test_preparation_session_autotunes_min_tiles_per_split_end_to_end():
     )
     with autotune_effort("default"):
         decl = paged_nvfp4.plan(caps)
+    q_seed = q.clone()
     out = torch.empty_like(q)
 
     def _make_call(state):
@@ -520,7 +521,11 @@ def test_preparation_session_autotunes_min_tiles_per_split_end_to_end():
             output=out,
             scratch=scratch,
         )
-        return PreparedCall(run=lambda: state.run(binding))
+        return PreparedCall(
+            run=lambda: state.run(binding),
+            produce=lambda: q.copy_(q_seed),
+            output=out,
+        )
 
     session = PreparationSession(device=device, autotune=True, compile_workers=1)
     prep = None
