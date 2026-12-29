@@ -11,6 +11,7 @@ from __future__ import annotations
 from b12x._lib.program_cache import program_cache
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields, replace
+import threading
 import weakref
 
 import torch
@@ -100,14 +101,51 @@ def _tensor_layout_key(tensor: torch.Tensor) -> tuple[object, ...]:
     )
 
 
+def _optional_conversion_key(
+    k_descale: torch.Tensor | None,
+    v_descale: torch.Tensor | None,
+    attention_sink_bias: torch.Tensor | None,
+) -> tuple[object, object, object]:
+    """Canonical key matching the exact optional conversion buffers allocated by materialize_paged_resources."""
+    descale_keys = tuple(
+        (int(v.shape[0]), v.dtype, v.device)
+        if (
+            v is not None
+            and v.ndim == 2
+            and int(v.shape[1]) == 1
+            and int(v.shape[0]) > 1
+            and int(v.stride(0)) != 1
+        )
+        else None
+        for v in (k_descale, v_descale)
+    )
+    if attention_sink_bias is None:
+        sink_key: object = "empty"
+    elif (
+        attention_sink_bias.dtype != torch.float32
+        or not attention_sink_bias.is_contiguous()
+    ):
+        sink_key = (
+            "convert",
+            tuple(int(dim) for dim in attention_sink_bias.shape),
+            attention_sink_bias.device,
+        )
+    else:
+        sink_key = None
+    return (descale_keys[0], descale_keys[1], sink_key)
+
+
 def _evict_paged_resource(
     state_ref: weakref.ReferenceType[_PagedState],
     entry_key: tuple[object, ...],
     expected_id: int,
 ) -> None:
     state = state_ref()
-    if state is not None and id(state.resources.get(entry_key)) == expected_id:
-        state.resources.pop(entry_key, None)
+    if state is None:
+        return
+    with state._resources_lock:
+        if id(state.resources.get(entry_key)) == expected_id:
+            state.resources.pop(entry_key, None)
 
 
 def _attach_storage_eviction(
@@ -121,16 +159,27 @@ def _attach_storage_eviction(
     seen_storages: set[int] = set()
     for tensor in tensors:
         get_storage = getattr(tensor, "untyped_storage", None)
-        if get_storage is None:
-            continue
-        storage = get_storage()
-        storage_obj_id = id(storage)
-        if storage_obj_id in seen_storages:
-            continue
-        seen_storages.add(storage_obj_id)
+        storage = get_storage() if get_storage is not None else None
+        if storage is not None:
+            storage_key_id = getattr(storage, "_cdata", id(storage))
+            if storage_key_id in seen_storages:
+                continue
+            seen_storages.add(storage_key_id)
+            try:
+                finalizer = weakref.finalize(
+                    storage,
+                    _evict_paged_resource,
+                    state_ref,
+                    entry_key,
+                    expected_id,
+                )
+                finalizer.atexit = False
+                continue
+            except TypeError:
+                pass
         try:
             finalizer = weakref.finalize(
-                storage,
+                tensor,
                 _evict_paged_resource,
                 state_ref,
                 entry_key,
@@ -360,13 +409,15 @@ def _memory(caps, config, device, *, owner=None):
                     torch.Tensor,
                 )
             )
-        for resources in state.resources.values():
+        with state._resources_lock:
+            entries = tuple(state.resources.values())
+        for resources in entries:
             tensors.extend(resources["plane_tma_descs"])
             tensors.extend(resources["optional_buffers"].values())
         resident = _owned_tensor_nbytes(tensors)
         # A state whose KV pool has not attached yet still creates that pool's
         # resources on its first bind, so keep reserving them.
-        persistent = resident + (0 if state.resources else pool_nbytes)
+        persistent = resident + (0 if entries else pool_nbytes)
     return MemoryRequirements(
         scratch=paged_attention_scratch_specs(selected),
         persistent=(
@@ -441,6 +492,9 @@ class _PagedState:
     metadata: object
     controls: FrozenMapping
     resources: dict = field(default_factory=dict)
+    _resources_lock: threading.RLock = field(
+        default_factory=threading.RLock, repr=False, compare=False
+    )
 
     @property
     def __b12x_dependencies__(self):
@@ -465,24 +519,22 @@ class _PagedState:
             raise ValueError(
                 "paged binding requests an undeclared native specialization"
             )
-        optional_layouts = tuple(
-            None
-            if value is None
-            else (tuple(value.shape), value.stride(), value.dtype, value.device)
-            for value in (
-                binding.k_descale,
-                binding.v_descale,
-                binding.attention_sink_bias,
-            )
+        optional_key = _optional_conversion_key(
+            binding.k_descale,
+            binding.v_descale,
+            binding.attention_sink_bias,
         )
         storage_key = (
             key,
             _tensor_layout_key(binding.k_cache),
             _tensor_layout_key(binding.v_cache),
-            optional_layouts,
+            optional_key,
         )
-        constant_key = (key, None, None, optional_layouts)
-        resources = self.resources.get(constant_key, self.resources.get(storage_key))
+        constant_key = (key, None, None, optional_key)
+        with self._resources_lock:
+            resources = self.resources.get(
+                constant_key, self.resources.get(storage_key)
+            )
         if resources is None:
             # Materialize outside capture, including any address-dependent TMA
             # descriptors or mutable scale/sink conversion destinations.
@@ -506,7 +558,8 @@ class _PagedState:
                 value.numel() == 0 for value in conversions
             )
             cache_key = constant_key if constants_only else storage_key
-            self.resources[cache_key] = resources
+            with self._resources_lock:
+                self.resources[cache_key] = resources
             if not constants_only:
                 _attach_storage_eviction(
                     self, cache_key, resources, binding.k_cache, binding.v_cache

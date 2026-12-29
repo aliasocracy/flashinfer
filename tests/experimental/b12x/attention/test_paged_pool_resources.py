@@ -204,6 +204,179 @@ def test_storage_key_tracks_optional_layouts_and_kv_geometry(monkeypatch):
     assert b5.scratch._prepared_plane_tma_descs is b4.scratch._prepared_plane_tma_descs
 
 
+def test_storage_key_reuses_cache_across_dynamic_nonconverting_optional_shapes(
+    monkeypatch,
+):
+    """Dynamic contiguous descale [B] and FP32 sink [T, Hq] must hit without rematerializing."""
+    scratch = ScratchPlan(
+        k_descale=torch.ones(2, dtype=torch.float32),
+        v_descale=torch.ones(2, dtype=torch.float32),
+        attention_sink_bias=torch.ones((2, 4), dtype=torch.float32),
+    )
+    kernel = SimpleNamespace(use_paged_kv_tma_raw_desc_issue=True)
+    state = _preparation._PagedState(
+        scratch_plan=scratch,
+        config=None,
+        programs={"route": _PagedLaunchers(controls={}, forward_kernel=kernel)},
+        metadata={},
+        controls=FrozenMapping({}),
+    )
+    monkeypatch.setattr(_preparation, "variant_key", lambda binding: "route")
+    calls = 0
+
+    def fake_materialize(**kwargs):
+        nonlocal calls
+        calls += 1
+        return {
+            "plane_tma_descs": (
+                torch.empty(2, 16),
+                torch.empty(2, 16),
+                torch.zeros(2),
+                torch.zeros(2),
+            ),
+            "optional_buffers": {},
+        }
+
+    monkeypatch.setattr(_preparation, "materialize_paged_resources", fake_materialize)
+
+    k_cache = torch.empty((4, 128, 2, 64), dtype=torch.bfloat16)
+    v_cache = torch.empty((4, 128, 2, 64), dtype=torch.bfloat16)
+    first = state.bind(k_cache=k_cache, v_cache=v_cache)
+    assert calls == 1
+    assert len(state.resources) == 1
+
+    # Varying B (contiguous 1D descales) and T (contiguous FP32 sink) allocate no
+    # conversion buffers and must hit the cached storage entry even during capture.
+    scratch.options["k_descale"] = torch.ones(8, dtype=torch.float32)
+    scratch.options["v_descale"] = torch.ones(8, dtype=torch.float32)
+    scratch.options["attention_sink_bias"] = torch.ones((6, 4), dtype=torch.float32)
+    monkeypatch.setattr(_preparation, "_capturing", lambda: True)
+    second = state.bind(_preparing=False, k_cache=k_cache, v_cache=v_cache)
+    assert calls == 1
+    assert len(state.resources) == 1
+    assert (
+        second.scratch._prepared_plane_tma_descs
+        is first.scratch._prepared_plane_tma_descs
+    )
+
+
+def test_memory_snapshot_tolerates_gc_eviction_during_accounting(monkeypatch):
+    """GC eviction firing while _memory() runs must neither crash nor double-count pool_nbytes."""
+    from b12x.attention.paged._scratch import B12XPagedAttentionScratchCaps
+    from b12x.attention.paged._tuning import GqaConfig
+    from b12x.preparation import DetectedDevice, DeviceIdentity
+
+    scratch_owner = SimpleNamespace(
+        _plan_q=torch.empty((1,), dtype=torch.bfloat16),
+        _plan_output=torch.empty((1,), dtype=torch.bfloat16),
+        _plan_k_cache=torch.empty((1,), dtype=torch.bfloat16),
+        _plan_v_cache=torch.empty((1,), dtype=torch.bfloat16),
+        _decode_graph_chunk_pages_lut=torch.empty((1,), dtype=torch.int32),
+        _plan_metadata_cache=None,
+    )
+    scratch_plan = ScratchPlan()
+    state = _preparation._PagedState(
+        scratch_plan=scratch_owner,
+        config=None,
+        programs={
+            "route": _PagedLaunchers(controls={}, forward_kernel=SimpleNamespace())
+        },
+        metadata={},
+        controls=FrozenMapping({}),
+    )
+
+    # Create two unreachable cycles holding bound KV pool tensors so gc.collect()
+    # triggers _evict_paged_resource both mid-loop (during optional_buffers.values())
+    # and during _owned_tensor_nbytes().
+    class _GcTriggeringDict(dict):
+        def values(self):
+            gc.collect()
+            return super().values()
+
+    k_tmp1 = torch.empty((2, 64, 2, 64), dtype=torch.bfloat16)
+    v_tmp1 = torch.empty((2, 64, 2, 64), dtype=torch.bfloat16)
+    k_tmp2 = torch.empty((2, 64, 2, 64), dtype=torch.bfloat16)
+    v_tmp2 = torch.empty((2, 64, 2, 64), dtype=torch.bfloat16)
+    entry_key1 = ("route", "k1", "v1", (None, None, None))
+    entry_key2 = ("route", "k2", "v2", (None, None, None))
+    tma_tensor = torch.empty((2, 16), dtype=torch.int64)
+    resources1 = {
+        "plane_tma_descs": (tma_tensor, tma_tensor, torch.zeros(2), torch.zeros(2)),
+        "optional_buffers": _GcTriggeringDict(),
+    }
+    resources2 = {
+        "plane_tma_descs": (tma_tensor, tma_tensor, torch.zeros(2), torch.zeros(2)),
+        "optional_buffers": {},
+    }
+    state.resources[entry_key1] = resources1
+    state.resources[entry_key2] = resources2
+    _preparation._attach_storage_eviction(state, entry_key1, resources1, k_tmp1, v_tmp1)
+    _preparation._attach_storage_eviction(state, entry_key2, resources2, k_tmp2, v_tmp2)
+    cycle1: list[object] = [k_tmp1, v_tmp1]
+    cycle1.append(cycle1)
+    cycle2: list[object] = [k_tmp2, v_tmp2]
+    cycle2.append(cycle2)
+    del k_tmp1, v_tmp1, k_tmp2, v_tmp2, cycle1, cycle2, scratch_plan
+
+    caps = B12XPagedAttentionScratchCaps(
+        mode="decode",
+        dtype=torch.bfloat16,
+        kv_dtype=torch.bfloat16,
+        num_q_heads=4,
+        num_kv_heads=2,
+        head_dim_qk=64,
+        head_dim_vo=64,
+        page_size=16,
+        num_cache_pages=4,
+        max_batch=2,
+        max_total_q=2,
+        max_page_table_width=4,
+        max_work_items=8,
+        max_partial_rows=2,
+        use_cuda_graph=False,
+        device=torch.device("cpu"),
+    )
+    config = GqaConfig(
+        graph_ctas_per_sm=1,
+        cta_tile_q=16,
+        query_tiles_per_request=1,
+        architecture_max_chunks_per_request=4,
+        max_chunks_per_request=4,
+        max_work_items=8,
+        max_partial_rows=2,
+        max_effective_kv_pages=4,
+        worst_page_count=4,
+        base_chunk_pages_runs=((4, 1),),
+    )
+    device = DetectedDevice(
+        0,
+        DeviceIdentity(
+            vendor="nvidia",
+            compute_capability=(12, 1),
+            sm_count=48,
+            product_name="GB10",
+        ),
+    )
+
+    orig_owned_nbytes = _preparation._owned_tensor_nbytes
+    eviction_fired = [False]
+
+    def _evicting_owned_nbytes(tensors):
+        gc.collect()
+        eviction_fired[0] = len(state.resources) == 0
+        return orig_owned_nbytes(tensors)
+
+    monkeypatch.setattr(_preparation, "current_plan", lambda: object())
+    monkeypatch.setattr(_preparation, "current_prepared_state", lambda: state)
+    monkeypatch.setattr(_preparation, "_owned_tensor_nbytes", _evicting_owned_nbytes)
+
+    reqs = _preparation._memory(caps, config, device)
+    assert eviction_fired[0] is True
+    # Snapshot had the live entry before eviction, so persistent must equal resident
+    # without double-counting pool_nbytes on top of resident.
+    assert reqs.persistent[0].required_nbytes == reqs.persistent[0].resident_nbytes
+
+
 def test_storage_eviction_prevents_aba_on_pool_reallocation(monkeypatch):
     """Freeing KV pool storage evicts TMA resources and prevents data_ptr ABA reuse."""
     scratch = ScratchPlan()
