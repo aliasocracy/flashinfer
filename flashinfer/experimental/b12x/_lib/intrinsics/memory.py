@@ -208,31 +208,6 @@ def ld_global_cs_v4_u32(
 
 
 @dsl_user_op
-def ld_global_cs_v4_f32(
-    base_ptr: Int64, *, loc=None, ip=None
-) -> Tuple[Float32, Float32, Float32, Float32]:
-    """Load 128 bits (4 x float32) from global memory with streaming (.cs / evict-first) hint."""
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
-        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
-        "ld.global.cs.v4.f32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-    v0 = llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)
-    v1 = llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)
-    v2 = llvm.extractvalue(T.f32(), result, [2], loc=loc, ip=ip)
-    v3 = llvm.extractvalue(T.f32(), result, [3], loc=loc, ip=ip)
-
-    return Float32(v0), Float32(v1), Float32(v2), Float32(v3)
-
-
-@dsl_user_op
 def u32_as_f32(value: Uint32, *, loc=None, ip=None) -> Float32:
     """Bitcast a uint32 to float32 (mov.b32; no numeric conversion)."""
     return Float32(

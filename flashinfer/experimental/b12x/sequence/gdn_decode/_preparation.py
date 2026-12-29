@@ -393,7 +393,9 @@ class _GdnState:
             "_kda": q.is_kda,
             "_has_null": q.null_state_index is not None,
             "_null": int(q.null_state_index or 0),
-            "_evict_state": bool(self.layout.config.evict_state),
+            "_evict_state": bool(
+                getattr(getattr(self.layout, "config", None), "evict_state", False)
+            ),
             "_value_tiles": triton.cdiv(128, self.layout.recurrent_block_v),
             "_sigmoid_gate": q.gate_activation == "sigmoid",
             "_norm_fp32": q.norm_weight_dtype == "float32",

@@ -22,7 +22,6 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.intrinsics.conversion import pack_f32x2_to_bf16x2
 from b12x._lib.intrinsics.memory import (
-    ld_global_cs_v4_f32,
     ld_global_cs_v4_u32,
     ld_global_v2_u32,
     ld_global_v4_f32,
@@ -64,6 +63,29 @@ _NORM_TENSOR_CACHE: dict[tuple[object, ...], Callable[..., None]] = {}
 register_program_cache(_KERNEL_CACHE)
 register_program_cache(_NORM_CACHE)
 register_program_cache(_NORM_TENSOR_CACHE)
+
+
+@dsl_user_op
+def _ld_global_cs_v4_f32(
+    addr: Int64, *, loc=None, ip=None
+) -> tuple[Float32, Float32, Float32, Float32]:
+    """Load 4 float32s from global memory with streaming (evict-first) L2 policy."""
+    struct_ty = llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()])
+    res = llvm.inline_asm(
+        struct_ty,
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), res, [idx], loc=loc, ip=ip))
+        for idx in range(4)
+    )
 
 
 @dsl_user_op
@@ -503,7 +525,7 @@ class _PackedRecurrentQwenKernel:
                     col0 = key_lane * Int32(4) + Int32(chunk * 32)
                     addr = row_bytes + col0.to(Int64) * Int64(4)
                     if cutlass.const_expr(self.evict_state):
-                        v0, v1, v2, v3 = ld_global_cs_v4_f32(addr)
+                        v0, v1, v2, v3 = _ld_global_cs_v4_f32(addr)
                     else:
                         v0, v1, v2, v3 = ld_global_v4_f32(addr)
                     state[chunk * 4 + 0] = v0

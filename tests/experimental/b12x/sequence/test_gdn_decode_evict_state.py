@@ -32,7 +32,6 @@ from b12x.testing.reference.helpers import require_b12x
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
 _B12X_ROOT = _REPO_ROOT / "flashinfer" / "experimental" / "b12x"
-_MEMORY_PATH = _B12X_ROOT / "_lib" / "intrinsics" / "memory.py"
 _CUTE_PATH = _B12X_ROOT / "sequence" / "gdn_decode" / "_cute_kernels.py"
 _KERNELS_PATH = _B12X_ROOT / "sequence" / "gdn_decode" / "_kernels.py"
 
@@ -110,27 +109,26 @@ def test_evict_state_contract_metadata_and_source_invariants() -> None:
     assert evict_knob.values == (False, True)
     assert evict_knob.binding is ParameterBinding.COMPILE
 
-    mem_src = _MEMORY_PATH.read_text(encoding="utf-8")
-    mem_tree = ast.parse(mem_src, filename=str(_MEMORY_PATH))
+    cute_src = _CUTE_PATH.read_text(encoding="utf-8")
+    cute_tree = ast.parse(cute_src, filename=str(_CUTE_PATH))
     ld_cs_fn = next(
         node
-        for node in mem_tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "ld_global_cs_v4_f32"
+        for node in cute_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_ld_global_cs_v4_f32"
     )
-    ld_cs_seg = ast.get_source_segment(mem_src, ld_cs_fn) or ""
+    ld_cs_seg = ast.get_source_segment(cute_src, ld_cs_fn) or ""
     assert '"ld.global.cs.v4.f32 {$0, $1, $2, $3}, [$4];"' in ld_cs_seg
     assert '"=f,=f,=f,=f,l"' in ld_cs_seg
     assert "has_side_effects=True" in ld_cs_seg
 
-    cute_src = _CUTE_PATH.read_text(encoding="utf-8")
     for sym in (
         "ld_global_cs_v4_u32",
-        "ld_global_cs_v4_f32",
+        "_ld_global_cs_v4_f32",
         "st_global_cs_v4_u32",
         "st_global_cs_v4_f32",
     ):
         assert sym in cute_src
-    assert '"sequence.gdn_decode.packed_recurrent_qwen",\n            6,' in cute_src
+    assert re.search(r'"sequence\.gdn_decode\.packed_recurrent_qwen",\s*6,', cute_src)
 
     kernels_src = _KERNELS_PATH.read_text(encoding="utf-8")
     assert "EVICT_STATE: tl.constexpr = False" in kernels_src
@@ -757,6 +755,73 @@ def test_kda_triton_evict_state_bit_exact_and_cudagraph(
     assert torch.equal(state_t[0], init_state[0])
     torch.testing.assert_close(out_t, expected, rtol=1e-2, atol=2e-2)
     torch.testing.assert_close(state_t, ref_state, rtol=1e-4, atol=1e-4)
+
+
+@torch.inference_mode()
+def test_kda_triton_evict_state_emits_evict_first_ptx() -> None:
+    """Verify Triton KDA decode emits L2::evict_first in PTX only when evict_state=True."""
+    device = require_b12x()
+    from b12x.sequence.gdn_decode._kernels import _packed_sequential_kda_decode_kernel
+
+    caps = gdn.Caps(
+        device=device,
+        max_tokens=4,
+        max_seqs=4,
+        max_state_slots=8,
+        key_heads=4,
+        value_heads=4,
+        state_index_columns=1,
+        state_dtype=torch.float32,
+        gate_activation="sigmoid",
+        decay_mode="kda",
+        null_state_index=0,
+        recover_speculative_state=False,
+    )
+    t = _make_gpu_tensors(device, caps, (1, 1, 1, 1), seed=777)
+    inv = gdn.invocation_from_tensors(caps, **t)
+
+    ptx_evict_counts: dict[bool, int] = {}
+    for evict in (False, True):
+        dev_cache = _packed_sequential_kda_decode_kernel.cache.get(device.index, {})
+        dev_cache.clear()
+        decl = gdn.plan(
+            caps,
+            invocation=inv,
+            override=GdnConfig(
+                backend="triton", recurrent_block_v=32, evict_state=evict
+            ),
+        )
+        scratch = torch.empty(
+            decl.memory_requirements().scratch_nbytes,
+            dtype=torch.uint8,
+            device=device,
+        )
+        session = PreparationSession(device=device, autotune=False, compile_workers=1)
+        prep = None
+        try:
+            prep = session.prepare((decl.request(name="kda"),))
+            binding = gdn.bind_kda(prep.plans["kda"], scratch=scratch, **t)
+            gdn.run_kda(binding, eps=1.0e-6)
+            torch.cuda.synchronize(device)
+            compiled_list = [
+                c
+                for c in _packed_sequential_kda_decode_kernel.cache.get(
+                    device.index, {}
+                ).values()
+                if getattr(c, "asm", None) and "ptx" in c.asm
+            ]
+            assert compiled_list, (
+                f"expected compiled Triton KDA kernel for evict={evict}"
+            )
+            ptx_evict_counts[evict] = sum(
+                c.asm["ptx"].count("evict_first") for c in compiled_list
+            )
+        finally:
+            if prep is not None:
+                prep.close()
+            session.close()
+    assert ptx_evict_counts[False] == 0
+    assert ptx_evict_counts[True] > 0
 
 
 @torch.inference_mode()
