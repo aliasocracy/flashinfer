@@ -2324,7 +2324,9 @@ def test_paged_nvfp4_sm121_d256_split_relbias_default_stages_cpu():
 
         # Contract invariants across all autotune efforts.
         from b12x.attention.paged_nvfp4._tuning import (
+            _DEFAULT_EFFORT_MIN_TILES_PER_SPLIT,
             _DEFAULT_EFFORT_SPLIT_WAVE_FACTORS,
+            MIN_TILES_PER_SPLIT_CHOICES,
             _eligible_split_wave_factors,
         )
 
@@ -2335,12 +2337,21 @@ def test_paged_nvfp4_sm121_d256_split_relbias_default_stages_cpu():
         default_pairs = [
             (stages, split)
             for stages in (2, 3, 4)
-            for split in (False, *((True,) * len(default_wfs)))
+            for split in (
+                False,
+                *(
+                    (True,)
+                    * (len(default_wfs) * len(_DEFAULT_EFFORT_MIN_TILES_PER_SPLIT))
+                ),
+            )
         ]
         audit_pairs = [
             (stages, split)
             for stages in (2, 3, 4)
-            for split in (False, *((True,) * len(eligible_wfs)))
+            for split in (
+                False,
+                *((True,) * (len(eligible_wfs) * len(MIN_TILES_PER_SPLIT_CHOICES))),
+            )
         ]
         for effort, expected in (
             ("off", [(3, True)]),

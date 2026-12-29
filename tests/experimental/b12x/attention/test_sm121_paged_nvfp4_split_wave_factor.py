@@ -108,10 +108,10 @@ def test_sm12x_split_wave_factor_search_space_and_compile_dedup(device):
     assert off_cfgs == [default_cfg]
     assert set(off_cfgs) <= set(def_cfgs) <= set(aud_cfgs)
 
-    # default races non-split + wf=1 + wf=2 across all 3 stages (9 total);
-    # audit adds wf=3 and wf=4 (15 total).
-    assert len(def_cfgs) == 9
-    assert len(aud_cfgs) == 15
+    # default races non-split + (wf in {1, 2} x min_tiles in {2, 4, 8, 16}) across all 3 stages (27 total);
+    # audit adds wf in {3, 4} and min_tiles=1 (63 total).
+    assert len(def_cfgs) == 3 + 3 * 2 * len(_tuning._DEFAULT_EFFORT_MIN_TILES_PER_SPLIT)
+    assert len(aud_cfgs) == 3 + 3 * 4 * len(_tuning.MIN_TILES_PER_SPLIT_CHOICES)
     assert sorted({c.work_slots for c in def_cfgs if c.split_kv}) == [
         device.sm_count // 2,
         device.sm_count,
@@ -133,8 +133,8 @@ def test_sm12x_split_wave_factor_search_space_and_compile_dedup(device):
         )
     ] == def_cfgs
 
-    # All split_wave_factor variants for the same num_stages share one compile key
-    # and one CompileJob (zero extra cubin compilations) and produce legal scratch specs.
+    # All (split_wave_factor, min_tiles_per_split) variants for the same num_stages
+    # share one compile key and one CompileJob (zero extra cubin compilations).
     caps = paged_nvfp4.Caps(
         device="cuda:0",
         kv_format=q.kv_format,
@@ -150,7 +150,7 @@ def test_sm12x_split_wave_factor_search_space_and_compile_dedup(device):
         plan = paged_nvfp4.plan(caps)
     detected = SimpleNamespace(ordinal=0, identity=device)
     split_s4 = [c for c in aud_cfgs if c.split_kv and c.num_stages == 4]
-    assert len(split_s4) == 4
+    assert len(split_s4) == 4 * len(_tuning.MIN_TILES_PER_SPLIT_CHOICES)
     compile_keys = {_preparation._compile_key(q, c) for c in split_s4}
     compile_jobs = [plan._compile_jobs(c, detected) for c in split_s4]
     assert len(compile_keys) == 1
@@ -210,8 +210,8 @@ def test_sm121_dedup_and_partial_eligibility_preserve_default():
             replace(q_mid, autotune_effort="audit"), SM121_48
         )
     ]
-    assert len(def_cfgs) == 6
-    assert len(aud_cfgs) == 12
+    assert len(def_cfgs) == 3 + 3 * len(_tuning._DEFAULT_EFFORT_MIN_TILES_PER_SPLIT)
+    assert len(aud_cfgs) == 3 + 3 * 3 * len(_tuning.MIN_TILES_PER_SPLIT_CHOICES)
     assert _tuning.default_config(q_mid, SM121_48) in def_cfgs
 
     # SM120 partial eligibility on 36-SM RTX 5060 Ti at max_q=384 (24 q-tiles, grid_y=2):
@@ -224,7 +224,9 @@ def test_sm121_dedup_and_partial_eligibility_preserve_default():
             replace(q_sm120_mid, autotune_effort="default"), SM120_36
         )
     ]
-    assert len(sm120_def_cfgs) == 6
+    assert len(sm120_def_cfgs) == 3 + 3 * len(
+        _tuning._DEFAULT_EFFORT_MIN_TILES_PER_SPLIT
+    )
     assert _tuning.default_config(q_sm120_mid, SM120_36) in sm120_def_cfgs
 
     # Tiny SM count (4 SMs, grid_y=4): wf=1 -> 1 (<=1 tile, ineligible), wf=2 -> 2 (eligible).

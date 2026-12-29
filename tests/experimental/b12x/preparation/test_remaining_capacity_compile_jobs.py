@@ -214,6 +214,7 @@ def test_isoindex_row_topk_and_paged_nvfp4_compile_jobs_dedup():
         split_kv=True,
         work_slots=32,
         partial_rows_capacity=256,
+        min_tiles_per_split=2,
     )
     win_split_jobs = [
         paged_nvfp4.plan(

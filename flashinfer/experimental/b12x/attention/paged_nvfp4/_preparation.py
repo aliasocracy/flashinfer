@@ -35,6 +35,7 @@ from ._tuning import (
     TUNING,
     PagedNVFP4Config,
     PagedNVFP4Query,
+    default_min_tiles_per_split,
     validate_config,
     validate_query,
 )
@@ -42,7 +43,7 @@ from ._tuning import (
 _PREFILL_ID = "attention.paged_nvfp4.prefill"
 _MERGE_ID = "attention.paged_nvfp4.split_merge"
 _MSA_UNION_ID = "attention.paged_nvfp4.msa_union"
-_COMPILE_VERSION = 13
+_COMPILE_VERSION = 14
 _MAX_CUDA_DEVICE_INDEX = 127
 _FP32_MAX = float(torch.finfo(torch.float32).max)
 
@@ -797,6 +798,7 @@ def _compile_key(query: PagedNVFP4Query, config: PagedNVFP4Config) -> tuple:
         "caller_owned_placeholders",
         "work_slots",
         "partial_rows_capacity",
+        "min_tiles_per_split",
     }
     return tuple(sorted((k, v) for k, v in fields.items() if k not in excluded))
 
@@ -804,7 +806,7 @@ def _compile_key(query: PagedNVFP4Query, config: PagedNVFP4Config) -> tuple:
 def _compile_config(
     query: PagedNVFP4Query, config: PagedNVFP4Config
 ) -> PagedNVFP4Config:
-    """Canonicalize runtime-only split extents so CompileJob deduplicates across wave factors."""
+    """Canonicalize runtime-only split knobs so CompileJob deduplicates across runtime trials."""
     if not config.split_kv:
         return config
     _, q_tokens_per_cta, _ = prefill_grid_geometry(
@@ -820,6 +822,9 @@ def _compile_config(
         config,
         work_slots=min_work_slots,
         partial_rows_capacity=query.max_total_q,
+        min_tiles_per_split=default_min_tiles_per_split(
+            query.page_size, config.stage_rows
+        ),
     )
 
 
@@ -880,6 +885,7 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
                 Int32(1),
                 Int32(max(config.work_slots, 1)),
                 Int32(max(config.partial_rows_capacity, 1)),
+                Int32(max(config.min_tiles_per_split, 1)),
                 Float32(1.0),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
@@ -937,6 +943,7 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
                 *merge_args,
                 Int32(max(config.work_slots, 1)),
                 Int32(max(config.partial_rows_capacity, 1)),
+                Int32(max(config.min_tiles_per_split, 1)),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
                     _MERGE_ID, _COMPILE_VERSION, merge_key
@@ -1850,6 +1857,7 @@ class PreparedPagedNVFP4:
             )
             work_slots = Int32(max(self.config.work_slots, 1))
             partial_rows_cap = Int32(max(self.config.partial_rows_capacity, 1))
+            min_tiles = Int32(max(self.config.min_tiles_per_split, 1))
             run_compiled(
                 self.programs["forward"],
                 (
@@ -1861,6 +1869,7 @@ class PreparedPagedNVFP4:
                     Int32(max_q),
                     work_slots,
                     partial_rows_cap,
+                    min_tiles,
                     Float32(binding.softmax_scale),
                     stream,
                 ),
@@ -1881,7 +1890,7 @@ class PreparedPagedNVFP4:
                 merge_args = _pack_operands(_MERGE_OPERANDS, merge_tensors)
                 run_compiled(
                     self.programs["merge"],
-                    (*merge_args, work_slots, partial_rows_cap, stream),
+                    (*merge_args, work_slots, partial_rows_cap, min_tiles, stream),
                 )
                 _bump_version(binding.output)
         return binding.output
