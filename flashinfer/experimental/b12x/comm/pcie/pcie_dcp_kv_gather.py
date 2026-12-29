@@ -26,7 +26,7 @@ callers pre-compile required kernel variants via
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
 
@@ -37,7 +37,7 @@ from torch.distributed import ProcessGroup
 from b12x._lib.utils.device import get_visible_sm_count
 from b12x.preparation.types import CollectiveRequirement, Plan, require_prepared
 
-from ._cuda_ipc import CudaRTLibrary
+from ._cuda_ipc import CudaRTLibrary, cuda_runtime_device
 from ._dcp_cute_common import signal_bytes
 from ._dcp_kv_dedup_compact import (
     DCPDedupCompactResult,
@@ -1066,50 +1066,54 @@ class PCIeDCPKVGather(_IPCChannel):
         if device_obj.type != "cuda":
             raise ValueError("DCP KV gather requires a CUDA device")
         ipc = CudaRTLibrary() if ipc is None else ipc
-        ipc.cudaSetDevice(_cuda_device_index(device_obj))
-        local_sms = int(get_visible_sm_count(device_obj))
-        gathered_sms = [0] * world_size
-        dist.all_gather_object(gathered_sms, local_sms, group=exchange_group)
-        max_resident_blocks = min(_MAX_BLOCKS, max(1, min(gathered_sms)))
-        layout = _kv_gather_layout(
-            signal_bytes=_SIGNAL_BYTES,
-            max_rows=max_rows,
-            topk=topk,
-            record_bytes=record_bytes,
-            world_size=world_size,
-        )
-        owned: list[_OwnedSharedBuffer] = []
-        try:
-            slab = PCIeOneshotAllReduce._allocate_shared_buffer(
-                exchange_group,
-                layout.slab_bytes,
-                zero_fill=True,
-                ipc=ipc,
-            )
-            owned.append(slab)
-            return cls(
-                rank=rank,
-                world_size=world_size,
-                device=device_obj,
-                signal_ptrs=slab.peer_ptrs,
-                staging0_ptrs=tuple(
-                    ptr + layout.staging0_offset for ptr in slab.peer_ptrs
-                ),
-                staging1_ptrs=tuple(
-                    ptr + layout.staging1_offset for ptr in slab.peer_ptrs
-                ),
+        with (
+            cuda_runtime_device(device_obj, ipc)
+            if hasattr(ipc, "cudaSetDevice")
+            else nullcontext()
+        ):
+            local_sms = int(get_visible_sm_count(device_obj))
+            gathered_sms = [0] * world_size
+            dist.all_gather_object(gathered_sms, local_sms, group=exchange_group)
+            max_resident_blocks = min(_MAX_BLOCKS, max(1, min(gathered_sms)))
+            layout = _kv_gather_layout(
+                signal_bytes=_SIGNAL_BYTES,
                 max_rows=max_rows,
                 topk=topk,
                 record_bytes=record_bytes,
-                exchange_group=exchange_group,
-                ipc=ipc,
-                owned_buffers=owned,
-                stream_affine=stream_affine,
-                max_resident_blocks=max_resident_blocks,
+                world_size=world_size,
             )
-        except Exception:
-            _release_failed_allocations(owned, ipc)
-            raise
+            owned: list[_OwnedSharedBuffer] = []
+            try:
+                slab = PCIeOneshotAllReduce._allocate_shared_buffer(
+                    exchange_group,
+                    layout.slab_bytes,
+                    zero_fill=True,
+                    ipc=ipc,
+                )
+                owned.append(slab)
+                return cls(
+                    rank=rank,
+                    world_size=world_size,
+                    device=device_obj,
+                    signal_ptrs=slab.peer_ptrs,
+                    staging0_ptrs=tuple(
+                        ptr + layout.staging0_offset for ptr in slab.peer_ptrs
+                    ),
+                    staging1_ptrs=tuple(
+                        ptr + layout.staging1_offset for ptr in slab.peer_ptrs
+                    ),
+                    max_rows=max_rows,
+                    topk=topk,
+                    record_bytes=record_bytes,
+                    exchange_group=exchange_group,
+                    ipc=ipc,
+                    owned_buffers=owned,
+                    stream_affine=stream_affine,
+                    max_resident_blocks=max_resident_blocks,
+                )
+            except Exception:
+                _release_failed_allocations(owned, ipc, device=device_obj)
+                raise
 
     @classmethod
     def from_process_group(

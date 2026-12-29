@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
 
@@ -13,7 +13,7 @@ from torch.distributed import ProcessGroup
 from b12x._lib.utils.device import get_visible_sm_count
 from b12x.preparation.types import Plan, require_prepared
 
-from ._cuda_ipc import CudaRTLibrary
+from ._cuda_ipc import CudaRTLibrary, cuda_runtime_device
 from ._dcp_cute_common import signal_bytes
 from ._dcp_topk_cute import _get_compiled_fused_topk_merge
 from .pcie_oneshot import (
@@ -547,11 +547,18 @@ class _IPCChannel:
         if self._ipc_imports_closed:
             return
         self._closed = True
-        if self._ipc is not None:
-            for shared in self._owned_buffers:
-                for ptr in shared.remote_ptrs:
-                    with suppress(Exception):
-                        self._ipc.cudaIpcCloseMemHandle(ptr)
+        if self._ipc is not None and any(
+            shared.remote_ptrs for shared in self._owned_buffers
+        ):
+            with (
+                cuda_runtime_device(self.device, self._ipc)
+                if hasattr(self._ipc, "cudaSetDevice")
+                else nullcontext()
+            ):
+                for shared in self._owned_buffers:
+                    for ptr in shared.remote_ptrs:
+                        with suppress(Exception):
+                            self._ipc.cudaIpcCloseMemHandle(ptr)
         self._ipc_imports_closed = True
 
     def _free_ipc_exports(self) -> None:
@@ -560,10 +567,15 @@ class _IPCChannel:
         self._close_ipc_imports()
         self._candidate_views = ()
         self._count_views = ()
-        if self._ipc is not None:
-            for shared in self._owned_buffers:
-                with suppress(Exception):
-                    self._ipc.cudaFree(shared.local_ptr)
+        if self._ipc is not None and self._owned_buffers:
+            with (
+                cuda_runtime_device(self.device, self._ipc)
+                if hasattr(self._ipc, "cudaSetDevice")
+                else nullcontext()
+            ):
+                for shared in self._owned_buffers:
+                    with suppress(Exception):
+                        self._ipc.cudaFree(shared.local_ptr)
         self._owned_buffers.clear()
         self._ipc_exports_freed = True
 
@@ -741,69 +753,73 @@ class PCIeDCPTopKOwnerExchange(_IPCChannel):
         if device_obj.type != "cuda":
             raise ValueError("DCP top-k owner exchange requires a CUDA device")
         ipc = CudaRTLibrary() if ipc is None else ipc
-        ipc.cudaSetDevice(_cuda_device_index(device_obj))
-        local_sms = int(get_visible_sm_count(device_obj))
-        local_raw = (
-            int(max_rows)
-            if not isinstance(max_rows, bool) and isinstance(max_rows, int)
-            else repr(max_rows),
-            int(topk)
-            if not isinstance(topk, bool) and isinstance(topk, int)
-            else repr(topk),
-            True,
-        )
-        gathered_raw: list[object] = [None] * world_size
-        dist.all_gather_object(
-            gathered_raw, (local_raw, local_sms), group=exchange_group
-        )
-        raw_geoms = [entry[0] for entry in gathered_raw]
-        gathered_sms = [int(entry[1]) for entry in gathered_raw]
-        if len(set(raw_geoms)) != 1:
-            raise ValueError(
-                "PCIeDCPTopKOwnerExchange peer slab geometry contract differs "
-                f"across exchange_group ranks: {raw_geoms!r}"
+        with (
+            cuda_runtime_device(device_obj, ipc)
+            if hasattr(ipc, "cudaSetDevice")
+            else nullcontext()
+        ):
+            local_sms = int(get_visible_sm_count(device_obj))
+            local_raw = (
+                int(max_rows)
+                if not isinstance(max_rows, bool) and isinstance(max_rows, int)
+                else repr(max_rows),
+                int(topk)
+                if not isinstance(topk, bool) and isinstance(topk, int)
+                else repr(topk),
+                True,
             )
-        max_resident_blocks = min(_MAX_BLOCKS, max(1, min(gathered_sms)))
-        layout = _candidate_staging_layout(
-            signal_bytes=_SIGNAL_BYTES,
-            max_rows=max_rows,
-            topk=topk,
-            world_size=world_size,
-            counted=True,
-        )
-        owned: list[_OwnedSharedBuffer] = []
-        try:
-            slab = PCIeOneshotAllReduce._allocate_shared_buffer(
-                exchange_group,
-                layout.slab_bytes,
-                zero_fill=True,
-                ipc=ipc,
+            gathered_raw: list[object] = [None] * world_size
+            dist.all_gather_object(
+                gathered_raw, (local_raw, local_sms), group=exchange_group
             )
-            owned.append(slab)
-            return cls(
-                rank=rank,
-                world_size=world_size,
-                device=device_obj,
-                signal_ptrs=slab.peer_ptrs,
-                staging0_ptrs=tuple(
-                    ptr + layout.staging0_offset for ptr in slab.peer_ptrs
-                ),
-                staging1_ptrs=tuple(
-                    ptr + layout.staging1_offset for ptr in slab.peer_ptrs
-                ),
+            raw_geoms = [entry[0] for entry in gathered_raw]
+            gathered_sms = [int(entry[1]) for entry in gathered_raw]
+            if len(set(raw_geoms)) != 1:
+                raise ValueError(
+                    "PCIeDCPTopKOwnerExchange peer slab geometry contract differs "
+                    f"across exchange_group ranks: {raw_geoms!r}"
+                )
+            max_resident_blocks = min(_MAX_BLOCKS, max(1, min(gathered_sms)))
+            layout = _candidate_staging_layout(
+                signal_bytes=_SIGNAL_BYTES,
                 max_rows=max_rows,
                 topk=topk,
-                exchange_group=exchange_group,
-                ipc=ipc,
-                owned_buffers=owned,
-                ext_module=ext_module,
-                stream_affine=stream_affine,
+                world_size=world_size,
                 counted=True,
-                max_resident_blocks=max_resident_blocks,
             )
-        except Exception:
-            _release_failed_allocations(owned, ipc)
-            raise
+            owned: list[_OwnedSharedBuffer] = []
+            try:
+                slab = PCIeOneshotAllReduce._allocate_shared_buffer(
+                    exchange_group,
+                    layout.slab_bytes,
+                    zero_fill=True,
+                    ipc=ipc,
+                )
+                owned.append(slab)
+                return cls(
+                    rank=rank,
+                    world_size=world_size,
+                    device=device_obj,
+                    signal_ptrs=slab.peer_ptrs,
+                    staging0_ptrs=tuple(
+                        ptr + layout.staging0_offset for ptr in slab.peer_ptrs
+                    ),
+                    staging1_ptrs=tuple(
+                        ptr + layout.staging1_offset for ptr in slab.peer_ptrs
+                    ),
+                    max_rows=max_rows,
+                    topk=topk,
+                    exchange_group=exchange_group,
+                    ipc=ipc,
+                    owned_buffers=owned,
+                    ext_module=ext_module,
+                    stream_affine=stream_affine,
+                    counted=True,
+                    max_resident_blocks=max_resident_blocks,
+                )
+            except Exception:
+                _release_failed_allocations(owned, ipc, device=device_obj)
+                raise
 
     @classmethod
     def from_process_group(
@@ -1628,10 +1644,19 @@ def _validate_candidate_view(
 def _release_failed_allocations(
     owned: Sequence[_OwnedSharedBuffer],
     ipc: CudaRTLibrary,
+    *,
+    device: torch.device | None = None,
 ) -> None:
-    for shared in owned:
-        for ptr in shared.remote_ptrs:
+    if not owned:
+        return
+    with (
+        cuda_runtime_device(device, ipc)
+        if device is not None and hasattr(ipc, "cudaSetDevice")
+        else nullcontext()
+    ):
+        for shared in owned:
+            for ptr in shared.remote_ptrs:
+                with suppress(Exception):
+                    ipc.cudaIpcCloseMemHandle(ptr)
             with suppress(Exception):
-                ipc.cudaIpcCloseMemHandle(ptr)
-        with suppress(Exception):
-            ipc.cudaFree(shared.local_ptr)
+                ipc.cudaFree(shared.local_ptr)

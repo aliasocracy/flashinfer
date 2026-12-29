@@ -24,7 +24,7 @@ Three RS wire modes are supported:
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -34,7 +34,7 @@ from torch.distributed import ProcessGroup
 
 from b12x.preparation.types import Plan, require_prepared
 
-from ._cuda_ipc import CudaRTLibrary
+from ._cuda_ipc import CudaRTLibrary, cuda_runtime_device
 from ._wire_mxfp8_cute import (
     MAX_SMEM_ROW_ELEMS,
     SUPPORTED_RS_WIRES,
@@ -49,7 +49,6 @@ from .pcie_oneshot import (
     _OwnedSharedBuffer,
     _align_up,
     _coordinated_close_channels,
-    _cuda_device_index,
     _device_guard,
     _finish_collective_runtime_setup,
     _is_current_stream_capturing,
@@ -517,8 +516,13 @@ class PCIeWireMxfp8RSAG:
 
             def _preallocate() -> CudaRTLibrary:
                 ipc = CudaRTLibrary()
-                with _device_guard(device_obj):
-                    ipc.cudaSetDevice(_cuda_device_index(device_obj))
+                with (
+                    _device_guard(device_obj),
+                    cuda_runtime_device(device_obj, ipc)
+                    if hasattr(ipc, "cudaSetDevice")
+                    else nullcontext(),
+                ):
+                    pass
                 return ipc
 
             if exchange_group is None:
@@ -552,10 +556,13 @@ class PCIeWireMxfp8RSAG:
                     self._layout.slab_bytes,
                 ),
             )
-        with torch.inference_mode(False), _device_guard(device_obj):
-            if device_obj.type == "cuda":
-                assert self._ipc is not None
-                self._ipc.cudaSetDevice(_cuda_device_index(device_obj))
+        with (
+            torch.inference_mode(False),
+            _device_guard(device_obj),
+            cuda_runtime_device(device_obj, self._ipc)
+            if self._ipc is not None and hasattr(self._ipc, "cudaSetDevice")
+            else nullcontext(),
+        ):
             shared = PCIeOneshotAllReduce._allocate_shared_buffer(
                 exchange_group,
                 layout.slab_bytes,
@@ -1188,17 +1195,28 @@ class PCIeWireMxfp8RSAG:
         failures: list[tuple[str, Exception]] = []
         closed = self._closed_import_indices()
         if self._ipc is not None:
-            for buffer_index, shared in enumerate(self._owned_buffers):
-                for remote_index, ptr in enumerate(shared.remote_ptrs):
-                    key = (buffer_index, remote_index)
-                    if key in closed:
-                        continue
-                    try:
-                        self._ipc.cudaIpcCloseMemHandle(ptr)
-                    except Exception as exc:
-                        failures.append((f"CUDA IPC import {ptr}", exc))
-                    else:
-                        closed.add(key)
+            has_open_imports = any(
+                (buffer_index, remote_index) not in closed
+                for buffer_index, shared in enumerate(self._owned_buffers)
+                for remote_index, _ in enumerate(shared.remote_ptrs)
+            )
+            if has_open_imports:
+                with (
+                    cuda_runtime_device(self.device, self._ipc)
+                    if hasattr(self._ipc, "cudaSetDevice")
+                    else nullcontext()
+                ):
+                    for buffer_index, shared in enumerate(self._owned_buffers):
+                        for remote_index, ptr in enumerate(shared.remote_ptrs):
+                            key = (buffer_index, remote_index)
+                            if key in closed:
+                                continue
+                            try:
+                                self._ipc.cudaIpcCloseMemHandle(ptr)
+                            except Exception as exc:
+                                failures.append((f"CUDA IPC import {ptr}", exc))
+                            else:
+                                closed.add(key)
         elif any(shared.remote_ptrs for shared in self._owned_buffers):
             failures.append(
                 (
@@ -1221,12 +1239,20 @@ class PCIeWireMxfp8RSAG:
         failures: list[tuple[str, Exception]] = []
         remaining: list[_OwnedSharedBuffer] = []
         if self._ipc is not None:
-            for shared in self._owned_buffers:
-                try:
-                    self._ipc.cudaFree(shared.local_ptr)
-                except Exception as exc:
-                    remaining.append(shared)
-                    failures.append((f"CUDA IPC export {shared.local_ptr}", exc))
+            if self._owned_buffers:
+                with (
+                    cuda_runtime_device(self.device, self._ipc)
+                    if hasattr(self._ipc, "cudaSetDevice")
+                    else nullcontext()
+                ):
+                    for shared in self._owned_buffers:
+                        try:
+                            self._ipc.cudaFree(shared.local_ptr)
+                        except Exception as exc:
+                            remaining.append(shared)
+                            failures.append(
+                                (f"CUDA IPC export {shared.local_ptr}", exc)
+                            )
         elif self._owned_buffers:
             remaining = list(self._owned_buffers)
             failures.append(
