@@ -531,7 +531,7 @@ def test_sm12x_preparation_session_autotune_races_split_wave_factor(tmp_path):
         sess.prepare(
             (
                 tuned_plan.request(
-                    name="sm121_wf_race",
+                    name="sm12x_wf_race",
                     prepare_call=lambda _s: PreparedCall(run=lambda: None),
                     benchmark_call=_bench_call,
                 ),
