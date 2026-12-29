@@ -32,9 +32,10 @@ SINK_LAYOUTS = ("head", "row")
 STAGE_CHOICES = (2, 3, 4)
 SPLIT_WAVE_FACTORS = (1, 2, 3, 4)
 _DEFAULT_SPLIT_WAVE_FACTOR = 2
-_SM121_DEFAULT_SPLIT_WAVE_FACTORS = (1, 2)
+_DEFAULT_EFFORT_SPLIT_WAVE_FACTORS = (1, 2)
 SMEM_HEADROOM_BYTES = 2048
 _SM121_CAPABILITY = (12, 1)
+_SM12X_CAPABILITIES = ((12, 0), (12, 1))
 MSA_BLOCK_TOKENS = 128
 _MAX_INT32 = 2**31 - 1
 _MAX_CUDA_GRID_YZ = 65535
@@ -160,7 +161,7 @@ def _eligible_split_wave_factors(
     if sm_count <= 0:
         return ()
     candidates = (
-        SPLIT_WAVE_FACTORS if _is_sm121(device) else (_DEFAULT_SPLIT_WAVE_FACTOR,)
+        SPLIT_WAVE_FACTORS if _is_sm12x(device) else (_DEFAULT_SPLIT_WAVE_FACTOR,)
     )
     seen: set[tuple[int, int]] = set()
     default_ok, default_slots, default_cap = resolve_split_kv_config(
@@ -312,6 +313,13 @@ def _is_sm121(device: DeviceIdentity | None) -> bool:
     return getattr(identity, "compute_capability", None) == _SM121_CAPABILITY
 
 
+def _is_sm12x(device: DeviceIdentity | None) -> bool:
+    if device is None:
+        return False
+    identity = getattr(device, "identity", device)
+    return getattr(identity, "compute_capability", None) in _SM12X_CAPABILITIES
+
+
 def _device_sm_count(device: DeviceIdentity | None) -> int:
     if device is None:
         return 0
@@ -441,7 +449,7 @@ def _validate_query(query, device):
 def _parameters(query: PagedNVFP4Query, device):
     stage_rows = default_stage_rows(query.head_dim_qk, query.head_dim_vo)
     domain_wfs = (
-        SPLIT_WAVE_FACTORS if _is_sm121(device) else (_DEFAULT_SPLIT_WAVE_FACTOR,)
+        SPLIT_WAVE_FACTORS if _is_sm12x(device) else (_DEFAULT_SPLIT_WAVE_FACTOR,)
     )
     eligible_wfs = _eligible_split_wave_factors(query, device)
     return ParameterSpace.create(
@@ -463,7 +471,7 @@ def _parameters(query: PagedNVFP4Query, device):
         efficiency_predicates=(
             lambda p: (
                 p["split_wave_factor"] is None
-                or p["split_wave_factor"] in _SM121_DEFAULT_SPLIT_WAVE_FACTORS
+                or p["split_wave_factor"] in _DEFAULT_EFFORT_SPLIT_WAVE_FACTORS
             ),
         ),
         autotune_effort=query.autotune_effort,
@@ -486,9 +494,9 @@ def _materialize(query: PagedNVFP4Query, device, choice):
             raise ValueError(
                 f"split_wave_factor must be one of {SPLIT_WAVE_FACTORS}, got {split_wave_factor}"
             )
-        if not _is_sm121(device) and split_wave_factor != _DEFAULT_SPLIT_WAVE_FACTOR:
+        if not _is_sm12x(device) and split_wave_factor != _DEFAULT_SPLIT_WAVE_FACTOR:
             raise ValueError(
-                "non-default split_wave_factor is supported on SM121 devices only"
+                "non-default split_wave_factor is supported on SM120/SM121 devices only"
             )
         eligible, work_slots, partial_rows_capacity = resolve_split_kv_config(
             query, _device_sm_count(device), wave_factor=split_wave_factor
@@ -528,7 +536,7 @@ TUNING = TuningContract(
         Knob(name="split_kv", values=(False, True), binding=ParameterBinding.COMPILE),
         Knob(name="split_wave_factor", values=None, binding=ParameterBinding.RUNTIME),
     ),
-    candidate_contract_version=4,
+    candidate_contract_version=5,
     parameters=_parameters,
     materialize=_materialize,
 )

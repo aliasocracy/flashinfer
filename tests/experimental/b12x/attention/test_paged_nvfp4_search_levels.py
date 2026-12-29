@@ -27,6 +27,7 @@ SM121_GREEN_24 = DeviceIdentity("nvidia", (12, 1), 24, "NVIDIA GB10 GreenCtx 24S
 SM120_188 = DeviceIdentity("nvidia", (12, 0), 188, "Synthetic SM120 188SM")
 SM120_170 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA RTX 5090")
 SM120_84 = DeviceIdentity("nvidia", (12, 0), 84, "NVIDIA RTX 5080")
+SM120_36 = DeviceIdentity("nvidia", (12, 0), 36, "NVIDIA RTX 5060 Ti")
 SM103_148 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
 
 
@@ -54,7 +55,7 @@ def _query(**changes) -> _tuning.PagedNVFP4Query:
 
 
 def test_paged_nvfp4_contract_knobs_and_version():
-    assert _tuning.TUNING.candidate_contract_version == 4
+    assert _tuning.TUNING.candidate_contract_version == 5
     assert [(k.name, k.binding) for k in _tuning.TUNING.knobs] == [
         ("num_stages", ParameterBinding.COMPILE),
         ("split_kv", ParameterBinding.COMPILE),
@@ -70,6 +71,8 @@ def test_paged_nvfp4_contract_knobs_and_version():
         SM121_44,
         SM121_48,
         SM121_GREEN_24,
+        SM120_36,
+        SM120_84,
         SM120_170,
         SM120_188,
         SM103_148,
@@ -164,7 +167,7 @@ def test_paged_nvfp4_default_effort_races_stages_and_split_kv(
             else tuple(
                 wf
                 for wf in all_eligible_wfs
-                if wf in _tuning._SM121_DEFAULT_SPLIT_WAVE_FACTORS
+                if wf in _tuning._DEFAULT_EFFORT_SPLIT_WAVE_FACTORS
             )
         )
         expected_split_extents = {
@@ -188,7 +191,7 @@ def test_paged_nvfp4_default_effort_races_stages_and_split_kv(
                 (c.num_stages, c.split_kv, c.work_slots, c.partial_rows_capacity)
                 for c in selected
             ] == expected_full
-            if not _tuning._is_sm121(device):
+            if not _tuning._is_sm12x(device):
                 assert len(selected) <= 6
 
         for cfg in selected:
