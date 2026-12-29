@@ -47,7 +47,6 @@ def _packed_sequential_kda_decode_kernel(
     stride_indices_column,
     stride_output_token: tl.constexpr,
     stride_output_head: tl.constexpr,
-    MAX_SEQS: tl.constexpr,
     KEY_HEADS: tl.constexpr,
     VALUE_HEADS: tl.constexpr,
     KEY_HEAD_DIM: tl.constexpr,

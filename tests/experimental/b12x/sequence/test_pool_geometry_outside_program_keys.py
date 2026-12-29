@@ -228,4 +228,23 @@ def test_gdn_decode_programs_ignore_the_state_slot_count(
     config = GDN_DECODE.encode_config(
         replace(default, recurrent_block_v=recurrent_block_v)
     )
-    _assert_pool_independent("gdn_decode", _gdn_payload, query, config, expected_count)
+    larger = replace(query, max_state_slots=SLOT_COUNTS[1])
+    wider = replace(query, max_seqs=query.max_seqs + 1, max_tokens=query.max_tokens + 1)
+    different = replace(
+        query,
+        key_heads=query.key_heads * 2,
+        value_heads=query.value_heads * 2,
+        kda_strides=None,
+    )
+    small, large, wide, diff = _program_keys(
+        [
+            ("gdn_decode", _gdn_payload(query), config),
+            ("gdn_decode", _gdn_payload(larger), config),
+            ("gdn_decode", _gdn_payload(wider), config),
+            ("gdn_decode", _gdn_payload(different), config),
+        ]
+    )
+    assert len(small) == expected_count
+    assert small == large
+    assert small == wide
+    assert small != diff

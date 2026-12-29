@@ -224,6 +224,15 @@ def _metadata_binding(query, layout):
     return cls(_state=layout, scratch=scratch, **data)
 
 
+def _compile_query_payload(query: GdnQuery) -> FrozenMapping:
+    """Canonicalize capacity fields that do not affect compiled GDN/KDA kernels."""
+    payload = query.to_dict()
+    payload["max_tokens"] = 1
+    payload["max_seqs"] = 1
+    payload["max_state_slots"] = 1
+    return FrozenMapping(payload)
+
+
 def _gdn_decode_pdl_context_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
     from ._cute_kernels import _pdl_enabled
@@ -280,7 +289,6 @@ def compile_decode(query_payload, config_payload, ordinal):
                 stride_indices_column=b.state_indices.stride(1),
                 stride_output_token=b.output.stride(0),
                 stride_output_head=b.output.stride(1),
-                MAX_SEQS=caps.max_seqs,
                 KEY_HEADS=caps.key_heads,
                 VALUE_HEADS=caps.value_heads,
                 KEY_HEAD_DIM=128,
@@ -300,7 +308,6 @@ def compile_decode(query_payload, config_payload, ordinal):
             recurrent = _compile(b, use_pdl=use_pdl)[1]
             norm = _compile_norm_tensors(
                 device_index=ordinal,
-                max_tokens=caps.max_tokens,
                 value_heads=caps.value_heads,
                 gate_activation=caps.gate_activation,
                 norm_weight_dtype=b.norm_weight.dtype,
@@ -556,7 +563,6 @@ class _GdnState:
                 stride_r,
                 stride_c,
                 *q.kda_strides[9:],
-                q.max_seqs,
                 q.key_heads,
                 q.value_heads,
                 128,
@@ -618,18 +624,21 @@ def plan(
         raise TypeError("plan requires GDN Caps")
     invocation = FrozenMapping(invocation)
     query = _query_from_caps(caps, invocation)
+    compile_payload = _compile_query_payload(query)
 
     def compile_jobs(config, device):
+        del device
         return (
             CompileJob.create(
                 "b12x.sequence.gdn_decode._preparation:compile_decode",
-                query.to_dict(),
-                TUNING.encode_config(config),
+                compile_payload,
+                FrozenMapping(TUNING.encode_config(config)),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def memory(config, device):
+        del device
         return MemoryRequirements(
             scratch=_scratch_layout(caps, config=config).scratch_specs()
         )
@@ -637,7 +646,9 @@ def plan(
     def materialize(selection, device):
         config = selection.config
         programs = compile_decode(
-            query.to_dict(), TUNING.encode_config(config), device.ordinal
+            compile_payload,
+            FrozenMapping(TUNING.encode_config(config)),
+            device.ordinal,
         )
         load_programs(programs)
         return _GdnState(query, _scratch_layout(caps, config=config), **programs)

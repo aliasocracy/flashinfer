@@ -131,22 +131,17 @@ class _GatedRmsNormKernel:
     def __init__(
         self,
         *,
-        max_tokens: int,
         value_heads: int,
         sigmoid_gate: bool,
         norm_weight_type: type[cutlass.Numeric],
         norm_fp32: bool,
         use_pdl: bool = False,
     ) -> None:
-        self.max_tokens = int(max_tokens)
         self.value_heads = int(value_heads)
         self.sigmoid_gate = bool(sigmoid_gate)
         self.norm_weight_type = norm_weight_type
         self.norm_fp32 = bool(norm_fp32)
         self.use_pdl = bool(use_pdl)
-        total_rows = self.max_tokens * self.value_heads
-        natural_grid = (total_rows + _NORM_WARPS_PER_CTA - 1) // _NORM_WARPS_PER_CTA
-        self.grid_ctas = max(1, min(_NORM_MAX_CTAS, natural_grid))
 
     @cute.jit
     def __call__(
@@ -161,6 +156,7 @@ class _GatedRmsNormKernel:
         z_token_stride: Int64,
         z_head_stride: Int64,
         eps: Float32,
+        grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -175,7 +171,7 @@ class _GatedRmsNormKernel:
             z_head_stride,
             eps,
         ).launch(
-            grid=(self.grid_ctas, 1, 1),
+            grid=(grid_ctas, 1, 1),
             block=(_NORM_THREADS, 1, 1),
             stream=stream,
             use_pdl=self.use_pdl,
@@ -374,7 +370,6 @@ class _PackedRecurrentQwenKernel:
     def __init__(
         self,
         *,
-        max_seqs: int,
         state_index_columns: int,
         key_heads: int,
         value_heads: int,
@@ -383,7 +378,6 @@ class _PackedRecurrentQwenKernel:
         state_type: type[cutlass.Numeric],
         use_pdl: bool = False,
     ) -> None:
-        self.max_seqs = int(max_seqs)
         self.state_index_columns = int(state_index_columns)
         self.key_heads = int(key_heads)
         self.value_heads = int(value_heads)
@@ -392,10 +386,6 @@ class _PackedRecurrentQwenKernel:
             raise ValueError(
                 "CuTe Qwen GDN requires one, two, or three value heads per key head"
             )
-        self.work_ctas = min(
-            _MAX_WORK_CTAS,
-            self.max_seqs * self.value_heads * (_VALUE_DIM // _VALUE_ROWS_PER_CTA),
-        )
         self.packed_qkv_width = (
             2 * self.key_heads * _KEY_DIM + self.value_heads * _VALUE_DIM
         )
@@ -427,6 +417,8 @@ class _PackedRecurrentQwenKernel:
         state_index_request_stride: Int64,
         state_index_column_stride: Int64,
         scale: Float32,
+        max_seqs: Int32,
+        work_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -449,11 +441,12 @@ class _PackedRecurrentQwenKernel:
             state_index_request_stride,
             state_index_column_stride,
             scale,
+            max_seqs,
         ).launch(
             # Stage 1 is the PDL producer (signals griddepcontrol_launch_dependents
             # for Stage 2); intentionally omit use_pdl=True here because Stage 1 has
             # no griddepcontrol_wait() and must not overlap with upstream kernels.
-            grid=(self.work_ctas, 1, 1),
+            grid=(work_ctas, 1, 1),
             block=(_THREADS, 1, 1),
             stream=stream,
         )
@@ -1162,10 +1155,13 @@ class _PackedRecurrentQwenKernel:
         state_index_request_stride: Int64,
         state_index_column_stride: Int64,
         scale: Float32,
+        max_seqs: Int32,
     ):
         work_block, _, _ = cute.arch.block_idx()
         lane, _, _ = cute.arch.thread_idx()
+        work_ctas, _, _ = cute.arch.grid_dim()
         work_block = Int32(work_block)
+        work_ctas = Int32(work_ctas)
 
         state_base_ptr = Int64(recurrent_state.toint())
         if cutlass.const_expr(self.state_type is BFloat16):
@@ -1182,22 +1178,15 @@ class _PackedRecurrentQwenKernel:
         )
 
         live_seqs = num_seqs[Int32(0)].to(Int32)
-        bounded_seqs = cutlass.max(
-            Int32(0), cutlass.min(live_seqs, Int32(self.max_seqs))
-        )
+        bounded_seqs = cutlass.max(Int32(0), cutlass.min(live_seqs, max_seqs))
         value_tiles = Int32(_VALUE_DIM // _VALUE_ROWS_PER_CTA)
         total_work = bounded_seqs * Int32(self.value_heads) * value_tiles
-        work_iterations = cutlass.max(
-            Int32(0),
-            (total_work - work_block + Int32(self.work_ctas - 1))
-            // Int32(self.work_ctas),
-        )
-        for work_iteration in cutlass.range(work_iterations, unroll=1):
+        work = work_block
+        while work < total_work:
             # Warp 0 and thread 0 rewrite the shared q/k, decay and beta for
             # subsequent work items; wait until every warp is done with the last one.
-            if work_iteration > Int32(0):
+            if work > work_block:
                 cute.arch.sync_threads()
-            work = work_block + work_iteration * Int32(self.work_ctas)
             value_tile = work % value_tiles
             request_value_head = work // value_tiles
             value_head = request_value_head % Int32(self.value_heads)
@@ -1510,6 +1499,7 @@ class _PackedRecurrentQwenKernel:
                             mixed_base_ptr,
                             mixed_aligned,
                         )
+            work += work_ctas
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -1533,7 +1523,6 @@ def _binding_key(
     )
     return (
         binding.output.device.index,
-        caps.max_seqs,
         caps.state_index_columns,
         caps.key_heads,
         caps.value_heads,
@@ -1559,15 +1548,15 @@ def _compile(
         return key, cached
 
     caps = binding._state.caps
+    value_heads = int(caps.value_heads)
     state_type = _numeric_type(binding.recurrent_state.dtype)
     index_type = _numeric_type(binding.state_indices.dtype)
     a_log_type = _numeric_type(binding.A_log.dtype)
     dt_bias_type = _numeric_type(binding.dt_bias.dtype)
     kernel = _PackedRecurrentQwenKernel(
-        max_seqs=caps.max_seqs,
         state_index_columns=caps.state_index_columns,
         key_heads=caps.key_heads,
-        value_heads=caps.value_heads,
+        value_heads=value_heads,
         qk_l2norm=caps.qk_l2norm,
         null_state_index=caps.null_state_index,
         state_type=state_type,
@@ -1600,10 +1589,12 @@ def _compile(
         Int64(1),
         Int64(1),
         Float32(1.0),
+        Int32(1),
+        Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "sequence.gdn_decode.packed_recurrent_qwen",
-            4,
+            5,
             key[1:],
         ),
     )
@@ -1622,6 +1613,16 @@ def _compile(
         output,
         scale,
     ) -> None:
+        max_seqs = int(state_indices.shape[0])
+        if max_seqs == 0:
+            return
+        work_ctas = max(
+            1,
+            min(
+                _MAX_WORK_CTAS,
+                max_seqs * value_heads * (_VALUE_DIM // _VALUE_ROWS_PER_CTA),
+            ),
+        )
         raw(
             _pointer(mixed_qkv, BFloat16),
             _pointer(a, BFloat16),
@@ -1642,6 +1643,8 @@ def _compile(
             int(state_indices.stride(0)),
             int(state_indices.stride(1)),
             float(scale),
+            max_seqs,
+            work_ctas,
             current_cuda_stream(),
         )
 
@@ -1703,16 +1706,16 @@ def run_packed_recurrent_qwen(
 def _norm_tensor_key(
     *,
     device_index: int | None,
-    max_tokens: int,
     value_heads: int,
     gate_activation: str,
     norm_weight_dtype: torch.dtype,
     norm_fp32: bool,
     use_pdl: bool,
+    max_tokens: int | None = None,
 ) -> tuple[object, ...]:
+    del max_tokens
     return (
         device_index,
-        int(max_tokens),
         int(value_heads),
         gate_activation,
         norm_weight_dtype,
@@ -1727,7 +1730,6 @@ def _norm_key(
     caps = binding._state.caps
     return _norm_tensor_key(
         device_index=binding.output.device.index,
-        max_tokens=caps.max_tokens,
         value_heads=caps.value_heads,
         gate_activation=caps.gate_activation,
         norm_weight_dtype=binding.norm_weight.dtype,
@@ -1739,16 +1741,17 @@ def _norm_key(
 def _compile_norm_tensors(
     *,
     device_index: int | None,
-    max_tokens: int,
     value_heads: int,
     gate_activation: str,
     norm_weight_dtype: torch.dtype,
     norm_fp32: bool,
     use_pdl: bool,
+    max_tokens: int | None = None,
 ) -> tuple[tuple[object, ...], Callable[..., None]]:
+    del max_tokens
+    value_heads = int(value_heads)
     key = _norm_tensor_key(
         device_index=device_index,
-        max_tokens=max_tokens,
         value_heads=value_heads,
         gate_activation=gate_activation,
         norm_weight_dtype=norm_weight_dtype,
@@ -1760,7 +1763,6 @@ def _compile_norm_tensors(
         return key, cached
     norm_weight_type = _numeric_type(norm_weight_dtype)
     kernel = _GatedRmsNormKernel(
-        max_tokens=max_tokens,
         value_heads=value_heads,
         sigmoid_gate=gate_activation == "sigmoid",
         norm_weight_type=norm_weight_type,
@@ -1780,9 +1782,10 @@ def _compile_norm_tensors(
         Int64(1),
         Int64(1),
         Float32(1.0e-6),
+        Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.gdn_decode.gated_rmsnorm", 3, key[1:]
+            "sequence.gdn_decode.gated_rmsnorm", 4, key[1:]
         ),
     )
 
@@ -1798,19 +1801,24 @@ def _compile_norm_tensors(
             raise ValueError(
                 "GDN gated RMSNorm requires unit inner stride for output, z, and norm_weight"
             )
-        if output.shape[0] == 0:
+        token_capacity = int(output.shape[0])
+        if token_capacity == 0:
             return
+        total_rows = token_capacity * value_heads
+        natural_grid = (total_rows + _NORM_WARPS_PER_CTA - 1) // _NORM_WARPS_PER_CTA
+        grid_ctas = max(1, min(_NORM_MAX_CTAS, natural_grid))
         raw(
             _pointer(output, BFloat16),
             _pointer(z, BFloat16),
             _pointer(norm_weight, norm_weight_type),
             _pointer(num_tokens, Int32),
-            int(output.shape[0]),
+            token_capacity,
             int(output.stride(0)),
             int(output.stride(1)),
             int(z.stride(0)),
             int(z.stride(1)),
             float(eps),
+            grid_ctas,
             current_cuda_stream(),
         )
 
@@ -1830,7 +1838,6 @@ def _compile_norm(
     caps = binding._state.caps
     _, tensor_launch = _compile_norm_tensors(
         device_index=binding.output.device.index,
-        max_tokens=caps.max_tokens,
         value_heads=caps.value_heads,
         gate_activation=caps.gate_activation,
         norm_weight_dtype=binding.norm_weight.dtype,
