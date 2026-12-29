@@ -32,6 +32,15 @@ typedef struct {
 #endif
 } bounce_ring_t;
 
+static bool bounce_save_cuda_device(int* previous) {
+  *previous = -1;
+  return cudaGetDevice(previous) == cudaSuccess;
+}
+
+static void bounce_restore_cuda_device(bool had_previous, int previous, int target) {
+  if (had_previous && previous != target) (void)cudaSetDevice(previous);
+}
+
 static void bounce_release(bounce_ring_t* ring) {
   if (!ring) return;
   if (ring->copier_started) {
@@ -44,20 +53,28 @@ static void bounce_release(bounce_ring_t* ring) {
 #ifdef B12X_HAVE_LIBURING
   if (ring->ring_ready) io_uring_queue_exit(&ring->ring);
 #endif
-  int previous = ring->device;
-  cudaGetDevice(&previous);
-  cudaSetDevice(ring->device);
-  if (ring->stream) {
-    cudaStreamSynchronize(ring->stream);
-    cudaStreamDestroy(ring->stream);
+  bool has_cuda = ring->stream != NULL || (ring->registered && !ring->unsafe);
+  if (has_cuda) {
+    int previous = -1;
+    bool had_previous = bounce_save_cuda_device(&previous);
+    (void)cudaSetDevice(ring->device);
+    if (ring->stream) {
+      cudaStreamSynchronize(ring->stream);
+      cudaStreamDestroy(ring->stream);
+      ring->stream = NULL;
+    }
+    if (!ring->unsafe && ring->registered) {
+      cudaHostUnregister(ring->buffers);
+      ring->registered = false;
+    }
+    bounce_restore_cuda_device(had_previous, previous, ring->device);
   }
-  /* Never unregister or return DMA target buffers to the allocator if
-     in-flight READ_FIXED completion could not be proven. */
+  /* Never return DMA target buffers to the allocator if in-flight READ_FIXED
+     completion could not be proven. */
   if (!ring->unsafe) {
-    if (ring->registered) cudaHostUnregister(ring->buffers);
     free(ring->buffers);
+    ring->buffers = NULL;
   }
-  cudaSetDevice(previous);
   pthread_cond_destroy(&ring->ready);
   pthread_cond_destroy(&ring->available);
   pthread_cond_destroy(&ring->drained);

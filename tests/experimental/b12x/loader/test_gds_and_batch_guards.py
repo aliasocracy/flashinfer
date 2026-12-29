@@ -196,6 +196,9 @@ static __thread int g_set_device_history[64];
 static int g_fail_malloc_at = -1;
 static int g_malloc_calls = 0;
 static int g_cuda_free_calls = 0;
+static int g_host_unregister_calls = 0;
+static int g_stream_destroy_calls = 0;
+static size_t g_func_param_count = 4;
 static int g_stream_sync_sleep_us = 0;
 static int g_stream_sync_rc = cudaSuccess;
 
@@ -207,6 +210,8 @@ static void cuda_stub_reset(int initial_device) {
   g_fail_malloc_at = -1;
   g_malloc_calls = 0;
   g_cuda_free_calls = 0;
+  g_host_unregister_calls = 0;
+  g_stream_destroy_calls = 0;
   g_stream_sync_sleep_us = 0;
   g_stream_sync_rc = cudaSuccess;
 }
@@ -253,7 +258,11 @@ static inline cudaError_t cudaFreeHost(void* ptr) {
 static inline cudaError_t cudaHostRegister(void* p, size_t n, unsigned f) {
   (void)p; (void)n; (void)f; return cudaSuccess;
 }
-static inline cudaError_t cudaHostUnregister(void* p) { (void)p; return cudaSuccess; }
+static inline cudaError_t cudaHostUnregister(void* p) {
+  (void)p;
+  __sync_fetch_and_add(&g_host_unregister_calls, 1);
+  return cudaSuccess;
+}
 static inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned f) {
   (void)f; *s = (cudaStream_t)(uintptr_t)0x10; return cudaSuccess;
 }
@@ -262,7 +271,11 @@ static inline cudaError_t cudaStreamSynchronize(cudaStream_t s) {
   if (g_stream_sync_sleep_us > 0) usleep((useconds_t)g_stream_sync_sleep_us);
   return g_stream_sync_rc;
 }
-static inline cudaError_t cudaStreamDestroy(cudaStream_t s) { (void)s; return cudaSuccess; }
+static inline cudaError_t cudaStreamDestroy(cudaStream_t s) {
+  (void)s;
+  __sync_fetch_and_add(&g_stream_destroy_calls, 1);
+  return cudaSuccess;
+}
 static inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned f) {
   (void)f; *e = (cudaEvent_t)(uintptr_t)0x20; return cudaSuccess;
 }
@@ -311,7 +324,7 @@ static inline cudaError_t cudaIpcOpenMemHandle(void** p, cudaIpcMemHandle_t h, u
 static inline cudaError_t cudaIpcCloseMemHandle(void* p) { (void)p; return cudaSuccess; }
 static inline CUresult cuFuncGetParamInfo(CUfunction fn, size_t idx, size_t* off, size_t* sz) {
   (void)fn;
-  if (idx >= 4) return CUDA_ERROR_INVALID_VALUE;
+  if (idx >= g_func_param_count) return CUDA_ERROR_INVALID_VALUE;
   *off = idx * sizeof(void*);
   *sz = sizeof(void*);
   return CUDA_SUCCESS;
@@ -491,6 +504,13 @@ static int g_parse_args_fn(PyObject* args, const char* fmt, va_list ap) {
   if (strcmp(fmt, "iIKK") == 0) {
     *va_arg(ap, int*) = g_args.i0;
     *va_arg(ap, unsigned*) = g_args.u0;
+    *va_arg(ap, unsigned long long*) = g_args.ull0;
+    *va_arg(ap, unsigned long long*) = g_args.ull1;
+    return 1;
+  }
+  if (strcmp(fmt, "iiKK") == 0) {
+    *va_arg(ap, int*) = g_args.i0;
+    *va_arg(ap, int*) = g_args.i1;
     *va_arg(ap, unsigned long long*) = g_args.ull0;
     *va_arg(ap, unsigned long long*) = g_args.ull1;
     return 1;
@@ -795,11 +815,115 @@ static void test_gds_owner_concurrent_close_serialization(void) {
   free(cap_fail);
 }
 
+static void test_gds_checkpoint_device_restore_and_locking(void) {
+  /* 1. checkpoint_create on device 1 restores caller device 0 (success & failure). */
+  g_func_param_count = 6;
+  cuda_stub_reset(0);
+  g_buf_deregister_calls = 0;
+  g_args.i0 = 1;
+  g_args.i1 = 2;
+  g_args.ull0 = 0x1000;
+  g_args.ull1 = 0x2000;
+  PyObject* cap = checkpoint_create(NULL, NULL);
+  assert(cap != NULL);
+  assert(g_current_device == 0);
+  assert(g_set_device_calls == 2);
+  assert(g_set_device_history[0] == 1);
+  assert(g_set_device_history[1] == 0);
+
+  checkpoint_executor_t* e = PyCapsule_GetPointer(cap, CHECKPOINT_CAPSULE);
+  assert(e != NULL);
+  assert(e->count == 2);
+
+  /* While stopping is set under mutex, checkpoint_execute rejects cleanly. */
+  pthread_mutex_lock(&e->mutex);
+  e->stopping = true;
+  pthread_mutex_unlock(&e->mutex);
+  char dummy_rec = 0;
+  g_args.cap = cap;
+  g_args.buf0 = (Py_buffer){&dummy_rec, 0, NULL};
+  g_args.ull0 = 0;
+  assert(checkpoint_execute(NULL, NULL) == NULL);
+  pthread_mutex_lock(&e->mutex);
+  e->stopping = false;
+  pthread_mutex_unlock(&e->mutex);
+
+  /* checkpoint_release binds device 1, frees resources, zeroes fields, and restores device 0. */
+  cuda_stub_reset(0);
+  g_buf_deregister_calls = 0;
+  checkpoint_release(e);
+  assert(e->closed);
+  assert(e->stopping);
+  assert(e->count == 2);
+  assert(e->files == NULL);
+  assert(e->file_count == 0);
+  assert(e->workers[0].stream == NULL);
+  assert(e->workers[0].allocation == NULL);
+  assert(!e->workers[0].registered);
+  assert(g_cuda_free_calls == 2);
+  assert(g_buf_deregister_calls == 2);
+  assert(g_stream_destroy_calls == 2);
+  assert(g_current_device == 0);
+  assert(g_set_device_calls == 2);
+  assert(g_set_device_history[0] == 1);
+  assert(g_set_device_history[1] == 0);
+
+  /* Repeated checkpoint_release is an idempotent no-op (no double-free / no CUDA call). */
+  cuda_stub_reset(0);
+  checkpoint_release(e);
+  assert(g_cuda_free_calls == 0);
+  assert(g_set_device_calls == 0);
+
+  checkpoint_delete(cap);
+  free(cap);
+
+  /* 2. When cudaGetDevice fails, checkpoint_create succeeds on device 1 without
+   *    restoring garbage, and checkpoint_release does NOT restore garbage either. */
+  cuda_stub_reset(0);
+  g_get_device_rc = cudaErrorInitializationError;
+  g_args.i0 = 1;
+  g_args.i1 = 1;
+  g_args.ull0 = 0x1000;
+  g_args.ull1 = 0x2000;
+  PyObject* cap_noget = checkpoint_create(NULL, NULL);
+  assert(cap_noget != NULL);
+  assert(g_set_device_calls == 1);
+  assert(g_set_device_history[0] == 1);
+
+  checkpoint_executor_t* en = PyCapsule_GetPointer(cap_noget, CHECKPOINT_CAPSULE);
+  cuda_stub_reset(0);
+  g_get_device_rc = cudaErrorInitializationError;
+  checkpoint_release(en);
+  assert(en->closed);
+  assert(g_set_device_calls == 1);
+  assert(g_set_device_history[0] == 1);
+  checkpoint_delete(cap_noget);
+  free(cap_noget);
+
+  /* 3. checkpoint_release with no CUDA allocations/streams/files skips cudaSetDevice. */
+  checkpoint_executor_t* empty_e = calloc(1, sizeof(*empty_e));
+  assert(empty_e != NULL);
+  empty_e->device = 1;
+  pthread_mutex_init(&empty_e->mutex, NULL);
+  pthread_cond_init(&empty_e->ready, NULL);
+  pthread_cond_init(&empty_e->done, NULL);
+  cuda_stub_reset(0);
+  checkpoint_release(empty_e);
+  assert(empty_e->closed);
+  assert(g_set_device_calls == 0);
+  pthread_mutex_destroy(&empty_e->mutex);
+  pthread_cond_destroy(&empty_e->ready);
+  pthread_cond_destroy(&empty_e->done);
+  free(empty_e);
+  g_func_param_count = 4;
+}
+
 int main(void) {
   (void)PyInit__b12x_gds_reader;
   test_gds_reader_device_restore_and_locking();
   test_gds_owner_device_restore_and_close_toctou();
   test_gds_owner_concurrent_close_serialization();
+  test_gds_checkpoint_device_restore_and_locking();
   return 0;
 }
 """
@@ -898,6 +1022,107 @@ int main(void) {
   pthread_mutex_destroy(&exec->mutex);
   free(exec);
   free(cap);
+
+  /* 1. bounce_release on a ring with no CUDA resources (e.g. failed posix_memalign /
+   *    io_uring_queue_init) must NOT touch CUDA or clobber caller's active device. */
+  bounce_ring_t* ring_nocuda = calloc(1, sizeof(*ring_nocuda));
+  assert(ring_nocuda != NULL);
+  ring_nocuda->device = 1;
+  ring_nocuda->buffers = calloc(1, 64);
+  pthread_mutex_init(&ring_nocuda->mutex, NULL);
+  pthread_cond_init(&ring_nocuda->ready, NULL);
+  pthread_cond_init(&ring_nocuda->available, NULL);
+  pthread_cond_init(&ring_nocuda->drained, NULL);
+  cuda_stub_reset(0);
+  bounce_release(ring_nocuda);
+  assert(g_set_device_calls == 0);
+  assert(g_host_unregister_calls == 0);
+  assert(g_stream_destroy_calls == 0);
+  assert(g_current_device == 0);
+
+  /* 2. bounce_release with stream + registered buffer binds ring->device, releases
+   *    both, and restores caller device 0. */
+  bounce_ring_t* ring_cuda = calloc(1, sizeof(*ring_cuda));
+  assert(ring_cuda != NULL);
+  ring_cuda->device = 1;
+  ring_cuda->buffers = calloc(1, 64);
+  ring_cuda->stream = (cudaStream_t)(uintptr_t)0x10;
+  ring_cuda->registered = true;
+  pthread_mutex_init(&ring_cuda->mutex, NULL);
+  pthread_cond_init(&ring_cuda->ready, NULL);
+  pthread_cond_init(&ring_cuda->available, NULL);
+  pthread_cond_init(&ring_cuda->drained, NULL);
+  cuda_stub_reset(0);
+  bounce_release(ring_cuda);
+  assert(g_set_device_calls == 2);
+  assert(g_set_device_history[0] == 1);
+  assert(g_set_device_history[1] == 0);
+  assert(g_host_unregister_calls == 1);
+  assert(g_stream_destroy_calls == 1);
+  assert(g_current_device == 0);
+
+  /* 3. bounce_release when cudaGetDevice fails must NOT restore garbage device. */
+  bounce_ring_t* ring_noget = calloc(1, sizeof(*ring_noget));
+  assert(ring_noget != NULL);
+  ring_noget->device = 1;
+  ring_noget->buffers = calloc(1, 64);
+  ring_noget->stream = (cudaStream_t)(uintptr_t)0x10;
+  ring_noget->registered = true;
+  pthread_mutex_init(&ring_noget->mutex, NULL);
+  pthread_cond_init(&ring_noget->ready, NULL);
+  pthread_cond_init(&ring_noget->available, NULL);
+  pthread_cond_init(&ring_noget->drained, NULL);
+  cuda_stub_reset(0);
+  g_get_device_rc = cudaErrorInitializationError;
+  bounce_release(ring_noget);
+  assert(g_set_device_calls == 1);
+  assert(g_set_device_history[0] == 1);
+  assert(g_host_unregister_calls == 1);
+  assert(g_stream_destroy_calls == 1);
+
+  /* 4. bounce_release with ring->unsafe retains DMA buffers (no cudaHostUnregister,
+   *    no free) while still destroying stream with safe device restore; when stream
+   *    is NULL under unsafe, CUDA is not touched at all. */
+  char* retained_buf = calloc(1, 64);
+  assert(retained_buf != NULL);
+  bounce_ring_t* ring_unsafe = calloc(1, sizeof(*ring_unsafe));
+  assert(ring_unsafe != NULL);
+  ring_unsafe->device = 1;
+  ring_unsafe->buffers = retained_buf;
+  ring_unsafe->stream = (cudaStream_t)(uintptr_t)0x10;
+  ring_unsafe->registered = true;
+  ring_unsafe->unsafe = true;
+  pthread_mutex_init(&ring_unsafe->mutex, NULL);
+  pthread_cond_init(&ring_unsafe->ready, NULL);
+  pthread_cond_init(&ring_unsafe->available, NULL);
+  pthread_cond_init(&ring_unsafe->drained, NULL);
+  cuda_stub_reset(0);
+  bounce_release(ring_unsafe);
+  assert(g_set_device_calls == 2);
+  assert(g_set_device_history[0] == 1);
+  assert(g_set_device_history[1] == 0);
+  assert(g_stream_destroy_calls == 1);
+  assert(g_host_unregister_calls == 0);
+  free(retained_buf);
+
+  char* retained_buf2 = calloc(1, 64);
+  assert(retained_buf2 != NULL);
+  bounce_ring_t* ring_unsafe_nostream = calloc(1, sizeof(*ring_unsafe_nostream));
+  assert(ring_unsafe_nostream != NULL);
+  ring_unsafe_nostream->device = 1;
+  ring_unsafe_nostream->buffers = retained_buf2;
+  ring_unsafe_nostream->registered = true;
+  ring_unsafe_nostream->unsafe = true;
+  pthread_mutex_init(&ring_unsafe_nostream->mutex, NULL);
+  pthread_cond_init(&ring_unsafe_nostream->ready, NULL);
+  pthread_cond_init(&ring_unsafe_nostream->available, NULL);
+  pthread_cond_init(&ring_unsafe_nostream->drained, NULL);
+  cuda_stub_reset(0);
+  bounce_release(ring_unsafe_nostream);
+  assert(g_set_device_calls == 0);
+  assert(g_host_unregister_calls == 0);
+  assert(g_stream_destroy_calls == 0);
+  free(retained_buf2);
   return 0;
 }
 """
