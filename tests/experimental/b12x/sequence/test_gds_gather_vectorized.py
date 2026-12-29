@@ -72,7 +72,12 @@ def test_sequence_gds_gather_emits_vectorized_evict_first_ptx_and_clean_abi() ->
     assert stats["st_evict_hint"] == 0
 
 
+@pytest.mark.parametrize(
+    "bad_ptr",
+    ["arena", "descriptors", "weight", "scale"],
+)
 def test_gds_rows_rejects_unaligned_base_pointers_and_rolls_back(
+    bad_ptr: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """GdsRows.__init__ rejects non-16-byte-aligned arena/descriptor/plane pointers."""
@@ -83,14 +88,17 @@ def test_gds_rows_rejects_unaligned_base_pointers_and_rolls_back(
     from b12x.sequence._shared import _gds, disk_table
 
     closed: list[object] = []
+    arena_ptr = 16392 if bad_ptr == "arena" else 16384
+    desc_ptr = 32776 if bad_ptr == "descriptors" else 32768
+    weight_ptr = 4104 if bad_ptr == "weight" else 4096
+    scale_ptr = 8200 if bad_ptr == "scale" else 8192
 
     class _FakeNative:
         def create(self, *args):
             return "reader"
 
         def info(self, reader):
-            # Misaligned arena address (8 mod 16).
-            return (16392, 32768, 1024, 16, 2)
+            return (arena_ptr, desc_ptr, 1024, 16, 2)
 
         def configure_gather(self, *args):
             raise AssertionError("configure_gather must not run on unaligned buffers")
@@ -113,6 +121,8 @@ def test_gds_rows_rejects_unaligned_base_pointers_and_rolls_back(
         ),
     )
 
+    alloc_ptrs = iter((weight_ptr, scale_ptr))
+
     monkeypatch.setattr(_gds_native, "load", lambda: _FakeNative())
     monkeypatch.setattr(_gds, "compile_gather", lambda ordinal: fake_program)
     monkeypatch.setattr(
@@ -123,7 +133,7 @@ def test_gds_rows_rejects_unaligned_base_pointers_and_rolls_back(
     monkeypatch.setattr(
         torch,
         "empty",
-        lambda shape, **kw: SimpleNamespace(data_ptr=lambda: 4096),
+        lambda shape, **kw: SimpleNamespace(data_ptr=lambda p=next(alloc_ptrs): p),
     )
 
     cache = SimpleNamespace(
@@ -221,18 +231,22 @@ def test_compile_gather_aligned_unaligned_parity_cudagraph_and_sass_cuda() -> No
     # separated by untouched sentinel guard bytes.
     descriptors = torch.tensor(
         [
-            [0, 16, 8192, 0],  # aligned-16 multi-iteration (2x4096 B), plane 0
+            [0, 16, 4096, 0],  # aligned-16 max PLE_BLOCK (4096 B), plane 0
+            [4112, 4128, 320, 0],  # Qwen3.8 PLE BF16 weight row (320 B), plane 0
+            [4448, 4464, 256, 0],  # Engram FP8 weight row (256 B), plane 0
+            [4720, 4736, 160, 0],  # Qwen3.8 PLE FP8 weight row (160 B), plane 0
+            [4896, 4912, 80, 0],  # Qwen3.8 PLE NVFP4 weight row (80 B), plane 0
             [8208, 8224, 4112, 0],  # aligned-16 partial second iteration, plane 0
-            [12352, 12368, 64, 0],  # aligned-16 small fragment, plane 0
             [12433, 12448, 256, 0],  # unaligned source offset, plane 0
             [12704, 12707, 128, 0],  # unaligned dest offset, plane 0
             [12848, 12864, 73, 0],  # unaligned length, plane 0
             [12944, 12960, 0, 0],  # zero-length no-op, plane 0
             [16384, 32, 2048, 1],  # aligned-16 multi-vector, plane 1 (scales)
             [18432, 2112, 16, 1],  # aligned-16 minimal 16 B, plane 1
-            [18456, 2144, 24, 1],  # 8-mod-16 source & length fallback, plane 1
-            [18480, 2177, 19, 1],  # unaligned dest & length fallback, plane 1
-            [18512, 2208, 0, 1],  # zero-length no-op, plane 1
+            [18456, 2144, 8, 1],  # Engram 8 B scale row (byte fallback), plane 1
+            [18480, 2160, 10, 1],  # Qwen3.8 PLE 10 B scale row (byte fallback), plane 1
+            [18512, 2177, 19, 1],  # unaligned dest & length fallback, plane 1
+            [18544, 2208, 0, 1],  # zero-length no-op, plane 1
         ],
         dtype=torch.int64,
         device=device,

@@ -19,9 +19,8 @@ def _gather(arena, descriptors, weights, scales, BLOCK: tl.constexpr):
     Caller contract: ``arena``, ``descriptors``, ``weights``, and ``scales`` are
     16-byte aligned (matching ``_Pointer.data_ptr() == 16``). Fragments whose
     byte offsets and length are 16-byte aligned take the vectorized 128-bit
-    ``uint32x4`` path; arbitrary unaligned fragments fall back to byte copies.
-    All reads from the transient GDS bounce ``arena`` stream with ``evict_first``
-    while destination plane stores remain write-back.
+    ``uint32x4`` path with ``evict_first`` arena loads and write-back stores;
+    arbitrary unaligned fragments fall back to byte copies.
     """
     fragment = tl.program_id(0).to(tl.int64)
     source = tl.load(descriptors + fragment * 4)
@@ -51,9 +50,7 @@ def _gather(arena, descriptors, weights, scales, BLOCK: tl.constexpr):
         for start in range(0, length, BLOCK):
             col = start + tl.arange(0, BLOCK).to(tl.int64)
             valid = col < length
-            data = tl.load(
-                arena + source + col, valid, 0, eviction_policy="evict_first"
-            )
+            data = tl.load(arena + source + col, valid, 0)
             tl.store(dst_bytes + dest + col, data, valid)
 
 
