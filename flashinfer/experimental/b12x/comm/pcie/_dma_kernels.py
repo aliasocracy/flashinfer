@@ -45,7 +45,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.packed import pack_f32x2_to_half2
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    get_active_sm_count,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import ld_relaxed_sys_global_v4_u32
@@ -1814,6 +1818,14 @@ def _grid_for_packs(packs: int, *, max_grid: int = _MAX_GRID) -> int:
     return max(1, min(int(max_grid), (int(packs) + _THREADS - 1) // _THREADS))
 
 
+def _add3_max_grid() -> int:
+    try:
+        sms = int(get_active_sm_count())
+    except (AssertionError, RuntimeError):
+        return _ADD3_MAX_GRID
+    return max(1, min(_ADD3_MAX_GRID, sms))
+
+
 def _grid_for_quant_blocks(blocks: int) -> int:
     return max(
         1,
@@ -2144,7 +2156,7 @@ class DmaKernels:
             _ptr(dtype, b_ptr, 16),
             _ptr(dtype, c_ptr, 16),
             packs,
-            _grid_for_packs(packs, max_grid=_ADD3_MAX_GRID),
+            _grid_for_packs(packs, max_grid=_add3_max_grid()),
             current_cuda_stream(),
         )
 

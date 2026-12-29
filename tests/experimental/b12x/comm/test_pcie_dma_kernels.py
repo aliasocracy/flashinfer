@@ -856,3 +856,39 @@ def test_fp32_ring_kernels_gpu_parity() -> None:
     torch.cuda.synchronize(device)
     ref_bf16 = (ref_acc + x3.float()).to(torch.bfloat16)
     assert torch.equal(out_bf16, ref_bf16)
+
+
+def test_dma_add3_caps_grid_to_active_sm_count(monkeypatch):
+    """dma_add3 sizes its grid cap from get_active_sm_count instead of hardcoding 188."""
+    recorded_grids: list[int] = []
+
+    def _fake_add3(_dst, _a, _b, _c, _packs, grid, _stream):
+        recorded_grids.append(int(grid))
+
+    monkeypatch.setattr(dma_kernels, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(dma_kernels, "_ptr", lambda dtype, addr, align: addr)
+    kernels = dma_kernels.DmaKernels(ipc=None)
+    kernels.install(
+        dma_kernels.DmaLaunchers(
+            set_flag=lambda *a: None,
+            wait_flag=lambda *a: None,
+            add=(),
+            wait_add=(),
+            add3=(_fake_add3, _fake_add3, _fake_add3),
+        )
+    )
+
+    large_bf16_elems = 512 * 256 * 8  # 512 blocks of 256 packs (8 bf16/pack)
+    for active_sms, expected_grid in ((24, 24), (48, 48), (170, 170), (256, 188)):
+        recorded_grids.clear()
+        monkeypatch.setattr(
+            dma_kernels, "get_active_sm_count", lambda sms=active_sms: sms
+        )
+        kernels.dma_add3(0x1000, 0x2000, 0x3000, 0x4000, large_bf16_elems, 0)
+        assert recorded_grids == [expected_grid]
+
+    # Small workloads still launch only as many CTAs as packs require.
+    recorded_grids.clear()
+    monkeypatch.setattr(dma_kernels, "get_active_sm_count", lambda: 48)
+    kernels.dma_add3(0x1000, 0x2000, 0x3000, 0x4000, 2048, 0)
+    assert recorded_grids == [1]
