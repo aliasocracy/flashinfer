@@ -169,10 +169,39 @@ def no_compilation():
         observed.check()
 
 
+def _resolve_gate_device_ordinal(device_ordinal: int | None) -> int | None:
+    if device_ordinal is not None:
+        if (
+            isinstance(device_ordinal, bool)
+            or not isinstance(device_ordinal, int)
+            or device_ordinal < 0
+        ):
+            raise ValueError(
+                f"CUDA stream gate device_ordinal must be a non-negative int or None, got {device_ordinal!r}"
+            )
+        return device_ordinal
+    import torch
+
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        return int(torch.cuda.current_device())
+    return None
+
+
+@contextmanager
+def _cuda_device_scope(device_ordinal: int | None):
+    if device_ordinal is None:
+        yield
+        return
+    import torch
+
+    with torch.cuda.device(device_ordinal):
+        yield
+
+
 class _StreamGate:
     """Hold queued device work until the host finishes submitting a sample."""
 
-    def __init__(self):
+    def __init__(self, *, device_ordinal: int | None = None):
         if os.environ.get("CUDA_LAUNCH_BLOCKING") == "1":
             raise RuntimeError(
                 "stream-gated autotuning requires CUDA_LAUNCH_BLOCKING to be disabled"
@@ -180,20 +209,26 @@ class _StreamGate:
         from cuda.bindings import driver
 
         self.driver = driver
-        self.pointer = self._check(
-            driver.cuMemHostAlloc(4, driver.CU_MEMHOSTALLOC_DEVICEMAP)
-        )
-        try:
-            self.device_pointer = self._check(
-                driver.cuMemHostGetDevicePointer(self.pointer, 0)
-            )
-            self.flag = ctypes.c_uint32.from_address(int(self.pointer))
-            self.flag.value = 0
-        except BaseException:
-            driver.cuMemFreeHost(self.pointer)
-            raise
+        self.device_ordinal = _resolve_gate_device_ordinal(device_ordinal)
+        self.pointer = None
+        self.device_pointer = None
+        self.flag = None
         self.sequence = 0
         self.streams = {}
+        with _cuda_device_scope(self.device_ordinal):
+            pointer = self._check(
+                driver.cuMemHostAlloc(4, driver.CU_MEMHOSTALLOC_DEVICEMAP)
+            )
+            try:
+                self.device_pointer = self._check(
+                    driver.cuMemHostGetDevicePointer(pointer, 0)
+                )
+                self.flag = ctypes.c_uint32.from_address(int(pointer))
+                self.flag.value = 0
+            except BaseException:
+                driver.cuMemFreeHost(pointer)
+                raise
+            self.pointer = pointer
 
     def _check(self, result):
         status, *values = result
@@ -203,7 +238,8 @@ class _StreamGate:
 
     @contextmanager
     def hold(self, stream):
-        self.streams[stream.cuda_stream] = stream
+        if self.pointer is None:
+            raise RuntimeError("CUDA autotuning stream gate is already closed")
         self.sequence = (self.sequence + 1) & 0xFFFFFFFF
         target = self.sequence
         self._check(
@@ -214,6 +250,7 @@ class _StreamGate:
                 int(self.driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ),
             )
         )
+        self.streams[stream.cuda_stream] = stream
         try:
             yield
         finally:
@@ -224,11 +261,30 @@ class _StreamGate:
         if self.pointer is None:
             return
         self.flag.value = self.sequence
-        for stream in self.streams.values():
-            stream.synchronize()
-        self._check(self.driver.cuMemFreeHost(self.pointer))
+        primary = None
+        for key, stream in list(self.streams.items()):
+            try:
+                stream.synchronize()
+            except BaseException as error:
+                if primary is None:
+                    primary = error
+                else:
+                    primary.add_note(
+                        f"additional stream synchronize failure: {error!r}"
+                    )
+            else:
+                self.streams.pop(key, None)
+        if primary is not None:
+            # Retain the mapped host word while any gated stream has not
+            # confirmed drain so device-side cuStreamWaitValue32 cannot
+            # observe a freed pointer; a subsequent close() retries only
+            # the unsynchronized stream(s) and frees once all drain.
+            raise primary
+        with _cuda_device_scope(self.device_ordinal):
+            self._check(self.driver.cuMemFreeHost(self.pointer))
         self.pointer = None
-        self.streams.clear()
+        self.device_pointer = None
+        self.flag = None
 
 
 @contextmanager
@@ -330,16 +386,26 @@ class PreparedRace:
     gate: object = None
     collective_gate: object = None
     _closed: bool = field(default=False, init=False)
+    _timers_closed: bool = field(default=False, init=False)
 
     def close(self):
         if self._closed:
             return
-        self._closed = True
         closers = [] if self.collective_gate is None else [self.collective_gate.close]
         if self.gate is not None:
             closers.append(self.gate.close)
-        closers.extend(timer.close for timer in self.timers)
-        _close_all(closers)
+        if not self._timers_closed:
+            self._timers_closed = True
+            closers.extend(timer.close for timer in self.timers)
+        try:
+            _close_all(closers)
+        finally:
+            gates_open = any(
+                gate is not None and getattr(gate, "pointer", None) is not None
+                for gate in (self.collective_gate, self.gate)
+            )
+            if not gates_open:
+                self._closed = True
 
 
 @dataclass(frozen=True)
@@ -474,7 +540,7 @@ def prepare_race_steps(
                         _prime(call)
             finally:
                 torch.cuda.current_stream(device_ordinal).synchronize()
-            gate = _StreamGate()
+            gate = _StreamGate(device_ordinal=device_ordinal)
         yield
         for call in calls:
             with torch.cuda.device(device_ordinal), no_compilation():
@@ -557,7 +623,7 @@ def measure_race_steps(
     prepared.planned_rounds = rounds
     prepared.active_count = len(prepared.timers)
     if launch_exchange is not None:
-        prepared.collective_gate = _StreamGate()
+        prepared.collective_gate = _StreamGate(device_ordinal=device_ordinal)
     values = [[] for _ in prepared.timers]
     active = list(range(len(prepared.timers)))
     overlaps = 0
