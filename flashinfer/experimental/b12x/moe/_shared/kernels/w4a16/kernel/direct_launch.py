@@ -8,6 +8,7 @@ from b12x.moe._shared.kernels.activations import SWIGLUOAI_UNINTERLEAVE
 from b12x._lib.compiler import compile as b12x_compile
 import cuda.bindings.driver as cuda
 from b12x._lib.utils.device import (
+    cuda_device_context,
     current_cuda_stream,
     effective_cooperative_sms,
     require_min_compute_sms,
@@ -101,6 +102,28 @@ def _small_m_direct_host_barrier_reset_enabled() -> bool:
     return os.environ.get("B12X_W4A16_SMALL_M_HOST_BARRIER_RESET", "1") != "0"
 
 
+def _resolve_cuda_device_ordinal(device: torch.device | None) -> int | None:
+    if device is None:
+        return None
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return 0 if dev.index is None else int(dev.index)
+    if dev.index is not None:
+        return int(dev.index)
+    return int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+
+
+def _target_cuda_device(
+    device: torch.device | None, resolved_ordinal: int | None
+) -> torch.device | None:
+    if device is None:
+        return None
+    dev = torch.device(device)
+    if dev.type == "cuda" and resolved_ordinal is not None:
+        return torch.device("cuda", resolved_ordinal)
+    return dev
+
+
 def _compile_w4a16_small_m_direct(
     *,
     m: int,
@@ -131,9 +154,11 @@ def _compile_w4a16_small_m_direct(
         swiglu_beta,
     )
     eff_sms = effective_cooperative_sms(device, reserve_sms)
+    resolved_ordinal = _resolve_cuda_device_ordinal(device)
+    target_device = _target_cuda_device(device, resolved_ordinal)
     cache_key = (
         "w4a16_small_m_direct",
-        None if device is None else int(device.index or 0),
+        resolved_ordinal,
         int(m),
         int(hidden_size),
         int(intermediate_size),
@@ -195,48 +220,49 @@ def _compile_w4a16_small_m_direct(
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
     )
-    compiled = b12x_compile(
-        kernel,
-        dummy(cutlass.BFloat16),
-        dummy(cutlass.Uint8),
-        dummy(cutlass.Uint8),
-        dummy(cutlass.Float32),
-        dummy(cutlass.Float32),
-        dummy(cutlass.Float32),
-        dummy(cutlass.Uint32),
-        dummy(cutlass.Uint8),
-        dummy(cutlass.Uint8),
-        dummy(cutlass.Float32),
-        dummy(ids_dtype),
-        dummy(cutlass.Float32),
-        dummy(cutlass.BFloat16),
-        barrier_fake,
-        barrier_fake,
-        Int32(num_experts),
-        Int32(m),
-        Int32(kernel.grid_x),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_facts(
-            "moe.w4a16.small_m_direct",
-            4,
-            ("m", int(m)),
-            ("hidden_size", int(hidden_size)),
-            ("intermediate_size", int(intermediate_size)),
-            ("num_experts", int(num_experts)),
-            ("topk", int(topk)),
-            ("activation", activation),
-            ("fast_math", bool(fast_math)),
-            ("topk_ids_dtype", str(topk_ids_dtype)),
-            ("scale_format", scale_format),
-            ("swiglu_limit", swiglu_limit),
-            ("swiglu_clamp_after_silu", swiglu_clamp_after_silu),
-            ("swiglu_alpha", swiglu_alpha),
-            ("swiglu_beta", swiglu_beta),
-            ("w13_layout", w13_layout),
-            ("compile_time_phase", int(compile_time_phase)),
-            ("grid_x", int(kernel.grid_x)),
-        ),
-    )
+    with cuda_device_context(target_device):
+        compiled = b12x_compile(
+            kernel,
+            dummy(cutlass.BFloat16),
+            dummy(cutlass.Uint8),
+            dummy(cutlass.Uint8),
+            dummy(cutlass.Float32),
+            dummy(cutlass.Float32),
+            dummy(cutlass.Float32),
+            dummy(cutlass.Uint32),
+            dummy(cutlass.Uint8),
+            dummy(cutlass.Uint8),
+            dummy(cutlass.Float32),
+            dummy(ids_dtype),
+            dummy(cutlass.Float32),
+            dummy(cutlass.BFloat16),
+            barrier_fake,
+            barrier_fake,
+            Int32(num_experts),
+            Int32(m),
+            Int32(kernel.grid_x),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_facts(
+                "moe.w4a16.small_m_direct",
+                4,
+                ("m", int(m)),
+                ("hidden_size", int(hidden_size)),
+                ("intermediate_size", int(intermediate_size)),
+                ("num_experts", int(num_experts)),
+                ("topk", int(topk)),
+                ("activation", activation),
+                ("fast_math", bool(fast_math)),
+                ("topk_ids_dtype", str(topk_ids_dtype)),
+                ("scale_format", scale_format),
+                ("swiglu_limit", swiglu_limit),
+                ("swiglu_clamp_after_silu", swiglu_clamp_after_silu),
+                ("swiglu_alpha", swiglu_alpha),
+                ("swiglu_beta", swiglu_beta),
+                ("w13_layout", w13_layout),
+                ("compile_time_phase", int(compile_time_phase)),
+                ("grid_x", int(kernel.grid_x)),
+            ),
+        )
     launch = _W4A16SmallMDirectLaunch(
         compiled=compiled,
         grid_x=int(kernel.grid_x),
@@ -291,9 +317,11 @@ def _compile_w4a16_fc2_direct(
     # otherwise-identical kernel per layer.  Use a capacity bucket instead;
     # route validation still guarantees IDs are within the actual tensors.
     expert_capacity = _w4a16_fc2_direct_expert_capacity(num_experts)
+    resolved_ordinal = _resolve_cuda_device_ordinal(device)
+    target_device = _target_cuda_device(device, resolved_ordinal)
     cache_key = (
         "w4a16_fc2_direct",
-        int(device.index or 0),
+        resolved_ordinal,
         int(hidden_size),
         int(intermediate_size),
         int(expert_capacity),
@@ -336,37 +364,38 @@ def _compile_w4a16_fc2_direct(
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
     )
-    compiled = b12x_compile(
-        kernel,
-        dummy(cutlass.BFloat16),
-        dummy(cutlass.Uint8),
-        dummy(cutlass.Uint8),
-        dummy(cutlass.Float32),
-        dummy(cutlass.Float32),
-        dummy(cutlass.Float32),
-        dummy(cutlass.Uint32),
-        dummy(cutlass.Uint8),
-        dummy(cutlass.Uint8),
-        dummy(cutlass.Float32),
-        dummy(ids_dtype),
-        dummy(cutlass.Float32),
-        dummy(cutlass.BFloat16),
-        barrier_fake,
-        barrier_fake,
-        Int32(expert_capacity),
-        Int32(2),
-        Int32(kernel.grid_x),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_facts(
-            "moe.w4a16.fc2_direct",
-            5,
-            ("hidden_size", int(hidden_size)),
-            ("intermediate_size", int(intermediate_size)),
-            ("expert_capacity", int(expert_capacity)),
-            ("topk_ids_dtype", str(topk_ids_dtype)),
-            ("grid_x", int(kernel.grid_x)),
-        ),
-    )
+    with cuda_device_context(target_device):
+        compiled = b12x_compile(
+            kernel,
+            dummy(cutlass.BFloat16),
+            dummy(cutlass.Uint8),
+            dummy(cutlass.Uint8),
+            dummy(cutlass.Float32),
+            dummy(cutlass.Float32),
+            dummy(cutlass.Float32),
+            dummy(cutlass.Uint32),
+            dummy(cutlass.Uint8),
+            dummy(cutlass.Uint8),
+            dummy(cutlass.Float32),
+            dummy(ids_dtype),
+            dummy(cutlass.Float32),
+            dummy(cutlass.BFloat16),
+            barrier_fake,
+            barrier_fake,
+            Int32(expert_capacity),
+            Int32(2),
+            Int32(kernel.grid_x),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_facts(
+                "moe.w4a16.fc2_direct",
+                5,
+                ("hidden_size", int(hidden_size)),
+                ("intermediate_size", int(intermediate_size)),
+                ("expert_capacity", int(expert_capacity)),
+                ("topk_ids_dtype", str(topk_ids_dtype)),
+                ("grid_x", int(kernel.grid_x)),
+            ),
+        )
     launch = _W4A16FC2DirectLaunch(
         compiled=compiled,
         grid_x=int(kernel.grid_x),
@@ -412,6 +441,27 @@ def _w4a16_small_m_direct_launch_flat(
     launcher: _W4A16SmallMDirectLaunch | None = None,
     reserve_sms: int = 0,
 ) -> None:
+    target_device = a_input.device
+    if target_device.type == "cuda":
+        for name, tensor in (
+            ("w13_u8", w13_u8),
+            ("w13_scale_u8", w13_scale_u8),
+            ("w13_global_scale", w13_global_scale),
+            ("w2_global_scale", w2_global_scale),
+            ("inter_u32", inter_u32),
+            ("w2_u8", w2_u8),
+            ("w2_scale_u8", w2_scale_u8),
+            ("topk_ids", topk_ids),
+            ("topk_weights", topk_weights),
+            ("output", output),
+            ("barrier_count", barrier_count),
+            ("barrier_epoch", barrier_epoch),
+        ):
+            if tensor.device != target_device:
+                raise ValueError(
+                    f"W4A16 small-M direct {name} must be on {target_device}, "
+                    f"got {tensor.device}"
+                )
     swiglu_limit = float(swiglu_limit_value) if has_swiglu_limit else None
     direct_launch = (
         launcher
@@ -431,7 +481,7 @@ def _w4a16_small_m_direct_launch_flat(
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
             w13_layout=w13_layout,
-            device=a_input.device,
+            device=target_device,
             reserve_sms=reserve_sms,
         )
     )
@@ -439,36 +489,37 @@ def _w4a16_small_m_direct_launch_flat(
     def ptr(dt, tensor: torch.Tensor):
         return make_ptr(dt, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
 
-    if int(direct_launch.compile_time_phase) == 0:
-        require_min_compute_sms(
-            int(direct_launch.grid_x),
-            device=a_input.device,
-            stream=stream_int,
-            owner="MoEMicroKernelW4A16SmallMDirect",
-            reserve_sms=int(direct_launch.reserve_sms),
-        )
     ids_dtype = cutlass.Int64 if topk_ids.dtype == torch.int64 else cutlass.Int32
-    direct_launch.compiled(
-        ptr(cutlass.BFloat16, a_input),
-        ptr(cutlass.Uint8, w13_u8),
-        ptr(cutlass.Uint8, w13_scale_u8.view(torch.uint8)),
-        ptr(cutlass.Float32, w13_global_scale),
-        ptr(cutlass.Float32, w13_global_scale),
-        ptr(cutlass.Float32, w2_global_scale),
-        ptr(cutlass.Uint32, inter_u32.view(torch.uint32)),
-        ptr(cutlass.Uint8, w2_u8),
-        ptr(cutlass.Uint8, w2_scale_u8.view(torch.uint8)),
-        ptr(cutlass.Float32, w2_global_scale),
-        ptr(ids_dtype, topk_ids),
-        ptr(cutlass.Float32, topk_weights),
-        ptr(cutlass.BFloat16, output),
-        barrier_count,
-        barrier_epoch,
-        Int32(num_experts),
-        Int32(m),
-        Int32(direct_launch.grid_x),
-        cuda.CUstream(stream_int),
-    )
+    with cuda_device_context(target_device):
+        if int(direct_launch.compile_time_phase) == 0:
+            require_min_compute_sms(
+                int(direct_launch.grid_x),
+                device=target_device,
+                stream=stream_int,
+                owner="MoEMicroKernelW4A16SmallMDirect",
+                reserve_sms=int(direct_launch.reserve_sms),
+            )
+        direct_launch.compiled(
+            ptr(cutlass.BFloat16, a_input),
+            ptr(cutlass.Uint8, w13_u8),
+            ptr(cutlass.Uint8, w13_scale_u8.view(torch.uint8)),
+            ptr(cutlass.Float32, w13_global_scale),
+            ptr(cutlass.Float32, w13_global_scale),
+            ptr(cutlass.Float32, w2_global_scale),
+            ptr(cutlass.Uint32, inter_u32.view(torch.uint32)),
+            ptr(cutlass.Uint8, w2_u8),
+            ptr(cutlass.Uint8, w2_scale_u8.view(torch.uint8)),
+            ptr(cutlass.Float32, w2_global_scale),
+            ptr(ids_dtype, topk_ids),
+            ptr(cutlass.Float32, topk_weights),
+            ptr(cutlass.BFloat16, output),
+            barrier_count,
+            barrier_epoch,
+            Int32(num_experts),
+            Int32(m),
+            Int32(direct_launch.grid_x),
+            cuda.CUstream(stream_int),
+        )
 
 
 @torch.library.custom_op(
@@ -589,6 +640,23 @@ def _w4a16_fc2_direct_launch_flat(
     *,
     launcher=None,
 ) -> None:
+    target_device = intermediate.device
+    if target_device.type == "cuda":
+        for name, tensor in (
+            ("w2_u8", w2_u8),
+            ("w2_scale_u8", w2_scale_u8),
+            ("w2_global_scale", w2_global_scale),
+            ("route_ids", route_ids),
+            ("route_weights", route_weights),
+            ("output", output),
+            ("barrier_count", barrier_count),
+            ("barrier_epoch", barrier_epoch),
+        ):
+            if tensor.device != target_device:
+                raise ValueError(
+                    f"W4A16 FC2 direct {name} must be on {target_device}, "
+                    f"got {tensor.device}"
+                )
     launch = (
         launcher
         if launcher is not None
@@ -597,7 +665,7 @@ def _w4a16_fc2_direct_launch_flat(
             intermediate_size=intermediate_size,
             num_experts=num_experts,
             topk_ids_dtype=route_ids.dtype,
-            device=intermediate.device,
+            device=target_device,
         )
     )
 
@@ -605,27 +673,28 @@ def _w4a16_fc2_direct_launch_flat(
         return make_ptr(dt, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
 
     ids_dtype = cutlass.Int64 if route_ids.dtype == torch.int64 else cutlass.Int32
-    launch.compiled(
-        ptr(cutlass.BFloat16, intermediate),
-        ptr(cutlass.Uint8, w2_u8),
-        ptr(cutlass.Uint8, w2_scale_u8.view(torch.uint8)),
-        ptr(cutlass.Float32, w2_global_scale),
-        ptr(cutlass.Float32, w2_global_scale),
-        ptr(cutlass.Float32, w2_global_scale),
-        ptr(cutlass.Uint32, intermediate.view(torch.uint32)),
-        ptr(cutlass.Uint8, w2_u8),
-        ptr(cutlass.Uint8, w2_scale_u8.view(torch.uint8)),
-        ptr(cutlass.Float32, w2_global_scale),
-        ptr(ids_dtype, route_ids),
-        ptr(cutlass.Float32, route_weights),
-        ptr(cutlass.BFloat16, output),
-        barrier_count,
-        barrier_epoch,
-        Int32(num_experts),
-        Int32(m),
-        Int32(launch.grid_x),
-        cuda.CUstream(stream_int),
-    )
+    with cuda_device_context(target_device):
+        launch.compiled(
+            ptr(cutlass.BFloat16, intermediate),
+            ptr(cutlass.Uint8, w2_u8),
+            ptr(cutlass.Uint8, w2_scale_u8.view(torch.uint8)),
+            ptr(cutlass.Float32, w2_global_scale),
+            ptr(cutlass.Float32, w2_global_scale),
+            ptr(cutlass.Float32, w2_global_scale),
+            ptr(cutlass.Uint32, intermediate.view(torch.uint32)),
+            ptr(cutlass.Uint8, w2_u8),
+            ptr(cutlass.Uint8, w2_scale_u8.view(torch.uint8)),
+            ptr(cutlass.Float32, w2_global_scale),
+            ptr(ids_dtype, route_ids),
+            ptr(cutlass.Float32, route_weights),
+            ptr(cutlass.BFloat16, output),
+            barrier_count,
+            barrier_epoch,
+            Int32(num_experts),
+            Int32(m),
+            Int32(launch.grid_x),
+            cuda.CUstream(stream_int),
+        )
 
 
 @torch.library.custom_op(

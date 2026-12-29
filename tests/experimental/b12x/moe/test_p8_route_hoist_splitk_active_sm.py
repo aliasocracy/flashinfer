@@ -895,12 +895,15 @@ def test_p8_native_cooperative_reserve_sms_capture_tracking(
                 )
             return _FakeCudaTensor(shape, dtype=self.dtype, device=self._fake_device)
 
+    from contextlib import nullcontext
+
     dev = torch.device("cuda", 0)
     monkeypatch.setattr(p8_native_kernel, "_gptr", lambda *_a, **_kw: 0)
     monkeypatch.setattr(p8_native_kernel, "current_cuda_stream", lambda: 0)
     monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
     monkeypatch.setattr(device_utils.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(device_utils.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(device_utils.torch.cuda, "device", lambda _d: nullcontext())
     monkeypatch.setattr(
         device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
     )

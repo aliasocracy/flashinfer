@@ -20,7 +20,7 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.program_cache import program_cache
 from b12x._lib.quant.x4t_scales import X4TScaleBatch
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
 
@@ -356,7 +356,11 @@ class _PackedScalePairDecode:
             )
 
 
-@program_cache
+def _compile_device_context_key(*_args, **_kwargs) -> int | None:
+    return int(torch.cuda.current_device()) if torch.cuda.is_available() else None
+
+
+@program_cache(context_key=_compile_device_context_key)
 def _compiled_packed_scale_pair(first, second):
     launch = _PackedScalePairDecode(first, second)
     key = (first, second)
@@ -387,7 +391,7 @@ def _compiled_packed_scale_pair(first, second):
     )
 
 
-@program_cache
+@program_cache(context_key=_compile_device_context_key)
 def _compiled_packed_scale(
     rows,
     columns,
@@ -490,54 +494,58 @@ def decode_x4t_packed_scales(
     )
     if not expert_ids.numel():
         return
-    compiled = (
-        program
-        if program is not None
-        else _compiled_packed_scale(
-            batch.rows,
-            batch.columns,
-            batch.exception_task_rows,
-            batch.exception_row_rotation,
-            clamp_e8m0_bf16,
-            expert_ids_unique,
-            expert_counts,
-            expert_ids.dtype == torch.int64,
-            expert_ids_sorted,
+    with cuda_device_context(batch.fixed.device):
+        compiled = (
+            program
+            if program is not None
+            else _compiled_packed_scale(
+                batch.rows,
+                batch.columns,
+                batch.exception_task_rows,
+                batch.exception_row_rotation,
+                clamp_e8m0_bf16,
+                expert_ids_unique,
+                expert_counts,
+                expert_ids.dtype == torch.int64,
+                expert_ids_sorted,
+            )
         )
-    )
-    compiled(
-        make_ptr(
-            cutlass.Uint8,
-            batch.fixed.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Uint32,
-            batch.exceptions.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Int64,
-            batch.task_exception_offsets.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=8,
-        ),
-        make_ptr(
-            cutlass.Int64 if expert_ids.dtype == torch.int64 else cutlass.Int32,
-            expert_ids.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=8 if expert_ids.dtype == torch.int64 else 4,
-        ),
-        make_ptr(
-            cutlass.Uint8, output.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-        ),
-        batch.num_experts,
-        batch.exceptions.numel(),
-        expert_ids.numel(),
-        current_cuda_stream() if stream is None else stream,
-    )
+        compiled(
+            make_ptr(
+                cutlass.Uint8,
+                batch.fixed.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Uint32,
+                batch.exceptions.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Int64,
+                batch.task_exception_offsets.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=8,
+            ),
+            make_ptr(
+                cutlass.Int64 if expert_ids.dtype == torch.int64 else cutlass.Int32,
+                expert_ids.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=8 if expert_ids.dtype == torch.int64 else 4,
+            ),
+            make_ptr(
+                cutlass.Uint8,
+                output.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            batch.num_experts,
+            batch.exceptions.numel(),
+            expert_ids.numel(),
+            current_cuda_stream() if stream is None else stream,
+        )
 
 
 def decode_x4t_packed_scale_pair(
@@ -576,32 +584,33 @@ def decode_x4t_packed_scale_pair(
         raise ValueError("X4T scale pair destinations must not overlap")
     if not expert_ids.numel():
         return
-    compiled = program
-    if compiled is None:
-        keys = tuple(
-            (
-                batch.rows,
-                batch.columns,
-                batch.exception_task_rows,
-                batch.exception_row_rotation,
-                clamp_e8m0_bf16,
-                expert_ids_unique,
-                expert_counts,
-                expert_ids.dtype == torch.int64,
-                expert_ids_sorted,
+    with cuda_device_context(first.fixed.device):
+        compiled = program
+        if compiled is None:
+            keys = tuple(
+                (
+                    batch.rows,
+                    batch.columns,
+                    batch.exception_task_rows,
+                    batch.exception_row_rotation,
+                    clamp_e8m0_bf16,
+                    expert_ids_unique,
+                    expert_counts,
+                    expert_ids.dtype == torch.int64,
+                    expert_ids_sorted,
+                )
+                for batch in (first, second)
             )
-            for batch in (first, second)
+            compiled = _compiled_packed_scale_pair(*keys)
+        _launch_x4t_packed_scale_pair(
+            first,
+            second,
+            expert_ids,
+            output_first,
+            output_second,
+            program=compiled,
+            stream=stream,
         )
-        compiled = _compiled_packed_scale_pair(*keys)
-    _launch_x4t_packed_scale_pair(
-        first,
-        second,
-        expert_ids,
-        output_first,
-        output_second,
-        program=compiled,
-        stream=stream,
-    )
 
 
 def _launch_x4t_packed_scale_pair(
@@ -617,6 +626,21 @@ def _launch_x4t_packed_scale_pair(
     """Launch a retained decoder over buffers validated during preparation."""
     if not expert_ids.numel():
         return
+    device = first.fixed.device
+    for name, tensor in (
+        ("first.exceptions", first.exceptions),
+        ("first.task_exception_offsets", first.task_exception_offsets),
+        ("second.fixed", second.fixed),
+        ("second.exceptions", second.exceptions),
+        ("second.task_exception_offsets", second.task_exception_offsets),
+        ("expert_ids", expert_ids),
+        ("output_first", output_first),
+        ("output_second", output_second),
+    ):
+        if tensor is not None and tensor.device != device:
+            raise ValueError(
+                f"Packed X4T {name} must be on {device}, got {tensor.device}"
+            )
     pointers = []
     for batch, output in ((first, output_first), (second, output_second)):
         for tensor, dtype, alignment in (
@@ -634,17 +658,18 @@ def _launch_x4t_packed_scale_pair(
                 )
             )
     ids64 = expert_ids.dtype == torch.int64
-    program(
-        *pointers,
-        make_ptr(
-            cutlass.Int64 if ids64 else cutlass.Int32,
-            expert_ids.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=8 if ids64 else 4,
-        ),
-        first.num_experts,
-        first.exceptions.numel(),
-        second.exceptions.numel(),
-        expert_ids.numel(),
-        current_cuda_stream() if stream is None else stream,
-    )
+    with cuda_device_context(device):
+        program(
+            *pointers,
+            make_ptr(
+                cutlass.Int64 if ids64 else cutlass.Int32,
+                expert_ids.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=8 if ids64 else 4,
+            ),
+            first.num_experts,
+            first.exceptions.numel(),
+            second.exceptions.numel(),
+            expert_ids.numel(),
+            current_cuda_stream() if stream is None else stream,
+        )

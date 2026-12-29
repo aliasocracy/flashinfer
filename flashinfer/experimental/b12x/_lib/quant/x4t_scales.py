@@ -27,7 +27,11 @@ from cutlass.cutlass_dsl import Int32, Int64, Uint8, Uint32
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 
@@ -898,7 +902,11 @@ class _X4TTP12W4A16DecodeLaunch:
                     )
 
 
-@program_cache
+def _compile_device_context_key(*_args, **_kwargs) -> int | None:
+    return int(torch.cuda.current_device()) if torch.cuda.is_available() else None
+
+
+@program_cache(context_key=_compile_device_context_key)
 def _compiled_x4t_base(
     rows: int,
     columns: int,
@@ -937,7 +945,7 @@ def _compiled_x4t_base(
     )
 
 
-@program_cache
+@program_cache(context_key=_compile_device_context_key)
 def _compiled_x4t_scatter(
     rows: int,
     columns: int,
@@ -978,7 +986,7 @@ def _compiled_x4t_scatter(
     )
 
 
-@program_cache
+@program_cache(context_key=_compile_device_context_key)
 def _compiled_x4t_tp12_w4a16(
     w13_row_rotation: int,
     use_expert_map: bool,
@@ -1100,89 +1108,93 @@ def decode_x4t_tp12_w4a16_scales(
     # The pointer is compile-time dead when no map is selected, but retain a
     # one-element tensor extent so the runtime layout never has a zero mode.
     route_num_experts = 1 if expert_map is None else int(expert_map.numel())
-    compiled = _compiled_x4t_tp12_w4a16(
-        w13_row_rotation,
-        use_expert_map,
-        bool(expert_ids_unique),
-    )
-    stream = current_cuda_stream() if stream is None else stream
-    compiled(
-        make_ptr(
-            cutlass.Uint8,
-            w13.fixed.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Uint32,
-            w13.exceptions.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Int64,
-            w13.exception_offsets.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=8,
-        ),
-        make_ptr(
-            cutlass.Int64,
-            w13.task_exception_offsets.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=8,
-        ),
-        make_ptr(
-            cutlass.Uint8, w2.fixed.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-        ),
-        make_ptr(
-            cutlass.Uint32,
-            w2.exceptions.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Int64,
-            w2.exception_offsets.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=8,
-        ),
-        make_ptr(
-            cutlass.Int64,
-            w2.task_exception_offsets.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=8,
-        ),
-        make_ptr(
-            cutlass.Int32,
-            expert_ids.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.Int32,
-            map_tensor.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.Uint8,
-            w13_output.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Uint8,
-            w2_output.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        w13.num_experts,
-        int(w13.exceptions.numel()),
-        int(w2.exceptions.numel()),
-        int(expert_ids.numel()),
-        route_num_experts,
-        stream,
-    )
+    with cuda_device_context(device):
+        compiled = _compiled_x4t_tp12_w4a16(
+            w13_row_rotation,
+            use_expert_map,
+            bool(expert_ids_unique),
+        )
+        launch_stream = current_cuda_stream() if stream is None else stream
+        compiled(
+            make_ptr(
+                cutlass.Uint8,
+                w13.fixed.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Uint32,
+                w13.exceptions.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Int64,
+                w13.exception_offsets.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=8,
+            ),
+            make_ptr(
+                cutlass.Int64,
+                w13.task_exception_offsets.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=8,
+            ),
+            make_ptr(
+                cutlass.Uint8,
+                w2.fixed.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Uint32,
+                w2.exceptions.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Int64,
+                w2.exception_offsets.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=8,
+            ),
+            make_ptr(
+                cutlass.Int64,
+                w2.task_exception_offsets.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=8,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                expert_ids.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                map_tensor.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Uint8,
+                w13_output.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Uint8,
+                w2_output.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            w13.num_experts,
+            int(w13.exceptions.numel()),
+            int(w2.exceptions.numel()),
+            int(expert_ids.numel()),
+            route_num_experts,
+            launch_stream,
+        )
 
 
 def decode_x4t_scales(
@@ -1232,70 +1244,78 @@ def decode_x4t_scales(
     total_tiles = active_capacity * batch.tile_count
     sm_count = int(get_active_sm_count(batch.fixed.device))
     base_grid = max(1, min(total_tiles, sm_count * _GRID_CTAS_PER_SM))
-    base = _compiled_x4t_base(
-        batch.rows,
-        batch.columns,
-        packed,
-        row_rotation,
-        bool(clamp_e8m0_bf16),
-        threads,
-    )
-    base(
-        make_ptr(
-            cutlass.Uint8,
-            batch.fixed.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Int32,
-            expert_ids.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.Uint8, output.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-        ),
-        batch.num_experts,
-        active_capacity,
-        base_grid,
-        current_cuda_stream(),
-    )
+    with cuda_device_context(batch.fixed.device):
+        launch_stream = current_cuda_stream()
+        base = _compiled_x4t_base(
+            batch.rows,
+            batch.columns,
+            packed,
+            row_rotation,
+            bool(clamp_e8m0_bf16),
+            threads,
+        )
+        base(
+            make_ptr(
+                cutlass.Uint8,
+                batch.fixed.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                expert_ids.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Uint8,
+                output.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            batch.num_experts,
+            active_capacity,
+            base_grid,
+            launch_stream,
+        )
 
-    scatter_grid = max(1, min(active_capacity, sm_count * _GRID_CTAS_PER_SM))
-    scatter = _compiled_x4t_scatter(
-        batch.rows,
-        batch.columns,
-        packed,
-        row_rotation,
-        bool(clamp_e8m0_bf16),
-        threads,
-    )
-    scatter(
-        make_ptr(
-            cutlass.Uint32,
-            batch.exceptions.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Int64,
-            batch.exception_offsets.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=8,
-        ),
-        make_ptr(
-            cutlass.Int32,
-            expert_ids.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.Uint8, output.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-        ),
-        batch.num_experts,
-        int(batch.exceptions.numel()),
-        active_capacity,
-        scatter_grid,
-        current_cuda_stream(),
-    )
+        scatter_grid = max(1, min(active_capacity, sm_count * _GRID_CTAS_PER_SM))
+        scatter = _compiled_x4t_scatter(
+            batch.rows,
+            batch.columns,
+            packed,
+            row_rotation,
+            bool(clamp_e8m0_bf16),
+            threads,
+        )
+        scatter(
+            make_ptr(
+                cutlass.Uint32,
+                batch.exceptions.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Int64,
+                batch.exception_offsets.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=8,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                expert_ids.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Uint8,
+                output.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            batch.num_experts,
+            int(batch.exceptions.numel()),
+            active_capacity,
+            scatter_grid,
+            launch_stream,
+        )

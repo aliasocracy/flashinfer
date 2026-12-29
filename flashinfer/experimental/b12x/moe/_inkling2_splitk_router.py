@@ -17,7 +17,7 @@ from b12x._lib.intrinsics.memory import (
     ld_global_nc_v4_u32_pure,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
 
@@ -155,28 +155,29 @@ class SplitKRouterGemvKernel:
             raise ValueError(
                 f"w row stride must be a multiple of 8 elements (16 bytes), got {w.stride(0)}"
             )
-        cu_stream = current_cuda_stream() if stream is None else stream
-        run_compiled(
-            compiled,
-            (
-                make_ptr(
-                    BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+        with cuda_device_context(x.device):
+            cu_stream = current_cuda_stream() if stream is None else stream
+            run_compiled(
+                compiled,
+                (
+                    make_ptr(
+                        BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    make_ptr(
+                        BFloat16, w.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    make_ptr(
+                        Float32,
+                        partials.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    Int32(rows),
+                    Int64(x.stride(0)),
+                    Int64(w.stride(0)),
+                    cu_stream,
                 ),
-                make_ptr(
-                    BFloat16, w.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    Float32,
-                    partials.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                Int32(rows),
-                Int64(x.stride(0)),
-                Int64(w.stride(0)),
-                cu_stream,
-            ),
-        )
+            )
 
     @cute.jit
     def __call__(
