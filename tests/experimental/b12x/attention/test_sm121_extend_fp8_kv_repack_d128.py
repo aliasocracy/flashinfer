@@ -95,7 +95,7 @@ def test_extend_fp8_kv_repack_d128_knob_schema_and_sm121_racing(
     assert "extend_fp8_kv_repack_d128" in knobs
     assert knobs["extend_fp8_kv_repack_d128"].binding is ParameterBinding.COMPILE
     assert _tuning.TUNING.config_schema_version == 24
-    assert _tuning.TUNING.candidate_contract_version == 11
+    assert _tuning.TUNING.candidate_contract_version == 12
 
     for wl in (-1, 2047):
         q = _extend_d128_query(window_left=wl)

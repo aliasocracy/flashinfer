@@ -835,8 +835,24 @@ def _tuning_parameters(
             default_residency,
             (work_ctas + device.sm_count - 1) // device.sm_count,
         )
-        graph_options = range(1, maximum + 1)
-        residencies = powers_of_two(maximum) | {3, 6, maximum, default_residency}
+        residencies = {
+            r
+            for r in (powers_of_two(maximum) | {3, 6, maximum, default_residency})
+            if r <= maximum
+        }
+        default_priority = (
+            1
+            if _sm121_prefers_direct_short_span_decode(query, device)
+            else default_residency
+        )
+        # Order the heuristic default residency and remaining default-effort
+        # residencies before audit-only values so equivalence_key deduplication
+        # retains default_config and preserves default <= audit membership.
+        graph_options = (
+            default_priority,
+            *(r for r in sorted(residencies) if r != default_priority),
+            *(r for r in range(1, maximum + 1) if r not in residencies),
+        )
     if query.requested_graph_ctas_per_sm is not None:
         residencies = frozenset(graph_options)
     if _extend_bf16_wide_tile_eligible(query, device):
@@ -936,12 +952,48 @@ def _materialize_tuning(
     )
 
 
+def _equivalence_key(
+    query: GqaQuery,
+    _device: DeviceIdentity | None,
+    config: GqaConfig,
+) -> tuple[object, ...]:
+    """Identify the compile-, scratch-, and replay-visible fields of a paged GQA config.
+
+    ``architecture_max_chunks_per_request`` is only a validation bound and is
+    never read by compilation, scratch allocation, or execution.
+    ``graph_ctas_per_sm`` is only observed outside the derived capacity fields
+    via the 1-bit Laguna B=1 verify two-wave selector
+    (``int(plan.graph_ctas_per_sm) >= 2`` in ``_forward.py``); decode and
+    extend execution depend solely on the derived capacities, LUT runs, and
+    extend kernel flags.
+    """
+    residency_key = (
+        config.graph_ctas_per_sm >= 2
+        if query.mode == "verify" and query.batch_size == 1
+        else None
+    )
+    return (
+        residency_key,
+        config.cta_tile_q,
+        config.query_tiles_per_request,
+        config.max_chunks_per_request,
+        config.max_work_items,
+        config.max_partial_rows,
+        config.max_effective_kv_pages,
+        config.worst_page_count,
+        config.base_chunk_pages_runs,
+        config.extend_bf16_wide_tile,
+        config.extend_fp8_pv_repack,
+        config.extend_fp8_kv_repack_d128,
+    )
+
+
 TUNING = TuningContract(
     component_id="attention.gqa",
     query_schema_version=24,
     config_schema_version=24,
     semantic_version=1,
-    candidate_contract_version=11,
+    candidate_contract_version=12,
     query_fields=frozenset(GqaQuery.__dataclass_fields__) - {"device"},
     config_fields=frozenset(GqaConfig.__dataclass_fields__),
     encode_query=GqaQuery.to_dict,
@@ -950,6 +1002,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate,
     default_config=_heuristic,
+    equivalence_key=_equivalence_key,
     knobs=(
         Knob(
             name="graph_ctas_per_sm",
