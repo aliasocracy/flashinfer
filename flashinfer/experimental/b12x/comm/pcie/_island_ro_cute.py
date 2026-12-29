@@ -33,6 +33,7 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.memory import ld_global_v4_u32, st_global_v4_u32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
     current_cuda_stream,
@@ -52,7 +53,9 @@ from ._island_rs_cute import (
     _MAX_WORLD_SIZE,
     _add_rn_f32,
     _atom_acqrel_gpu_add_u32,
+    _device_index_context_key,
     _div_full_f32,
+    _validate_device_index,
     _fma_rn_f32,
     _mul_rn_f32,
     _pair_tree_dot_fma_f32,
@@ -1548,15 +1551,16 @@ def _resolve_island_ro_grid(
     return ab, epi_ctas
 
 
-@program_cache
+@program_cache(context_key=_device_index_context_key(2))
 def get_island_ro_allreduce_launcher(
     rank: int, active_blocks: int, device_index: int, *, threads: int = 256
 ) -> Callable[..., None]:
+    target_device = _validate_device_index(device_index)
     default_ab = int(active_blocks)
     launch = _IslandROAllReduceLaunch(rank, threads=threads)
     slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
     bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
-    with torch.cuda.device(int(device_index)):
+    with cuda_device_context(target_device):
         raw = b12x_compile(
             launch,
             *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
@@ -1606,40 +1610,43 @@ def get_island_ro_allreduce_launcher(
             raise ValueError(
                 f"PCIe island_ro_allreduce requires active_blocks > 0, got {ab_i}"
             )
-        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
-        require_min_compute_sms(
-            ab_i,
-            device=int(device_index),
-            stream=launch_stream,
-            owner="PCIe island_ro_allreduce",
-        )
         q_v4 = qbytes // 16
-        raw(
-            *_slab_ptrs_arg(slab_addresses),
-            make_ptr(
-                cutlass.BFloat16,
-                int(inp_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(out_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            int(ro_off),
-            int(ro_slot_bytes),
-            int(q_v4),
-            int(qbytes),
-            ab_i,
-            launch_stream,
-        )
+        with cuda_device_context(target_device):
+            launch_stream = cuda_stream_from_int_or_current(
+                cuda_stream_to_int(stream), device=target_device
+            )
+            require_min_compute_sms(
+                ab_i,
+                device=target_device,
+                stream=launch_stream,
+                owner="PCIe island_ro_allreduce",
+            )
+            raw(
+                *_slab_ptrs_arg(slab_addresses),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(inp_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(out_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                int(ro_off),
+                int(ro_slot_bytes),
+                int(q_v4),
+                int(qbytes),
+                ab_i,
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
 
-@program_cache
+@program_cache(context_key=_device_index_context_key(2))
 def get_island_ro_norm3584_launcher(
     rank: int,
     rows: int,
@@ -1648,6 +1655,7 @@ def get_island_ro_norm3584_launcher(
     active_blocks: int | None = None,
     sm_budget: int | None = None,
 ) -> Callable[..., None]:
+    target_device = _validate_device_index(device_index)
     default_ab = 8 if int(rows) <= 8 else (16 if int(rows) <= 32 else 24)
     ab, epi_ctas = _resolve_island_ro_grid(
         rows, default_ab, active_blocks=active_blocks, sm_budget=sm_budget
@@ -1656,7 +1664,7 @@ def get_island_ro_norm3584_launcher(
     slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
     bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     i32_ph = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
-    with torch.cuda.device(int(device_index)):
+    with cuda_device_context(target_device):
         raw = b12x_compile(
             launch,
             *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
@@ -1687,46 +1695,52 @@ def get_island_ro_norm3584_launcher(
         eps,
         stream=None,
     ):
-        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
-        require_min_compute_sms(
-            int(ab + epi_ctas),
-            device=int(device_index),
-            stream=launch_stream,
-            owner="PCIe island_ro_norm3584",
-        )
-        raw(
-            *_slab_ptrs_arg(slab_addresses),
-            make_ptr(
-                cutlass.BFloat16,
-                int(inp_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(weight_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(out_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Int32, int(begin_addr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            int(ro_off),
-            int(ro_slot_bytes),
-            Float32(float(eps)),
-            launch_stream,
-        )
+        with cuda_device_context(target_device):
+            launch_stream = cuda_stream_from_int_or_current(
+                cuda_stream_to_int(stream), device=target_device
+            )
+            require_min_compute_sms(
+                int(ab + epi_ctas),
+                device=target_device,
+                stream=launch_stream,
+                owner="PCIe island_ro_norm3584",
+            )
+            raw(
+                *_slab_ptrs_arg(slab_addresses),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(inp_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(weight_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(out_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Int32,
+                    int(begin_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                int(ro_off),
+                int(ro_slot_bytes),
+                Float32(float(eps)),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
 
-@program_cache
+@program_cache(context_key=_device_index_context_key(2))
 def get_island_ro_resnorm7168_launcher(
     rank: int,
     rows: int,
@@ -1735,6 +1749,7 @@ def get_island_ro_resnorm7168_launcher(
     active_blocks: int | None = None,
     sm_budget: int | None = None,
 ) -> Callable[..., None]:
+    target_device = _validate_device_index(device_index)
     default_ab = 8 if int(rows) <= 4 else (16 if int(rows) <= 16 else 24)
     ab, epi_ctas = _resolve_island_ro_grid(
         rows, default_ab, active_blocks=active_blocks, sm_budget=sm_budget
@@ -1742,7 +1757,7 @@ def get_island_ro_resnorm7168_launcher(
     launch = _IslandROResNorm7168Launch(rank, rows, ab, epi_ctas=epi_ctas)
     slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
     bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
-    with torch.cuda.device(int(device_index)):
+    with cuda_device_context(target_device):
         raw = b12x_compile(
             launch,
             *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
@@ -1781,58 +1796,61 @@ def get_island_ro_resnorm7168_launcher(
         eps,
         stream=None,
     ):
-        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
-        require_min_compute_sms(
-            int(ab + epi_ctas),
-            device=int(device_index),
-            stream=launch_stream,
-            owner="PCIe island_ro_resnorm7168",
-        )
-        raw(
-            *_slab_ptrs_arg(slab_addresses),
-            make_ptr(
-                cutlass.BFloat16,
-                int(inp_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(res_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(weight_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(rout_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(nout_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            int(ro_off),
-            int(ro_slot_bytes),
-            int(res_stride),
-            int(res_out_stride),
-            int(norm_out_stride),
-            Float32(float(eps)),
-            launch_stream,
-        )
+        with cuda_device_context(target_device):
+            launch_stream = cuda_stream_from_int_or_current(
+                cuda_stream_to_int(stream), device=target_device
+            )
+            require_min_compute_sms(
+                int(ab + epi_ctas),
+                device=target_device,
+                stream=launch_stream,
+                owner="PCIe island_ro_resnorm7168",
+            )
+            raw(
+                *_slab_ptrs_arg(slab_addresses),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(inp_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(res_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(weight_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(rout_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(nout_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                int(ro_off),
+                int(ro_slot_bytes),
+                int(res_stride),
+                int(res_out_stride),
+                int(norm_out_stride),
+                Float32(float(eps)),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
 
-@program_cache
+@program_cache(context_key=_device_index_context_key(7))
 def get_island_ro_mix7168_launcher(
     rank: int,
     rows: int,
@@ -1846,6 +1864,7 @@ def get_island_ro_mix7168_launcher(
     active_blocks: int | None = None,
     sm_budget: int | None = None,
 ) -> Callable[..., None]:
+    target_device = _validate_device_index(device_index)
     default_ab = 8 if int(rows) <= 4 else (16 if int(rows) <= 16 else 24)
     ab, epi_ctas = _resolve_island_ro_grid(
         rows, default_ab, active_blocks=active_blocks, sm_budget=sm_budget
@@ -1856,7 +1875,7 @@ def get_island_ro_mix7168_launcher(
     slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
     bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     f32_ph = make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16)
-    with torch.cuda.device(int(device_index)):
+    with cuda_device_context(target_device):
         raw = b12x_compile(
             launch,
             *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
@@ -1927,71 +1946,77 @@ def get_island_ro_mix7168_launcher(
         output_eps,
         stream=None,
     ):
-        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
-        require_min_compute_sms(
-            int(ab + epi_ctas),
-            device=int(device_index),
-            stream=launch_stream,
-            owner="PCIe island_ro_mix7168",
-        )
-        raw(
-            *_slab_ptrs_arg(slab_addresses),
-            make_ptr(
-                cutlass.BFloat16,
-                int(inp_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(add_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(pref_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(blocks_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                Float32, int(score_addr), cute.AddressSpace.gmem, assumed_align=16
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(norm_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(out_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                int(mix_addr),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            int(ro_off),
-            int(ro_slot_bytes),
-            int(p_s),
-            int(br_s),
-            int(b_s),
-            int(o_s),
-            int(m_s),
-            Float32(float(eps)),
-            Float32(float(output_eps)),
-            launch_stream,
-        )
+        with cuda_device_context(target_device):
+            launch_stream = cuda_stream_from_int_or_current(
+                cuda_stream_to_int(stream), device=target_device
+            )
+            require_min_compute_sms(
+                int(ab + epi_ctas),
+                device=target_device,
+                stream=launch_stream,
+                owner="PCIe island_ro_mix7168",
+            )
+            raw(
+                *_slab_ptrs_arg(slab_addresses),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(inp_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(add_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(pref_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(blocks_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Float32,
+                    int(score_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(norm_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(out_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    int(mix_addr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                int(ro_off),
+                int(ro_slot_bytes),
+                int(p_s),
+                int(br_s),
+                int(b_s),
+                int(o_s),
+                int(m_s),
+                Float32(float(eps)),
+                Float32(float(output_eps)),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
