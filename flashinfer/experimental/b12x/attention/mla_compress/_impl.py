@@ -23,6 +23,7 @@ def supports_strided_vg() -> bool:
 try:
     from ._cute import (
         _CompiledCompressPair,
+        _canonical_pdl_tokens,
         _compile_compress_no_commit,
     )
 except ImportError:  # pragma: no cover - CPU-only environments without cutlass DSL
@@ -100,31 +101,35 @@ class _State:
             )
         use_skip_commit = bool(skip_commit) and self.caps.ratio == 2
         if isinstance(self.compiled, _CompiledCompressPair):
-            from cutlass import Int32
+            from cutlass import Int32, Int64
             from b12x._lib.compiler import run_compiled
             from b12x._lib.utils.device import current_cuda_stream
 
+            c = self.caps
             target = self.compiled.no_commit if use_skip_commit else self.compiled.full
-            with torch.cuda.device(self.caps.device):
+            with torch.cuda.device(c.device):
                 run_compiled(
                     target,
                     (
                         *binding._pointers,
                         Int32(binding.val_row_stride),
                         Int32(binding.gate_row_stride),
+                        Int32(c.max_tokens),
+                        Int32(c.max_requests),
+                        Int64(c.max_states),
                         current_cuda_stream(),
                     ),
                 )
         elif use_skip_commit:
             if not _HAS_CUTE_NO_COMMIT:
                 raise RuntimeError("MLA compression skip_commit requires CuTe DSL")
-            from cutlass import Int32
+            from cutlass import Int32, Int64
             from b12x._lib.compiler import run_compiled
             from b12x._lib.utils.device import current_cuda_stream
 
             c = self.caps
             compiled_nc = _compile_compress_no_commit(
-                c.ratio, c.max_tokens, c.max_requests, c.max_states, c.device.index
+                c.ratio, _canonical_pdl_tokens(c.max_tokens), 1, 1, c.device.index
             )
             with torch.cuda.device(c.device):
                 run_compiled(
@@ -133,6 +138,9 @@ class _State:
                         *binding._pointers,
                         Int32(binding.val_row_stride),
                         Int32(binding.gate_row_stride),
+                        Int32(c.max_tokens),
+                        Int32(c.max_requests),
+                        Int64(c.max_states),
                         current_cuda_stream(),
                     ),
                 )
