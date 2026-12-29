@@ -21,7 +21,7 @@ typedef struct {
   pthread_mutex_t mutex;
   pthread_cond_t ready, available, drained;
   pthread_t copier;
-  bool copier_started, stopping, poisoned;
+  bool copier_started, stopping, poisoned, unsafe;
   unsigned free_slots[BOUNCE_SLOTS], free_count;
   unsigned ready_slots[BOUNCE_SLOTS], head, tail, ready_count, copying;
   unsigned depth, max_inflight;
@@ -51,8 +51,12 @@ static void bounce_release(bounce_ring_t* ring) {
     cudaStreamSynchronize(ring->stream);
     cudaStreamDestroy(ring->stream);
   }
-  if (ring->registered) cudaHostUnregister(ring->buffers);
-  free(ring->buffers);
+  /* Never unregister or return DMA target buffers to the allocator if
+     in-flight READ_FIXED completion could not be proven. */
+  if (!ring->unsafe) {
+    if (ring->registered) cudaHostUnregister(ring->buffers);
+    free(ring->buffers);
+  }
   cudaSetDevice(previous);
   pthread_cond_destroy(&ring->ready);
   pthread_cond_destroy(&ring->available);
@@ -193,7 +197,7 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
   snprintf(failure->message, sizeof(failure->message), "io_uring bounce support is unavailable");
   return false;
 #else
-  if (ring->poisoned) {
+  if (ring->poisoned || !ring->ring_ready) {
     snprintf(failure->message, sizeof(failure->message),
              "io_uring bounce executor is unusable after a submission/completion failure");
     return false;
@@ -298,6 +302,7 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
             snprintf(failure->message, sizeof(failure->message), "io_uring bounce wait: %s",
                      strerror(-status));
           ring->poisoned = true;
+          ring->unsafe = true;
           break;
         }
         continue;
@@ -337,7 +342,8 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
   if (!cuda_ok(cudaStreamSynchronize(ring->stream), "complete checkpoint metadata copies", failure))
     ring->poisoned = true;
   if (ring->poisoned && ring->ring_ready) {
-    /* Drain submitted reads above; never submit SQEs left by a failed submit. */
+    /* Retire the ring without submitting SQEs left by a failed submit; if
+       outstanding reads could not be drained, bounce_release retains buffers. */
     io_uring_queue_exit(&ring->ring);
     ring->ring_ready = false;
   }

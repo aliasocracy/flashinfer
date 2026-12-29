@@ -16,7 +16,7 @@ typedef struct {
 
 struct ple_reader {
   ple_plan_t plan;
-  bool poisoned;
+  bool poisoned, unsafe;
   pthread_mutex_t api_mutex;
   unsigned slots_count;
   ple_slot_t* slots;
@@ -76,7 +76,9 @@ static void ple_release(ple_reader_t* reader) {
   for (size_t i = 0; i < reader->plan.file_count; i++) close(reader->plan.files[i].fd);
   free(reader->plan.files);
   free(reader->plan.sources);
-  free(reader->buffers);
+  /* Never return DMA target buffers to the allocator if in-flight
+     READ_FIXED completion could not be proven. */
+  if (!reader->unsafe) free(reader->buffers);
   free(reader->slots);
   free(reader->plan.fragments);
   free(reader->plan.jobs);
@@ -299,6 +301,7 @@ static void ple_uring_run(ple_reader_t* reader) {
       if (result != -EINTR && result != -EAGAIN) {
         ple_error(reader, "io_uring completion wait", -result);
         reader->poisoned = true;
+        reader->unsafe = true;
         break;
       }
       continue;

@@ -243,8 +243,10 @@ static cudaError_t cudaStreamDestroy(cudaStream_t s) {
   (void)s;
   return cudaSuccess;
 }
+static int g_host_unregister_calls = 0;
 static cudaError_t cudaHostUnregister(void* p) {
   (void)p;
+  g_host_unregister_calls++;
   return cudaSuccess;
 }
 static cudaError_t cudaHostRegister(void* p, size_t n, unsigned f) {
@@ -312,6 +314,7 @@ static bool validate_direct_range(int fd, int64_t offset, int64_t bytes, failure
 
 static void run_fatal_case(int err_code) {
   stub_reset();
+  g_host_unregister_calls = 0;
   failure_t failure = {{0}};
   bounce_ring_t* ring = bounce_create(0, 4, &failure);
   assert(ring != NULL);
@@ -337,6 +340,7 @@ static void run_fatal_case(int err_code) {
   assert(!ok);
   assert(g_wait_calls == 1);
   assert(ring->poisoned);
+  assert(ring->unsafe);
   assert(!ring->ring_ready);
   assert(g_exit_calls == 1);
   assert(strstr(failure.message, "io_uring bounce wait:") != NULL);
@@ -346,12 +350,18 @@ static void run_fatal_case(int err_code) {
   assert(!bounce_execute(ring, &job, 1, &second));
   assert(g_wait_calls == 1);
   assert(g_exit_calls == 1);
+
+  /* Undrained DMA keeps ring->buffers pinned and retained across bounce_release. */
+  char* retained_buffers = ring->buffers;
   bounce_release(ring);
   assert(g_exit_calls == 1);
+  assert(g_host_unregister_calls == 0);
+  free(retained_buffers);
 }
 
 static void run_retry_then_succeed_case(void) {
   stub_reset();
+  g_host_unregister_calls = 0;
   failure_t failure = {{0}};
   bounce_ring_t* ring = bounce_create(0, 4, &failure);
   assert(ring != NULL);
@@ -378,10 +388,12 @@ static void run_retry_then_succeed_case(void) {
   assert(ok);
   assert(g_wait_calls == 3);
   assert(!ring->poisoned);
+  assert(!ring->unsafe);
   assert(ring->ring_ready);
   assert(g_exit_calls == 0);
   bounce_release(ring);
   assert(g_exit_calls == 1);
+  assert(g_host_unregister_calls == 1);
 }
 
 int main(void) {
@@ -408,17 +420,18 @@ _PLE_HARNESS_C = r"""
 #include <unistd.h>
 
 /* Minimal CPython API stubs so _ple_reader.c compiles standalone with -Werror. */
+typedef ssize_t Py_ssize_t;
 typedef struct _pyobj {
   void* ptr;
   const char* name;
+  Py_ssize_t len;
 } PyObject;
-typedef ssize_t Py_ssize_t;
 #define PY_SSIZE_T_MAX SSIZE_MAX
 
-static PyObject g_none_obj = {NULL, "None"};
-static PyObject g_exc_runtime = {NULL, "RuntimeError"};
-static PyObject g_exc_value = {NULL, "ValueError"};
-static PyObject g_exc_overflow = {NULL, "OverflowError"};
+static PyObject g_none_obj = {NULL, "None", 0};
+static PyObject g_exc_runtime = {NULL, "RuntimeError", 0};
+static PyObject g_exc_value = {NULL, "ValueError", 0};
+static PyObject g_exc_overflow = {NULL, "OverflowError", 0};
 #define Py_None (&g_none_obj)
 #define PyExc_RuntimeError (&g_exc_runtime)
 #define PyExc_ValueError (&g_exc_value)
@@ -465,10 +478,12 @@ static void* PyCapsule_GetPointer(PyObject* cap, const char* name) {
   return cap ? cap->ptr : NULL;
 }
 static int PyObject_GetBuffer(PyObject* obj, Py_buffer* view, int flags) {
-  (void)obj;
-  (void)view;
   (void)flags;
-  return -1;
+  if (!obj || !obj->ptr) return -1;
+  view->buf = obj->ptr;
+  view->len = obj->len;
+  view->obj = obj;
+  return 0;
 }
 static int PyBuffer_IsContiguous(const Py_buffer* view, char order) {
   (void)view;
@@ -483,7 +498,7 @@ static PyObject* Py_BuildValue(const char* fmt, ...) {
   return Py_None;
 }
 
-/* Intercept PyArg_ParseTuple for py_ple_reader_add's exact "OLsLp" format. */
+/* Intercept PyArg_ParseTuple for py_ple_reader_add ("OLsLp") and py_ple_reader_run ("OOOOL"). */
 static struct {
   PyObject* capsule;
   long long shard;
@@ -491,6 +506,14 @@ static struct {
   long long offset;
   int scale;
 } g_add_args;
+
+static struct {
+  PyObject* capsule;
+  PyObject* ids;
+  PyObject* weights;
+  PyObject* scales;
+  long long count;
+} g_run_args;
 
 static int PyArg_ParseTuple(PyObject* args, const char* fmt, ...) {
   (void)args;
@@ -502,6 +525,15 @@ static int PyArg_ParseTuple(PyObject* args, const char* fmt, ...) {
     *va_arg(ap, const char**) = g_add_args.path;
     *va_arg(ap, long long*) = g_add_args.offset;
     *va_arg(ap, int*) = g_add_args.scale;
+    va_end(ap);
+    return 1;
+  }
+  if (strcmp(fmt, "OOOOL") == 0) {
+    *va_arg(ap, PyObject**) = g_run_args.capsule;
+    *va_arg(ap, PyObject**) = g_run_args.ids;
+    *va_arg(ap, PyObject**) = g_run_args.weights;
+    *va_arg(ap, PyObject**) = g_run_args.scales;
+    *va_arg(ap, long long*) = g_run_args.count;
     va_end(ap);
     return 1;
   }
@@ -593,12 +625,13 @@ static void test_fatal_wait_and_post_poison_add(const char* source_path, int err
   ple_uring_run(reader);
   assert(g_wait_calls == 1);
   assert(reader->poisoned);
+  assert(reader->unsafe);
   assert(!reader->ring_ready);
   assert(!reader->files_registered);
   assert(g_exit_calls == 1);
   assert(strstr(reader->plan.failure.message, "io_uring completion wait:") != NULL);
 
-  /* Subsequent py_ple_reader_add MUST fail closed without touching the exited ring. */
+  /* Subsequent py_ple_reader_add and py_ple_reader_run MUST fail closed without touching the ring. */
   int reg_before = g_register_files_calls;
   int unreg_before = g_unregister_files_calls;
   g_last_py_exc = NULL;
@@ -613,8 +646,29 @@ static void test_fatal_wait_and_post_poison_add(const char* source_path, int err
   assert(g_register_files_calls == reg_before);
   assert(g_unregister_files_calls == unreg_before);
 
+  int64_t ids_buf[1] = {0};
+  char weights_buf[64] = {0};
+  PyObject ids_obj = {ids_buf, "ids", sizeof(ids_buf)};
+  PyObject weights_obj = {weights_buf, "weights", sizeof(weights_buf)};
+  g_run_args.capsule = capsule;
+  g_run_args.ids = &ids_obj;
+  g_run_args.weights = &weights_obj;
+  g_run_args.scales = Py_None;
+  g_run_args.count = 1;
+  g_last_py_exc = NULL;
+  g_last_py_err[0] = 0;
+  assert(py_ple_reader_run(NULL, NULL) == NULL);
+  assert(g_last_py_exc == PyExc_RuntimeError);
+  assert(strstr(g_last_py_err, "unusable") != NULL);
+  assert(g_wait_calls == 1);
+
+  /* Undrained DMA retains reader->buffers across ple_release; sentinel remains readable. */
+  char* retained_buffers = reader->buffers;
+  retained_buffers[0] = 0x5A;
   ple_release(reader);
   assert(g_exit_calls == 1);
+  assert(retained_buffers[0] == 0x5A);
+  free(retained_buffers);
   free(capsule);
 }
 
@@ -631,6 +685,7 @@ static void test_register_failure_poisons_subsequent_add(const char* source_path
   g_add_args.scale = 0;
   assert(py_ple_reader_add(NULL, NULL) == NULL);
   assert(reader->poisoned);
+  assert(!reader->unsafe);
   assert(g_register_files_calls == 1);
 
   /* A second py_ple_reader_add must NOT retry io_uring_register_files on the poisoned ring. */
@@ -658,6 +713,7 @@ static void test_retry_eintr_eagain_succeeds(void) {
   ple_uring_run(reader);
   assert(g_wait_calls == 3);
   assert(!reader->poisoned);
+  assert(!reader->unsafe);
   assert(reader->ring_ready);
   assert(g_exit_calls == 0);
   assert(reader->plan.failure.message[0] == 0);
@@ -667,7 +723,6 @@ static void test_retry_eintr_eagain_succeeds(void) {
 
 int main(int argc, char** argv) {
   (void)py_ple_reader;
-  (void)py_ple_reader_run;
   (void)py_ple_reader_stats;
   assert(argc == 2);
   test_fatal_wait_and_post_poison_add(argv[1], -EIO);
