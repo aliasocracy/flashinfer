@@ -215,6 +215,174 @@ def test_static_fp8_quant_cache_key_invariant_to_max_numel(
     assert static_fp8_quant._signature(b1) != static_fp8_quant._signature(b8)
 
 
+@pytest.mark.parametrize("mode", ("extend", "verify"))
+def test_compile_query_mixed_precision_single_row_padded_q_stays_contiguous(
+    mode: str,
+) -> None:
+    """Single-row padded BF16 q in mixed BF16/E4M3 extend/verify (max_batch=1)
+    canonicalizes q strides to contiguous when canon_q_rows > 1 and deduplicates
+    onto the contiguous compile job while preserving the live ABI on the plan.
+    """
+    from b12x.attention.dense_mla._preparation import _compile_query
+
+    detected = SimpleNamespace(ordinal=0)
+    heads, head_dim, v_dim, page_size = 8, 576, 512, 64
+    caps = _caps(
+        mode=mode,
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+        heads=heads,
+        max_total_q=1,
+        max_batch=1,
+        max_cache_tokens=1024,
+        num_cache_pages=32,
+        page_size=page_size,
+        device="cpu",
+    )
+    q_padded = torch.empty((1, heads + 1, head_dim), dtype=torch.bfloat16)[:, :heads, :]
+    q_contig = torch.empty((1, heads, head_dim), dtype=torch.bfloat16)
+    kv_cache = torch.empty((32, page_size, head_dim), dtype=torch.float8_e4m3fn)
+    output = torch.empty((1, heads, v_dim), dtype=torch.bfloat16)
+    page_table = torch.zeros((1, 16), dtype=torch.int32)
+    cache_seqlens = torch.ones((1,), dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32)
+    kv_scale = torch.ones((1,), dtype=torch.float32)
+    q_scale = torch.ones((1,), dtype=torch.float32)
+
+    inv_padded = dense_mla.invocation_from_tensors(
+        caps,
+        q=q_padded,
+        kv_cache=kv_cache,
+        output=output,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        kv_scale=kv_scale,
+        q_scale=q_scale,
+    )
+    inv_contig = dense_mla.invocation_from_tensors(
+        caps,
+        q=q_contig,
+        kv_cache=kv_cache,
+        output=output,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        kv_scale=kv_scale,
+        q_scale=q_scale,
+    )
+
+    p_padded = dense_mla.plan(caps, invocation=inv_padded)
+    p_contig = dense_mla.plan(caps, invocation=inv_contig)
+    cfg = DenseMlaConfig(max_splits=4)
+
+    canon = _compile_query(p_padded.query, cfg)
+    assert canon.abi["q"]["shape"] == (2, heads, head_dim)
+    assert canon.abi["q"]["strides"] == (heads * head_dim, head_dim, 1)
+    assert p_padded.query.abi["q"]["strides"] == ((heads + 1) * head_dim, head_dim, 1)
+    assert p_padded._compile_jobs(cfg, detected) == p_contig._compile_jobs(
+        cfg, detected
+    )
+
+
+def test_dense_mla_mixed_precision_single_row_padded_q_extend_cuda() -> None:
+    """compile_dense_mla and materialize succeed on a single-row padded BF16 q in
+    mixed BF16/E4M3 extend (max_batch=1) mode and match FP32 reference.
+    """
+    dev = _require_sm12x_gpu()
+    from b12x._lib.program_cache import PreparationProgramCache
+
+    detected = detect_device(dev)
+    heads, head_dim, v_dim, page_size, kv_len = 8, 576, 512, 64, 512
+    pages_per_req = kv_len // page_size
+    num_pages = pages_per_req + 4
+    torch.manual_seed(640)
+
+    q_storage = (
+        torch.randn((1, heads + 1, head_dim), dtype=torch.bfloat16, device=dev) * 0.25
+    )
+    q = q_storage[:, :heads, :]
+    assert q.stride() == ((heads + 1) * head_dim, head_dim, 1)
+
+    kv_scale = torch.tensor([0.5], dtype=torch.float32, device=dev)
+    q_scale = torch.tensor([0.5], dtype=torch.float32, device=dev)
+    kv_bf16 = (
+        torch.randn((num_pages, page_size, head_dim), dtype=torch.bfloat16, device=dev)
+        * 0.25
+    )
+    kv_cache = (kv_bf16.float() / kv_scale.item()).to(torch.float8_e4m3fn)
+    output = torch.full(
+        (1, heads, v_dim), float("nan"), dtype=torch.bfloat16, device=dev
+    )
+    page_table = torch.arange(pages_per_req, dtype=torch.int32, device=dev).reshape(
+        1, pages_per_req
+    )
+    cache_seqlens = torch.tensor([kv_len], dtype=torch.int32, device=dev)
+    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+
+    caps = _caps(
+        mode="extend",
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+        heads=heads,
+        max_total_q=1,
+        max_batch=1,
+        max_cache_tokens=kv_len,
+        num_cache_pages=num_pages,
+        page_size=page_size,
+        device=dev,
+    )
+    inv = dense_mla.invocation_from_tensors(
+        caps,
+        q=q,
+        kv_cache=kv_cache,
+        output=output,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        kv_scale=kv_scale,
+        q_scale=q_scale,
+    )
+    p = dense_mla.plan(caps, invocation=inv)
+    cfg = DenseMlaConfig(max_splits=4)
+
+    with PreparationProgramCache().activate():
+        st = p._materialize(SimpleNamespace(config=cfg), detected)
+        (sp,) = st.scratch_specs()
+        scratch = torch.empty(sp.shape, dtype=sp.dtype, device=dev)
+        binding = st.bind(
+            q=q,
+            kv_cache=kv_cache,
+            output=output,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            kv_scale=kv_scale,
+            q_scale=q_scale,
+            scratch=scratch,
+        )
+        st.prime(binding)
+        st.run(binding)
+        torch.cuda.synchronize()
+
+    ref_out, _ = dense_mla_reference(
+        q,
+        kv_cache,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        kv_scale=kv_scale,
+        q_scale=q_scale,
+    )
+    assert torch.isfinite(output).all()
+    cos = float(
+        torch.nn.functional.cosine_similarity(
+            output.float().flatten(), ref_out.float().flatten(), dim=0
+        ).item()
+    )
+    assert cos >= 0.999, f"cos={cos:.6f}"
+
+
 def _require_sm12x_gpu() -> torch.device:
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")

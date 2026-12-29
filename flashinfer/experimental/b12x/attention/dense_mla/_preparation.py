@@ -399,6 +399,20 @@ def _compile_config(config: DenseMlaConfig) -> DenseMlaConfig:
     return DenseMlaConfig(max_splits=2 if config.max_splits > 1 else 1)
 
 
+def _compile_caps(
+    query: DenseMlaQuery,
+    compile_cfg: DenseMlaConfig,
+    device: torch.device,
+) -> Caps:
+    return replace(
+        _caps(query, compile_cfg, device),
+        budget=Budget(
+            max_splits=query.max_splits,
+            max_partial_rows=query.max_partial_rows,
+        ),
+    )
+
+
 def _compile_query(query: DenseMlaQuery, config: DenseMlaConfig) -> DenseMlaQuery:
     """Canonicalize runtime-only capacities out of a dense MLA compile query.
 
@@ -409,13 +423,7 @@ def _compile_query(query: DenseMlaQuery, config: DenseMlaConfig) -> DenseMlaQuer
     share one compiled program set and one ``CompileJob``.
     """
     compile_cfg = _compile_config(config)
-    probe_caps = replace(
-        _caps(query, compile_cfg, torch.device("cpu")),
-        budget=Budget(
-            max_splits=query.max_splits,
-            max_partial_rows=query.max_partial_rows,
-        ),
-    )
+    probe_caps = _compile_caps(query, compile_cfg, torch.device("cpu"))
     query_tile = _query_tile(probe_caps)
     if query_tile == 1:
         canon_mode, canon_q_rows = "decode", 1
@@ -442,9 +450,16 @@ def _compile_query(query: DenseMlaQuery, config: DenseMlaConfig) -> DenseMlaQuer
         assert isinstance(meta, FrozenMapping)
         shape = tuple(int(v) for v in meta["shape"])
         first_dim = 1 if name == "kv_cache" else canon_q_rows
+        strides = tuple(int(v) for v in meta["strides"])
+        if name == "q" and query.q_dtype != query.kv_dtype:
+            # Mixed-precision plans quantize BF16 q into contiguous scratch
+            # before forward, so q's row stride never affects cubin codegen;
+            # canonicalize it so a legal single-row padded-stride BF16 query
+            # stays contiguous when canon_q_rows > 1.
+            strides = (shape[1] * shape[2], shape[2], 1)
         canon_abi[name] = {
             "shape": (first_dim, *shape[1:]),
-            "strides": tuple(int(v) for v in meta["strides"]),
+            "strides": strides,
             "dtype": str(meta["dtype"]),
             "alignment": int(meta["alignment"]),
         }
@@ -515,13 +530,7 @@ def compile_dense_mla(query_payload, config_payload, ordinal):
     compile_cfg = _compile_config(config)
     # Preserve the query's caller split budget on caps so merge_weight_capacity
     # matches runtime materialization across all max_splits choices.
-    caps = replace(
-        _caps(query, compile_cfg, torch.device("cuda", idx)),
-        budget=Budget(
-            max_splits=query.max_splits,
-            max_partial_rows=query.max_partial_rows,
-        ),
-    )
+    caps = _compile_caps(query, compile_cfg, torch.device("cuda", idx))
     with torch.cuda.device(idx):
         layout = _dense_mla_scratch_layout(caps, num_splits=compile_cfg.max_splits)
         abi = query.abi
@@ -742,6 +751,14 @@ def plan(
         )
         return MemoryRequirements(scratch=native.scratch_specs())
 
+    def _compile_payloads(
+        config: DenseMlaConfig,
+    ) -> tuple[FrozenMapping, FrozenMapping]:
+        return (
+            FrozenMapping(TUNING.encode_query(_compile_query(query, config))),
+            FrozenMapping(TUNING.encode_config(_compile_config(config))),
+        )
+
     def materialize(selection, device):
         ordinal = None if device is None else device.ordinal
         compiled = None
@@ -754,16 +771,9 @@ def plan(
                     f"target ordinal {idx}"
                 )
             target_device = torch.device("cuda", idx)
+            query_payload, config_payload = _compile_payloads(selection.config)
             with torch.cuda.device(idx):
-                compiled = compile_dense_mla(
-                    FrozenMapping(
-                        TUNING.encode_query(_compile_query(query, selection.config))
-                    ),
-                    FrozenMapping(
-                        TUNING.encode_config(_compile_config(selection.config))
-                    ),
-                    idx,
-                )
+                compiled = compile_dense_mla(query_payload, config_payload, idx)
                 load_programs(compiled)
         lowered_caps = lowered(selection.config, target_device)
         native = plan_dense_mla_scratch(
@@ -771,19 +781,24 @@ def plan(
         )
         return _DenseMlaState(lowered_caps, native, query.abi, _compiled=compiled)
 
+    def compile_jobs(config, device):
+        del device
+        query_payload, config_payload = _compile_payloads(config)
+        return (
+            CompileJob.create(
+                "b12x.attention.dense_mla._preparation:compile_dense_mla",
+                query_payload,
+                config_payload,
+                CompileJob.DEVICE_ORDINAL,
+            ),
+        )
+
     return Plan(
         contract=TUNING,
         query=query,
         invocation=invocation,
         override=override,
-        _compile_jobs=lambda config, device: (
-            CompileJob.create(
-                "b12x.attention.dense_mla._preparation:compile_dense_mla",
-                FrozenMapping(TUNING.encode_query(_compile_query(query, config))),
-                FrozenMapping(TUNING.encode_config(_compile_config(config))),
-                CompileJob.DEVICE_ORDINAL,
-            ),
-        ),
+        _compile_jobs=compile_jobs,
         _memory_requirements=memory,
         _materialize=materialize,
         _device=caps.device,
