@@ -10,7 +10,7 @@ from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.scratch import ScratchBufferSpec
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
-from ._tuning import CHUNK_TOKENS, MambaQuery, TUNING
+from ._tuning import CHUNK_TOKENS, MambaQuery, TUNING, required_workspace_bytes
 
 
 def _compile_query_payload(query: MambaQuery) -> FrozenMapping:
@@ -27,12 +27,13 @@ class _State:
 
     @property
     def required_workspace(self):
-        from ._chunked import workspace_elements
-
-        return (
-            workspace_elements(self.query) * 4
-            if self.query.max_tokens >= CHUNK_TOKENS
-            else 0
+        return required_workspace_bytes(
+            self.query.heads,
+            self.query.groups,
+            self.query.head_dim,
+            self.query.dstate,
+            self.query.max_tokens,
+            self.query.max_seqs,
         )
 
     def run(
@@ -55,7 +56,12 @@ class _State:
         out,
         workspace=None,
     ):
-        from .api import query_from_call, _overlap, _validate_aliases
+        from .api import (
+            query_from_call,
+            _overlap,
+            _validate_aliases,
+            _validate_workspace,
+        )
         from ._kernel import launch
 
         tensors = (
@@ -85,17 +91,12 @@ class _State:
         operands = (*tensors, out)
         _validate_aliases(operands)
         if self.required_workspace:
-            if (
-                workspace is None
-                or workspace.device != self.device
-                or workspace.dtype != torch.uint8
-                or not workspace.is_contiguous()
-                or workspace.numel() < self.required_workspace
-                or workspace.data_ptr() % 4
-            ):
-                raise ValueError(
-                    f"Mamba requires {self.required_workspace} bytes of aligned caller-owned CUDA scratch"
-                )
+            _validate_workspace(
+                workspace,
+                required_bytes=self.required_workspace,
+                device=self.device,
+                check_alignment=True,
+            )
             if any(_overlap(workspace, t) for t in operands):
                 raise ValueError("Mamba scratch must not alias operands")
             operands = (*operands, workspace)
@@ -134,6 +135,9 @@ def plan(query: MambaQuery, *, device, invocation=FrozenMapping(), override=None
     """Declare a scan; PreparationSession owns compilation and warmup."""
     if invocation:
         raise ValueError("Mamba invocation is fully described by MambaQuery")
+    target_device = torch.device(device)
+    if target_device.type != "cuda":
+        raise ValueError("Mamba requires a CUDA device")
 
     def jobs(config, detected):
         del detected
@@ -147,28 +151,42 @@ def plan(query: MambaQuery, *, device, invocation=FrozenMapping(), override=None
         )
 
     def materialize(selection, detected):
-        state = compile_pipeline(
-            _compile_query_payload(query),
-            FrozenMapping(TUNING.encode_config(selection.config)),
-            detected.ordinal,
-        )
-        load_programs(state)
+        ordinal = getattr(detected, "ordinal", None)
+        if type(ordinal) is not int or ordinal < 0:
+            raise ValueError(
+                f"Mamba materialize requires a valid CUDA ordinal, got {ordinal!r}"
+            )
+        if target_device.index is not None and target_device.index != ordinal:
+            raise ValueError(f"Mamba plan targets {target_device}, not cuda:{ordinal}")
+        with torch.cuda.device(ordinal):
+            state = compile_pipeline(
+                _compile_query_payload(query),
+                FrozenMapping(TUNING.encode_config(selection.config)),
+                ordinal,
+            )
+            load_programs(state)
         return state
 
     def memory(config, detected):
         del config
-        from ._chunked import workspace_elements
-
+        nbytes = required_workspace_bytes(
+            query.heads,
+            query.groups,
+            query.head_dim,
+            query.dstate,
+            query.max_tokens,
+            query.max_seqs,
+        )
         return MemoryRequirements(
             scratch=(
                 ScratchBufferSpec(
                     name="workspace",
-                    shape=(workspace_elements(query) * 4,),
+                    shape=(nbytes,),
                     dtype=torch.uint8,
                     device=torch.device("cuda", detected.ordinal),
                 ),
             )
-            if query.max_tokens >= CHUNK_TOKENS
+            if nbytes
             else ()
         )
 
