@@ -304,9 +304,17 @@ def test_default_audit_off_invariants_across_devices_and_shapes(
     assert len(default_cfgs) == len(set(default_cfgs))
     assert len(audit_cfgs) == len(set(audit_cfgs))
 
-    # Conservative off-mode invariants: SM121 and device=None never enable DSMEM by default.
-    if device is None or device.compute_capability == (12, 1):
+    # Conservative off-mode invariants: device=None never enables DSMEM by default,
+    # and SM121 enables it strictly inside the measured single-wave band.
+    if device is None:
         assert default_cfg.use_dsmem is False
+    elif device.compute_capability == (12, 1):
+        want_sm121_dsmem = (hidden, experts, max_rows) == (5120, 128, 16)
+        assert default_cfg.use_dsmem is want_sm121_dsmem
+        if want_sm121_dsmem:
+            assert default_cfg == FusedRouterTopKConfig(
+                split_k=4, use_dsmem=True, warps=10
+            )
 
 
 def test_effort_tiers_exact_behavior_sm120_and_sm121(monkeypatch) -> None:
@@ -364,17 +372,30 @@ def test_effort_tiers_exact_behavior_sm120_and_sm121(monkeypatch) -> None:
         FusedRouterTopKConfig(split_k=1, use_dsmem=False, warps=8)
     ]
 
-    # On E=128 (n_blocks=8, split_k*4 = 32 < 2*SMs), SM121 admits 4-CTA DSMEM at max_rows=32
-    # (> warps=10) and keeps max_rows=8 focused on split_k=2 without 4-CTA cluster overhead.
+    # On E=128, H=5120 (n_blocks=8, 8*4=32 <= 48 SMs), SM121 selects 4-CTA DSMEM as
+    # default at max_rows=8 (inside the measured single-wave band) and admits it at
+    # max_rows=32 (> warps=10). Outside the measured hidden bound (H=7168, max_rows=4
+    # <= warps=7), 4-CTA DSMEM stays off by default and pruned from default effort.
     q_128_m32 = FusedRouterTopKQuery(
         hidden=5120, experts=128, top_k=8, max_rows=32, autotune_effort="default"
     )
     q_128_m8 = replace(q_128_m32, max_rows=8)
+    q_128_h7168_m4 = replace(q_128_m32, hidden=7168, max_rows=4)
     e128_m32 = [cfg for _, cfg in TUNING.eligible_plan(q_128_m32, SM121_48).candidates]
     e128_m8 = [cfg for _, cfg in TUNING.eligible_plan(q_128_m8, SM121_48).candidates]
+    e128_h7168_m4 = [
+        cfg for _, cfg in TUNING.eligible_plan(q_128_h7168_m4, SM121_48).candidates
+    ]
+    assert TUNING.default_config(q_128_m8, SM121_48) == FusedRouterTopKConfig(
+        split_k=4, use_dsmem=True, warps=10
+    )
     assert FusedRouterTopKConfig(split_k=4, use_dsmem=True, warps=10) in e128_m32
-    assert FusedRouterTopKConfig(split_k=4, use_dsmem=True, warps=10) not in e128_m8
+    assert FusedRouterTopKConfig(split_k=4, use_dsmem=True, warps=10) in e128_m8
     assert FusedRouterTopKConfig(split_k=2, use_dsmem=True, warps=10) in e128_m8
+    assert TUNING.default_config(q_128_h7168_m4, SM121_48).use_dsmem is False
+    assert (
+        FusedRouterTopKConfig(split_k=4, use_dsmem=True, warps=7) not in e128_h7168_m4
+    )
 
     # SM121 40-SM and 44-SM stay conservative at off, prune split_k=4 DSMEM on E=384,
     # and require max_rows > 16 for multi-wave split_k=2 DSMEM over a split_k==1 baseline.
@@ -406,6 +427,159 @@ def test_effort_tiers_exact_behavior_sm120_and_sm121(monkeypatch) -> None:
     with autotune_effort("audit"):
         q_ctx = FusedRouterTopKQuery(hidden=5120, experts=384, top_k=8, max_rows=32)
     assert q_ctx.autotune_effort == "audit"
+
+
+def test_sm121_single_wave_dsmem_auto_bounds_effort_invariance_and_isolation(
+    monkeypatch,
+) -> None:
+    """Verify exact SM121 single-wave DSMEM bounds, kill switch, effort invariance, and arch isolation."""
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+    assert TUNING.candidate_contract_version == 2
+
+    # 1. Measured 4-CTA single-wave grid: E in (64, 128), H in (2048, 4096, 5120), M in (1..16).
+    expected_warps = {2048: 8, 4096: 8, 5120: 10}
+    for experts in (64, 128):
+        for hidden in (2048, 4096, 5120):
+            for max_rows in (1, 2, 4, 8, 16):
+                q = FusedRouterTopKQuery(
+                    hidden=hidden, experts=experts, top_k=8, max_rows=max_rows
+                )
+                cfg = TUNING.default_config(q, SM121_48)
+                assert cfg == FusedRouterTopKConfig(
+                    split_k=4, use_dsmem=True, warps=expected_warps[hidden]
+                ), (experts, hidden, max_rows, cfg)
+                assert TUNING.default_config(q, DetectedDevice(0, SM121_48)) == cfg
+
+    # 2. E=256 (split_k=2 single-wave): keep global split-K for M in (1, 2, 4, 8, 15),
+    #    enable 2-CTA DSMEM strictly at measured M=16.
+    for hidden in (2048, 4096, 5120):
+        for max_rows in (1, 2, 4, 8, 15):
+            q = FusedRouterTopKQuery(
+                hidden=hidden, experts=256, top_k=8, max_rows=max_rows
+            )
+            cfg = TUNING.default_config(q, SM121_48)
+            assert cfg == FusedRouterTopKConfig(split_k=2, use_dsmem=False, warps=8), (
+                hidden,
+                max_rows,
+                cfg,
+            )
+        q_m16 = FusedRouterTopKQuery(hidden=hidden, experts=256, top_k=8, max_rows=16)
+        cfg_m16 = TUNING.default_config(q_m16, SM121_48)
+        assert cfg_m16 == FusedRouterTopKConfig(
+            split_k=2, use_dsmem=True, warps=expected_warps[hidden]
+        ), (hidden, cfg_m16)
+
+    # 3. Exact boundary exclusions on SM121_48 (experts, hidden, max_rows, low-warp H).
+    out_of_band_shapes = (
+        (2048, 32, 8, 8),  # experts < 64
+        (5120, 384, 8, 8),  # experts > 256
+        (1024, 128, 8, 8),  # hidden < 2048
+        (7168, 128, 8, 8),  # hidden > 5120
+        (3072, 128, 8, 8),  # split_k=4 -> warps=6 < MAX_WARPS
+        (2176, 256, 8, 16),  # split_k=2 -> warps=1 < MAX_WARPS
+        (5120, 128, 8, 17),  # max_rows > 16
+        (5120, 128, 8, 32),  # max_rows > 16
+        (5120, 256, 8, 32),  # max_rows > 16
+    )
+    for hidden, experts, top_k, max_rows in out_of_band_shapes:
+        q = FusedRouterTopKQuery(
+            hidden=hidden, experts=experts, top_k=top_k, max_rows=max_rows
+        )
+        assert TUNING.default_config(q, SM121_48).use_dsmem is False, (
+            hidden,
+            experts,
+            max_rows,
+        )
+
+    # 4. Partitioned SM121 Green Contexts respect single-wave n_blocks * split_k <= sm_count.
+    sm121_24 = DeviceIdentity("nvidia", (12, 1), 24, "NVIDIA GB10-24")
+    sm121_16 = DeviceIdentity("nvidia", (12, 1), 16, "NVIDIA GB10-16")
+    assert TUNING.default_config(
+        FusedRouterTopKQuery(hidden=5120, experts=64, top_k=8, max_rows=8), sm121_24
+    ) == FusedRouterTopKConfig(split_k=4, use_dsmem=True, warps=10)
+    assert (
+        TUNING.default_config(
+            FusedRouterTopKQuery(hidden=5120, experts=128, top_k=8, max_rows=8),
+            sm121_24,
+        ).use_dsmem
+        is False
+    )
+    assert TUNING.default_config(
+        FusedRouterTopKQuery(hidden=5120, experts=128, top_k=8, max_rows=16), sm121_24
+    ) == FusedRouterTopKConfig(split_k=2, use_dsmem=True, warps=10)
+    assert (
+        TUNING.default_config(
+            FusedRouterTopKQuery(hidden=5120, experts=128, top_k=8, max_rows=16),
+            sm121_16,
+        ).use_dsmem
+        is False
+    )
+
+    # 5. ParameterSpace knobs and ledger admission_levels remain invariant across efforts.
+    from b12x.preparation._ledger import admission_levels
+
+    for q_base in (
+        FusedRouterTopKQuery(hidden=5120, experts=128, top_k=8, max_rows=8),
+        FusedRouterTopKQuery(hidden=5120, experts=256, top_k=8, max_rows=16),
+        FusedRouterTopKQuery(hidden=4096, experts=64, top_k=8, max_rows=1),
+    ):
+        q_off = replace(q_base, autotune_effort="off")
+        q_def = replace(q_base, autotune_effort="default")
+        q_aud = replace(q_base, autotune_effort="audit")
+        space_off = TUNING.parameter_space(q_off, SM121_48)
+        space_def = TUNING.parameter_space(q_def, SM121_48)
+        space_aud = TUNING.parameter_space(q_aud, SM121_48)
+        assert space_off.knobs == space_def.knobs == space_aud.knobs
+        promoted = replace(space_def, autotune_effort="audit")
+        assert set(promoted.configurations()) == set(space_aud.configurations())
+
+        default_entries = list(TUNING.choices(q_def, SM121_48))
+        audit_entries = list(TUNING.choices(q_aud, SM121_48))
+        levels, legal_by_effort = admission_levels(space_aud, audit_entries)
+        assert legal_by_effort == {
+            "default": len(default_entries),
+            "audit": len(audit_entries),
+        }
+        assert sum(lv == "default" for lv in levels) == len(default_entries)
+        default_cfg = TUNING.default_config(q_base, SM121_48)
+        assert default_cfg in [cfg for _, cfg in default_entries]
+        assert default_cfg in [cfg for _, cfg in audit_entries]
+
+    # 6. Unknown/None device and SM103 stay isolated; SM120 remains unchanged.
+    q_band = FusedRouterTopKQuery(hidden=5120, experts=128, top_k=8, max_rows=8)
+    assert TUNING.default_config(q_band, None).use_dsmem is False
+    assert (
+        TUNING.default_config(
+            q_band, DetectedDevice(ordinal=None, identity=None)
+        ).use_dsmem
+        is False
+    )
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
+    with pytest.raises(ValueError, match="SM120 or newer"):
+        TUNING.validate_query(q_band, sm103)
+    assert TUNING.default_config(q_band, SM120_170) == FusedRouterTopKConfig(
+        split_k=4, use_dsmem=True, warps=10
+    )
+
+    # 7. Kill switch B12X_SM120_DSMEM_SPLIT=0 disables SM121 DSMEM everywhere.
+    monkeypatch.setenv("B12X_SM120_DSMEM_SPLIT", "0")
+    for hidden, experts, max_rows in (
+        (2048, 64, 1),
+        (5120, 128, 8),
+        (5120, 256, 16),
+    ):
+        q_off = FusedRouterTopKQuery(
+            hidden=hidden, experts=experts, top_k=8, max_rows=max_rows
+        )
+        assert TUNING.default_config(q_off, SM121_48).use_dsmem is False
+        for effort in ("default", "audit"):
+            cfgs = [
+                cfg
+                for _, cfg in TUNING.eligible_plan(
+                    replace(q_off, autotune_effort=effort), SM121_48
+                ).candidates
+            ]
+            assert cfgs and all(not c.use_dsmem for c in cfgs)
 
 
 def test_dsmem_kill_switch_in_tuning_and_compile(monkeypatch) -> None:

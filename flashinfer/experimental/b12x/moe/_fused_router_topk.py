@@ -100,6 +100,7 @@ from ._fused_router_topk_tuning import (
     MAX_WARPS as _MAX_WARPS,
     TUNING,
     _dsmem_env_disabled,
+    _dsmem_sm121_shape_eligible,
     _fused_router_dsmem_smem_bytes,
     _fused_router_topk_compile_key,
     _select_warps,
@@ -443,8 +444,9 @@ def _fused_router_auto_dsmem(
     *,
     warps: int | None = None,
 ) -> bool:
-    """Return True when automatic SM120 DSMEM cluster split-K is eligible and single-wave."""
-    if get_sm_version(ordinal) != 120:
+    """Return True when automatic SM120/SM121 DSMEM cluster split-K is eligible and single-wave."""
+    sm = get_sm_version(ordinal)
+    if sm not in (120, 121):
         return False
     hidden = int(hidden)
     experts = int(experts)
@@ -470,6 +472,15 @@ def _fused_router_auto_dsmem(
         if not 1 <= warps <= _MAX_TUNABLE_WARPS or chunks_per_split % warps != 0:
             return False
         eff_warps = warps
+    if sm == 121 and not _dsmem_sm121_shape_eligible(
+        hidden=hidden,
+        experts=experts,
+        max_rows=max_rows,
+        split_k=split_k,
+        warps=eff_warps,
+        sm_count=int(get_active_sm_count(ordinal)),
+    ):
+        return False
     n_blocks = (experts + 15) // 16
     max_m_tiles = (max_rows + 7) // 8
     experts_per_lane = (experts + 31) // 32
@@ -1836,7 +1847,10 @@ def compile_fused_router_topk(
             threads_per_block=eff_warps * _LANES,
             dynamic_smem_bytes=_fused_router_dsmem_smem_bytes(eff_warps, max_rows),
             require_single_wave=auto_dsmem
-            and sm120_dsmem_auto_requires_single_wave(ordinal),
+            and (
+                get_sm_version(ordinal) == 121
+                or sm120_dsmem_auto_requires_single_wave(ordinal)
+            ),
             ordinal=ordinal,
         ):
             if auto_dsmem:

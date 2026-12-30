@@ -43,6 +43,11 @@ MAX_TUNABLE_WARPS = 16
 DSMEM_CLUSTER_SIZES = (2, 4, 8)
 DSMEM_AUTO_CLUSTER_SIZES = (2, 4)
 _DSMEM_MAX_CLUSTER_CTAS_PER_SM = 2
+_SM121_DSMEM_AUTO_MIN_EXPERTS = 64
+_SM121_DSMEM_AUTO_MAX_EXPERTS = 256
+_SM121_DSMEM_AUTO_MIN_HIDDEN = 2048
+_SM121_DSMEM_AUTO_MAX_HIDDEN = 5120
+_SM121_DSMEM_AUTO_MAX_ROWS = 16
 _DEFAULT_SMEM_PER_SM_BYTES = 102400
 _DEFAULT_REGS_PER_SM = 65536
 _DEFAULT_FALLBACK_SM_COUNT = 48
@@ -332,6 +337,72 @@ def _dsmem_sm120_auto_eligible(
     return n_blocks <= max_clusters_per_wave
 
 
+def _dsmem_sm121_shape_eligible(
+    *,
+    hidden: int,
+    experts: int,
+    max_rows: int,
+    split_k: int,
+    warps: int,
+    sm_count: int,
+) -> bool:
+    """Return True when an SM121 shape lies in the qualified single-wave DSMEM band.
+
+    Requires strict single-wave cluster residency (``n_blocks * split_k <= sm_count``)
+    and full CTA width (``warps >= MAX_WARPS``) inside the measured decode geometry
+    (``64 <= experts <= 256``, ``2048 <= hidden <= 5120``, ``1 <= max_rows <= 16``).
+    4-CTA clusters cover ``max_rows in [1, 16]``; 2-CTA clusters require
+    ``max_rows == 16`` so multi-CTA Top-K reduction offsets cluster sync cost while
+    smaller decode batches keep global split-K.
+    """
+    if not (
+        _SM121_DSMEM_AUTO_MIN_EXPERTS <= experts <= _SM121_DSMEM_AUTO_MAX_EXPERTS
+        and _SM121_DSMEM_AUTO_MIN_HIDDEN <= hidden <= _SM121_DSMEM_AUTO_MAX_HIDDEN
+        and 1 <= max_rows <= _SM121_DSMEM_AUTO_MAX_ROWS
+    ):
+        return False
+    if split_k not in DSMEM_AUTO_CLUSTER_SIZES or sm_count < split_k:
+        return False
+    if split_k == 2 and max_rows != _SM121_DSMEM_AUTO_MAX_ROWS:
+        return False
+    if hidden % CHUNK_K != 0:
+        return False
+    total_chunks = hidden // CHUNK_K
+    if total_chunks % split_k != 0:
+        return False
+    chunks_per_split = total_chunks // split_k
+    if warps < MAX_WARPS or warps > MAX_TUNABLE_WARPS or chunks_per_split % warps != 0:
+        return False
+    n_blocks = (experts + 15) // 16
+    if n_blocks * split_k > sm_count:
+        return False
+    return _estimated_dsmem_ctas_per_sm(experts, max_rows, warps) >= 1
+
+
+def _dsmem_sm121_auto_eligible(
+    query: FusedRouterTopKQuery,
+    device: DeviceIdentity | None,
+    split_k: int,
+    warps: int,
+) -> bool:
+    """Pure-Python single-wave SM121 automatic DSMEM predicate matching runtime gating."""
+    if not _dsmem_enabled_for_query(query):
+        return False
+    if _device_compute_capability(device) != (12, 1):
+        return False
+    sm_count = _device_sm_count(device)
+    if sm_count is None:
+        return False
+    return _dsmem_sm121_shape_eligible(
+        hidden=query.hidden,
+        experts=query.experts,
+        max_rows=query.max_rows,
+        split_k=split_k,
+        warps=warps,
+        sm_count=sm_count,
+    )
+
+
 def _dsmem_default_race_eligible(
     query: FusedRouterTopKQuery,
     device: DeviceIdentity | None,
@@ -359,10 +430,13 @@ def _dsmem_default_race_eligible(
         effective_ctas_per_sm = min(ctas_per_sm, _DSMEM_MAX_CLUSTER_CTAS_PER_SM)
         max_clusters_per_wave = (sm_count // split_k) * effective_ctas_per_sm
         return n_blocks <= max_clusters_per_wave
-    # On non-SM120 SM12x devices (e.g. SM121 GB10), 4-CTA clusters require
-    # multi-CTA Top-K finalization (max_rows > warps) and strict headroom below
-    # 2 CTAs/SM; 2-CTA clusters over a split_k==1 baseline likewise require
-    # multi-CTA Top-K finalization so small-M cold-DRAM decode stays single-split.
+    if cap == (12, 1) and _dsmem_sm121_auto_eligible(query, device, split_k, warps):
+        return True
+    # On non-SM120 SM12x devices outside the SM121 single-wave auto band,
+    # 4-CTA clusters require multi-CTA Top-K finalization (max_rows > warps)
+    # and strict headroom below 2 CTAs/SM; 2-CTA clusters over a split_k==1
+    # baseline likewise require multi-CTA Top-K finalization so small-M
+    # cold-DRAM decode stays single-split.
     if split_k == 4:
         return (
             query.max_rows > warps
@@ -490,15 +564,18 @@ def _default_config(
     total_chunks = query.hidden // CHUNK_K
     sm_count = _device_sm_count(device)
     eff_sms = _DEFAULT_FALLBACK_SM_COUNT if sm_count is None else sm_count
-    if _dsmem_enabled_for_query(query) and _device_compute_capability(device) == (
-        12,
-        0,
-    ):
+    cap = _device_compute_capability(device)
+    if _dsmem_enabled_for_query(query) and cap in ((12, 0), (12, 1)):
         cand_sk = fused_router_topk_split_k(
             query.hidden, query.experts, eff_sms, allow_dsmem=True
         )
         cand_warps = _select_warps(total_chunks // cand_sk, use_dsmem=True)
-        if _dsmem_sm120_auto_eligible(query, device, cand_sk, cand_warps):
+        auto_eligible = (
+            _dsmem_sm120_auto_eligible(query, device, cand_sk, cand_warps)
+            if cap == (12, 0)
+            else _dsmem_sm121_auto_eligible(query, device, cand_sk, cand_warps)
+        )
+        if auto_eligible:
             return FusedRouterTopKConfig(
                 split_k=cand_sk,
                 use_dsmem=True,
@@ -639,7 +716,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=1,
+    candidate_contract_version=2,
     knobs=(
         Knob(
             name="split_k",
@@ -675,6 +752,7 @@ __all__ = [
     "MAX_WARPS",
     "TUNING",
     "_dsmem_env_disabled",
+    "_dsmem_sm121_shape_eligible",
     "_fused_router_dsmem_smem_bytes",
     "_fused_router_topk_compile_key",
     "_select_warps",

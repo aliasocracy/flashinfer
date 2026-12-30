@@ -818,17 +818,32 @@ def test_fused_router_topk_dsmem_gating_and_fallback(monkeypatch) -> None:
     assert r_sk8.use_dsmem is False
     assert r_sk8.split_k == 8
 
-    # Auto mode enables DSMEM only on SM120 when cluster launch is feasible,
-    # and B12X_SM120_DSMEM_SPLIT=0 must bypass the DSMEM cache entry cleanly.
+    # Auto mode at max_rows=32 enables DSMEM only on SM120 (outside SM121's
+    # measured [1, 16] decode band); at max_rows=16, both SM120 and SM121
+    # auto-enable single-wave DSMEM when cluster launch is feasible, and
+    # B12X_SM120_DSMEM_SPLIT=0 bypasses DSMEM cleanly on both.
     r_auto = fused_moe.compile_fused_router_topk(
         device.index, 5120, 128, 8, max_rows=32
     )
-    want_auto = sm_ver == 120 and sm120_dsmem_cluster_feasible(
+    want_auto_m32 = sm_ver == 120 and sm120_dsmem_cluster_feasible(
         device.index, num_splits=expected_sk_dsmem_128
     )
-    assert r_auto.use_dsmem is want_auto
+    assert r_auto.use_dsmem is want_auto_m32
     assert r_auto.split_k == (
-        expected_sk_dsmem_128 if want_auto else expected_sk_nodsmem_128
+        expected_sk_dsmem_128 if want_auto_m32 else expected_sk_nodsmem_128
+    )
+
+    r_auto_m16 = fused_moe.compile_fused_router_topk(
+        device.index, 5120, 128, 8, max_rows=16
+    )
+    want_auto_m16 = (
+        sm_ver in (120, 121)
+        and (sm_ver == 120 or 8 * expected_sk_dsmem_128 <= active_sms)
+        and sm120_dsmem_cluster_feasible(device.index, num_splits=expected_sk_dsmem_128)
+    )
+    assert r_auto_m16.use_dsmem is want_auto_m16
+    assert r_auto_m16.split_k == (
+        expected_sk_dsmem_128 if want_auto_m16 else expected_sk_nodsmem_128
     )
 
     monkeypatch.setenv("B12X_SM120_DSMEM_SPLIT", "0")
@@ -837,6 +852,12 @@ def test_fused_router_topk_dsmem_gating_and_fallback(monkeypatch) -> None:
     )
     assert r_env_off.use_dsmem is False
     assert r_env_off.split_k == expected_sk_nodsmem_128
+
+    r_env_off_m16 = fused_moe.compile_fused_router_topk(
+        device.index, 5120, 128, 8, max_rows=16
+    )
+    assert r_env_off_m16.use_dsmem is False
+    assert r_env_off_m16.split_k == expected_sk_nodsmem_128
 
 
 def test_fused_router_topk_dsmem_feasibility_validation_and_sm121_isolation(
@@ -925,14 +946,58 @@ def test_fused_router_topk_dsmem_feasibility_validation_and_sm121_isolation(
     monkeypatch.setattr(mod, "_compile_fused_router_topk_cached", _fake_cached)
     monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 188)
 
-    # 4. SM121 (48-SM GB10) does not auto-enable DSMEM, keeping default behavior unchanged until measured.
+    # 4. SM121 (48-SM GB10) enables auto DSMEM strictly inside the measured single-wave
+    #    band (E in [64, 256], H in [2048, 5120], M in [1, 16]; split_k=2 only at M=16),
+    #    enforces single-wave cluster validation with fallback, and keeps M=32 / E=384 / E=256 M=8 off.
     monkeypatch.setattr(mod, "get_sm_version", lambda _ord: 121)
     monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 48)
+    monkeypatch.setattr(mod, "sm120_dsmem_auto_enabled", lambda *_a, **_kw: True)
+    seen_require_single_wave: list[bool] = []
+
+    def _record_validate(*_a, **kw):
+        seen_require_single_wave.append(bool(kw.get("require_single_wave")))
+        return True
+
+    monkeypatch.setattr(mod, "validate_launcher_dsmem_cluster", _record_validate)
     calls.clear()
-    r_sm121 = mod.compile_fused_router_topk(0, 5120, 128, 8, max_rows=32)
-    assert r_sm121.use_dsmem is False
-    assert r_sm121.split_k == 5
+    r_sm121_m32 = mod.compile_fused_router_topk(0, 5120, 128, 8, max_rows=32)
+    assert r_sm121_m32.use_dsmem is False
+    assert r_sm121_m32.split_k == 5
     assert calls == [(5, False)]
+
+    calls.clear()
+    seen_require_single_wave.clear()
+    r_sm121_m16 = mod.compile_fused_router_topk(0, 5120, 128, 8, max_rows=16)
+    assert r_sm121_m16.use_dsmem is True
+    assert r_sm121_m16.split_k == 4
+    assert r_sm121_m16.warps == 10
+    assert calls == [(4, True)]
+    assert seen_require_single_wave == [True]
+
+    calls.clear()
+    r_sm121_e256_m8 = mod.compile_fused_router_topk(0, 5120, 256, 8, max_rows=8)
+    assert r_sm121_e256_m8.use_dsmem is False
+    assert r_sm121_e256_m8.split_k == 2
+    assert calls == [(2, False)]
+
+    calls.clear()
+    seen_require_single_wave.clear()
+    r_sm121_e256_m16 = mod.compile_fused_router_topk(0, 5120, 256, 8, max_rows=16)
+    assert r_sm121_e256_m16.use_dsmem is True
+    assert r_sm121_e256_m16.split_k == 2
+    assert r_sm121_e256_m16.warps == 10
+    assert calls == [(2, True)]
+    assert seen_require_single_wave == [True]
+
+    # Single-wave post-compile validation failure on SM121 falls back cleanly to global split-K.
+    monkeypatch.setattr(
+        mod, "validate_launcher_dsmem_cluster", lambda *_a, **_kw: False
+    )
+    calls.clear()
+    r_sm121_fb = mod.compile_fused_router_topk(0, 5120, 128, 8, max_rows=8)
+    assert r_sm121_fb.use_dsmem is False
+    assert r_sm121_fb.split_k == 5
+    assert calls == [(4, True), (5, False)]
     monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 188)
 
     # 5. Explicit use_dsmem=True enforces sm120_dsmem_cluster_feasible (both split_k=None and explicit).
