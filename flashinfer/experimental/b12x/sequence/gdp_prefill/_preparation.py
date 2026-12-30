@@ -9,6 +9,7 @@ import torch
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
 from ._impl import (
@@ -116,10 +117,50 @@ def _caps_from_query(query: GdpPrefillQuery, ordinal: int) -> Caps:
     )
 
 
+_BINDING_TENSOR_FIELDS = (
+    "scratch",
+    "band_base",
+    "sorted_seq",
+    "rank_of",
+    "pos_seq",
+    "pos_local",
+    "window_table",
+    "ws",
+    "q",
+    "k",
+    "v",
+    "a",
+    "b",
+    "A_log",
+    "dt_bias",
+    "recurrent_state",
+    "cu_seqlens",
+    "initial_state_indices",
+    "final_state_indices",
+    "checkpoint_state_indices",
+    "checkpoint_offsets",
+    "num_seqs",
+    "num_tokens",
+    "output",
+    "conv_weight",
+    "conv_bias",
+    "conv_state",
+    "conv_state_indices",
+    "conv_state_is_fresh",
+)
+
+
+def _validate_cuda_ordinal(ordinal: object) -> int:
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(f"invalid GDP prefill CUDA ordinal {ordinal!r}")
+    return ordinal
+
+
 def _gdp_prefill_pdl_context_key(query_payload, config_payload, ordinal: int) -> bool:
     del query_payload, config_payload
     from ._cute_kernels import _pdl_enabled
 
+    ordinal = _validate_cuda_ordinal(ordinal)
     return _pdl_enabled(ordinal)
 
 
@@ -127,11 +168,12 @@ def _gdp_prefill_pdl_context_key(query_payload, config_payload, ordinal: int) ->
 def compile_prefill(query_payload, config_payload, ordinal: int):
     from ._cute_kernels import compile_prefill_kernels
 
+    ordinal = _validate_cuda_ordinal(ordinal)
     query = GdpPrefillQuery(**dict(query_payload))
     config = GdpPrefillConfig.from_config(FrozenMapping(config_payload))
     caps = _caps_from_query(query, ordinal)
     layout = _materialize_layout(caps, config)
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         return compile_prefill_kernels(layout, query, ordinal)
 
 
@@ -145,9 +187,31 @@ class _GdpPrefillState:
     def __b12x_dependencies__(self):
         return (self.programs,)
 
-    def _check(self, binding: Binding) -> None:
+    def _validate_devices(self, binding: Binding) -> torch.device:
+        target_device = self.layout.caps.device
+        if not isinstance(target_device, torch.device) or target_device.type != "cuda":
+            raise ValueError(
+                f"GDP prefill requires a CUDA target device, got {target_device!r}"
+            )
+        for name in _BINDING_TENSOR_FIELDS:
+            tensor = getattr(binding, name, None)
+            if tensor is None:
+                continue
+            if tensor.device.type != "cuda":
+                raise ValueError(
+                    f"GDP prefill {name} must be a CUDA tensor on {target_device}, "
+                    f"got {tensor.device}"
+                )
+            if tensor.device != target_device:
+                raise ValueError(
+                    f"GDP prefill {name} must be on {target_device}, got {tensor.device}"
+                )
+        return target_device
+
+    def _check(self, binding: Binding) -> torch.device:
         if binding._state is not self.layout:
             raise ValueError("GDP prefill binding belongs to another prepared layout")
+        target_device = self._validate_devices(binding)
         q = self.query
         if str(binding.a.dtype).removeprefix("torch.") != q.a_dtype:
             raise ValueError(
@@ -192,6 +256,7 @@ class _GdpPrefillState:
             )
             if actual_bias_dtype != q.conv_bias_dtype:
                 raise ValueError("GDP prefill conv_bias dtype differs from preparation")
+        return target_device
 
     def bind(self, **kwargs) -> Binding:
         binding = _bind(self.layout, **kwargs)
@@ -210,17 +275,18 @@ class _GdpPrefillState:
     ) -> torch.Tensor:
         from ._cute_kernels import run_prefill
 
-        self._check(binding)
+        target_device = self._check(binding)
         scale_val, eps_val, lb_val = _check_run_scalars(scale, eps, decay_lower_bound)
         windows = self.layout.launched_windows(max_live_tokens, max_live_seqs)
-        run_prefill(
-            binding,
-            programs=self.programs,
-            scale=scale_val,
-            eps=eps_val,
-            decay_lower_bound=lb_val,
-            windows=windows,
-        )
+        with cuda_device_context(target_device):
+            run_prefill(
+                binding,
+                programs=self.programs,
+                scale=scale_val,
+                eps=eps_val,
+                decay_lower_bound=lb_val,
+                windows=windows,
+            )
         return binding.output
 
 
@@ -250,12 +316,21 @@ def make_plan(
         return MemoryRequirements(scratch=layout.scratch_specs())
 
     def materialize(selection, device):
+        ordinal = getattr(device, "ordinal", None)
+        if ordinal is None:
+            raise RuntimeError("GDP prefill requires a CUDA device")
+        ordinal = _validate_cuda_ordinal(ordinal)
+        if caps.device.index is not None and ordinal != caps.device.index:
+            raise ValueError(
+                f"GDP prefill CUDA ordinal {ordinal} does not match plan device {caps.device}"
+            )
         config = selection.config
         layout = _materialize_layout(caps, config)
-        programs = compile_prefill(
-            query.to_dict(), TUNING.encode_config(config), device.ordinal
-        )
-        load_programs(programs)
+        with cuda_device_context(ordinal):
+            programs = compile_prefill(
+                query.to_dict(), TUNING.encode_config(config), ordinal
+            )
+            load_programs(programs)
         return _GdpPrefillState(query=query, layout=layout, programs=programs)
 
     return Plan(

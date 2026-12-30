@@ -23,6 +23,7 @@ import threading
 
 import torch
 
+from b12x._lib.utils.device import cuda_device_context
 from b12x._lib.utils.l2 import (
     DEFAULT_SM121_L2_CACHE_BYTES,
     resolve_l2_cache_bytes,
@@ -278,6 +279,12 @@ def _full_segment_layout(layout: _impl._Layout) -> _impl._Layout:
     return replace(layout, window_tiles=layout.caps.tiles_capacity, max_windows=1)
 
 
+def _validate_cuda_ordinal(ordinal: object) -> int:
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(f"invalid KDA segment CUDA ordinal {ordinal!r}")
+    return ordinal
+
+
 @program_cache(scope="preparation")
 def compile_segment(
     query_dict: Mapping[str, object],
@@ -291,6 +298,7 @@ def compile_segment(
     )
     from .._shared.delta_prefill.preparation import _metadata_binding
 
+    device_ordinal = _validate_cuda_ordinal(device_ordinal)
     query = KdaPrefillQuery(**dict(query_dict))
     config = KdaPrefillConfig.from_config(FrozenMapping(config_dict))
     caps = _impl.Caps(
@@ -311,13 +319,14 @@ def compile_segment(
     full_layout = _full_segment_layout(layout)
     meta = _metadata_binding(layout, query)
     meta_full = _metadata_binding(full_layout, query)
-    return (
-        _compile_prologue(meta)[1],
-        _compile_prepare(meta)[1],
-        _compile_recurrence(meta_full, 2)[1],
-        _compile_recurrence(meta, 4)[1],
-        _compile_recurrence(meta_full, 5)[1],
-    )
+    with cuda_device_context(device_ordinal):
+        return (
+            _compile_prologue(meta)[1],
+            _compile_prepare(meta)[1],
+            _compile_recurrence(meta_full, 2)[1],
+            _compile_recurrence(meta, 4)[1],
+            _compile_recurrence(meta_full, 5)[1],
+        )
 
 
 @dataclass(frozen=True)
@@ -497,6 +506,22 @@ class _SegmentState:
             correct_prog(output_binding, 0)
 
 
+def _segment_compile_query_payload(query: KdaPrefillQuery) -> FrozenMapping:
+    """Canonicalize compile-invariant fields for KDA segment compilation.
+
+    ``max_state_slots`` affects only runtime pool validation and never enters
+    the prologue, prepare, or recurrence compile keys once it satisfies the
+    segment minimum ``2 + 4 * max_seqs``.
+    """
+    return FrozenMapping(
+        replace(
+            query,
+            max_state_slots=2 + 4 * query.max_seqs,
+            autotune_effort="default",
+        ).to_dict()
+    )
+
+
 def _segment_compile_config_payload(
     query: KdaPrefillQuery, config: KdaPrefillConfig
 ) -> FrozenMapping:
@@ -529,7 +554,7 @@ def segment_plan(
         return (
             CompileJob.create(
                 "b12x.sequence.kda_prefill._segment:compile_segment",
-                FrozenMapping(replace(query, autotune_effort="default").to_dict()),
+                _segment_compile_query_payload(query),
                 _segment_compile_config_payload(query, config),
                 CompileJob.DEVICE_ORDINAL,
             ),
@@ -572,8 +597,7 @@ def segment_plan(
         ordinal = getattr(device, "ordinal", None)
         if ordinal is None:
             raise RuntimeError("KDA segment prefill requires a CUDA device")
-        if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
-            raise ValueError(f"invalid KDA segment CUDA ordinal {ordinal!r}")
+        ordinal = _validate_cuda_ordinal(ordinal)
         if caps.device.index is not None and ordinal != caps.device.index:
             raise ValueError(
                 f"KDA segment CUDA ordinal {ordinal} does not match plan device {caps.device}"
@@ -587,7 +611,7 @@ def segment_plan(
         arange = torch.arange(m, dtype=idx_dtype, device="cpu")
         with torch.cuda.device(cuda_device):
             programs = compile_segment(
-                FrozenMapping(replace(query, autotune_effort="default").to_dict()),
+                _segment_compile_query_payload(query),
                 _segment_compile_config_payload(query, selection.config),
                 ordinal,
             )
