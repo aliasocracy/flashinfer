@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import pickle
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from b12x._lib.compile_pool import CompileJob
 from b12x.attention.dsa_indexer import MSACaps, plan_msa, run_msa
+from b12x.attention.dsa_indexer import msa as msa_mod
 from b12x.attention.dsa_indexer.msa import Config, _score, _select
 from b12x.preparation import DeviceIdentity, PreparationSession, PreparedCall
 
@@ -86,6 +89,48 @@ def test_msa_compile_jobs_deduplicate_across_capacity_buckets() -> None:
         assert plan.query.max_q_per_request == max_q_per_req
         (spec,) = plan.scratch_specs()
         assert spec.nbytes == heads * rows * plan.query.blocks * 4
+
+
+def test_msa_compile_job_uses_device_ordinal_placeholder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    heads, pages, page_size = 2, 128, 128
+    caps = MSACaps(
+        device="cpu",
+        max_q_rows=16,
+        max_batch=4,
+        max_page_table_width=pages,
+        num_index_heads=heads,
+        page_size=page_size,
+        max_q_per_request=8,
+    )
+    plan = plan_msa(
+        caps,
+        query=torch.empty((16, heads, 128), dtype=torch.float8_e4m3fn),
+        cache=torch.empty((pages, page_size, 128), dtype=torch.float8_e4m3fn),
+        page_table=torch.empty((4, pages), dtype=torch.int32),
+        cache_lengths=torch.empty((4,), dtype=torch.int32),
+        cu_seqlens_q=torch.empty((5,), dtype=torch.int32),
+        positions=torch.empty((16,), dtype=torch.int32),
+    )
+    cfg = Config(warps=4, block_slots=None)
+    jobs_0 = plan._compile_jobs(cfg, SimpleNamespace(ordinal=0, identity=SM121_48))
+    jobs_1 = plan._compile_jobs(cfg, SimpleNamespace(ordinal=1, identity=SM121_48))
+
+    assert len(jobs_0) == 1
+    assert jobs_0[0].args[-1] is CompileJob.DEVICE_ORDINAL
+    assert jobs_0 == jobs_1
+    assert pickle.dumps(jobs_0, protocol=5) == pickle.dumps(jobs_1, protocol=5)
+
+    seen_ordinals: list[int] = []
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    monkeypatch.setattr(
+        msa_mod,
+        "compile_msa",
+        lambda payload, warps, ordinal: seen_ordinals.append(ordinal) or (),
+    )
+    jobs_1[0].invoke()
+    assert seen_ordinals == [3]
 
 
 def _reference_msa(query, cache, page_table, cache_lengths, cu_seqlens_q, positions):

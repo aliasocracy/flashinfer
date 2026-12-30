@@ -503,7 +503,7 @@ def plan_msa(caps, *, query, cache, page_table, cache_lengths, cu_seqlens_q, pos
                 "b12x.attention.dsa_indexer.msa:compile_msa",
                 compile_payload,
                 config.warps,
-                d.ordinal,
+                CompileJob.DEVICE_ORDINAL,
             ),
         ),
         _memory_requirements=lambda c, d: MemoryRequirements(
