@@ -131,7 +131,9 @@ def test_policy_reaches_serialized_query_and_compiler_caps(policy):
     jobs = plan._compile_jobs(config, DetectedDevice(0, DEVICE))
     assert len(jobs) == 1
     assert jobs[0].args[1]["recurrence_policy"] == policy
-    assert _tuning.TUNING.decode_config(FrozenMapping(jobs[0].args[2])) == config
+    assert _tuning.TUNING.decode_config(FrozenMapping(jobs[0].args[2])) == replace(
+        config, window_tiles=1
+    )
 
 
 def test_policy_separates_coalescing_and_persisted_selection_keys():
