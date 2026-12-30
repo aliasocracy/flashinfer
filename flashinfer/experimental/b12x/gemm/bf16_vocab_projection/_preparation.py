@@ -18,11 +18,18 @@ from ._tuning import Bf16VocabProjectionConfig, Bf16VocabProjectionQuery, TUNING
 
 
 def _compile_query_payload(query):
-    return {
+    payload = {
         name: value
         for name, value in TUNING.encode_query(query).items()
         if name != "autotune_effort"
     }
+    # The Triton kernels only specialize on (in_features, out_features) and
+    # take rows via grid.y at launch time. Canonicalize legal max_tokens so
+    # multi-bucket plans share one CompileJob and @program_cache entry while
+    # oversized grids still preserve max_tokens and fail closed in validation.
+    if 0 < query.max_tokens <= 65_535 and query.max_tokens * query.out_features < 2**31:
+        payload["max_tokens"] = 1
+    return FrozenMapping(payload)
 
 
 @program_cache(scope="preparation")
@@ -100,7 +107,7 @@ def make_plan(caps: Caps, *, invocation=FrozenMapping(), override=None) -> Plan:
             CompileJob.create(
                 "b12x.gemm.bf16_vocab_projection._preparation:compile_vocab_projection",
                 _compile_query_payload(query),
-                config.to_dict(),
+                FrozenMapping(config.to_dict()),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -119,7 +126,7 @@ def make_plan(caps: Caps, *, invocation=FrozenMapping(), override=None) -> Plan:
         else:
             programs = compile_vocab_projection(
                 _compile_query_payload(query),
-                config.to_dict(),
+                FrozenMapping(config.to_dict()),
                 device.ordinal,
             )
             load_programs(programs)

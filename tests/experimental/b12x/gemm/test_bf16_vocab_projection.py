@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from contextlib import contextmanager
 import inspect
+import pickle
 from types import SimpleNamespace
 
 import pytest
@@ -253,6 +254,122 @@ def test_unknown_device_default_uses_selected_torch_backend() -> None:
     config = TUNING.configure(query, device=device).default
 
     assert config.backend == "torch"
+
+
+def test_compile_jobs_and_cache_deduplicate_across_max_tokens_buckets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sm121 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 1),
+        sm_count=48,
+        product_name="Synthetic SM121",
+    )
+    detected = SimpleNamespace(ordinal=0, identity=sm121)
+
+    # Under effort="audit", max_tokens in (1, 2, 4, 6, 8) all race the same 16
+    # Triton configs (80 bucket-config pairs) and must collapse to 16 CompileJobs.
+    monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "audit")
+    total_pairs = 0
+    unique_jobs = set()
+    unique_pickles = set()
+    plans_by_m = {}
+    for m in (1, 2, 4, 6, 8):
+        caps = projection.Caps(
+            device="cpu", max_tokens=m, in_features=5_120, out_features=129_280
+        )
+        p = projection.plan(caps)
+        plans_by_m[m] = p
+        triton_cfgs = [
+            cfg for _, cfg in TUNING.choices(p.query, sm121) if cfg.backend == "triton"
+        ]
+        assert len(triton_cfgs) == 16
+        for cfg in triton_cfgs:
+            jobs = p._compile_jobs(cfg, detected)
+            assert len(jobs) == 1
+            total_pairs += 1
+            unique_jobs.add(jobs[0])
+            unique_pickles.add(pickle.dumps(jobs[0], protocol=5))
+
+    assert total_pairs == 80
+    assert len(unique_jobs) == 16
+    assert len(unique_pickles) == 16
+
+    # Distinct geometry or kernel config knobs still emit distinct CompileJobs.
+    other_k = projection.plan(
+        projection.Caps(
+            device="cpu", max_tokens=1, in_features=4_096, out_features=129_280
+        )
+    )
+    other_n = projection.plan(
+        projection.Caps(
+            device="cpu", max_tokens=1, in_features=5_120, out_features=131_072
+        )
+    )
+    cfg_a = projection.Bf16VocabProjectionConfig(
+        backend="triton", algorithm="row", block_k=8_192, num_warps=8
+    )
+    cfg_b = projection.Bf16VocabProjectionConfig(
+        backend="triton", algorithm="loop", block_k=1_024, num_warps=4
+    )
+    job_base = plans_by_m[1]._compile_jobs(cfg_a, detected)[0]
+    assert other_k._compile_jobs(cfg_a, detected)[0] != job_base
+    assert other_n._compile_jobs(cfg_a, detected)[0] != job_base
+    assert plans_by_m[1]._compile_jobs(cfg_b, detected)[0] != job_base
+
+    # @program_cache compiles once across all max_tokens buckets while runtime
+    # Plan.query / Caps preserve exact per-bucket max_tokens bounds.
+    warmups: list[tuple[int, int, int, int]] = []
+
+    class FakeProgram:
+        __b12x_dependencies__ = ()
+
+    @contextmanager
+    def fake_cuda_device(_ord):
+        yield
+
+    from b12x._lib.program_cache import PreparationProgramCache
+
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(
+        _kernel._row_kernel,
+        "warmup",
+        lambda *_a, K, BLOCK_K, N, num_warps, **_kw: warmups.append(
+            (K, BLOCK_K, N, num_warps)
+        )
+        or FakeProgram(),
+    )
+    _preparation.compile_vocab_projection.cache_clear()
+    try:
+        states = {}
+        with PreparationProgramCache().activate():
+            for m in (1, 2, 4, 8):
+                st = plans_by_m[m]._materialize(SimpleNamespace(config=cfg_a), detected)
+                states[m] = st
+                assert st.caps.max_tokens == m
+                assert st.query.max_tokens == m
+        assert warmups == [(5_120, 8_192, 129_280, 8)]
+        # A max_tokens=2 plan still enforces its own capacity limit at runtime.
+        with pytest.raises(ValueError, match="source must have"):
+            states[2].run(
+                torch.ones((3, 5_120), dtype=torch.bfloat16),
+                torch.ones((129_280, 5_120), dtype=torch.bfloat16),
+            )
+    finally:
+        _preparation.compile_vocab_projection.cache_clear()
+
+    # Oversized Triton queries preserve max_tokens and still fail closed.
+    for bad_m, bad_n in ((8, 2**28), (65_536, 512)):
+        bad_q = projection.Bf16VocabProjectionQuery(
+            dtype="bfloat16",
+            max_tokens=bad_m,
+            in_features=256,
+            out_features=bad_n,
+        )
+        bad_payload = _preparation._compile_query_payload(bad_q)
+        assert bad_payload["max_tokens"] == bad_m
+        with pytest.raises(ValueError):
+            _preparation.compile_vocab_projection(bad_payload, _ROW.to_dict(), 0)
 
 
 def _prepare(session, caps, config, source, weight):
