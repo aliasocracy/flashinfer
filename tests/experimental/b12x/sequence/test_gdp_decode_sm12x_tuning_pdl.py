@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 import pathlib
+import pickle
 import subprocess
+import sys
 from dataclasses import replace
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
 
+from b12x._lib.program_cache import PreparationProgramCache
 from b12x.preparation import (
     AutotuneEffort,
     DeviceIdentity,
@@ -20,6 +24,8 @@ from b12x.preparation import (
     autotune_effort,
 )
 from b12x.sequence import gdp_decode
+from b12x.sequence.gdp_decode import _preparation as gdp_decode_prep
+from b12x.sequence.gdp_decode._impl import Caps as GdpDecodeCaps
 from b12x.sequence.gdp_decode._preparation import _compile_query_payload
 from b12x.sequence.gdp_decode._tuning import (
     BACKEND,
@@ -289,14 +295,284 @@ def test_plan_captures_autotune_effort_and_strips_it_from_compile_jobs() -> None
     cfg = GdpDecodeConfig(block_v=64, rows_per_thread=2, use_pdl=True)
     (job_def,) = p_def._compile_jobs(cfg, _SM121_48)
     (job_aud,) = p_aud._compile_jobs(cfg, _SM121_48)
+    assert job_def == job_aud
+    assert hash(job_def) == hash(job_aud)
     assert job_def.args == job_aud.args
+    assert isinstance(job_def.args[0], FrozenMapping)
+    assert isinstance(job_def.args[1], FrozenMapping)
     assert "autotune_effort" not in job_def.args[0]
-    assert job_def.args[1] == {
-        "backend": BACKEND,
-        "block_v": 64,
-        "rows_per_thread": 2,
-        "use_pdl": True,
+    assert job_def.args[1] == FrozenMapping(
+        {
+            "backend": BACKEND,
+            "block_v": 64,
+            "rows_per_thread": 2,
+            "use_pdl": True,
+        }
+    )
+
+
+def test_compile_jobs_and_cache_deduplicate_across_capacity_buckets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detected = SimpleNamespace(ordinal=0, identity=_SM121_48)
+    buckets = (
+        (1, 4, 8),
+        (2, 8, 16),
+        (4, 16, 32),
+        (8, 32, 64),
+        (16, 64, 128),
+    )
+
+    total_pairs = 0
+    unique_jobs = set()
+    unique_pickles = set()
+    plans_by_bucket = {}
+    with autotune_effort("audit"):
+        for max_seqs, max_tokens, max_state_slots in buckets:
+            caps = GdpDecodeCaps(
+                device=torch.device("cuda", 0),
+                heads=20,
+                num_householder=3,
+                max_seqs=max_seqs,
+                max_tokens=max_tokens,
+                max_width=4,
+                max_state_slots=max_state_slots,
+                recover_speculative_state=True,
+                null_state_index=-1,
+            )
+            decl = gdp_decode_prep.plan(caps)
+            plans_by_bucket[(max_seqs, max_tokens, max_state_slots)] = (caps, decl)
+            assert decl.query.max_seqs == max_seqs
+            assert decl.query.max_tokens == max_tokens
+            assert decl.query.max_state_slots == max_state_slots
+            cfgs = [cfg for _, cfg in TUNING.choices(decl.query, _SM121_48)]
+            assert len(cfgs) == 14
+            for cfg in cfgs:
+                (job,) = decl._compile_jobs(cfg, detected)
+                assert isinstance(job.args[0], FrozenMapping)
+                assert isinstance(job.args[1], FrozenMapping)
+                assert job.args[0]["max_seqs"] == 1
+                assert job.args[0]["max_tokens"] == 1
+                assert job.args[0]["max_state_slots"] == 1
+                total_pairs += 1
+                unique_jobs.add(job)
+                unique_pickles.add(pickle.dumps(job, protocol=5))
+
+    assert total_pairs == 70
+    assert len(unique_jobs) == 14
+    assert len(unique_pickles) == 14
+
+    # Tuning keys still distinguish sequence/token buckets even though CompileJobs dedup.
+    encoded_queries = {
+        FrozenMapping(TUNING.encode_query(decl.query))
+        for _, decl in plans_by_bucket.values()
     }
+    assert len(encoded_queries) == len(buckets)
+
+    # Distinct kernel-specializing fields or configs must remain distinct CompileJobs.
+    base_cfg = GdpDecodeConfig(block_v=32, rows_per_thread=1, use_pdl=True)
+    _, base_plan = plans_by_bucket[buckets[0]]
+    (base_job,) = base_plan._compile_jobs(base_cfg, detected)
+    with pytest.raises(TypeError):
+        base_job.args[0]["max_seqs"] = 99  # type: ignore[index]
+
+    distinct_variants = (
+        GdpDecodeCaps(
+            device=torch.device("cuda", 0),
+            heads=24,
+            num_householder=3,
+            max_seqs=1,
+            max_tokens=4,
+            max_width=4,
+            max_state_slots=8,
+            recover_speculative_state=True,
+            null_state_index=-1,
+        ),
+        GdpDecodeCaps(
+            device=torch.device("cuda", 0),
+            heads=20,
+            num_householder=4,
+            max_seqs=1,
+            max_tokens=4,
+            max_width=4,
+            max_state_slots=8,
+            recover_speculative_state=True,
+            null_state_index=-1,
+        ),
+        GdpDecodeCaps(
+            device=torch.device("cuda", 0),
+            heads=20,
+            num_householder=3,
+            max_seqs=1,
+            max_tokens=8,
+            max_width=8,
+            max_state_slots=8,
+            recover_speculative_state=True,
+            null_state_index=-1,
+        ),
+        GdpDecodeCaps(
+            device=torch.device("cuda", 0),
+            heads=20,
+            num_householder=3,
+            max_seqs=1,
+            max_tokens=4,
+            max_width=4,
+            max_state_slots=8,
+            recover_speculative_state=False,
+            null_state_index=-1,
+        ),
+        GdpDecodeCaps(
+            device=torch.device("cuda", 0),
+            heads=20,
+            num_householder=3,
+            max_seqs=1,
+            max_tokens=4,
+            max_width=4,
+            max_state_slots=8,
+            recover_speculative_state=True,
+            null_state_index=0,
+        ),
+    )
+    for variant_caps in distinct_variants:
+        (variant_job,) = gdp_decode_prep.plan(variant_caps)._compile_jobs(
+            base_cfg, detected
+        )
+        assert variant_job != base_job
+    alt_cfg = GdpDecodeConfig(block_v=64, rows_per_thread=2, use_pdl=True)
+    assert base_plan._compile_jobs(alt_cfg, detected)[0] != base_job
+
+    # Pickled CompileJob.invoke() and per-bucket _materialize() share one compile_decode_kernels
+    # call inside an active PreparationProgramCache while preserving per-bucket state capacities.
+    compile_calls: list[tuple[GdpDecodeQuery, GdpDecodeConfig, int]] = []
+    decode_sentinel = object()
+    commit_sentinel = object()
+    multi_sentinel = object()
+
+    def _fake_compile_decode_kernels(query, config, ordinal):
+        compile_calls.append((query, config, ordinal))
+        return {
+            "decode": decode_sentinel,
+            "commit": commit_sentinel,
+            "multi_commit": multi_sentinel,
+        }
+
+    fake_cute = ModuleType("b12x.sequence.gdp_decode._cute_kernels")
+    fake_cute.compile_decode_kernels = _fake_compile_decode_kernels
+    monkeypatch.setitem(sys.modules, fake_cute.__name__, fake_cute)
+    monkeypatch.setattr(gdp_decode, "_cute_kernels", fake_cute, raising=False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: nullcontext())
+    monkeypatch.setattr(gdp_decode_prep, "load_programs", lambda _programs: None)
+
+    restored_job = pickle.loads(pickle.dumps(base_job, protocol=5))
+    assert restored_job == base_job
+    selection = SimpleNamespace(config=base_cfg)
+
+    with PreparationProgramCache().activate():
+        invoked = restored_job.invoke()
+        assert invoked["decode"] is decode_sentinel
+        assert invoked["commit"] is commit_sentinel
+        assert invoked["multi_commit"] is multi_sentinel
+
+        for (max_seqs, max_tokens, max_state_slots), (
+            caps,
+            decl,
+        ) in plans_by_bucket.items():
+            state = decl._materialize(selection, detected)
+            assert state.decode is decode_sentinel
+            assert state.commit is commit_sentinel
+            assert state.multi_commit is multi_sentinel
+            assert state.query.max_seqs == max_seqs
+            assert state.query.max_tokens == max_tokens
+            assert state.query.max_state_slots == max_state_slots
+            assert state.layout.caps == caps
+
+    assert len(compile_calls) == 1
+    compiled_q, compiled_cfg, compiled_ordinal = compile_calls[0]
+    assert compiled_q.max_seqs == 1
+    assert compiled_q.max_tokens == 1
+    assert compiled_q.max_state_slots == 1
+    assert compiled_q.autotune_effort == "default"
+    assert compiled_cfg == base_cfg
+    assert compiled_ordinal == 0
+
+    # Invalid queries must NOT be silently canonicalized to valid capacities and must fail closed.
+    cfg_payload = FrozenMapping(TUNING.encode_config(base_cfg))
+    oversized_grid_seqs = ((1 << 31) // (20 * 8)) + 1
+    invalid_queries = (
+        (
+            GdpDecodeQuery(
+                heads=20,
+                num_householder=3,
+                max_seqs=1,
+                max_tokens=5,
+                max_width=4,
+                max_state_slots=8,
+            ),
+            "max_tokens",
+            5,
+            "exceeds max_seqs \\* max_width",
+        ),
+        (
+            GdpDecodeQuery(
+                heads=20,
+                num_householder=3,
+                max_seqs=oversized_grid_seqs,
+                max_tokens=oversized_grid_seqs,
+                max_width=4,
+                max_state_slots=8,
+            ),
+            "max_seqs",
+            oversized_grid_seqs,
+            "gridDim\\.x",
+        ),
+        (
+            GdpDecodeQuery(
+                heads=20,
+                num_householder=3,
+                max_seqs=0,
+                max_tokens=1,
+                max_width=4,
+                max_state_slots=8,
+            ),
+            "max_seqs",
+            0,
+            "positive integer",
+        ),
+        (
+            GdpDecodeQuery(
+                heads=20,
+                num_householder=3,
+                max_seqs=1,
+                max_tokens=1,
+                max_width=4,
+                max_state_slots=0,
+            ),
+            "max_state_slots",
+            0,
+            "positive integer",
+        ),
+        (
+            GdpDecodeQuery(
+                heads=20,
+                num_householder=3,
+                max_seqs=1,
+                max_tokens=True,  # type: ignore[arg-type]
+                max_width=4,
+                max_state_slots=4,
+            ),
+            "max_tokens",
+            True,
+            "positive integer",
+        ),
+    )
+    for bad_q, field_name, raw_val, err_match in invalid_queries:
+        bad_payload = _compile_query_payload(bad_q)
+        assert bad_payload[field_name] == raw_val
+        assert type(bad_payload[field_name]) is type(raw_val)
+        with pytest.raises(ValueError, match=err_match):
+            gdp_decode_prep.compile_decode(bad_payload, cfg_payload, 0)
+    assert len(compile_calls) == 1
 
 
 def test_kernel_classes_geometry_and_validation() -> None:

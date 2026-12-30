@@ -16,14 +16,16 @@ from ._impl import (
     Caps,
     CommitBinding,
     MultiLayerCommitBinding,
+    _CUDA_MAX_GRID_X,
     _Layout,
+    _MAX_TILES_V,
     _bind,
     _bind_commit,
     _bind_multi_layer_commit,
     _check_run_scalars,
     _scratch_layout,
 )
-from ._tuning import GdpDecodeConfig, GdpDecodeQuery, TUNING
+from ._tuning import GdpDecodeConfig, GdpDecodeQuery, MAX_WIDTH, TUNING
 
 _INVOCATION_FIELDS = frozenset(
     ("a_dtype", "b_dtype", "a_log_dtype", "dt_bias_dtype", "state_indices_dtype")
@@ -86,10 +88,14 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> GdpDecodeQuery:
 
 @program_cache(scope="preparation")
 def compile_decode(query_payload, config_payload, ordinal: int):
+    payload = dict(query_payload)
+    payload.setdefault("autotune_effort", "default")
+    query = GdpDecodeQuery(**payload)
+    config = GdpDecodeConfig.from_config(FrozenMapping(config_payload))
+    TUNING.validate_query(query, None)
+    TUNING.validate_config(query, config, None)
     from ._cute_kernels import compile_decode_kernels
 
-    query = GdpDecodeQuery(**dict(query_payload))
-    config = GdpDecodeConfig.from_config(FrozenMapping(config_payload))
     with torch.cuda.device(ordinal):
         return compile_decode_kernels(query, config, ordinal)
 
@@ -178,10 +184,31 @@ class _GdpDecodeState:
         self.multi_commit(binding)
 
 
-def _compile_query_payload(query: GdpDecodeQuery) -> dict[str, object]:
+def _compile_query_payload(query: GdpDecodeQuery) -> FrozenMapping:
     payload = query.to_dict()
     payload.pop("autotune_effort", None)
-    return payload
+    # Compiled decode and commit kernels take sequence capacity dynamically at
+    # launch time and never specialize on max_seqs, max_tokens, or
+    # max_state_slots. Canonicalize valid bucket capacities so multi-bucket
+    # plans share one CompileJob and @program_cache entry while invalid queries
+    # keep their raw fields and fail closed in validation.
+    if (
+        type(query.heads) is int
+        and query.heads > 0
+        and type(query.max_width) is int
+        and 0 < query.max_width <= MAX_WIDTH
+        and type(query.max_seqs) is int
+        and query.max_seqs > 0
+        and type(query.max_tokens) is int
+        and 0 < query.max_tokens <= query.max_seqs * query.max_width
+        and type(query.max_state_slots) is int
+        and query.max_state_slots > 0
+        and query.max_seqs * query.heads * _MAX_TILES_V <= _CUDA_MAX_GRID_X
+    ):
+        payload["max_seqs"] = 1
+        payload["max_tokens"] = 1
+        payload["max_state_slots"] = 1
+    return FrozenMapping(payload)
 
 
 def plan(
@@ -203,7 +230,7 @@ def plan(
             CompileJob.create(
                 "b12x.sequence.gdp_decode._preparation:compile_decode",
                 compile_payload,
-                TUNING.encode_config(config),
+                FrozenMapping(TUNING.encode_config(config)),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -217,7 +244,9 @@ def plan(
     def materialize(selection, device):
         config = selection.config
         programs = compile_decode(
-            compile_payload, TUNING.encode_config(config), device.ordinal
+            compile_payload,
+            FrozenMapping(TUNING.encode_config(config)),
+            device.ordinal,
         )
         load_programs(programs)
         return _GdpDecodeState(query, _scratch_layout(caps, config=config), **programs)
