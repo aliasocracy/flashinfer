@@ -940,14 +940,15 @@ def test_sm121_route_density_default_parity_and_cudagraph(
     leg_bm: int,
 ) -> None:
     """Live SM121 parity and CUDAGraph replay for the route-density BM=32 and CSF BM=64 defaults."""
-    from b12x._lib.quant.csf_encode import encode_csf_source
-
     dev = torch.device("cuda:0")
     e, h, inter, k = 128, 512, 256, 8
     maker = _make_nvfp4_tensors if weight_format == "nvfp4" else _make_mxfp8_tensors
     t1 = maker(e, h, inter, tokens, k, dev, seed=1101 + tokens + int(has_csf))
     t2 = maker(e, h, inter, tokens, k, dev, seed=1151 + tokens + int(has_csf))
     if has_csf:
+        pytest.importorskip("triton")
+        from b12x._lib.quant.csf_encode import encode_csf_source
+
         t1["s13"] = situ_moe.prepare_csf_scales(
             encode_csf_source(t1["s13"], quantization="nvfp4")
         )

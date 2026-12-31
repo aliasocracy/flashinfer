@@ -385,8 +385,9 @@ def default_config(query: SituMoeQuery, device=None) -> SituMoeConfig:
     ):
         # On SM121 (48 SMs, 273 GB/s LPDDR5X), when expected routes per expert
         # (max_tokens * top_k / num_experts) stay <= 32, BM=32 uses tile_n=64
-        # (doubling N-tile parallelism and K-tile depth) and avoids the padded
-        # M-row waste of BM=64/BM=128 across both NVFP4 and MXFP8.
+        # whenever k_dim is aligned (k_dim % 256 == 0 for NVFP4, % 128 == 0 for
+        # MXFP8; tile_n=128 otherwise), avoids padded M-row waste of BM=64/128,
+        # and enables default PDL (_situ_pdl_default for prefill_tile_m <= 32).
         preferred_m = 32
     elif is_sm121 and not query.has_csf and query.max_tokens >= 512:
         # On SM121 (48 SMs, 273 GB/s LPDDR5X), non-CSF BM=64 and BM=128 share

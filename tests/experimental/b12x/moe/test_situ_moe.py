@@ -951,7 +951,17 @@ def test_inkling2_mini_geometry(
     _prepare(plan, device)
     state = require_prepared(plan, "moe.situ_moe")
     assert state.config.use_decode_kernel is expected_decode
-    assert state.config.prefill_tile_m == expected_bm
+    expected_tile_m = (
+        64
+        if (
+            torch.cuda.get_device_capability(device) == (12, 1)
+            and weight_format == "nvfp4"
+            and has_csf
+            and tokens == 2048
+        )
+        else expected_bm
+    )
+    assert state.config.prefill_tile_m == expected_tile_m
     scratch = _alloc_aligned_scratch(plan)
     out = torch.empty_like(x)
 
