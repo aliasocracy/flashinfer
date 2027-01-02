@@ -1,6 +1,8 @@
 """Prepared native Engram hashing and FP8 lookup bindings."""
 
 from __future__ import annotations
+
+from contextlib import nullcontext
 import operator
 import threading
 from dataclasses import dataclass
@@ -20,6 +22,22 @@ from b12x.preparation.types import require_prepared
 from .geometry import Geometry
 
 _HASH_VEC_BLOCK_T = 128
+
+
+def _cuda_device_context(device: torch.device | int | None):
+    if device is None or isinstance(device, bool) or not torch.cuda.is_available():
+        return nullcontext()
+    if isinstance(device, int):
+        return torch.cuda.device(device) if device >= 0 else nullcontext()
+    if isinstance(device, torch.device) and device.type == "cuda":
+        return torch.cuda.device(device)
+    return nullcontext()
+
+
+def _validate_cuda_ordinal(ordinal: object) -> int:
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(f"invalid Engram CUDA ordinal {ordinal!r}")
+    return ordinal
 
 
 def _device(value):
@@ -87,55 +105,103 @@ class _State:
     def scale_shape(self):
         return (self.shard_rows, 8)
 
+    def _target_cuda_device(self) -> torch.device:
+        target = self.caps.device
+        if not isinstance(target, torch.device) or target.type != "cuda":
+            raise ValueError(f"Engram requires a CUDA target device, got {target!r}")
+        return target
+
+    def _require_devices(self, named_tensors, target: torch.device) -> None:
+        for name, tensor in named_tensors:
+            if tensor is None:
+                raise ValueError(f"Engram requires {name}")
+            if tensor.device != target:
+                raise ValueError(
+                    f"Engram {name} device {tensor.device} differs from the prepared {target}"
+                )
+
     def run(self, binding, prepared):
         if self.operation != "hash":
             raise ValueError("lookup plan cannot run Engram hash")
+        target = self._target_cuda_device()
+        self._require_devices(
+            (
+                ("token_ids", binding.token_ids),
+                ("token_mask", binding.token_mask),
+                ("query_start_loc", binding.query_start_loc),
+                ("request_slots", binding.request_slots),
+                ("committed_history", binding.committed_history),
+                ("num_seqs", binding.num_seqs),
+                ("num_tokens", binding.num_tokens),
+                ("hash_ids", binding.hash_ids),
+                ("compressed", binding.compressed),
+                ("request_ids", binding.request_ids),
+                ("token_map", self.token_map),
+                ("multipliers", self.multipliers),
+                ("primes", self.primes),
+                ("offsets", self.offsets),
+            ),
+            target,
+        )
         compress, requests, hashes = self.programs
         if prepared:
-            compress[(prepared, 1, 1)](
-                binding.token_ids,
-                binding.token_mask,
-                self.token_map,
-                binding.num_tokens,
-                binding.compressed,
-                self.caps.vocab_size,
-            )
-            requests[(prepared, 1, 1)](
-                binding.query_start_loc,
-                binding.num_seqs,
-                binding.num_tokens,
-                binding.request_ids,
-            )
-            hash_blocks = (prepared + _HASH_VEC_BLOCK_T - 1) // _HASH_VEC_BLOCK_T
-            hashes[(hash_blocks, 1, 1)](
-                binding.compressed,
-                binding.query_start_loc,
-                binding.request_slots,
-                binding.committed_history,
-                binding.num_tokens,
-                binding.request_ids,
-                self.multipliers,
-                self.primes,
-                self.offsets,
-                binding.hash_ids,
-                prepared,
-            )
+            with _cuda_device_context(target):
+                compress[(prepared, 1, 1)](
+                    binding.token_ids,
+                    binding.token_mask,
+                    self.token_map,
+                    binding.num_tokens,
+                    binding.compressed,
+                    self.caps.vocab_size,
+                )
+                requests[(prepared, 1, 1)](
+                    binding.query_start_loc,
+                    binding.num_seqs,
+                    binding.num_tokens,
+                    binding.request_ids,
+                )
+                hash_blocks = (prepared + _HASH_VEC_BLOCK_T - 1) // _HASH_VEC_BLOCK_T
+                hashes[(hash_blocks, 1, 1)](
+                    binding.compressed,
+                    binding.query_start_loc,
+                    binding.request_slots,
+                    binding.committed_history,
+                    binding.num_tokens,
+                    binding.request_ids,
+                    self.multipliers,
+                    self.primes,
+                    self.offsets,
+                    binding.hash_ids,
+                    prepared,
+                )
         return binding.hash_ids
 
     def run_lookup(self, binding, prepared, *, clear_tail):
         if self.operation != "lookup":
             raise ValueError("hash plan cannot run Engram lookup")
-        if prepared:
-            self.programs[0][(prepared, 24, 1)](
-                binding.weight,
-                binding.scale_bytes,
-                binding.hash_ids,
-                binding.num_tokens,
-                binding.out,
-                prepared,
-            )
-        if clear_tail and prepared < self.caps.max_tokens:
-            binding.out[prepared:].zero_()
+        target = self._target_cuda_device()
+        self._require_devices(
+            (
+                ("weight", binding.weight),
+                ("scale_bytes", binding.scale_bytes),
+                ("hash_ids", binding.hash_ids),
+                ("num_tokens", binding.num_tokens),
+                ("out", binding.out),
+            ),
+            target,
+        )
+        with _cuda_device_context(target):
+            if prepared:
+                self.programs[0][(prepared, 24, 1)](
+                    binding.weight,
+                    binding.scale_bytes,
+                    binding.hash_ids,
+                    binding.num_tokens,
+                    binding.out,
+                    prepared,
+                )
+            if clear_tail and prepared < self.caps.max_tokens:
+                binding.out[prepared:].zero_()
         return binding.out
 
 
