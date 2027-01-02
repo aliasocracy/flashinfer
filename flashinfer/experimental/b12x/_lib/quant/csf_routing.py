@@ -17,6 +17,7 @@ from b12x._lib.program_cache import program_cache, register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
+from ._device_scope import compile_device_context_key, cuda_device_scope
 
 _LAUNCH_PROGRAMS = {}
 register_program_cache(_LAUNCH_PROGRAMS)
@@ -143,7 +144,7 @@ class _ActiveExpertBitmap:
             expert += Int32(256)
 
 
-@program_cache
+@program_cache(context_key=compile_device_context_key)
 def compile_csf_active_experts(ids64=False, experts=0, mapped=False):
     kernel = _ActiveExpertBitmap(experts, mapped) if experts else _ActiveExperts(mapped)
     key = (bool(ids64), int(experts), bool(mapped))
@@ -194,27 +195,31 @@ def _mark_active_experts_op(
     program_handle: int,
 ) -> None:
     program = _LAUNCH_PROGRAMS[program_handle]
-    program(
-        make_ptr(
-            cutlass.Int64 if ids.dtype == torch.int64 else cutlass.Int32,
-            ids.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=8 if ids.dtype == torch.int64 else 4,
-        ),
-        make_ptr(
-            cutlass.Int32, active.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-        ),
-        make_ptr(
-            cutlass.Int32,
-            (active if expert_map is None else expert_map).data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        0 if expert_map is None else expert_map.numel(),
-        ids.numel(),
-        active.numel(),
-        current_cuda_stream(),
-    )
+    with cuda_device_scope(ids.device, ids, active, expert_map):
+        program(
+            make_ptr(
+                cutlass.Int64 if ids.dtype == torch.int64 else cutlass.Int32,
+                ids.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=8 if ids.dtype == torch.int64 else 4,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                active.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                (active if expert_map is None else expert_map).data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            0 if expert_map is None else expert_map.numel(),
+            ids.numel(),
+            active.numel(),
+            current_cuda_stream(),
+        )
 
 
 @_mark_active_experts_op.register_fake
