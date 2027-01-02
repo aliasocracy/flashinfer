@@ -738,6 +738,7 @@ def test_sm_allgather_retains_launcher_across_eviction_and_frozen_guard(monkeypa
     monkeypatch.setattr(cute_mod, "current_cuda_stream", lambda: 0)
     monkeypatch.setattr(cute_mod, "require_min_compute_sms", lambda *a, **kw: None)
     monkeypatch.setattr(mod, "_device_guard", lambda _dev: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "device", lambda *_a: contextlib.nullcontext())
     monkeypatch.setattr(mod, "_is_current_stream_capturing", lambda _dev: False)
     monkeypatch.setattr(
         "b12x.comm.pcie.pcie_dcp_topk._is_current_stream_capturing", lambda _dev: False

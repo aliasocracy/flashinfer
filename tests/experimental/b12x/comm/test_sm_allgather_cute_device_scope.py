@@ -119,7 +119,7 @@ def test_sm_allgather_cute_warm_cache_rejects_bool_float_and_negative_device_ind
         info = cute_mod._get_compiled_sm_p2p_all_gather.cache_info()
         assert info.currsize == 2
 
-        for bad in (False, True, 0.0, 1.0, -1):
+        for bad in (None, False, True, 0.0, 1.0, -1):
             with pytest.raises(ValueError, match="device_index"):
                 cute_mod._get_compiled_sm_p2p_all_gather(
                     world_size=2,
