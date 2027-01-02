@@ -656,6 +656,7 @@ def test_pcie_wire_mxfp8_runtime_lifecycle_and_helper_signatures(
 
 def test_wire_mxfp8_launchers_frozen_guard_sms_and_compile_spec(monkeypatch) -> None:
     """Verify warm @program_cache hits pass under frozen guard, cold misses raise, and device_index keys cache."""
+    from contextlib import contextmanager
     from pathlib import Path
     import re
 
@@ -666,13 +667,28 @@ def test_wire_mxfp8_launchers_frozen_guard_sms_and_compile_spec(monkeypatch) -> 
     from b12x.comm import pcie as pcie_pkg
     from b12x.comm.pcie import _wire_mxfp8_cute as pwc
 
+    active_cuda_devices: list[int] = []
+    compile_devices: list[int | None] = []
     compile_calls: list[object] = []
+
+    @contextmanager
+    def _fake_cuda_device(dev):
+        idx = dev.index if isinstance(dev, torch.device) else int(dev)
+        active_cuda_devices.append(idx)
+        try:
+            yield
+        finally:
+            active_cuda_devices.pop()
 
     def _fake_compile(*args, **kwargs):
         sentinel = object()
+        compile_devices.append(active_cuda_devices[-1] if active_cuda_devices else None)
         compile_calls.append((sentinel, kwargs.get("compile_spec")))
         return sentinel
 
+    # Mock torch.cuda.device so cuda:1 scoping is verified on CPU-only and 1-GPU hosts.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", _fake_cuda_device)
     monkeypatch.setattr(pwc, "b12x_compile", _fake_compile)
     monkeypatch.setattr(pwc, "current_cuda_stream", lambda: 0)
     pwc._compiled_wire_mxfp8_rsag.cache_clear()
@@ -688,12 +704,14 @@ def test_wire_mxfp8_launchers_frozen_guard_sms_and_compile_spec(monkeypatch) -> 
                     device="cuda:0",
                 )
         assert compile_calls == []
+        assert compile_devices == []
 
         # 2. Unfrozen call warms @program_cache on device 0; warm hit inside frozen guard succeeds!
         dev0_launcher = pwc.get_wire_mxfp8_rsag_launcher(
             world_size=4, rank=0, rs_wire="bf16", row_elems=4096, device="cuda:0"
         )
         assert len(compile_calls) == 1
+        assert compile_devices == [0]
         with kernel_resolution_guard("unit-test"):
             assert (
                 pwc.get_wire_mxfp8_rsag_launcher(
@@ -721,6 +739,8 @@ def test_wire_mxfp8_launchers_frozen_guard_sms_and_compile_spec(monkeypatch) -> 
             world_size=4, rank=0, rs_wire="bf16", row_elems=4096, device="cuda:1"
         )
         assert len(compile_calls) == 2
+        assert compile_devices == [0, 1]
+        assert active_cuda_devices == []
         assert dev1_launcher is not dev0_launcher
         assert compile_calls[0][1] == compile_calls[1][1]
     finally:
