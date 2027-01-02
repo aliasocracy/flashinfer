@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -47,8 +48,32 @@ from b12x._lib.intrinsics.quantization import max_abs_32, quantize_block_fp8_mx
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x._lib.utils.pointers import make_ptr
+
+
+def _resolve_device_ordinal(device_ordinal: int | None) -> int:
+    if device_ordinal is None:
+        return int(torch.cuda.current_device())
+    if (
+        isinstance(device_ordinal, bool)
+        or not isinstance(device_ordinal, int)
+        or device_ordinal < 0
+    ):
+        raise ValueError(
+            f"device_ordinal must be a non-negative integer or None, got {device_ordinal!r}"
+        )
+    return int(device_ordinal)
+
+
+def _launch_device_context(device_ordinal: int):
+    if torch.compiler.is_compiling():
+        return nullcontext()
+    return cuda_device_context(device_ordinal)
 
 
 _THREADS = 256
@@ -501,7 +526,7 @@ class _MXFP8RowsQuantLaunch:
 
 
 @program_cache
-def _get_compiled_mxfp8_rows_quant(
+def _compile_mxfp8_rows_quant(
     k: int,
     source_dtype: torch.dtype,
     subgroup_width: int,
@@ -511,13 +536,10 @@ def _get_compiled_mxfp8_rows_quant(
     release_dependents: bool = False,
     *,
     write_scale_rows: bool = True,
-    device_ordinal: int | None = None,
+    device_ordinal: int = 0,
     sm_count: int | None = None,
 ) -> Callable:
     k = int(k)
-    device_ordinal = (
-        torch.cuda.current_device() if device_ordinal is None else device_ordinal
-    )
     fixed_sm_count = None if sm_count is None else int(sm_count)
     if k <= 0 or k % 32 != 0:
         raise ValueError(f"MXFP8 CuTe quantizer requires K divisible by 32, got {k}")
@@ -577,7 +599,7 @@ def _get_compiled_mxfp8_rows_quant(
         target=launch,
         cache_key=cache_key,
     )
-    with torch.cuda.device(device_ordinal):
+    with _launch_device_context(device_ordinal):
         raw = b12x_compile(
             launch,
             make_ptr(source_type, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -622,38 +644,72 @@ def _get_compiled_mxfp8_rows_quant(
                 "write_scale_rows=True requires scale_rows to be allocated"
             )
         scale_rows_tensor = scale_rows if scale_rows is not None else scale_mma
-        raw(
-            make_ptr(
-                source_type,
-                source.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint32,
-                values.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                scale_rows_tensor.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                scale_mma.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            int(source.shape[0]),
-            int(source.shape[1]),
-            grid_x,
-            current_cuda_stream(),
-        )
+        with _launch_device_context(device_ordinal):
+            raw(
+                make_ptr(
+                    source_type,
+                    source.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    values.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint8,
+                    scale_rows_tensor.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint8,
+                    scale_mma.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                int(source.shape[0]),
+                int(source.shape[1]),
+                grid_x,
+                current_cuda_stream(),
+            )
 
     return attach_programs(launch_tensors, raw)
+
+
+def _get_compiled_mxfp8_rows_quant(
+    k: int,
+    source_dtype: torch.dtype,
+    subgroup_width: int,
+    threads: int,
+    value_order: str,
+    min_amax: float = 0.0,
+    release_dependents: bool = False,
+    *,
+    write_scale_rows: bool = True,
+    device_ordinal: int | None = None,
+    sm_count: int | None = None,
+) -> Callable:
+    resolved_ordinal = _resolve_device_ordinal(device_ordinal)
+    return _compile_mxfp8_rows_quant(
+        k,
+        source_dtype,
+        subgroup_width,
+        threads,
+        value_order,
+        min_amax,
+        release_dependents,
+        write_scale_rows=write_scale_rows,
+        device_ordinal=resolved_ordinal,
+        sm_count=sm_count,
+    )
+
+
+_get_compiled_mxfp8_rows_quant.cache_clear = _compile_mxfp8_rows_quant.cache_clear
+_get_compiled_mxfp8_rows_quant.cache_info = _compile_mxfp8_rows_quant.cache_info
+_get_compiled_mxfp8_rows_quant.__wrapped__ = _compile_mxfp8_rows_quant.__wrapped__
 
 
 def mxfp8_rows_quant_launch_options(
@@ -699,6 +755,17 @@ def quantize_mxfp8_rows_cute(
         )
     if source.ndim != 2 or not source.is_contiguous():
         raise ValueError("CuTe MXFP8 quantizer requires contiguous [M,K] input")
+    if not source.is_cuda:
+        raise ValueError("CuTe MXFP8 quantizer requires CUDA tensors")
+    if (
+        values.device != source.device
+        or scale_mma.device != source.device
+        or (scale_rows is not None and scale_rows.device != source.device)
+    ):
+        raise ValueError(
+            "CuTe MXFP8 quantizer requires source, values, scale_rows, and "
+            "scale_mma to be on the same device"
+        )
     planned_rows = int(source.shape[0]) if expected_m is None else expected_m
     subgroup_width, threads = mxfp8_rows_quant_launch_options(planned_rows, value_order)
     physical_k = int(source.shape[1]) if physical_k is None else int(physical_k)
@@ -1088,7 +1155,7 @@ class _SwiGLUMXFP8RowsQuantLaunch:
 
 
 @program_cache
-def _get_compiled_swiglu_mxfp8_rows_quant(
+def _compile_swiglu_mxfp8_rows_quant(
     width: int,
     physical_k: int,
     subgroup_width: int,
@@ -1102,14 +1169,11 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
     release_dependents: bool = False,
     write_scale_rows: bool = True,
     *,
-    device_ordinal: int | None = None,
+    device_ordinal: int = 0,
     sm_count: int | None = None,
 ) -> Callable:
     width = int(width)
     physical_k = int(physical_k)
-    device_ordinal = (
-        torch.cuda.current_device() if device_ordinal is None else device_ordinal
-    )
     fixed_sm_count = None if sm_count is None else int(sm_count)
     if width <= 0 or physical_k < width or physical_k % 32 != 0:
         raise ValueError(
@@ -1155,7 +1219,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
         target=launch,
         cache_key=cache_key,
     )
-    with torch.cuda.device(device_ordinal):
+    with _launch_device_context(device_ordinal):
         raw = b12x_compile(
             launch,
             make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -1195,37 +1259,85 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
                 "write_scale_rows=True requires scale_rows to be allocated"
             )
         scale_rows_tensor = scale_rows if scale_rows is not None else scale_mma
-        raw(
-            make_ptr(
-                cutlass.BFloat16,
-                gate_up.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint32,
-                values.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                scale_rows_tensor.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                scale_mma.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            int(gate_up.shape[0]),
-            grid_x,
-            current_cuda_stream(),
-        )
+        with _launch_device_context(device_ordinal):
+            raw(
+                make_ptr(
+                    cutlass.BFloat16,
+                    gate_up.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    values.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint8,
+                    scale_rows_tensor.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint8,
+                    scale_mma.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                int(gate_up.shape[0]),
+                grid_x,
+                current_cuda_stream(),
+            )
 
     return attach_programs(launch_tensors, raw)
+
+
+def _get_compiled_swiglu_mxfp8_rows_quant(
+    width: int,
+    physical_k: int,
+    subgroup_width: int,
+    threads: int,
+    limit: float,
+    round_silu: bool,
+    clamp_after_silu: bool,
+    swiglu_alpha: float,
+    swiglu_beta: float,
+    min_amax: float = 0.0,
+    release_dependents: bool = False,
+    write_scale_rows: bool = True,
+    *,
+    device_ordinal: int | None = None,
+    sm_count: int | None = None,
+) -> Callable:
+    resolved_ordinal = _resolve_device_ordinal(device_ordinal)
+    return _compile_swiglu_mxfp8_rows_quant(
+        width,
+        physical_k,
+        subgroup_width,
+        threads,
+        limit,
+        round_silu,
+        clamp_after_silu,
+        swiglu_alpha,
+        swiglu_beta,
+        min_amax,
+        release_dependents,
+        write_scale_rows,
+        device_ordinal=resolved_ordinal,
+        sm_count=sm_count,
+    )
+
+
+_get_compiled_swiglu_mxfp8_rows_quant.cache_clear = (
+    _compile_swiglu_mxfp8_rows_quant.cache_clear
+)
+_get_compiled_swiglu_mxfp8_rows_quant.cache_info = (
+    _compile_swiglu_mxfp8_rows_quant.cache_info
+)
+_get_compiled_swiglu_mxfp8_rows_quant.__wrapped__ = (
+    _compile_swiglu_mxfp8_rows_quant.__wrapped__
+)
 
 
 def swiglu_quantize_mxfp8_rows_cute(
@@ -1255,6 +1367,17 @@ def swiglu_quantize_mxfp8_rows_cute(
         )
     if gate_up.data_ptr() % 16 != 0:
         raise ValueError("SwiGLU MXFP8 gate_up must be 16-byte aligned")
+    if not gate_up.is_cuda:
+        raise ValueError("SwiGLU MXFP8 quantizer requires CUDA tensors")
+    if (
+        values.device != gate_up.device
+        or scale_mma.device != gate_up.device
+        or (scale_rows is not None and scale_rows.device != gate_up.device)
+    ):
+        raise ValueError(
+            "SwiGLU MXFP8 quantizer requires gate_up, values, scale_rows, and "
+            "scale_mma to be on the same device"
+        )
     rows = int(gate_up.shape[0])
     width = int(gate_up.shape[1]) // 2
     if (
@@ -1503,20 +1626,17 @@ class _QuantizePackFFNShardLaunch:
 
 
 @program_cache
-def _get_compiled_quantize_pack_ffn_shard(
+def _compile_quantize_pack_ffn_shard(
     hidden: int,
     top_k: int,
     threads: int = 256,
     *,
-    device_ordinal: int | None = None,
+    device_ordinal: int = 0,
     sm_count: int | None = None,
 ) -> Callable:
     hidden = int(hidden)
     top_k = int(top_k)
     threads = int(threads)
-    device_ordinal = (
-        torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
-    )
     fixed_sm_count = None if sm_count is None else int(sm_count)
     launch = _QuantizePackFFNShardLaunch(hidden, top_k, threads)
     out_align = 8 if (launch._total_bytes % 8 == 0) else 4
@@ -1524,7 +1644,7 @@ def _get_compiled_quantize_pack_ffn_shard(
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
     )
-    with torch.cuda.device(device_ordinal):
+    with _launch_device_context(device_ordinal):
         raw = b12x_compile(
             launch,
             make_ptr(cutlass.BFloat16, 2, cute.AddressSpace.gmem, assumed_align=2),
@@ -1560,46 +1680,79 @@ def _get_compiled_quantize_pack_ffn_shard(
         rows = int(normalized.shape[0])
         if rows == 0:
             return
-        src = normalized if normalized.stride(1) == 1 else normalized.contiguous()
-        ids = route_ids.contiguous()
-        weights_u32 = route_weights.contiguous().view(torch.int32)
-        total_tasks = rows * group_tiles
-        natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
-        active_sm = (
-            int(get_active_sm_count(device_ordinal))
-            if fixed_sm_count is None
-            else fixed_sm_count
-        )
-        grid_x = min(natural_grid, active_sm * _GRID_CTAS_PER_SM)
-        raw(
-            make_ptr(
-                cutlass.BFloat16,
-                src.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=2,
-            ),
-            make_ptr(
-                cutlass.Uint32, ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                cutlass.Uint32,
-                weights_u32.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                out.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=out_align,
-            ),
-            rows,
-            int(src.stride(0)),
-            grid_x,
-            current_cuda_stream(),
-        )
+        with _launch_device_context(device_ordinal):
+            src = normalized if normalized.stride(1) == 1 else normalized.contiguous()
+            ids = route_ids.contiguous()
+            weights_u32 = route_weights.contiguous().view(torch.int32)
+            total_tasks = rows * group_tiles
+            natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
+            active_sm = (
+                int(get_active_sm_count(device_ordinal))
+                if fixed_sm_count is None
+                else fixed_sm_count
+            )
+            grid_x = min(natural_grid, active_sm * _GRID_CTAS_PER_SM)
+            raw(
+                make_ptr(
+                    cutlass.BFloat16,
+                    src.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=2,
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    ids.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    weights_u32.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    cutlass.Uint8,
+                    out.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=out_align,
+                ),
+                rows,
+                int(src.stride(0)),
+                grid_x,
+                current_cuda_stream(),
+            )
 
     return attach_programs(launch_tensors, raw)
+
+
+def _get_compiled_quantize_pack_ffn_shard(
+    hidden: int,
+    top_k: int,
+    threads: int = 256,
+    *,
+    device_ordinal: int | None = None,
+    sm_count: int | None = None,
+) -> Callable:
+    resolved_ordinal = _resolve_device_ordinal(device_ordinal)
+    return _compile_quantize_pack_ffn_shard(
+        hidden,
+        top_k,
+        threads,
+        device_ordinal=resolved_ordinal,
+        sm_count=sm_count,
+    )
+
+
+_get_compiled_quantize_pack_ffn_shard.cache_clear = (
+    _compile_quantize_pack_ffn_shard.cache_clear
+)
+_get_compiled_quantize_pack_ffn_shard.cache_info = (
+    _compile_quantize_pack_ffn_shard.cache_info
+)
+_get_compiled_quantize_pack_ffn_shard.__wrapped__ = (
+    _compile_quantize_pack_ffn_shard.__wrapped__
+)
 
 
 def quantize_pack_ffn_shard_cute(
