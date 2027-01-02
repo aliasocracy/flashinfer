@@ -452,11 +452,14 @@ def test_cpu_gated_sm_allgather_validation_and_preparation(
 
         return raw
 
+    import contextlib
+
     monkeypatch.setattr(ag_cute, "b12x_compile", fake_compile)
     monkeypatch.setattr(ag_cute, "current_cuda_stream", lambda: 0)
     monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda *_a: contextlib.nullcontext())
     monkeypatch.setattr(
         device_utils,
         "_normalize_cuda_device",
