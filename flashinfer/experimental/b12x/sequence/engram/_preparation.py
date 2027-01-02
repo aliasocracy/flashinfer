@@ -20,7 +20,7 @@ from b12x.preparation import (
     current_plan,
     current_prepared_state,
 )
-from ._impl import Caps, _State
+from ._impl import Caps, _State, _cuda_device_context, _validate_cuda_ordinal
 from b12x.preparation.types import _owned_tensor_nbytes
 from ._tuning import EngramQuery, TUNING
 from .geometry import Geometry, build_geometry
@@ -77,12 +77,19 @@ def _compile_query_payload(query: EngramQuery) -> FrozenMapping:
     return FrozenMapping(payload)
 
 
-@program_cache(scope="preparation")
+def _engram_ordinal_context_key(query_payload, config_payload, ordinal):
+    del query_payload, config_payload
+    _validate_cuda_ordinal(ordinal)
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_engram_ordinal_context_key)
 def compile_engram(query_payload, config_payload, ordinal):
     """Compile only the native operation admitted by this declaration."""
     from . import _kernels as kernels
     from ..ple_hash import _kernels as hash_kernels
 
+    ordinal = _validate_cuda_ordinal(ordinal)
     query = EngramQuery(**dict(query_payload))
     TUNING.validate_query(query, None)
     TUNING.validate_config(
@@ -93,7 +100,7 @@ def compile_engram(query_payload, config_payload, ordinal):
     shard_rows = (query.table_rows + query.tp_size - 1) // query.tp_size
     shard_start = query.tp_rank * shard_rows
     shard_end = (query.tp_rank + 1) * shard_rows
-    with torch.cuda.device(ordinal):
+    with _cuda_device_context(ordinal):
         if query.operation == "lookup":
             gather = ()
             if query.compact_rows:
@@ -262,29 +269,44 @@ def make_plan(
     compile_payload = _compile_query_payload(query)
 
     def materialize(selection, device):
-        del device
-        spec = memory(selection.config, None).scratch
-        geometry_tensors = (
-            (
-                copy_to_device_constant(
-                    torch.tensor(token_map, dtype=torch.int64), caps.device
-                ),
-                copy_to_device_constant(
-                    torch.tensor(geometry.multipliers[index], dtype=torch.int64),
-                    caps.device,
-                ),
-                copy_to_device_constant(
-                    torch.tensor(geometry.primes[index], dtype=torch.int64),
-                    caps.device,
-                ),
-                copy_to_device_constant(
-                    torch.tensor(geometry.offsets[index], dtype=torch.int64),
-                    caps.device,
-                ),
+        ordinal = getattr(device, "ordinal", None)
+        if ordinal is None:
+            raise RuntimeError("Engram requires a CUDA device")
+        ordinal = _validate_cuda_ordinal(ordinal)
+        if caps.device.index is not None and ordinal != caps.device.index:
+            raise ValueError(
+                f"Engram CUDA ordinal {ordinal} does not match plan device {caps.device}"
             )
-            if operation == "hash"
-            else (None, None, None, None)
-        )
+        spec = memory(selection.config, None).scratch
+        with _cuda_device_context(ordinal):
+            geometry_tensors = (
+                (
+                    copy_to_device_constant(
+                        torch.tensor(token_map, dtype=torch.int64), caps.device
+                    ),
+                    copy_to_device_constant(
+                        torch.tensor(geometry.multipliers[index], dtype=torch.int64),
+                        caps.device,
+                    ),
+                    copy_to_device_constant(
+                        torch.tensor(geometry.primes[index], dtype=torch.int64),
+                        caps.device,
+                    ),
+                    copy_to_device_constant(
+                        torch.tensor(geometry.offsets[index], dtype=torch.int64),
+                        caps.device,
+                    ),
+                )
+                if operation == "hash"
+                else (None, None, None, None)
+            )
+            programs = load_programs(
+                compile_engram(
+                    compile_payload,
+                    FrozenMapping(TUNING.encode_config(selection.config)),
+                    ordinal,
+                )
+            )
         return _State(
             caps,
             geometry if operation == "hash" else None,
@@ -297,13 +319,7 @@ def make_plan(
             operation,
             compact_rows,
             spec,
-            load_programs(
-                compile_engram(
-                    compile_payload,
-                    FrozenMapping(TUNING.encode_config(selection.config)),
-                    caps.device.index,
-                )
-            ),
+            programs,
             query.resident_scales,
         )
 
