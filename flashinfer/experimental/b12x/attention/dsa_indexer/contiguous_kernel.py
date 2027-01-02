@@ -40,6 +40,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
 from b12x._lib.utils.device import current_cuda_stream
+from ._device_scope import cuda_device_scope
 from .kernel import IndexerScoreMode
 
 
@@ -3407,143 +3408,155 @@ def run_contiguous_logits_kernel(
     # BLOCK_SCORE_OUTPUT is always false; preserve its ABI with an unused alias.
     block_scores_kernel = out_kernel.as_strided((1, 1, 1), (1, 1, 1))
 
-    if _use_prefill and _prefill_block_k == _PREFILL_BLOCK_K:
-        write_invalid_logits = 0 if preinitialize_invalid_logits else 1
-        args = (
-            _to_kernel_tensor(q_u32, cutlass.Uint32),
-            _to_kernel_tensor(weights_kernel, cutlass.Float32, assumed_align=4),
-            _to_kernel_tensor(k_quant_bytes, cutlass.Uint8),
-            _to_kernel_tensor(k_tma_desc_ptrs, cutlass.Int64, assumed_align=8),
-            _to_kernel_tensor(k_scale_kernel, cutlass.Float32, assumed_align=4),
-            _to_kernel_tensor(k_start_kernel, cutlass.Int32, assumed_align=4),
-            _to_kernel_tensor(k_end_kernel, cutlass.Int32, assumed_align=4),
-            _to_kernel_tensor(out_kernel, cutlass.Float32, assumed_align=4),
-            _to_kernel_tensor(tile_logits_kernel, cutlass.Float32, assumed_align=4),
-            _to_kernel_tensor(block_scores_kernel, cutlass.Float32, assumed_align=4),
-            valid_q_rows,
-            k_rows,
-            Int32(0),
-            Int32(tile_k_offset),
-            Int32(output_num_k_tiles),
-            write_invalid_logits,
-            current_cuda_stream(),
-        )
-    elif _use_prefill:
-        write_invalid_logits = 0 if preinitialize_invalid_logits else 1
-        args = (
-            _to_kernel_tensor(q_u32, cutlass.Uint32),
-            _to_kernel_tensor(weights_kernel, cutlass.Float32, assumed_align=4),
-            _to_kernel_tensor(k_quant_bytes, cutlass.Uint8),
-            _to_kernel_tensor(k_tma_desc_ptrs, cutlass.Int64, assumed_align=8),
-            _to_kernel_tensor(k_scale_kernel, cutlass.Float32, assumed_align=4),
-            _to_kernel_tensor(k_start_kernel, cutlass.Int32, assumed_align=4),
-            _to_kernel_tensor(k_end_kernel, cutlass.Int32, assumed_align=4),
-            _to_kernel_tensor(out_kernel, cutlass.Float32, assumed_align=4),
-            _to_kernel_tensor(tile_logits_kernel, cutlass.Float32, assumed_align=4),
-            valid_q_rows,
-            k_rows,
-            Int32(tile_k_offset),
-            Int32(output_num_k_tiles),
-            write_invalid_logits,
-            current_cuda_stream(),
-        )
-    else:
-        write_invalid_logits = 0 if preinitialize_invalid_logits else 1
-        args = (
-            _to_kernel_tensor(q_u32, cutlass.Uint32),
-            _to_kernel_tensor(weights_kernel, cutlass.Float32, assumed_align=4),
-            _to_kernel_tensor(k_quant_bytes, cutlass.Uint8),
-            _to_kernel_tensor(k_tma_desc_ptrs, cutlass.Int64, assumed_align=8),
-            _to_kernel_tensor(k_scale_kernel, cutlass.Float32, assumed_align=4),
-            _to_kernel_tensor(k_start_kernel, cutlass.Int32, assumed_align=4),
-            _to_kernel_tensor(k_end_kernel, cutlass.Int32, assumed_align=4),
-            _to_kernel_tensor(out_kernel, cutlass.Float32, assumed_align=4),
-            _to_kernel_tensor(tile_logits_kernel, cutlass.Float32, assumed_align=4),
-            valid_q_rows,
-            k_rows,
-            Int32(tile_k_offset),
-            Int32(output_num_k_tiles),
-            write_invalid_logits,
-            current_cuda_stream(),
-        )
-    if _use_prefill:
-        _prefill_cache_variant = (
-            "prefill512_h32"
-            if _prefill_block_k == _PREFILL512_BLOCK_K
-            and int(q_fp8.shape[1]) == _PREFILL512_H32_WEIGHT_COLS
-            else (
-                "prefill512"
+    with cuda_device_scope(
+        q_fp8.device,
+        q_fp8,
+        weights,
+        k_quant,
+        k_scale,
+        k_start,
+        k_end,
+        tile_logits,
+    ):
+        if _use_prefill and _prefill_block_k == _PREFILL_BLOCK_K:
+            write_invalid_logits = 0 if preinitialize_invalid_logits else 1
+            args = (
+                _to_kernel_tensor(q_u32, cutlass.Uint32),
+                _to_kernel_tensor(weights_kernel, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(k_quant_bytes, cutlass.Uint8),
+                _to_kernel_tensor(k_tma_desc_ptrs, cutlass.Int64, assumed_align=8),
+                _to_kernel_tensor(k_scale_kernel, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(k_start_kernel, cutlass.Int32, assumed_align=4),
+                _to_kernel_tensor(k_end_kernel, cutlass.Int32, assumed_align=4),
+                _to_kernel_tensor(out_kernel, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(tile_logits_kernel, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(
+                    block_scores_kernel, cutlass.Float32, assumed_align=4
+                ),
+                valid_q_rows,
+                k_rows,
+                Int32(0),
+                Int32(tile_k_offset),
+                Int32(output_num_k_tiles),
+                write_invalid_logits,
+                current_cuda_stream(),
+            )
+        elif _use_prefill:
+            write_invalid_logits = 0 if preinitialize_invalid_logits else 1
+            args = (
+                _to_kernel_tensor(q_u32, cutlass.Uint32),
+                _to_kernel_tensor(weights_kernel, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(k_quant_bytes, cutlass.Uint8),
+                _to_kernel_tensor(k_tma_desc_ptrs, cutlass.Int64, assumed_align=8),
+                _to_kernel_tensor(k_scale_kernel, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(k_start_kernel, cutlass.Int32, assumed_align=4),
+                _to_kernel_tensor(k_end_kernel, cutlass.Int32, assumed_align=4),
+                _to_kernel_tensor(out_kernel, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(tile_logits_kernel, cutlass.Float32, assumed_align=4),
+                valid_q_rows,
+                k_rows,
+                Int32(tile_k_offset),
+                Int32(output_num_k_tiles),
+                write_invalid_logits,
+                current_cuda_stream(),
+            )
+        else:
+            write_invalid_logits = 0 if preinitialize_invalid_logits else 1
+            args = (
+                _to_kernel_tensor(q_u32, cutlass.Uint32),
+                _to_kernel_tensor(weights_kernel, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(k_quant_bytes, cutlass.Uint8),
+                _to_kernel_tensor(k_tma_desc_ptrs, cutlass.Int64, assumed_align=8),
+                _to_kernel_tensor(k_scale_kernel, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(k_start_kernel, cutlass.Int32, assumed_align=4),
+                _to_kernel_tensor(k_end_kernel, cutlass.Int32, assumed_align=4),
+                _to_kernel_tensor(out_kernel, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(tile_logits_kernel, cutlass.Float32, assumed_align=4),
+                valid_q_rows,
+                k_rows,
+                Int32(tile_k_offset),
+                Int32(output_num_k_tiles),
+                write_invalid_logits,
+                current_cuda_stream(),
+            )
+        if _use_prefill:
+            _prefill_cache_variant = (
+                "prefill512_h32"
                 if _prefill_block_k == _PREFILL512_BLOCK_K
-                else ("prefill_h4" if _compact_4head else "prefill")
+                and int(q_fp8.shape[1]) == _PREFILL512_H32_WEIGHT_COLS
+                else (
+                    "prefill512"
+                    if _prefill_block_k == _PREFILL512_BLOCK_K
+                    else ("prefill_h4" if _compact_4head else "prefill")
+                )
             )
-        )
-        q_heads_batch = (
-            (
-                _PREFILL512_H32_Q_HEADS_BATCH
-                if _prefill_cache_variant == "prefill512_h32"
-                else _PREFILL512_Q_HEADS_BATCH
+            q_heads_batch = (
+                (
+                    _PREFILL512_H32_Q_HEADS_BATCH
+                    if _prefill_cache_variant == "prefill512_h32"
+                    else _PREFILL512_Q_HEADS_BATCH
+                )
+                if _prefill_block_k == _PREFILL512_BLOCK_K
+                else (_PREFILL_COMPACT_Q_STAGE_SLOTS if _compact_4head else None)
             )
-            if _prefill_block_k == _PREFILL512_BLOCK_K
-            else (_PREFILL_COMPACT_Q_STAGE_SLOTS if _compact_4head else None)
+            facts = _contiguous_logits_compile_facts(
+                variant=_prefill_cache_variant,
+                tiled_output=_tiled_output,
+                score_mode=score_mode,
+                q_u32=q_u32,
+                weights=weights_kernel,
+                k_quant_bytes=k_quant_bytes,
+                k_scale=k_scale_kernel,
+                k_start=k_start_kernel,
+                k_end=k_end_kernel,
+                logits_out=out_kernel,
+                tile_logits=tile_logits_kernel,
+                block_k=_prefill_block_k,
+                block_score_output=False,
+                q_heads_batch=q_heads_batch,
+            )
+        else:
+            facts = _contiguous_logits_compile_facts(
+                variant="decode",
+                tiled_output=_tiled_output,
+                score_mode=score_mode,
+                q_u32=q_u32,
+                weights=weights_kernel,
+                k_quant_bytes=k_quant_bytes,
+                k_scale=k_scale_kernel,
+                k_start=k_start_kernel,
+                k_end=k_end_kernel,
+                logits_out=out_kernel,
+                tile_logits=tile_logits_kernel,
+                block_k=_BLOCK_K,
+                block_score_output=False,
+            )
+        compile_spec = KernelCompileSpec.from_facts(
+            "attention.indexer.contiguous_logits",
+            5,
+            *facts,
         )
-        facts = _contiguous_logits_compile_facts(
-            variant=_prefill_cache_variant,
-            tiled_output=_tiled_output,
-            score_mode=score_mode,
-            q_u32=q_u32,
-            weights=weights_kernel,
-            k_quant_bytes=k_quant_bytes,
-            k_scale=k_scale_kernel,
-            k_start=k_start_kernel,
-            k_end=k_end_kernel,
-            logits_out=out_kernel,
-            tile_logits=tile_logits_kernel,
-            block_k=_prefill_block_k,
-            block_score_output=False,
-            q_heads_batch=q_heads_batch,
-        )
-    else:
-        facts = _contiguous_logits_compile_facts(
-            variant="decode",
-            tiled_output=_tiled_output,
-            score_mode=score_mode,
-            q_u32=q_u32,
-            weights=weights_kernel,
-            k_quant_bytes=k_quant_bytes,
-            k_scale=k_scale_kernel,
-            k_start=k_start_kernel,
-            k_end=k_end_kernel,
-            logits_out=out_kernel,
-            tile_logits=tile_logits_kernel,
-            block_k=_BLOCK_K,
-            block_score_output=False,
-        )
-    compile_spec = KernelCompileSpec.from_facts(
-        "attention.indexer.contiguous_logits",
-        5,
-        *facts,
-    )
-    if launcher is not None:
-        from b12x._lib.compiler import run_compiled
+        if launcher is not None:
+            from b12x._lib.compiler import run_compiled
 
-        run_compiled(launcher, args)
-    else:
-        b12x_launch(
-            kernel,
-            compile_spec=compile_spec,
-            compile_args=args,
-            runtime_args=args,
-            compile_kwargs=(
-                {
-                    "dsl_compile_options": (
-                        OptLevel(2),
-                        PtxasOptions("--register-usage-level=4"),
-                    )
-                }
-                if not _use_prefill
-                else None
-            ),
-        )
+            run_compiled(launcher, args)
+        else:
+            b12x_launch(
+                kernel,
+                compile_spec=compile_spec,
+                compile_args=args,
+                runtime_args=args,
+                compile_kwargs=(
+                    {
+                        "dsl_compile_options": (
+                            OptLevel(2),
+                            PtxasOptions("--register-usage-level=4"),
+                        )
+                    }
+                    if not _use_prefill
+                    else None
+                ),
+            )
     if _tiled_output and _use_prefill:
         return tile_logits
     return out_view
@@ -3666,50 +3679,60 @@ def run_contiguous_block_scores_kernel(
         score_mode=IndexerScoreMode.MSA_BILINEAR,
         block_score_output=True,
     )
-    args = (
-        _to_kernel_tensor(q_u32, cutlass.Uint32),
-        _to_kernel_tensor(weights_kernel, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(k_quant_bytes, cutlass.Uint8),
-        _to_kernel_tensor(k_tma_prefill_desc_ptrs, cutlass.Int64, assumed_align=8),
-        _to_kernel_tensor(k_scale_kernel, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(k_start_kernel, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(k_end_kernel, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(out_kernel, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(tile_logits_kernel, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(block_scores, cutlass.Float32, assumed_align=4),
-        valid_q_rows,
-        k_rows,
-        Int32(num_blocks_out),
-        Int32(0),
-        Int32(output_num_k_tiles),
-        Int32(0),
-        current_cuda_stream(),
-    )
-    facts = _contiguous_logits_compile_facts(
-        variant="prefill_msa_blockmax",
-        tiled_output=False,
-        score_mode=IndexerScoreMode.MSA_BILINEAR,
-        q_u32=q_u32,
-        weights=weights_kernel,
-        k_quant_bytes=k_quant_bytes,
-        k_scale=k_scale_kernel,
-        k_start=k_start_kernel,
-        k_end=k_end_kernel,
-        logits_out=out_kernel,
-        tile_logits=tile_logits_kernel,
-        block_k=_PREFILL_BLOCK_K,
-        block_score_output=True,
-        block_scores=block_scores,
-    )
-    compile_spec = KernelCompileSpec.from_facts(
-        "attention.indexer.contiguous_block_scores",
-        3,
-        *facts,
-    )
-    b12x_launch(
-        kernel,
-        compile_spec=compile_spec,
-        compile_args=args,
-        runtime_args=args,
-    )
+    with cuda_device_scope(
+        q_fp8.device,
+        q_fp8,
+        weights,
+        k_quant,
+        k_scale,
+        k_start,
+        k_end,
+        block_scores,
+    ):
+        args = (
+            _to_kernel_tensor(q_u32, cutlass.Uint32),
+            _to_kernel_tensor(weights_kernel, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(k_quant_bytes, cutlass.Uint8),
+            _to_kernel_tensor(k_tma_prefill_desc_ptrs, cutlass.Int64, assumed_align=8),
+            _to_kernel_tensor(k_scale_kernel, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(k_start_kernel, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(k_end_kernel, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(out_kernel, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(tile_logits_kernel, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(block_scores, cutlass.Float32, assumed_align=4),
+            valid_q_rows,
+            k_rows,
+            Int32(num_blocks_out),
+            Int32(0),
+            Int32(output_num_k_tiles),
+            Int32(0),
+            current_cuda_stream(),
+        )
+        facts = _contiguous_logits_compile_facts(
+            variant="prefill_msa_blockmax",
+            tiled_output=False,
+            score_mode=IndexerScoreMode.MSA_BILINEAR,
+            q_u32=q_u32,
+            weights=weights_kernel,
+            k_quant_bytes=k_quant_bytes,
+            k_scale=k_scale_kernel,
+            k_start=k_start_kernel,
+            k_end=k_end_kernel,
+            logits_out=out_kernel,
+            tile_logits=tile_logits_kernel,
+            block_k=_PREFILL_BLOCK_K,
+            block_score_output=True,
+            block_scores=block_scores,
+        )
+        compile_spec = KernelCompileSpec.from_facts(
+            "attention.indexer.contiguous_block_scores",
+            3,
+            *facts,
+        )
+        b12x_launch(
+            kernel,
+            compile_spec=compile_spec,
+            compile_args=args,
+            runtime_args=args,
+        )
     return block_scores

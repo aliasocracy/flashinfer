@@ -38,6 +38,7 @@ from b12x._lib.utils.device import (
     effective_cooperative_sms,
     require_min_compute_sms,
 )
+from ._device_scope import cuda_device_scope
 
 # Kept in lock-step with the source kernels we fuse.
 from b12x.attention._shared.fused_indexer_scratch import (
@@ -6389,99 +6390,117 @@ def run_fused_paged_indexer(
     # k_start/k_end are constexpr-dead in the PAGED kernel. Reuse the existing
     # int32 row metadata instead of capturing a pointless zero-fill kernel.
     unused_k_bounds = seqlens
-    launch_stream = current_cuda_stream()
-    args = (
-        _to_kernel_tensor(q_bytes, cutlass.Uint8, assumed_align=4),
-        _to_kernel_tensor(weights, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(k_quant_bytes, cutlass.Uint8, assumed_align=4),
-        _to_kernel_tensor(k_scales, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(real_page_table, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(seqlens, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(unused_k_bounds, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(unused_k_bounds, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(out_i, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(out_v, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(pack_v, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(pack_i, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(state, cutlass.Int32, assumed_align=4),
-        launch_stream,
-    )
-    if launcher is not None:
-        if rows > 0 and ctas_per_group > 1 and int(merge_threshold) < _FORCE_LAST_CTA:
+    with cuda_device_scope(
+        dev,
+        q_bytes,
+        weights,
+        k_quant_bytes,
+        k_scales,
+        real_page_table,
+        seqlens,
+        out_i,
+        out_v,
+        pack_v,
+        pack_i,
+        state,
+    ):
+        launch_stream = current_cuda_stream()
+        args = (
+            _to_kernel_tensor(q_bytes, cutlass.Uint8, assumed_align=4),
+            _to_kernel_tensor(weights, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(k_quant_bytes, cutlass.Uint8, assumed_align=4),
+            _to_kernel_tensor(k_scales, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(real_page_table, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(seqlens, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(unused_k_bounds, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(unused_k_bounds, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(out_i, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(out_v, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(pack_v, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(pack_i, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(state, cutlass.Int32, assumed_align=4),
+            launch_stream,
+        )
+        if launcher is not None:
+            if (
+                rows > 0
+                and ctas_per_group > 1
+                and int(merge_threshold) < _FORCE_LAST_CTA
+            ):
+                require_fused_indexer_min_compute_sms(
+                    rows=rows,
+                    ctas_per_group=ctas_per_group,
+                    device=dev,
+                    stream=launch_stream,
+                    owner="DSAFusedIndexerKernel",
+                    reserve_sms=reserve_sms,
+                )
+            _launch_fused(None, args, (), (), launcher=launcher)
+            return out_i, out_v
+        # Real dim-0 byte stride of the K-quant tensor: the packed paged cache interleaves
+        # per-page scales (stride 8448), a plain [pages,64,128] view is contiguous (8192).
+        # The wide g2s load must use this, not a hardcoded stride, to read the right page.
+        k_quant_page_stride = int(k_quant_bytes.stride(0))
+        k_scales_row_stride = int(k_scales.stride(0))
+        vectorized_q_load = _can_vectorize_q_load(q_bytes)
+        q_row_stride_bytes = int(q_bytes.stride(0)) if vectorized_q_load else 0
+        kernel = _build_fused_indexer_kernel(
+            KV_LAYOUT_PAGED,
+            int(num_heads),
+            int(topk),
+            bool(output_physical_slots),
+            ctas_per_group,
+            num_sms=int(num_sms),
+            merge_threshold=int(merge_threshold),
+            k_quant_page_stride=k_quant_page_stride,
+            k_scales_row_stride=k_scales_row_stride,
+            max_seq_capacity=max_pages * _PAGE_SIZE,
+            vectorized_q_load=vectorized_q_load,
+            q_row_stride_bytes=q_row_stride_bytes,
+        )
+        if rows > 0 and kernel.coop_merge_possible:
             require_fused_indexer_min_compute_sms(
                 rows=rows,
                 ctas_per_group=ctas_per_group,
+                coop_resident_blocks=kernel.coop_resident_blocks,
                 device=dev,
                 stream=launch_stream,
                 owner="DSAFusedIndexerKernel",
                 reserve_sms=reserve_sms,
             )
-        _launch_fused(None, args, (), (), launcher=launcher)
-        return out_i, out_v
-    # Real dim-0 byte stride of the K-quant tensor: the packed paged cache interleaves
-    # per-page scales (stride 8448), a plain [pages,64,128] view is contiguous (8192).
-    # The wide g2s load must use this, not a hardcoded stride, to read the right page.
-    k_quant_page_stride = int(k_quant_bytes.stride(0))
-    k_scales_row_stride = int(k_scales.stride(0))
-    vectorized_q_load = _can_vectorize_q_load(q_bytes)
-    q_row_stride_bytes = int(q_bytes.stride(0)) if vectorized_q_load else 0
-    kernel = _build_fused_indexer_kernel(
-        KV_LAYOUT_PAGED,
-        int(num_heads),
-        int(topk),
-        bool(output_physical_slots),
-        ctas_per_group,
-        num_sms=int(num_sms),
-        merge_threshold=int(merge_threshold),
-        k_quant_page_stride=k_quant_page_stride,
-        k_scales_row_stride=k_scales_row_stride,
-        max_seq_capacity=max_pages * _PAGE_SIZE,
-        vectorized_q_load=vectorized_q_load,
-        q_row_stride_bytes=q_row_stride_bytes,
-    )
-    if rows > 0 and kernel.coop_merge_possible:
-        require_fused_indexer_min_compute_sms(
-            rows=rows,
-            ctas_per_group=ctas_per_group,
-            coop_resident_blocks=kernel.coop_resident_blocks,
-            device=dev,
-            stream=launch_stream,
-            owner="DSAFusedIndexerKernel",
-            reserve_sms=reserve_sms,
+        key_tensors = [
+            ("q", q_bytes),
+            ("w", weights),
+            ("kq", k_quant_bytes),
+            ("ks", k_scales),
+            ("pt", real_page_table),
+            ("sl", seqlens),
+            ("kstart", unused_k_bounds),
+            ("kend", unused_k_bounds),
+            ("oi", out_i),
+            ("ov", out_v),
+            ("pv", pack_v),
+            ("pi", pack_i),
+            ("st", state),
+        ]
+        _launch_fused(
+            kernel,
+            args,
+            key_tensors,
+            (
+                KV_LAYOUT_PAGED,
+                int(num_heads),
+                int(topk),
+                bool(output_physical_slots),
+                int(ctas_per_group),
+                int(merge_threshold),
+                k_quant_page_stride,
+                max_pages * _PAGE_SIZE,
+                k_scales_row_stride,
+                bool(vectorized_q_load),
+                q_row_stride_bytes,
+            ),
         )
-    key_tensors = [
-        ("q", q_bytes),
-        ("w", weights),
-        ("kq", k_quant_bytes),
-        ("ks", k_scales),
-        ("pt", real_page_table),
-        ("sl", seqlens),
-        ("kstart", unused_k_bounds),
-        ("kend", unused_k_bounds),
-        ("oi", out_i),
-        ("ov", out_v),
-        ("pv", pack_v),
-        ("pi", pack_i),
-        ("st", state),
-    ]
-    _launch_fused(
-        kernel,
-        args,
-        key_tensors,
-        (
-            KV_LAYOUT_PAGED,
-            int(num_heads),
-            int(topk),
-            bool(output_physical_slots),
-            int(ctas_per_group),
-            int(merge_threshold),
-            k_quant_page_stride,
-            max_pages * _PAGE_SIZE,
-            k_scales_row_stride,
-            bool(vectorized_q_load),
-            q_row_stride_bytes,
-        ),
-    )
     return out_i, out_v
 
 
@@ -6526,48 +6545,62 @@ def run_fused_indexer_mla(
     # page table / seqlens unused for FLAT; pass minimal dummies.
     dummy_pt = torch.zeros((rows, 1), dtype=torch.int32, device=dev)
     dummy_sl = torch.zeros((rows,), dtype=torch.int32, device=dev)
-    args = (
-        _to_kernel_tensor(q_bytes, cutlass.Uint8, assumed_align=4),
-        _to_kernel_tensor(weights, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(k_quant_bytes, cutlass.Uint8, assumed_align=4),
-        _to_kernel_tensor(k_scales, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(dummy_pt, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(dummy_sl, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(k_start, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(k_end, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(out_i, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(out_v, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(pack_v, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(pack_i, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(state, cutlass.Int32, assumed_align=4),
-        current_cuda_stream(),
-    )
-    key_tensors = [
-        ("q", q_bytes),
-        ("w", weights),
-        ("kq", k_quant_bytes),
-        ("ks", k_scales),
-        ("pt", dummy_pt),
-        ("sl", dummy_sl),
-        ("kstart", k_start),
-        ("kend", k_end),
-        ("oi", out_i),
-        ("ov", out_v),
-        ("pv", pack_v),
-        ("pi", pack_i),
-        ("st", state),
-    ]
-    _launch_fused(
-        kernel,
-        args,
-        key_tensors,
-        (
-            KV_LAYOUT_CONTIGUOUS_MLA,
-            int(num_heads),
-            int(topk),
-            1,
-            bool(vectorized_q_load),
-            q_row_stride_bytes,
-        ),
-    )
+    with cuda_device_scope(
+        dev,
+        q_bytes,
+        weights,
+        k_quant_bytes,
+        k_scales,
+        k_start,
+        k_end,
+        out_i,
+        out_v,
+        pack_v,
+        pack_i,
+        state,
+    ):
+        args = (
+            _to_kernel_tensor(q_bytes, cutlass.Uint8, assumed_align=4),
+            _to_kernel_tensor(weights, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(k_quant_bytes, cutlass.Uint8, assumed_align=4),
+            _to_kernel_tensor(k_scales, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(dummy_pt, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(dummy_sl, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(k_start, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(k_end, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(out_i, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(out_v, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(pack_v, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(pack_i, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(state, cutlass.Int32, assumed_align=4),
+            current_cuda_stream(),
+        )
+        key_tensors = [
+            ("q", q_bytes),
+            ("w", weights),
+            ("kq", k_quant_bytes),
+            ("ks", k_scales),
+            ("pt", dummy_pt),
+            ("sl", dummy_sl),
+            ("kstart", k_start),
+            ("kend", k_end),
+            ("oi", out_i),
+            ("ov", out_v),
+            ("pv", pack_v),
+            ("pi", pack_i),
+            ("st", state),
+        ]
+        _launch_fused(
+            kernel,
+            args,
+            key_tensors,
+            (
+                KV_LAYOUT_CONTIGUOUS_MLA,
+                int(num_heads),
+                int(topk),
+                1,
+                bool(vectorized_q_load),
+                q_row_stride_bytes,
+            ),
+        )
     return out_i, out_v

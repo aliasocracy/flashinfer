@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 import math
 import os
 from dataclasses import dataclass
@@ -10,7 +9,11 @@ from dataclasses import dataclass
 import torch
 
 from b12x._lib.utils.device import cuda_device_context, effective_cooperative_sms
-from b12x.preparation._tracing import is_fake_or_meta_tensor
+
+from ._device_scope import (
+    cuda_device_scope as _cuda_device_scope,
+    is_tracing_or_fake as _is_tracing_or_fake,
+)
 
 from .kernel import (
     IndexerScoreMode,
@@ -56,23 +59,6 @@ from .tiled_topk import (
 _INDEX_HEAD_DIM = 128
 _INT32_MAX = torch.iinfo(torch.int32).max
 _VALIDATE_PAGE_IDS = bool(int(os.getenv("B12X_DSA_VALIDATE_PAGE_IDS", "0")))
-
-
-def _is_tracing_or_fake(*tensors: torch.Tensor | None) -> bool:
-    if torch.compiler.is_compiling():
-        return True
-    from torch.fx.experimental.proxy_tensor import get_proxy_mode
-
-    if get_proxy_mode() is not None:
-        return True
-    return any(t is not None and is_fake_or_meta_tensor(t) for t in tensors)
-
-
-def _cuda_device_scope(device: torch.device, *tensors: torch.Tensor | None):
-    """Enter ``cuda_device_context(device)`` for concrete CUDA operands outside tracing."""
-    if device.type != "cuda" or _is_tracing_or_fake(*tensors):
-        return nullcontext()
-    return cuda_device_context(device)
 
 
 def _is_cuda_graph_capture_active(

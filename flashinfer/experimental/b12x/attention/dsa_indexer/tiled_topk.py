@@ -39,6 +39,8 @@ from b12x._lib.intrinsics.atomics import (
 from b12x._lib.intrinsics.memory import shared_ptr_to_u32
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 
+from ._device_scope import cuda_device_scope
+
 _THREADS_PER_CTA = 1024
 _DEFAULT_TOPK = 2048
 _SUPPORTED_TOPK = (512, 1024, 2048)
@@ -1934,101 +1936,116 @@ def run_tiled_topk(
     carry_values_key_tensor = carry_values
     carry_indices_key_tensor = carry_indices
     output_page_table_key_tensor = output_page_table_for_kernel
-    args = (
-        _to_kernel_tensor(flat_input, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(k_start, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(lengths, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(flat_values, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(flat_indices, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(flat_carry_values, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(flat_carry_indices, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(output_page_table_for_kernel, cutlass.Int32, assumed_align=4),
-        Int32(output_page_table_row_stride),
-        Int32(num_q_rows * extent_splits),
-        input_stride,
-        Int32(num_k_tiles),
-        Int32(tile_k_offset),
-        Int32(block_q),
-        Int32(block_k),
-        Int32(topk),
-        Int32(input_index_offset),
-        Int32(input_extent),
-        Int32(output_index_offset),
-        Int32(output_page_size),
-        Int32(output_row_stride),
-        Int32(output_row_base),
-        Int32(1),
-        current_cuda_stream(),
-    )
-    cache_key = (
-        _flat_tensor_compile_key("input", input_key_tensor, dynamic=True),
-        _tensor_compile_key("row_start", row_start_key_tensor, dynamic_dims=(0,)),
-        _tensor_compile_key("lengths", lengths_key_tensor, dynamic_dims=(0,)),
-        _flat_tensor_compile_key("topk_values", values_key_tensor, dynamic=True),
-        _flat_tensor_compile_key("topk_indices", indices_key_tensor, dynamic=True),
-        _flat_tensor_compile_key("carry_values", carry_values_key_tensor, dynamic=True),
-        _flat_tensor_compile_key(
-            "carry_indices", carry_indices_key_tensor, dynamic=True
-        ),
-        # The page table is passed as a flat pointer with an explicit runtime
-        # row stride. Keeping only its storage length dynamic lets one cubin
-        # serve changing KV capacities without baking a stale 2-D CuTe layout.
-        _flat_tensor_compile_key(
-            "output_page_table", output_page_table_key_tensor, dynamic=True
-        ),
-        (
-            "tiled_topk_v31_inplace_empty_skip",
-            topk,
-            block_q,
-            block_k,
-            bool(zero_row_start),
+    with cuda_device_scope(
+        tile_logits.device,
+        tile_logits,
+        k_start,
+        lengths,
+        topk_values,
+        topk_indices,
+        carry_values,
+        carry_indices,
+        output_page_table_for_kernel,
+    ):
+        args = (
+            _to_kernel_tensor(flat_input, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(k_start, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(lengths, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(flat_values, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(flat_indices, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(flat_carry_values, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(flat_carry_indices, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(
+                output_page_table_for_kernel, cutlass.Int32, assumed_align=4
+            ),
+            Int32(output_page_table_row_stride),
+            Int32(num_q_rows * extent_splits),
+            input_stride,
+            Int32(num_k_tiles),
+            Int32(tile_k_offset),
+            Int32(block_q),
+            Int32(block_k),
+            Int32(topk),
+            Int32(input_index_offset),
+            Int32(input_extent),
+            Int32(output_index_offset),
+            Int32(output_page_size),
+            Int32(output_row_stride),
+            Int32(output_row_base),
+            Int32(1),
+            current_cuda_stream(),
+        )
+        cache_key = (
+            _flat_tensor_compile_key("input", input_key_tensor, dynamic=True),
+            _tensor_compile_key("row_start", row_start_key_tensor, dynamic_dims=(0,)),
+            _tensor_compile_key("lengths", lengths_key_tensor, dynamic_dims=(0,)),
+            _flat_tensor_compile_key("topk_values", values_key_tensor, dynamic=True),
+            _flat_tensor_compile_key("topk_indices", indices_key_tensor, dynamic=True),
+            _flat_tensor_compile_key(
+                "carry_values", carry_values_key_tensor, dynamic=True
+            ),
+            _flat_tensor_compile_key(
+                "carry_indices", carry_indices_key_tensor, dynamic=True
+            ),
+            # The page table is passed as a flat pointer with an explicit runtime
+            # row stride. Keeping only its storage length dynamic lets one cubin
+            # serve changing KV capacities without baking a stale 2-D CuTe layout.
+            _flat_tensor_compile_key(
+                "output_page_table", output_page_table_key_tensor, dynamic=True
+            ),
+            (
+                "tiled_topk_v31_inplace_empty_skip",
+                topk,
+                block_q,
+                block_k,
+                bool(zero_row_start),
+                bool(is_first),
+                bool(output_physical_slots),
+                extent_splits,
+                smem_candidate_capacity,
+                bool(write_values),
+                bool(in_place_carry),
+            ),
+        )
+        compile_spec = KernelCompileSpec.from_key(
+            "attention.indexer.tiled_topk",
+            5,
+            cache_key,
+            labels=(
+                "input",
+                "row_start",
+                "lengths",
+                "topk_values",
+                "topk_indices",
+                "carry_values",
+                "carry_indices",
+                "output_page_table",
+                "policy",
+            ),
+        )
+        launcher_key = (
+            "tiled",
             bool(is_first),
             bool(output_physical_slots),
-            extent_splits,
-            smem_candidate_capacity,
+            int(extent_splits),
             bool(write_values),
             bool(in_place_carry),
-        ),
-    )
-    compile_spec = KernelCompileSpec.from_key(
-        "attention.indexer.tiled_topk",
-        5,
-        cache_key,
-        labels=(
-            "input",
-            "row_start",
-            "lengths",
-            "topk_values",
-            "topk_indices",
-            "carry_values",
-            "carry_indices",
-            "output_page_table",
-            "policy",
-        ),
-    )
-    launcher_key = (
-        "tiled",
-        bool(is_first),
-        bool(output_physical_slots),
-        int(extent_splits),
-        bool(write_values),
-        bool(in_place_carry),
-    )
-    if isinstance(launcher, Mapping):
-        launcher = launcher[launcher_key]
-    if launcher is not None:
-        from b12x._lib.compiler import run_compiled
-
-        run_compiled(launcher, args)
-    else:
-        resolved = b12x_launch(
-            kernel,
-            compile_spec=compile_spec,
-            compile_args=args,
-            runtime_args=args,
         )
-        if launcher_sink is not None:
-            launcher_sink[launcher_key] = resolved
+        if isinstance(launcher, Mapping):
+            launcher = launcher[launcher_key]
+        if launcher is not None:
+            from b12x._lib.compiler import run_compiled
+
+            run_compiled(launcher, args)
+        else:
+            resolved = b12x_launch(
+                kernel,
+                compile_spec=compile_spec,
+                compile_args=args,
+                runtime_args=args,
+            )
+            if launcher_sink is not None:
+                launcher_sink[launcher_key] = resolved
     return topk_values, topk_indices
 
 
@@ -2144,117 +2161,127 @@ def run_row_topk(
         max_ctas = Int32(4 * resolved_sm_count)
     else:
         max_ctas = Int32(1)
-    args = (
-        _to_kernel_tensor(flat_input, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(lengths, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(lengths, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(flat_values, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(flat_indices, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(flat_carry_values, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(flat_carry_indices, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(
-            output_gather_table_for_kernel,
-            cutlass.Int32,
-            assumed_align=4,
-        ),
-        Int32(output_gather_table_row_stride),
-        Int32(num_q_rows),
-        Int32(width),
-        Int32(0),
-        Int32(0),
-        Int32(1),
-        Int32(1),
-        Int32(topk),
-        Int32(0),
-        Int32(width),
-        Int32(output_index_offset),
-        Int32(1),
-        Int32(1),
-        Int32(0),
-        max_ctas,
-        current_cuda_stream(),
-    )
-    if skip_negative_lengths or stable_ties:
-        launcher_key = (
-            "row",
-            bool(output_gather_table is not None),
-            bool(write_values),
-            bool(skip_negative_lengths),
-            bool(stable_ties),
+    with cuda_device_scope(
+        row_logits.device,
+        row_logits,
+        lengths,
+        topk_values,
+        topk_indices,
+        output_gather_table_for_kernel,
+    ):
+        args = (
+            _to_kernel_tensor(flat_input, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(lengths, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(lengths, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(flat_values, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(flat_indices, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(flat_carry_values, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(flat_carry_indices, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(
+                output_gather_table_for_kernel,
+                cutlass.Int32,
+                assumed_align=4,
+            ),
+            Int32(output_gather_table_row_stride),
+            Int32(num_q_rows),
+            Int32(width),
+            Int32(0),
+            Int32(0),
+            Int32(1),
+            Int32(1),
+            Int32(topk),
+            Int32(0),
+            Int32(width),
+            Int32(output_index_offset),
+            Int32(1),
+            Int32(1),
+            Int32(0),
+            max_ctas,
+            current_cuda_stream(),
         )
-    else:
-        launcher_key = (
-            "row",
-            bool(output_gather_table is not None),
-            bool(write_values),
-        )
-    if isinstance(launcher, Mapping):
-        launcher = launcher[launcher_key]
-    if launcher is not None:
-        from b12x._lib.compiler import run_compiled
+        if skip_negative_lengths or stable_ties:
+            launcher_key = (
+                "row",
+                bool(output_gather_table is not None),
+                bool(write_values),
+                bool(skip_negative_lengths),
+                bool(stable_ties),
+            )
+        else:
+            launcher_key = (
+                "row",
+                bool(output_gather_table is not None),
+                bool(write_values),
+            )
+        if isinstance(launcher, Mapping):
+            launcher = launcher[launcher_key]
+        if launcher is not None:
+            from b12x._lib.compiler import run_compiled
 
-        run_compiled(launcher, args)
-        return topk_values, topk_indices
-    smem_candidate_capacity = _resolve_smem_candidate_capacity(topk=topk)
-    kernel = _build_row_topk_kernel(
-        topk,
-        output_gather_table is not None,
-        smem_candidate_capacity,
-        bool(write_values),
-        bool(skip_negative_lengths),
-        bool(stable_ties),
-    )
-    input_key_tensor = row_logits
-    lengths_key_tensor = lengths
-    values_key_tensor = topk_values
-    indices_key_tensor = topk_indices
-    carry_values_key_tensor = carry_values
-    carry_indices_key_tensor = carry_indices
-    cache_key = (
-        _flat_tensor_compile_key("logits", input_key_tensor, dynamic=True),
-        _tensor_compile_key("lengths", lengths_key_tensor, dynamic_dims=(0,)),
-        _flat_tensor_compile_key("topk_values", values_key_tensor, dynamic=True),
-        _flat_tensor_compile_key("topk_indices", indices_key_tensor, dynamic=True),
-        _flat_tensor_compile_key("carry_values", carry_values_key_tensor, dynamic=True),
-        _flat_tensor_compile_key(
-            "carry_indices", carry_indices_key_tensor, dynamic=True
-        ),
-        _flat_tensor_compile_key(
-            "output_gather_table", output_gather_table_for_kernel, dynamic=True
-        ),
-        (
-            "row_topk_v11_stable_ties",
+            run_compiled(launcher, args)
+            return topk_values, topk_indices
+        smem_candidate_capacity = _resolve_smem_candidate_capacity(topk=topk)
+        kernel = _build_row_topk_kernel(
             topk,
             output_gather_table is not None,
             smem_candidate_capacity,
             bool(write_values),
             bool(skip_negative_lengths),
             bool(stable_ties),
-        ),
-    )
-    compile_spec = KernelCompileSpec.from_key(
-        "attention.indexer.row_topk",
-        5,
-        cache_key,
-        labels=(
-            "logits",
-            "lengths",
-            "topk_values",
-            "topk_indices",
-            "carry_values",
-            "carry_indices",
-            "output_gather_table",
-            "policy",
-        ),
-    )
-    resolved = b12x_launch(
-        kernel,
-        compile_spec=compile_spec,
-        compile_args=args,
-        runtime_args=args,
-    )
-    if launcher_sink is not None:
-        launcher_sink[launcher_key] = resolved
+        )
+        input_key_tensor = row_logits
+        lengths_key_tensor = lengths
+        values_key_tensor = topk_values
+        indices_key_tensor = topk_indices
+        carry_values_key_tensor = carry_values
+        carry_indices_key_tensor = carry_indices
+        cache_key = (
+            _flat_tensor_compile_key("logits", input_key_tensor, dynamic=True),
+            _tensor_compile_key("lengths", lengths_key_tensor, dynamic_dims=(0,)),
+            _flat_tensor_compile_key("topk_values", values_key_tensor, dynamic=True),
+            _flat_tensor_compile_key("topk_indices", indices_key_tensor, dynamic=True),
+            _flat_tensor_compile_key(
+                "carry_values", carry_values_key_tensor, dynamic=True
+            ),
+            _flat_tensor_compile_key(
+                "carry_indices", carry_indices_key_tensor, dynamic=True
+            ),
+            _flat_tensor_compile_key(
+                "output_gather_table", output_gather_table_for_kernel, dynamic=True
+            ),
+            (
+                "row_topk_v11_stable_ties",
+                topk,
+                output_gather_table is not None,
+                smem_candidate_capacity,
+                bool(write_values),
+                bool(skip_negative_lengths),
+                bool(stable_ties),
+            ),
+        )
+        compile_spec = KernelCompileSpec.from_key(
+            "attention.indexer.row_topk",
+            5,
+            cache_key,
+            labels=(
+                "logits",
+                "lengths",
+                "topk_values",
+                "topk_indices",
+                "carry_values",
+                "carry_indices",
+                "output_gather_table",
+                "policy",
+            ),
+        )
+        resolved = b12x_launch(
+            kernel,
+            compile_spec=compile_spec,
+            compile_args=args,
+            runtime_args=args,
+        )
+        if launcher_sink is not None:
+            launcher_sink[launcher_key] = resolved
     return topk_values, topk_indices
 
 
