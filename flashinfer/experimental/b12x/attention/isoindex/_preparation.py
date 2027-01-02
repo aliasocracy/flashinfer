@@ -18,6 +18,7 @@ from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.device_constants import allocate_constant
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import ScratchBufferSpec
+from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan, PreparedCall
 
 from ._tuning import (
@@ -130,18 +131,31 @@ class IsoIndexPagedPool:
         return self.num_pages * self.bytes_per_page()
 
 
-@program_cache(scope="preparation")
+def _validate_cuda_ordinal(ordinal: object) -> int:
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(f"invalid isoindex CUDA ordinal {ordinal!r}")
+    return ordinal
+
+
+def _isoindex_select_ordinal_context_key(query_payload, config_payload, ordinal):
+    del query_payload, config_payload
+    _validate_cuda_ordinal(ordinal)
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_isoindex_select_ordinal_context_key)
 def compile_isoindex_select(query_payload, config_payload, ordinal):
     from cutlass import Float32, Int32, Int64
 
     from ._kernels_qsa import dummy_ptrs
 
+    ordinal = _validate_cuda_ordinal(ordinal)
     query = IsoIndexQuery(**dict(query_payload))
     config = IsoIndexConfig.from_config(FrozenMapping(config_payload))
     validate_query(query)
     validate_config(query, config)
 
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         from b12x._lib.utils.device import current_cuda_stream
 
         stream = current_cuda_stream()
@@ -456,15 +470,22 @@ def compile_isoindex_select(query_payload, config_payload, ordinal):
         }
 
 
-@program_cache(scope="preparation")
+def _isoindex_pack_ordinal_context_key(lsb_bits: int, ordinal: int):
+    del lsb_bits
+    _validate_cuda_ordinal(ordinal)
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_isoindex_pack_ordinal_context_key)
 def compile_isoindex_pack(lsb_bits: int, ordinal: int):
     from cutlass import Float32, Int32, Int64
 
     from ._kernels_qsa import IsoIndexPackKernel, dummy_ptrs
 
+    ordinal = _validate_cuda_ordinal(ordinal)
     if lsb_bits not in LSB_BITS:
         raise ValueError(f"lsb_bits must be in {LSB_BITS}")
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         from b12x._lib.utils.device import current_cuda_stream
 
         stream = current_cuda_stream()
@@ -1378,27 +1399,40 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         )
 
     def materialize(selection, detected):
+        ordinal = getattr(detected, "ordinal", None)
+        if ordinal is None:
+            raise RuntimeError("isoindex requires a CUDA device")
+        ordinal = _validate_cuda_ordinal(ordinal)
+        if device.index is not None and ordinal != device.index:
+            raise ValueError(
+                f"isoindex CUDA ordinal {ordinal} does not match plan device {device}"
+            )
         cfg = selection.config
-        sel_progs = compile_isoindex_select(
-            compile_query_payload,
-            _compile_config_payload(cfg),
-            detected.ordinal,
-        )
-        load_programs(sel_progs)
-        pack_progs = None
-        if query.include_pack:
-            pack_progs = compile_isoindex_pack(query.lsb_bits, detected.ordinal)
-            load_programs(pack_progs)
-        dev = torch.device("cuda", detected.ordinal)
+        dev = torch.device("cuda", ordinal)
         lut_cpu, sub_cpu = compute_nested_tables_cpu(query.lsb_bits)
-        lut = allocate_constant(lut_cpu.shape, dtype=torch.float32, device=dev)
-        lut.copy_(lut_cpu)
-        sub_t = allocate_constant(sub_cpu.shape, dtype=torch.float32, device=dev)
-        sub_t.copy_(sub_cpu)
-        dummy_f32 = allocate_constant((D_IDX,), dtype=torch.float32, device=dev).zero_()
-        dummy_i64 = allocate_constant((1,), dtype=torch.int64, device=dev).zero_()
-        id_req = allocate_constant((query.max_batch,), dtype=torch.int64, device=dev)
-        id_req.copy_(torch.arange(query.max_batch, dtype=torch.int64))
+        with cuda_device_context(ordinal):
+            sel_progs = compile_isoindex_select(
+                compile_query_payload,
+                _compile_config_payload(cfg),
+                ordinal,
+            )
+            load_programs(sel_progs)
+            pack_progs = None
+            if query.include_pack:
+                pack_progs = compile_isoindex_pack(query.lsb_bits, ordinal)
+                load_programs(pack_progs)
+            lut = allocate_constant(lut_cpu.shape, dtype=torch.float32, device=dev)
+            lut.copy_(lut_cpu)
+            sub_t = allocate_constant(sub_cpu.shape, dtype=torch.float32, device=dev)
+            sub_t.copy_(sub_cpu)
+            dummy_f32 = allocate_constant(
+                (D_IDX,), dtype=torch.float32, device=dev
+            ).zero_()
+            dummy_i64 = allocate_constant((1,), dtype=torch.int64, device=dev).zero_()
+            id_req = allocate_constant(
+                (query.max_batch,), dtype=torch.int64, device=dev
+            )
+            id_req.copy_(torch.arange(query.max_batch, dtype=torch.int64))
         state = PreparedIsoIndex(
             query=query,
             config=cfg,

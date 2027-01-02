@@ -343,13 +343,28 @@ def _restore_caps(payload, config, ordinal):
     return caps
 
 
-@program_cache(scope="preparation")
+def _validate_cuda_ordinal(ordinal: object) -> int:
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(f"invalid paged attention CUDA ordinal {ordinal!r}")
+    return ordinal
+
+
+def _paged_ordinal_context_key(
+    caps_payload, config_payload, invocation, ordinal, identity_payload
+):
+    del caps_payload, config_payload, invocation, identity_payload
+    _validate_cuda_ordinal(ordinal)
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_paged_ordinal_context_key)
 def compile_paged(caps_payload, config_payload, invocation, ordinal, identity_payload):
     """Describe and retain every native program for one immutable declaration."""
+    ordinal = _validate_cuda_ordinal(ordinal)
     config = GqaConfig.from_config(FrozenMapping(config_payload))
     device = DetectedDevice(ordinal, DeviceIdentity(**dict(identity_payload)))
     caps = _restore_caps(caps_payload, config, ordinal)
-    with paged_controls(invocation["controls"]):
+    with cuda_device_context(ordinal), paged_controls(invocation["controls"]):
         launchers = {
             key: compile_paged_launchers(binding, controls=invocation["controls"])
             for key, binding in make_compile_bindings(
@@ -741,32 +756,49 @@ def plan(
         return _memory(caps, config, device)
 
     def materialize(selection, device):
-        programs = compile_paged(
-            payload,
-            TUNING.config_payload(_compile_config(caps, query, selection.config)),
-            invocation,
-            device.ordinal,
-            asdict(device.identity),
-        )
-        load_programs(programs)
-        metadata = {}
-        for launcher in programs.values():
-            for name, program in launcher.metadata.items():
-                previous = metadata.setdefault(name, program)
-                if program_keys(previous) != program_keys(program):
-                    raise ValueError(
-                        "paged variants require incompatible scheduler specializations"
-                    )
-        scratch_plan = plan_paged_attention_scratch(
-            _restore_caps(payload, selection.config, device.ordinal)
-        )
-        with paged_controls(invocation["controls"]):
-            _install_graph_replay_state(
-                scratch_plan,
-                int(invocation.get("window_left", -1)),
-                int(invocation.get("query_len", caps.max_total_q // caps.max_batch)),
-                graph_ctas_per_sm=invocation.get("graph_ctas_per_sm"),
+        ordinal = getattr(device, "ordinal", None)
+        if ordinal is None:
+            raise RuntimeError("paged attention requires a CUDA device")
+        ordinal = _validate_cuda_ordinal(ordinal)
+        if caps.device is not None:
+            plan_device = torch.device(caps.device)
+            if plan_device.type != "cuda":
+                raise ValueError(
+                    f"paged attention requires a CUDA plan device, got {plan_device}"
+                )
+            if plan_device.index is not None and ordinal != plan_device.index:
+                raise ValueError(
+                    f"paged attention CUDA ordinal {ordinal} does not match plan device {plan_device}"
+                )
+        with cuda_device_context(ordinal):
+            programs = compile_paged(
+                payload,
+                TUNING.config_payload(_compile_config(caps, query, selection.config)),
+                invocation,
+                ordinal,
+                asdict(device.identity),
             )
+            load_programs(programs)
+            metadata = {}
+            for launcher in programs.values():
+                for name, program in launcher.metadata.items():
+                    previous = metadata.setdefault(name, program)
+                    if program_keys(previous) != program_keys(program):
+                        raise ValueError(
+                            "paged variants require incompatible scheduler specializations"
+                        )
+            scratch_plan = plan_paged_attention_scratch(
+                _restore_caps(payload, selection.config, ordinal)
+            )
+            with paged_controls(invocation["controls"]):
+                _install_graph_replay_state(
+                    scratch_plan,
+                    int(invocation.get("window_left", -1)),
+                    int(
+                        invocation.get("query_len", caps.max_total_q // caps.max_batch)
+                    ),
+                    graph_ctas_per_sm=invocation.get("graph_ctas_per_sm"),
+                )
         return _PagedState(
             scratch_plan=scratch_plan,
             config=selection.config,
