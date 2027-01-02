@@ -24,6 +24,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
+from ._device_scope import compile_device_context_key, cuda_device_scope
 
 
 @dataclass(frozen=True)
@@ -300,7 +301,7 @@ class _Pair:
                 )
 
 
-@program_cache
+@program_cache(context_key=compile_device_context_key)
 def compile_mxfp4_csf_pair(first, second, ids64=False):
     kernel = _Pair(first, second)
     key = first, second, bool(ids64)
@@ -361,17 +362,25 @@ class Mxfp4CsfDecoder:
                 raise ValueError(
                     "MXFP4-CSF output must match native W4A8 scale storage"
                 )
+        with cuda_device_scope(
+            first.bases.device, first.bases, second.bases, out13, out2
+        ):
+            programs = tuple(
+                compile_mxfp4_csf_pair(first.geometry, second.geometry, ids64)
+                for ids64 in (False, True)
+            )
+            routing_programs = tuple(
+                compile_csf_active_experts(ids64) for ids64 in (False, True)
+            )
+            active = allocate_constant(
+                (first.num_experts,), dtype=torch.int32, device=first.bases.device
+            )
         return cls(
             first,
             second,
-            tuple(
-                compile_mxfp4_csf_pair(first.geometry, second.geometry, ids64)
-                for ids64 in (False, True)
-            ),
-            tuple(compile_csf_active_experts(ids64) for ids64 in (False, True)),
-            allocate_constant(
-                (first.num_experts,), dtype=torch.int32, device=first.bases.device
-            ),
+            programs,
+            routing_programs,
+            active,
         )
 
     def decode(self, ids, out13, out2):
@@ -383,45 +392,56 @@ class Mxfp4CsfDecoder:
             or ids.device != self.first.bases.device
         ):
             raise ValueError("MXFP4-CSF routes must be contiguous int32/int64")
-        all_experts = 0
-        if ids.numel() >= 16 * self.first.num_experts:
-            all_experts = 1
-        elif ids.numel() >= 64:
-            mark_active_experts(
-                ids, self.active, self.routing_programs[int(ids.dtype == torch.int64)]
-            )
-            ids, all_experts = self.active, 2
-        capacity = self.first.num_experts if all_experts else ids.numel()
-        if not capacity:
-            return
-
-        def ptr(t, dtype, align=16):
-            return make_ptr(
-                dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
-            )
-
-        args = []
-        for plane, output in ((self.first, out13), (self.second, out2)):
-            args.extend(
-                (
-                    ptr(plane.bases, cutlass.Uint8),
-                    ptr(plane.selectors, cutlass.Uint8),
-                    ptr(plane.exceptions, cutlass.Uint32),
-                    ptr(plane.task_offsets, cutlass.Int64),
-                    ptr(output, cutlass.Uint8),
+        with cuda_device_scope(
+            ids.device,
+            ids,
+            out13,
+            out2,
+            self.first.bases,
+            self.second.bases,
+            self.active,
+        ):
+            all_experts = 0
+            if ids.numel() >= 16 * self.first.num_experts:
+                all_experts = 1
+            elif ids.numel() >= 64:
+                mark_active_experts(
+                    ids,
+                    self.active,
+                    self.routing_programs[int(ids.dtype == torch.int64)],
                 )
+                ids, all_experts = self.active, 2
+            capacity = self.first.num_experts if all_experts else ids.numel()
+            if not capacity:
+                return
+
+            def ptr(t, dtype, align=16):
+                return make_ptr(
+                    dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
+                )
+
+            args = []
+            for plane, output in ((self.first, out13), (self.second, out2)):
+                args.extend(
+                    (
+                        ptr(plane.bases, cutlass.Uint8),
+                        ptr(plane.selectors, cutlass.Uint8),
+                        ptr(plane.exceptions, cutlass.Uint32),
+                        ptr(plane.task_offsets, cutlass.Int64),
+                        ptr(output, cutlass.Uint8),
+                    )
+                )
+            self.programs[int(ids.dtype == torch.int64)](
+                *args,
+                ptr(
+                    ids,
+                    cutlass.Int64 if ids.dtype == torch.int64 else cutlass.Int32,
+                    8 if ids.dtype == torch.int64 else 4,
+                ),
+                self.first.num_experts,
+                self.first.exceptions.numel(),
+                self.second.exceptions.numel(),
+                capacity,
+                all_experts,
+                current_cuda_stream(),
             )
-        self.programs[int(ids.dtype == torch.int64)](
-            *args,
-            ptr(
-                ids,
-                cutlass.Int64 if ids.dtype == torch.int64 else cutlass.Int32,
-                8 if ids.dtype == torch.int64 else 4,
-            ),
-            self.first.num_experts,
-            self.first.exceptions.numel(),
-            self.second.exceptions.numel(),
-            capacity,
-            all_experts,
-            current_cuda_stream(),
-        )

@@ -14,6 +14,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ._device_scope import cuda_device_scope
+
 _BITS = {"nvfp4": 4, "mxfp4": 1}
 
 
@@ -100,11 +102,13 @@ def encode_csf_source(scales: torch.Tensor, *, quantization: str):
     e, r, c = scales.shape
     if e <= 0 or r <= 0 or r % 32 or c <= 0 or r * c > 1 << 24:
         raise ValueError("CSF encoding requires 32-row blocks and 24-bit positions")
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("CSF encoding is a load-time operation, not graph replay")
     rows = e * r
     block = max(triton.next_power_of_2(c), 8 // bits)
-    with torch.cuda.device(scales.device):
+    with cuda_device_scope(scales.device, scales):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "CSF encoding is a load-time operation, not graph replay"
+            )
         bases = torch.empty(rows, dtype=torch.uint8, device=scales.device)
         counts = torch.empty(rows, dtype=torch.int64, device=scales.device)
         _choose_bases[(rows,)](scales, bases, counts, C=c, W=1 << bits, B=block)
