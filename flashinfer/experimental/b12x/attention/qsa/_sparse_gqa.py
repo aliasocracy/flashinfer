@@ -10,6 +10,7 @@ layout, or device fails closed.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import math
 
 import torch
@@ -19,6 +20,8 @@ from b12x._lib.compile_plan import (
     program_keys,
     record_program,
 )
+from b12x._lib.utils.device import cuda_device_context
+from b12x.preparation._tracing import is_fake_or_meta_tensor
 
 from ._sparse_gqa_cute_config import (
     split_row_limit,
@@ -27,6 +30,23 @@ from ._sparse_gqa_cute_config import (
     is_candidate as _cute_is_candidate,
     is_qwen_geometry as _is_qwen_geometry,
 )
+
+
+def _is_tracing_or_fake(*tensors: torch.Tensor | None) -> bool:
+    if torch.compiler.is_compiling():
+        return True
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+    if get_proxy_mode() is not None:
+        return True
+    return any(t is not None and is_fake_or_meta_tensor(t) for t in tensors)
+
+
+def _cuda_device_scope(device: torch.device, *tensors: torch.Tensor | None):
+    """Enter ``cuda_device_context(device)`` for concrete CUDA operands outside tracing."""
+    if device.type != "cuda" or _is_tracing_or_fake(*tensors):
+        return nullcontext()
+    return cuda_device_context(device)
 
 
 def _require_unit_inner_stride(tensor: torch.Tensor, name: str) -> None:
@@ -536,67 +556,84 @@ def launch_sparse_paged_gqa(
                 if v_descale is not None
                 else _fake_pointer(Float32)
             )
-        run_compiled(
-            raw,
-            (
-                _pointer(query, BFloat16),
-                _pointer(key_cache, kv_type),
-                _pointer(value_cache, kv_type),
-                k_scale_ptr,
-                v_scale_ptr,
-                _pointer(block_table, Int32),
-                _pointer(request_ids, request_id_type),
-                _pointer(selected_positions, Int32),
-                _pointer(query_positions, Int64),
-                _fake_pointer(Float32)
-                if use_direct
-                else _pointer(partial_output, Float32),
+        with _cuda_device_scope(
+            query.device,
+            query,
+            key_cache,
+            value_cache,
+            k_descale,
+            v_descale,
+            block_table,
+            request_ids,
+            selected_positions,
+            query_positions,
+            output,
+            output_lse,
+            output_gate,
+            partial_output,
+            partial_lse,
+            key_scales,
+            value_scales,
+        ):
+            run_compiled(
+                raw,
                 (
-                    _pointer(output_lse, Float32)
-                    if output_lse is not None
-                    else _fake_pointer(Float32)
-                )
-                if use_direct
-                else _pointer(partial_lse, Float32),
-                _pointer(output, BFloat16),
-                _pointer(output_gate, BFloat16)
-                if output_gate is not None
-                else _fake_pointer(BFloat16),
-                (),
-                int(key_cache.shape[0]),
-                int(block_table.shape[0]),
-                int(block_table.shape[1]),
-                float(softmax_scale),
-                int(rows),
-                1 if use_direct else int(splits),
-                current_cuda_stream(),
-            ),
-        )
-        if not use_direct:
-            from ..paged._selected_forward import launch_sparse_gqa_merge
-
-            # The merge helper has no runtime resolver here: its exact carrier
-            # was retained in the QSA program map during preparation.
-            merge = _prepared["merge"]
-            from ..paged._selected_forward import run_compiled as run_merge
-
-            run_merge(
-                merge,
-                (
-                    _pointer(partial_output, Float32),
-                    _pointer(partial_lse, Float32),
+                    _pointer(query, BFloat16),
+                    _pointer(key_cache, kv_type),
+                    _pointer(value_cache, kv_type),
+                    k_scale_ptr,
+                    v_scale_ptr,
+                    _pointer(block_table, Int32),
+                    _pointer(request_ids, request_id_type),
+                    _pointer(selected_positions, Int32),
+                    _pointer(query_positions, Int64),
+                    _fake_pointer(Float32)
+                    if use_direct
+                    else _pointer(partial_output, Float32),
+                    (
+                        _pointer(output_lse, Float32)
+                        if output_lse is not None
+                        else _fake_pointer(Float32)
+                    )
+                    if use_direct
+                    else _pointer(partial_lse, Float32),
                     _pointer(output, BFloat16),
-                    _pointer(output_lse, Float32)
-                    if output_lse is not None
-                    else _fake_pointer(Float32),
                     _pointer(output_gate, BFloat16)
                     if output_gate is not None
                     else _fake_pointer(BFloat16),
+                    (),
+                    int(key_cache.shape[0]),
+                    int(block_table.shape[0]),
+                    int(block_table.shape[1]),
+                    float(softmax_scale),
                     int(rows),
-                    int(splits),
+                    1 if use_direct else int(splits),
                     current_cuda_stream(),
                 ),
             )
+            if not use_direct:
+                # The merge helper has no runtime resolver here: its exact carrier
+                # was retained in the QSA program map during preparation.
+                merge = _prepared["merge"]
+                from ..paged._selected_forward import run_compiled as run_merge
+
+                run_merge(
+                    merge,
+                    (
+                        _pointer(partial_output, Float32),
+                        _pointer(partial_lse, Float32),
+                        _pointer(output, BFloat16),
+                        _pointer(output_lse, Float32)
+                        if output_lse is not None
+                        else _fake_pointer(Float32),
+                        _pointer(output_gate, BFloat16)
+                        if output_gate is not None
+                        else _fake_pointer(BFloat16),
+                        int(rows),
+                        int(splits),
+                        current_cuda_stream(),
+                    ),
+                )
         return output[:rows]
     if use_direct:
         from ..paged._selected_forward import launch_selected_paged_gqa_direct
