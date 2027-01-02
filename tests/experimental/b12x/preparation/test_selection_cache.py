@@ -13,6 +13,7 @@ import torch
 from b12x._lib import compiler
 from b12x._lib.compile_plan import ProgramKey, record_program
 from b12x._lib.compile_pool import CompilationPlan, CompileJob
+from b12x._lib.utils import device as device_utils
 from b12x.preparation import (
     DetectedDevice,
     PreparationSession,
@@ -62,6 +63,11 @@ def cache_device(monkeypatch):
     )
     monkeypatch.setattr(
         torch.cuda, "get_device_properties", lambda ordinal: _TEST_GPUS[ordinal]
+    )
+    # Isolate mocked multi-ordinal hardware from live CUDA driver context probes
+    # on ordinal 0 (which clamp physical_sms below 170 on smaller GPUs such as GB10).
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_args, **_kwargs: None
     )
     monkeypatch.setattr(
         compiler, "_device_arch_key", lambda ordinal: ("cuda", (12, 0), 170)
@@ -209,6 +215,8 @@ def test_invalid_tuning_version_fails_before_cache_access(
 
 
 def test_decisions_track_silicon_rather_than_product_label(cache_device):
+    assert cache_identity({"model": "a"}, 0)["sm_count"] == 170
+    assert cache_identity({"model": "a"}, 3)["sm_count"] == 148
     assert cache_identity({"model": "a"}, 0) != cache_identity({"model": "b"}, 0)
     assert cache_identity({"model": "a"}, 0) == cache_identity({"model": "a"}, 1)
     # Ordinal 2 is ordinal 0's part under a different product label, and its
@@ -216,6 +224,28 @@ def test_decisions_track_silicon_rather_than_product_label(cache_device):
     assert cache_identity({"model": "a"}, 0) == cache_identity({"model": "a"}, 2)
     # Different silicon still gets its own decisions.
     assert cache_identity({"model": "a"}, 0) != cache_identity({"model": "a"}, 3)
+
+
+def test_cache_device_fixture_isolates_live_driver_sm_probe(cache_device, monkeypatch):
+    # Simulate an active 48-SM CUDA primary context on ordinal 0 (such as GB10)
+    # while cache_device mocks 170-SM hardware across ordinals 0..2.
+    fake_cuda = SimpleNamespace(
+        CUresult=SimpleNamespace(CUDA_SUCCESS=0),
+        CUdevResourceType=SimpleNamespace(CU_DEV_RESOURCE_TYPE_SM=1),
+        cuCtxGetCurrent=lambda: (0, 0x1234),
+        cuCtxGetDevice=lambda: (0, 0),
+        cuCtxGetDevResource=lambda _ctx, _kind: (
+            0,
+            SimpleNamespace(sm=SimpleNamespace(smCount=48)),
+        ),
+    )
+    monkeypatch.setattr(device_utils, "cuda", fake_cuda)
+
+    id0 = cache_identity({"model": "a"}, 0)
+    id1 = cache_identity({"model": "a"}, 1)
+    id2 = cache_identity({"model": "a"}, 2)
+    assert id0["sm_count"] == 170
+    assert id0 == id1 == id2
 
 
 @pytest.mark.parametrize("cache_policy", ("cold", "warm"))
