@@ -41,6 +41,7 @@ from b12x._lib.intrinsics.packed import frag_layout_swizzle_16b_to_8b
 from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
 from cutlass import Int64
 from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
+from ._device_scope import cuda_device_scope
 
 
 _INDEX_HEAD_DIM = 128
@@ -2410,104 +2411,125 @@ def run_paged_logits_kernel(
             if schedule_metadata.is_contiguous()
             else schedule_metadata.contiguous()
         )
-    if _should_use_schedule_single_row_kernel(q_rows=rows, max_pages=max_pages):
-        if schedule_metadata is None:
-            raise ValueError(
-                "schedule_metadata is required for the scheduled single-row decode path"
+    with cuda_device_scope(
+        q_fp8.device,
+        q_fp8,
+        weights,
+        index_k_cache,
+        real_page_table,
+        seqlens_per_query,
+        schedule_metadata,
+        active_width,
+        page_scores,
+    ):
+        if _should_use_schedule_single_row_kernel(q_rows=rows, max_pages=max_pages):
+            if schedule_metadata is None:
+                raise ValueError(
+                    "schedule_metadata is required for the scheduled single-row decode path"
+                )
+            kernel = _build_dsa_schedule_single_row_kernel(
+                _SCHEDULE_SINGLE_ROW_PARALLEL_CTAS,
+                q_fp8.shape[1],
+                score_mode,
+                output_mode,
             )
-        kernel = _build_dsa_schedule_single_row_kernel(
-            _SCHEDULE_SINGLE_ROW_PARALLEL_CTAS,
-            q_fp8.shape[1],
-            score_mode,
-            output_mode,
-        )
-        args = (
-            *common_args,
-            _to_kernel_tensor(schedule_metadata_kernel, cutlass.Int32, assumed_align=4),
-            None
-            if active_width_kernel is None
-            else _to_kernel_tensor(active_width_kernel, cutlass.Int32, assumed_align=4),
-            _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
-            current_cuda_stream(),
-        )
-        cache_key = (
-            "schedule_single_row",
-            _SCHEDULE_SINGLE_ROW_PARALLEL_CTAS,
-            *common_cache_key,
-            _tensor_compile_key(
-                "schedule_metadata",
-                schedule_metadata_kernel,
-                dynamic_dims=(0,),
-            ),
-        )
-    elif _should_use_schedule_multi_row_kernel(q_rows=rows, max_pages=max_pages):
-        if schedule_metadata is None:
-            raise ValueError(
-                "schedule_metadata is required for the scheduled multi-row decode path"
+            args = (
+                *common_args,
+                _to_kernel_tensor(
+                    schedule_metadata_kernel, cutlass.Int32, assumed_align=4
+                ),
+                None
+                if active_width_kernel is None
+                else _to_kernel_tensor(
+                    active_width_kernel, cutlass.Int32, assumed_align=4
+                ),
+                _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
+                current_cuda_stream(),
             )
-        kernel = _build_dsa_schedule_multi_row_kernel(
-            _SCHEDULE_MULTI_ROW_PARALLEL_CTAS,
-            q_fp8.shape[1],
-            score_mode,
-            output_mode,
-        )
-        args = (
-            *common_args,
-            _to_kernel_tensor(schedule_metadata_kernel, cutlass.Int32, assumed_align=4),
-            None
-            if active_width_kernel is None
-            else _to_kernel_tensor(active_width_kernel, cutlass.Int32, assumed_align=4),
-            _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
-            current_cuda_stream(),
-        )
-        cache_key = (
-            "schedule_multi_row",
-            _SCHEDULE_MULTI_ROW_PARALLEL_CTAS,
-            *common_cache_key,
-            _tensor_compile_key(
-                "schedule_metadata",
-                schedule_metadata_kernel,
-                dynamic_dims=(0,),
-            ),
-        )
-    else:
-        if output_mode == IndexerOutputMode.PAGE_HEAD_MAX:
-            raise NotImplementedError(
-                "PAGE_HEAD_MAX output is only implemented for scheduled paged decode routes"
+            cache_key = (
+                "schedule_single_row",
+                _SCHEDULE_SINGLE_ROW_PARALLEL_CTAS,
+                *common_cache_key,
+                _tensor_compile_key(
+                    "schedule_metadata",
+                    schedule_metadata_kernel,
+                    dynamic_dims=(0,),
+                ),
             )
-        persistent_ctas = _resolve_dsa_persistent_ctas(
-            device_index=device_index,
-            q_rows=rows,
+        elif _should_use_schedule_multi_row_kernel(q_rows=rows, max_pages=max_pages):
+            if schedule_metadata is None:
+                raise ValueError(
+                    "schedule_metadata is required for the scheduled multi-row decode path"
+                )
+            kernel = _build_dsa_schedule_multi_row_kernel(
+                _SCHEDULE_MULTI_ROW_PARALLEL_CTAS,
+                q_fp8.shape[1],
+                score_mode,
+                output_mode,
+            )
+            args = (
+                *common_args,
+                _to_kernel_tensor(
+                    schedule_metadata_kernel, cutlass.Int32, assumed_align=4
+                ),
+                None
+                if active_width_kernel is None
+                else _to_kernel_tensor(
+                    active_width_kernel, cutlass.Int32, assumed_align=4
+                ),
+                _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
+                current_cuda_stream(),
+            )
+            cache_key = (
+                "schedule_multi_row",
+                _SCHEDULE_MULTI_ROW_PARALLEL_CTAS,
+                *common_cache_key,
+                _tensor_compile_key(
+                    "schedule_metadata",
+                    schedule_metadata_kernel,
+                    dynamic_dims=(0,),
+                ),
+            )
+        else:
+            if output_mode == IndexerOutputMode.PAGE_HEAD_MAX:
+                raise NotImplementedError(
+                    "PAGE_HEAD_MAX output is only implemented for scheduled paged decode routes"
+                )
+            persistent_ctas = _resolve_dsa_persistent_ctas(
+                device_index=device_index,
+                q_rows=rows,
+            )
+            kernel = _build_dsa_paged_kernel(
+                persistent_ctas,
+                q_fp8.shape[1],
+                score_mode,
+            )
+            args = (
+                *common_args,
+                None
+                if active_width_kernel is None
+                else _to_kernel_tensor(
+                    active_width_kernel, cutlass.Int32, assumed_align=4
+                ),
+                _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
+                current_cuda_stream(),
+            )
+            cache_key = (
+                "persistent",
+                persistent_ctas,
+                *common_cache_key,
+            )
+        compile_spec = KernelCompileSpec.from_key(
+            "attention.indexer.paged_logits",
+            3,
+            cache_key,
         )
-        kernel = _build_dsa_paged_kernel(
-            persistent_ctas,
-            q_fp8.shape[1],
-            score_mode,
+        b12x_launch(
+            kernel,
+            compile_spec=compile_spec,
+            compile_args=args,
+            runtime_args=args,
         )
-        args = (
-            *common_args,
-            None
-            if active_width_kernel is None
-            else _to_kernel_tensor(active_width_kernel, cutlass.Int32, assumed_align=4),
-            _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
-            current_cuda_stream(),
-        )
-        cache_key = (
-            "persistent",
-            persistent_ctas,
-            *common_cache_key,
-        )
-    compile_spec = KernelCompileSpec.from_key(
-        "attention.indexer.paged_logits",
-        3,
-        cache_key,
-    )
-    b12x_launch(
-        kernel,
-        compile_spec=compile_spec,
-        compile_args=args,
-        runtime_args=args,
-    )
     return logits_view
 
 
@@ -2940,100 +2962,116 @@ def _run_paged_tiled_logits_kernel_common(
         if persistent_ctas is None
         else max(1, int(persistent_ctas))
     )
-    if supertile and stream_scorer:
-        stream_ctas = (
-            _resolve_stream_scorer_ctas(device_index=device_index, q_rows=rows)
-            if stream_ctas is None
-            else max(1, int(stream_ctas))
+    with cuda_device_scope(
+        q_fp8.device,
+        q_fp8,
+        weights,
+        index_k_cache,
+        real_page_table,
+        seqlens_per_query,
+        active_width,
+        tile_logits,
+    ):
+        if supertile and stream_scorer:
+            stream_ctas = (
+                _resolve_stream_scorer_ctas(device_index=device_index, q_rows=rows)
+                if stream_ctas is None
+                else max(1, int(stream_ctas))
+            )
+            kernel = _build_dsa_paged_stream_supertile_kernel(
+                q_fp8.shape[1],
+                int(tile_block_q),
+                int(tile_block_k),
+                int(k_quant_bytes.stride(0)),
+                int(k_scales.stride(0)),
+            )
+            args = (
+                *common_args,
+                None
+                if active_width_kernel is None
+                else _to_kernel_tensor(
+                    active_width_kernel, cutlass.Int32, assumed_align=4
+                ),
+                Int32(source_page_offset),
+                Int32(width_tokens),
+                _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
+                Int32(stream_ctas),
+                current_cuda_stream(),
+            )
+            cache_key = (
+                "stream_supertile",
+                int(tile_block_q),
+                int(tile_block_k),
+                int(k_quant_bytes.stride(0)),
+                int(k_scales.stride(0)),
+                *common_cache_key,
+            )
+        elif supertile:
+            kernel = _build_dsa_paged_supertile_kernel(
+                persistent_ctas,
+                q_fp8.shape[1],
+                int(tile_block_q),
+                int(tile_block_k),
+            )
+            args = (
+                *common_args,
+                None
+                if active_width_kernel is None
+                else _to_kernel_tensor(
+                    active_width_kernel, cutlass.Int32, assumed_align=4
+                ),
+                Int32(source_page_offset),
+                Int32(width_tokens),
+                _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
+                current_cuda_stream(),
+            )
+            cache_key = (
+                "persistent_supertile",
+                persistent_ctas,
+                int(tile_block_q),
+                int(tile_block_k),
+                *common_cache_key,
+            )
+        else:
+            kernel = _build_dsa_paged_tiled_kernel(
+                persistent_ctas,
+                q_fp8.shape[1],
+                int(tile_block_q),
+                int(tile_block_k),
+            )
+            args = (
+                *common_args,
+                None
+                if active_width_kernel is None
+                else _to_kernel_tensor(
+                    active_width_kernel, cutlass.Int32, assumed_align=4
+                ),
+                _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
+                current_cuda_stream(),
+            )
+            cache_key = (
+                "persistent_tiled",
+                persistent_ctas,
+                int(tile_block_q),
+                int(tile_block_k),
+                *common_cache_key,
+            )
+        compile_spec = KernelCompileSpec.from_key(
+            "attention.indexer.paged_tiled_logits",
+            4,
+            cache_key,
         )
-        kernel = _build_dsa_paged_stream_supertile_kernel(
-            q_fp8.shape[1],
-            int(tile_block_q),
-            int(tile_block_k),
-            int(k_quant_bytes.stride(0)),
-            int(k_scales.stride(0)),
-        )
-        args = (
-            *common_args,
-            None
-            if active_width_kernel is None
-            else _to_kernel_tensor(active_width_kernel, cutlass.Int32, assumed_align=4),
-            Int32(source_page_offset),
-            Int32(width_tokens),
-            _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
-            Int32(stream_ctas),
-            current_cuda_stream(),
-        )
-        cache_key = (
-            "stream_supertile",
-            int(tile_block_q),
-            int(tile_block_k),
-            int(k_quant_bytes.stride(0)),
-            int(k_scales.stride(0)),
-            *common_cache_key,
-        )
-    elif supertile:
-        kernel = _build_dsa_paged_supertile_kernel(
-            persistent_ctas,
-            q_fp8.shape[1],
-            int(tile_block_q),
-            int(tile_block_k),
-        )
-        args = (
-            *common_args,
-            None
-            if active_width_kernel is None
-            else _to_kernel_tensor(active_width_kernel, cutlass.Int32, assumed_align=4),
-            Int32(source_page_offset),
-            Int32(width_tokens),
-            _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
-            current_cuda_stream(),
-        )
-        cache_key = (
-            "persistent_supertile",
-            persistent_ctas,
-            int(tile_block_q),
-            int(tile_block_k),
-            *common_cache_key,
-        )
-    else:
-        kernel = _build_dsa_paged_tiled_kernel(
-            persistent_ctas,
-            q_fp8.shape[1],
-            int(tile_block_q),
-            int(tile_block_k),
-        )
-        args = (
-            *common_args,
-            None
-            if active_width_kernel is None
-            else _to_kernel_tensor(active_width_kernel, cutlass.Int32, assumed_align=4),
-            _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
-            current_cuda_stream(),
-        )
-        cache_key = (
-            "persistent_tiled",
-            persistent_ctas,
-            int(tile_block_q),
-            int(tile_block_k),
-            *common_cache_key,
-        )
-    compile_spec = KernelCompileSpec.from_key(
-        "attention.indexer.paged_tiled_logits",
-        4,
-        cache_key,
-    )
-    if launcher is not None:
-        from b12x._lib.compiler import run_compiled
+        if launcher is not None:
+            from b12x._lib.compiler import run_compiled
 
-        run_compiled(launcher, args)
-    else:
-        b12x_launch(
-            kernel,
-            compile_spec=compile_spec,
-            compile_args=args,
-            runtime_args=args,
-        )
+            run_compiled(launcher, args)
+        else:
+            b12x_launch(
+                kernel,
+                compile_spec=compile_spec,
+                compile_args=args,
+                runtime_args=args,
+            )
     logits_view._b12x_num_q_tiles = num_q_tiles
     logits_view._b12x_num_k_tiles = num_k_tiles
     logits_view._b12x_block_q = int(tile_block_q)
