@@ -8,6 +8,11 @@ import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from .._shared.tensors import (
+    cuda_device_context,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
+)
 from ._tuning import EmbeddingQuery, TUNING
 
 
@@ -38,17 +43,25 @@ def _compile_query_payload(query: EmbeddingQuery) -> FrozenMapping:
     return FrozenMapping(payload)
 
 
-@program_cache(scope="preparation")
+def _embedding_ordinal_context_key(payload, ordinal):
+    del payload
+    validate_cuda_ordinal(ordinal, owner="embedding")
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_embedding_ordinal_context_key)
 def compile_lookup(payload, ordinal):
     from ._kernel import compile_embedding
 
+    ordinal = validate_cuda_ordinal(ordinal, owner="embedding")
     query = EmbeddingQuery(**dict(payload))
-    return compile_embedding(
-        query.width,
-        getattr(torch, query.weight_dtype),
-        getattr(torch, query.id_dtype),
-        ordinal,
-    )
+    with cuda_device_context(ordinal):
+        return compile_embedding(
+            query.width,
+            getattr(torch, query.weight_dtype),
+            getattr(torch, query.id_dtype),
+            ordinal,
+        )
 
 
 @dataclass(frozen=True)
@@ -98,12 +111,15 @@ def plan(query: EmbeddingQuery, *, device, invocation=FrozenMapping(), override=
         )
 
     def materialize(selection, detected):
-        compiled = compile_lookup(compile_payload, detected.ordinal)
-        load_programs(compiled)
+        plan_device = torch.device(device) if device is not None else None
+        ordinal = validate_materialize_ordinal(detected, plan_device, owner="embedding")
+        with cuda_device_context(ordinal):
+            compiled = compile_lookup(compile_payload, ordinal)
+            load_programs(compiled)
         return attach_programs(
             _EmbeddingState(
                 query,
-                torch.device("cuda", detected.ordinal),
+                torch.device("cuda", ordinal),
                 compiled.raw,
                 compiled.types,
             ),

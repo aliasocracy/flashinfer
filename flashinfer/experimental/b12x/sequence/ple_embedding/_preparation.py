@@ -21,6 +21,11 @@ from b12x.sequence.ple_hash._preparation import (
 )
 from b12x.sequence.ple_hash._tuning import TUNING as HASH_TUNING
 from b12x.sequence.ple_hash.geometry import _GeometryInputs
+from .._shared.tensors import (
+    cuda_device_context,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
+)
 from ._contracts import _bind, storage_layout
 from ._tuning import PleEmbeddingConfig, PleEmbeddingQuery, TUNING
 
@@ -83,10 +88,17 @@ def _lookup_args(query: PleEmbeddingQuery) -> tuple[object, ...]:
     )
 
 
-@program_cache(scope="preparation")
+def _ple_embedding_ordinal_context_key(query_payload, config_payload, ordinal):
+    del query_payload, config_payload
+    validate_cuda_ordinal(ordinal, owner="PLE embedding")
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_ple_embedding_ordinal_context_key)
 def compile_embedding(query_payload, config_payload, ordinal):
     from . import _kernels as kernels
 
+    ordinal = validate_cuda_ordinal(ordinal, owner="PLE embedding")
     payload = dict(query_payload)
     TUNING.validate_config(
         None, PleEmbeddingConfig.from_config(FrozenMapping(config_payload)), None
@@ -167,7 +179,7 @@ def compile_embedding(query_payload, config_payload, ordinal):
             kernels._nvfp4_lookup_kernel,
             (*pointers[:3], ids, num_tokens, pointers[3]),
         )
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         lookup = kernel.warmup(
             *operands,
             1,
@@ -375,14 +387,19 @@ def make_plan(
         )
 
     def materialize(selection, device):
-        hash_programs, lookup, gather = compile_embedding(
-            compile_payload, FrozenMapping(selection.config.to_dict()), device.ordinal
+        ordinal = validate_materialize_ordinal(
+            device, caps.device, owner="PLE embedding"
         )
-        load_programs((hash_programs, lookup, gather))
+        with cuda_device_context(ordinal):
+            hash_programs, lookup, gather = compile_embedding(
+                compile_payload, FrozenMapping(selection.config.to_dict()), ordinal
+            )
+            load_programs((hash_programs, lookup, gather))
+            geometry_tensors = inputs.materialize(caps.device)
         hash_state = _HashState(
             hash_query,
             layout._hash_layout,
-            inputs.materialize(caps.device),
+            geometry_tensors,
             hash_programs,
         )
         return _EmbeddingState(
