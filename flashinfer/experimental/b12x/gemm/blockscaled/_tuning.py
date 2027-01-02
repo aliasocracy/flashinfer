@@ -662,19 +662,22 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
     k = query.padded_in_features
     m = query.num_tokens
     sm121 = device is not None and device.compute_capability == (12, 1)
-    # On SM121 (48 SMs, 24 MiB L2), vocab-scale NVFP4 projections
-    # (N >= 131072, K >= 3072, K % 256 == 0) saturate LPDDR5X bandwidth through
-    # single-split strided-K256 16-warp tile_n=16 CTAs with zero caller scratch:
-    # up to M <= 16 when K <= 3072 (at most one 256-element K-chunk per warp)
-    # and up to M <= 12 when K >= 4096 (avoiding multi-iteration register pressure
-    # at M=14..16).
+    # On SM121 (48 SMs, 24 MiB L2), vocab-scale NVFP4 projections saturate
+    # LPDDR5X bandwidth through single-split strided-K256 16-warp tile_n=16 CTAs
+    # with zero caller scratch:
+    # - N >= 131072, K >= 3072, K % 256 == 0: up to M <= 16 when K <= 3072 (at
+    #   most one 256-element K-chunk per warp) and up to M <= 12 when K >= 4096.
+    # - 49152 <= N < 131072, 3072 <= K <= 7168, K % 256 == 0: up to M <= 12,
+    #   covering TP2 sharded vocab projections (e.g. N=101056) without changing
+    #   M=13..16 or narrower-N defaults.
     if (
         sm121
         and query.recipe == "nvfp4"
-        and n >= 131072
-        and k >= 3072
         and k % 256 == 0
-        and (m <= 12 or (m <= 16 and k <= 3072))
+        and (
+            (n >= 131072 and k >= 3072 and (m <= 12 or (m <= 16 and k <= 3072)))
+            or (49152 <= n < 131072 and 3072 <= k <= 7168 and m <= 12)
+        )
     ):
         return BlockscaledConfig(
             mode="a16",
@@ -689,10 +692,12 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
     # K % (256 * split_k * mma_warps) == 0 to keep chunk_k=256 weight loads;
     # non-1024-multiple K values drop to chunk_k=128 or 64. The N-warp split
     # tile_n=64 kernel checks only K % (256 * split_k) == 0 and preserves
-    # chunk_k=256 across 1024 <= N <= 65536 (512 <= K <= 7680, M <= 16) and
+    # chunk_k=256 across 1024 <= N <= 65536 (512 <= K <= 7680, M <= 16),
     # across 2048 <= N <= 65536 (7680 < K <= 25088, M <= 16) when tile_n=64
     # fills at least one SM wave (N >= 3072 or sk64 >= 2; N=1024 at K > 7680
-    # regresses due to launching only 32 CTAs on 48 SMs).
+    # regresses due to launching only 32 CTAs on 48 SMs), and across vocab-scale
+    # NVFP4 M=13..16 projections (65536 < N <= 202048, 3584 <= K <= 9984,
+    # K % 1024 != 0).
     # Short K=1024 wide projections (3072 <= N <= 16384, M <= 8) also favor
     # tile_n=64 to amortize activation reads and CTA launch overhead.
     sm121_n64 = False
@@ -711,6 +716,18 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
             and k % 1024 != 0
             and k % (256 * sk64) == 0
         ):
+            sm121_n64 = True
+    elif (
+        sm121
+        and query.recipe == "nvfp4"
+        and 65536 < n <= 202048
+        and 13 <= m <= 16
+        and 3584 <= k <= 9984
+        and k % 256 == 0
+        and k % 1024 != 0
+    ):
+        sk64 = nvfp4_a16_tc_gemv_splits(query, 64, device=device)[0]
+        if sk64 == 1:
             sm121_n64 = True
     if sm121_n64:
         n_per_cta = 64
