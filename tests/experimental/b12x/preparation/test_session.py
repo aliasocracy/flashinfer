@@ -2660,6 +2660,123 @@ def test_prepare_default_primes_with_the_request_call_and_refuses_after_freeze_o
         prepare_default(request(name="captured"))
 
 
+def test_prepare_default_scopes_capture_check_and_prepare_to_target_device(
+    tmp_path,
+    monkeypatch,
+):
+    from contextlib import contextmanager
+    import torch
+
+    from b12x._lib import program_cache as program_cache_module
+    from b12x.preparation import prepare_default
+    from b12x.preparation import session as session_module
+    from b12x.preparation.device import DetectedDevice, DeviceIdentity
+
+    active_device = [0]
+    capturing_by_device = {0: False, 1: False}
+    capture_probe_devices: list[int] = []
+    detect_devices: list[int] = []
+    prepare_call_devices: list[int] = []
+
+    @contextmanager
+    def _fake_cuda_device(dev):
+        prev = active_device[0]
+        active_device[0] = dev.index if isinstance(dev, torch.device) else int(dev)
+        try:
+            yield
+        finally:
+            active_device[0] = prev
+
+    def _fake_is_capturing() -> bool:
+        capture_probe_devices.append(active_device[0])
+        return capturing_by_device[active_device[0]]
+
+    det1 = DetectedDevice(
+        ordinal=1,
+        identity=DeviceIdentity(
+            vendor="nvidia",
+            compute_capability=(12, 1),
+            sm_count=48,
+            product_name="Test GPU 1",
+        ),
+        physical_sm_count=48,
+    )
+
+    def _fake_detect(dev):
+        detect_devices.append(active_device[0])
+        if isinstance(dev, (str, torch.device)) and torch.device(dev).type == "cpu":
+            return DetectedDevice(ordinal=None, identity=None)
+        return det1
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", _fake_cuda_device)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", _fake_is_capturing)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a, **_kw: None)
+    monkeypatch.setattr(program_cache_module, "stack_limit_bytes", lambda: 1024)
+    monkeypatch.setattr(session_module, "detect_device", _fake_detect)
+    monkeypatch.setattr(session_module, "_LAZY_SESSIONS", {})
+
+    def _make_req(name: str, dev):
+        plan = declaration(tuning=contract(values=(1, 2, 4)))
+        object.__setattr__(plan, "_device", dev)
+
+        def _prep(state):
+            def _run():
+                prepare_call_devices.append(active_device[0])
+                return state.value
+
+            return PreparedCall(run=_run, produce=lambda: None)
+
+        return plan.request(name=name, prepare_call=_prep)
+
+    # Polarity A: ambient cuda:0 is idle while target cuda:1 is capturing -> must refuse.
+    capturing_by_device[0] = False
+    capturing_by_device[1] = True
+    req_a = _make_req("cap-on-1", torch.device("cuda", 1))
+    with pytest.raises(RuntimeError, match="under CUDA graph capture"):
+        prepare_default(req_a)
+    assert capture_probe_devices == [1]
+    assert detect_devices == []
+    assert prepare_call_devices == []
+    assert active_device[0] == 0
+
+    # Polarity B: ambient cuda:0 is capturing while target cuda:1 is idle -> must prepare under cuda:1.
+    capture_probe_devices.clear()
+    capturing_by_device[0] = True
+    capturing_by_device[1] = False
+    lazy_s1 = session(tmp_path / "gpu1", autotune=False)
+    lazy_s1.device = det1
+    monkeypatch.setitem(session_module._LAZY_SESSIONS, 1, lazy_s1)
+    req_b = _make_req("idle-on-1", torch.device("cuda", 1))
+    prepared = prepare_default(req_b)
+    assert prepared is req_b.plan.prepared and prepared is not None
+    assert capture_probe_devices == [1]
+    assert detect_devices == [1]
+    assert prepare_call_devices == [1]
+    assert active_device[0] == 0
+
+    # Explicit non-CUDA target ("cpu") does not query ambient cuda:0 capture state.
+    capture_probe_devices.clear()
+    detect_devices.clear()
+    prepare_call_devices.clear()
+    lazy_cpu = session(tmp_path / "cpu", autotune=False)
+    monkeypatch.setitem(session_module._LAZY_SESSIONS, None, lazy_cpu)
+    req_cpu = _make_req("cpu-plan", torch.device("cpu"))
+    with pytest.raises(ValueError, match="declaration and session devices differ"):
+        prepare_default(req_cpu)
+    assert capture_probe_devices == []
+    assert detect_devices == [0]
+    assert active_device[0] == 0
+
+    # Unspecified device (None) checks the ambient CUDA device capture state.
+    capture_probe_devices.clear()
+    req_ambient = _make_req("ambient-plan", None)
+    with pytest.raises(RuntimeError, match="under CUDA graph capture"):
+        prepare_default(req_ambient)
+    assert capture_probe_devices == [0]
+    assert active_device[0] == 0
+
+
 def test_gpu_steps_share_a_bounded_advance_without_changing_order(
     tmp_path, monkeypatch
 ):
