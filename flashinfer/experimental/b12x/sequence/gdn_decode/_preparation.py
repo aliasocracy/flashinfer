@@ -250,12 +250,20 @@ def _validate_cuda_ordinal(ordinal: object) -> int:
     return ordinal
 
 
+def _resolve_compile_ordinal(ordinal: object) -> int:
+    if ordinal is None:
+        if torch.cuda.is_available():
+            return int(torch.cuda.current_device())
+        raise ValueError("invalid GDN decode CUDA ordinal None")
+    return _validate_cuda_ordinal(ordinal)
+
+
 def _gdn_decode_pdl_context_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
     from ._cute_kernels import _pdl_enabled
 
-    ordinal = _validate_cuda_ordinal(ordinal)
-    return _pdl_enabled(ordinal)
+    resolved = _resolve_compile_ordinal(ordinal)
+    return (resolved, _pdl_enabled(resolved))
 
 
 @program_cache(scope="preparation", context_key=_gdn_decode_pdl_context_key)
@@ -263,7 +271,7 @@ def compile_decode(query_payload, config_payload, ordinal):
     from . import _kernels as kernels
     from ._cute_kernels import _pdl_enabled
 
-    ordinal = _validate_cuda_ordinal(ordinal)
+    ordinal = _resolve_compile_ordinal(ordinal)
     query = GdnQuery(**dict(query_payload))
     config = GdnConfig.from_config(config_payload)
     layout = _scratch_layout(_caps(query, ordinal), config=config)

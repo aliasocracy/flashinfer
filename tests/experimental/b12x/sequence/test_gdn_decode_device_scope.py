@@ -286,9 +286,14 @@ def test_gdn_compile_decode_and_materialize_scope_cuda_device_both_polarities(
         # Warm compile_decode cache still rejects bool/float/negative/non-int ordinals.
         payload = gdn_prep._compile_query_payload(plan.query)
         cfg_payload = FrozenMapping(gdn_tuning.TUNING.encode_config(cfg))
-        for bad_ordinal in (True, False, 0.0, 1.0, -1, "cuda:0", "cpu", None):
+        for bad_ordinal in (True, False, 0.0, 1.0, -1, "cuda:0", "cpu"):
             with pytest.raises(ValueError, match="invalid GDN decode CUDA ordinal"):
                 gdn_prep.compile_decode(payload, cfg_payload, bad_ordinal)
+        # Bare ordinal=None resolves to the active CUDA device (e.g. torch.device("cuda").index)
+        # and isolates cache entries by active device ordinal.
+        events.clear()
+        gdn_prep.compile_decode(payload, cfg_payload, None)
+        assert all(dev == ambient for _, dev in events)
         assert stack == [ambient]
 
 
@@ -336,6 +341,8 @@ def test_gdn_compile_decode_restores_device_on_error_and_survives_cpu_only_torch
         assert progs["norm"] == "norm"
         with pytest.raises(ValueError, match="invalid GDN decode CUDA ordinal"):
             gdn_prep.compile_decode(payload, cfg_payload, True)
+        with pytest.raises(ValueError, match="invalid GDN decode CUDA ordinal"):
+            gdn_prep.compile_decode(payload, cfg_payload, None)
 
 
 @pytest.mark.parametrize(("ambient", "target"), [(0, 1), (1, 0)])
