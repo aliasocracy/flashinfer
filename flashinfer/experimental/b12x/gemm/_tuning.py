@@ -729,6 +729,59 @@ def _sm121_midbatch_or_shortk_mxfp8_default(
     return None
 
 
+def _sm121_wide_tensor_fp8_decode_default(
+    query: DenseGemmQuery, device
+) -> DenseGemmConfig | None:
+    """Select SM121 wide-N tensor_fp8 decode default (32, 64, 128) unrolled TMA.
+
+    On GB10 (48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), wide tensor-scaled FP8
+    projections (``32768 <= N <= 202048``, ``5120 <= K <= 7168``, ``K % 128 == 0``)
+    at decode batch sizes ``4 <= M <= 32`` otherwise select 128-column tiles
+    from ``_default_lowering`` (``(16, 128, 128)`` / ``(32, 128, 128)`` with
+    ``large_m_unroll=False`` when ``expected_m`` is set, or ``(16, 128, 128)`` /
+    ``(64, 128, 128)`` with ``large_m_unroll=True`` when ``expected_m`` is
+    ``None``). Switching to ``(32, 64, 128)`` with ``large_m_unroll=True``
+    halves the per-CTA weight tile footprint and doubles the N-dimension CTA
+    grid while keeping ``evict_first`` enabled whenever RHS prefetch is inactive.
+    """
+    if (
+        not _is_sm121_device(device)
+        or query.recipe != "tensor_fp8"
+        or query.batch != 1
+        or query.output_dtype != "bfloat16"
+        or query.sfb_k_replicated
+        or query.strided_a
+        or query.overrides
+        or query.out_features % 8 != 0
+        or query.in_features % 128 != 0
+        or not (4 <= query.max_rows <= 32)
+        or (query.expected_m is not None and not (4 <= query.expected_m <= 32))
+        or not (32768 <= query.out_features <= 202048)
+        or not (5120 <= query.in_features <= 7168)
+    ):
+        return None
+    sm_count = _positive_sm_count(query, device)
+    if sm_count is None or not _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
+        sm_count
+    ):
+        return None
+    return DenseGemmConfig(
+        backend="cutedsl",
+        tile_m=32,
+        tile_n=64,
+        tile_k=128,
+        load_path="tma",
+        swap_ab=False,
+        split_k_slices=None,
+        large_m_unroll=True,
+        target_occupancy=None,
+        programmatic_serialization=False,
+        evict_first=not query.rhs_prefetch_ready,
+        preserve_raster=None,
+        prefill_variant=None,
+    )
+
+
 def _use_sm121_prefill_128x256_default(query: DenseGemmQuery, device) -> bool:
     """Select Prefill128x256 (128, 256, 64) for SM121 MXFP8 prefill defaults.
 
@@ -1118,6 +1171,9 @@ def default_config(query, device):
     sm121_mxfp8 = _sm121_midbatch_or_shortk_mxfp8_default(query, device)
     if sm121_mxfp8 is not None:
         return sm121_mxfp8
+    sm121_tensor_fp8 = _sm121_wide_tensor_fp8_decode_default(query, device)
+    if sm121_tensor_fp8 is not None:
+        return sm121_tensor_fp8
     from ._preparation import _default_lowering
 
     p = _default_lowering(query, device)

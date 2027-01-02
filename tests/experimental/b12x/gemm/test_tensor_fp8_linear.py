@@ -412,3 +412,232 @@ def test_plain_fp8_swapped_tma_mutable_graph(rows, k, n) -> None:
             )
             torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.03)
         graph.reset()
+
+
+def test_sm121_wide_tensor_fp8_decode_defaults_and_boundaries() -> None:
+    """SM121 wide-N tensor_fp8 decode selects (32, 64, 128) unrolled TMA and preserves boundaries."""
+    from types import SimpleNamespace
+
+    from b12x.gemm._tuning import DenseGemmConfig, DenseGemmQuery, TUNING
+    from b12x.gemm.blockscaled._preparation import _fixed_lowering
+    from b12x.gemm.blockscaled._tuning import FixedBlockscaledQuery
+    from b12x.preparation import DeviceIdentity
+
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    gb10_40 = DeviceIdentity("nvidia", (12, 1), 40, "NVIDIA GB10 40SM")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
+
+    def _q(
+        m: int,
+        n: int,
+        k: int,
+        *,
+        expected_m: int | None = None,
+        recipe: str = "tensor_fp8",
+        output_mode: str = "functional",
+        output_dtype: str = "bfloat16",
+        batch: int = 1,
+        rhs_prefetch_ready: bool = False,
+        strided_a: bool = False,
+        sm_count: int | None = None,
+        overrides: dict | None = None,
+    ) -> DenseGemmQuery:
+        return DenseGemmQuery(
+            recipe=recipe,
+            entry_point="gemm.blockscaled.mm",
+            weight_storage="native",
+            output_dtype=output_dtype,
+            batch=batch,
+            max_rows=m,
+            in_features=k,
+            out_features=n,
+            output_mode=output_mode,
+            alpha_mode="tensor" if recipe == "tensor_fp8" else "unit",
+            expected_m=expected_m,
+            rhs_prefetch_ready=rhs_prefetch_ready,
+            strided_a=strided_a,
+            sm_count=sm_count,
+            overrides=overrides or {},
+        )
+
+    def _check_contract(
+        q: DenseGemmQuery, dev: DeviceIdentity, expected: DenseGemmConfig
+    ) -> None:
+        cfg = TUNING.default_config(q, dev)
+        assert cfg == expected, (q, dev, cfg, expected)
+        TUNING.validate_config(q, cfg, dev)
+        TUNING.parameter_space(q, dev).validate(TUNING.config_payload(cfg))
+        for effort in ("off", "default", "audit"):
+            choices = {
+                c for _, c in TUNING.choices(replace(q, autotune_effort=effort), dev)
+            }
+            assert cfg in choices, (effort, q, dev, cfg)
+            if effort == "off":
+                assert choices == {cfg}
+
+    want_ev1 = DenseGemmConfig(
+        backend="cutedsl",
+        tile_m=32,
+        tile_n=64,
+        tile_k=128,
+        load_path="tma",
+        swap_ab=False,
+        split_k_slices=None,
+        large_m_unroll=True,
+        target_occupancy=None,
+        programmatic_serialization=False,
+        evict_first=True,
+        preserve_raster=None,
+        prefill_variant=None,
+    )
+    want_ev0 = replace(want_ev1, evict_first=False)
+
+    # Positive SM121 band: M=4..32, N=32768..202048, K=5120..7168 (expected_m=None and explicit).
+    for dev in (gb10, gb10_40):
+        for m in (4, 8, 16, 32):
+            for n in (32768, 65536, 101056, 131072, 202048):
+                for k in (5120, 6656, 7168):
+                    for exp_m in (None, m):
+                        _check_contract(_q(m, n, k, expected_m=exp_m), dev, want_ev1)
+        _check_contract(
+            _q(16, 101056, 6656, output_mode="provided"),
+            dev,
+            want_ev1,
+        )
+        _check_contract(
+            _q(16, 101056, 6656, rhs_prefetch_ready=True),
+            dev,
+            want_ev0,
+        )
+
+    # FixedBlockscaledQuery lowering (the live tensor_fp8_linear / blockscaled.mm path).
+    gb10_caps = SimpleNamespace(identity=gb10)
+    for m, n, k, exp_m in (
+        (8, 101056, 6656, None),
+        (16, 101056, 6656, None),
+        (16, 101056, 6656, 16),
+        (32, 202048, 6656, None),
+        (16, 32768, 5120, None),
+    ):
+        fixed_q = FixedBlockscaledQuery(
+            recipe="tensor_fp8",
+            call_kind="packed",
+            max_rows=m,
+            expected_m=exp_m,
+            in_features=k,
+            padded_in_features=k,
+            out_features=n,
+            input_dtype="float8_e4m3fn",
+            output_dtype="bfloat16",
+            alpha_mode="tensor",
+            source_scale_form="none",
+        )
+        lowering, use_block = _fixed_lowering(fixed_q, gb10_caps)
+        assert not use_block
+        assert lowering.mma_tiler_mn == (32, 64)
+        assert lowering.tile_k == 128
+        assert lowering.load_path == "tma"
+        assert not lowering.swap_ab
+        assert lowering.policy.large_m_unroll is True
+        assert lowering.evict_first is True
+
+    # Negative boundaries on SM121 remain on pre-existing defaults.
+    for q in (
+        _q(1, 101056, 6656),
+        _q(3, 101056, 6656),
+        _q(48, 101056, 6656),
+        _q(64, 101056, 6656),
+        _q(16, 101056, 6656, expected_m=1),
+        _q(16, 101056, 6656, expected_m=48),
+        _q(16, 16384, 6656),
+        _q(16, 32760, 6656),
+        _q(16, 202112, 6656),
+        _q(16, 101056, 4096),
+        _q(16, 101056, 5056),
+        _q(16, 101056, 7296),
+        _q(16, 101056, 6656, batch=2),
+        _q(16, 101056, 6656, output_dtype="float16"),
+        _q(16, 101056, 6656, sm_count=188),
+        _q(16, 101056, 6656, overrides={"mma_tiler_mn": (64, 64)}),
+        _q(16, 101056, 6656, recipe="mxfp8"),
+    ):
+        cfg = TUNING.default_config(q, gb10)
+        assert cfg != want_ev1, (q, cfg)
+        TUNING.validate_config(q, cfg, gb10)
+    with pytest.raises(ValueError, match="strided_a=True"):
+        TUNING.default_config(_q(16, 101056, 6656, strided_a=True), gb10)
+
+    # SM120 and SM103 remain unchanged.
+    for dev in (sm120, sm103):
+        for m, n, k in ((8, 101056, 6656), (16, 202048, 6656), (32, 65536, 5120)):
+            q = _q(m, n, k)
+            cfg = TUNING.default_config(q, dev)
+            assert cfg != want_ev1, (dev, q, cfg)
+            TUNING.validate_config(q, cfg, dev)
+
+
+@pytest.mark.parametrize(
+    ("rows", "n", "k"),
+    [
+        (8, 101056, 6656),
+        (16, 32768, 6656),
+    ],
+)
+def test_sm121_wide_tensor_fp8_decode_cuda_graph_parity(
+    rows: int, n: int, k: int
+) -> None:
+    """SM121 wide-N tensor_fp8 decode default matches reference under frozen CUDA-graph replay."""
+    require_b12x()
+    require_mxf8_mma()
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("SM121 default-path GPU parity test")
+    torch.manual_seed(20260901 + rows * 31 + n)
+    source, weight, output_scale, packed = _make_inputs(rows, k, n)
+    original = source.float().clone()
+    with _prepared(source, packed) as plan:
+        state = require_prepared(plan, "gemm.blockscaled.fixed")
+        assert not state.use_block
+        assert state.dense.lowering.mma_tiler_mn == (32, 64)
+        assert state.dense.lowering.tile_k == 128
+        assert state.dense.lowering.policy.large_m_unroll is True
+        assert state.dense.lowering.evict_first is True
+
+        eager = tensor_fp8_linear.mm(source, packed, plan=plan)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = tensor_fp8_linear.mm(source, packed, plan=plan)
+        try:
+            for factor in (1.0, -1.0, 0.5):
+                source.copy_((original * factor).to(source.dtype))
+                actual.fill_(float("nan"))
+                torch.cuda.synchronize()
+                before = torch.cuda.memory_stats()
+                graph.replay()
+                torch.cuda.synchronize()
+                after = torch.cuda.memory_stats()
+                for key in (
+                    "allocation.all.allocated",
+                    "allocation.all.freed",
+                    "segment.all.allocated",
+                    "segment.all.freed",
+                ):
+                    assert before[key] == after[key]
+                expected = (source.float() @ weight.float().T) * output_scale
+                assert torch.isfinite(actual).all()
+                assert (
+                    torch.nn.functional.cosine_similarity(
+                        actual.float().flatten(), expected.flatten(), dim=0
+                    )
+                    >= 0.9999
+                )
+                torch.testing.assert_close(
+                    actual.float(),
+                    expected.to(actual.dtype).float(),
+                    rtol=1e-2,
+                    atol=2e-3,
+                )
+            assert torch.isfinite(eager).all()
+        finally:
+            graph.reset()
