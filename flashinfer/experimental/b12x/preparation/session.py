@@ -4626,6 +4626,29 @@ class PreparationJob:
 _LAZY_SESSIONS: dict[object, PreparationSession] = {}
 
 
+def _resolve_prepare_default_cuda_device(
+    device: object | None,
+) -> tuple[bool, object | None]:
+    """Return ``(uses_cuda, context_target)`` for ``prepare_default``."""
+    try:
+        import torch
+    except ImportError:
+        return False, None
+    if not torch.cuda.is_available():
+        return False, None
+    if device is None:
+        return True, None
+    if isinstance(device, int) and not isinstance(device, bool):
+        return (True, int(device)) if device >= 0 else (False, None)
+    try:
+        resolved = torch.device(device)
+    except (TypeError, ValueError, RuntimeError):
+        return False, None
+    if resolved.type != "cuda":
+        return False, None
+    return True, resolved if resolved.index is not None else None
+
+
 def prepare_default(request):
     """Prepare one request with its default configuration, outside any driver.
 
@@ -4642,54 +4665,64 @@ def prepare_default(request):
         raise RuntimeError(
             f"{name} plan is not prepared and kernel resolution is frozen"
         )
-    try:
+    plans = (plan,) if isinstance(plan, Plan) else tuple(plan.variants.values())
+    device = next(
+        (
+            candidate
+            for item in plans
+            for candidate in (
+                item._device
+                if item._device is not None
+                else getattr(item.query, "device", None),
+            )
+            if candidate is not None
+        ),
+        None,
+    )
+    uses_cuda, cuda_target = _resolve_prepare_default_cuda_device(device)
+    if uses_cuda:
         import torch
+        from b12x._lib.utils.device import cuda_device_context
 
-        capturing = (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        scope = cuda_device_context(cuda_target)
+    else:
+        torch = None
+        scope = nullcontext()
+    with scope:
+        if uses_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"{name} plan {request.name!r} is not prepared; a shape used under CUDA "
+                "graph capture must be declared and prepared before the capture"
+            )
+        detected = detect_device(device)
+        lazy_key: object = (
+            (detected.ordinal, detected.identity.sm_count)
+            if (
+                detected.ordinal is not None
+                and detected.identity is not None
+                and detected.physical_sm_count is not None
+                and detected.identity.sm_count < detected.physical_sm_count
+            )
+            else detected.ordinal
         )
-    except Exception:
-        capturing = False
-    if capturing:
-        raise RuntimeError(
-            f"{name} plan {request.name!r} is not prepared; a shape used under CUDA "
-            "graph capture must be declared and prepared before the capture"
-        )
-    first = plan if isinstance(plan, Plan) else next(iter(plan.variants.values()))
-    device = (
-        first._device
-        if first._device is not None
-        else getattr(first.query, "device", None)
-    )
-    detected = detect_device(device)
-    lazy_key: object = (
-        (detected.ordinal, detected.identity.sm_count)
+        session = _LAZY_SESSIONS.get(lazy_key)
         if (
-            detected.ordinal is not None
-            and detected.identity is not None
-            and detected.physical_sm_count is not None
-            and detected.identity.sm_count < detected.physical_sm_count
-        )
-        else detected.ordinal
-    )
-    session = _LAZY_SESSIONS.get(lazy_key)
-    if (
-        session is None
-        or session.state == "CLOSED"
-        or session._job is not None
-        or session.device != detected
-    ):
-        # Compiles in this process: a first-use default is a JIT kernel, not a
-        # startup pass with compiler workers. Keep compiled programs so lazy
-        # preparation after CUDA graph capture cannot unload captured kernels.
-        session = PreparationSession(
-            device=detected,
-            autotune=False,
-            compile_workers=0,
-            reclaim_programs=False,
-        )
-        _LAZY_SESSIONS[lazy_key] = session
-    session.prepare((request,), autotune=False)
+            session is None
+            or session.state == "CLOSED"
+            or session._job is not None
+            or session.device != detected
+        ):
+            # Compiles in this process: a first-use default is a JIT kernel, not a
+            # startup pass with compiler workers. Keep compiled programs so lazy
+            # preparation after CUDA graph capture cannot unload captured kernels.
+            session = PreparationSession(
+                device=detected,
+                autotune=False,
+                compile_workers=0,
+                reclaim_programs=False,
+            )
+            _LAZY_SESSIONS[lazy_key] = session
+        session.prepare((request,), autotune=False)
     return plan._prepared
 
 
