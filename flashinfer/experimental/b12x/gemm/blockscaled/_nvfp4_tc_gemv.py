@@ -3557,7 +3557,7 @@ def _compile_nvfp4_tc_gemv_cached(
     is_mxfp4 = recipe == "mxfp4"
 
     def run(source, values, scale_bytes, global_scale, output, scratch, flags, stream):
-        validate_operand_devices(
+        active_device = validate_operand_devices(
             target_device,
             ("source", source),
             ("values", values),
@@ -3573,7 +3573,7 @@ def _compile_nvfp4_tc_gemv_cached(
         if not is_mxfp4 and global_scale is None:
             raise ValueError("NVFP4 TC-GEMV requires a global_scale tensor")
         with cuda_device_scope(
-            target_device,
+            active_device,
             source,
             values,
             scale_bytes,
@@ -3582,7 +3582,7 @@ def _compile_nvfp4_tc_gemv_cached(
             scratch,
             flags,
         ):
-            cu_stream = cuda_stream_from_int_or_current(stream, target_device)
+            cu_stream = cuda_stream_from_int_or_current(stream)
             if split_k > 1 and not use_dsmem:
                 if scratch is None:
                     raise ValueError(

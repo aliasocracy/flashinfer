@@ -660,7 +660,7 @@ def _compile_q8_0_tc_gemv_cached(
     required_workspace = q8_0_tc_gemv_workspace_bytes(max_m_tiles * 8, n, split_k)
 
     def run(source, values, scale_bytes, output, scratch, flags, stream):
-        validate_operand_devices(
+        active_device = validate_operand_devices(
             target_device,
             ("source", source),
             ("values", values),
@@ -671,9 +671,9 @@ def _compile_q8_0_tc_gemv_cached(
             label="Q8_0 TC-GEMV",
         )
         with cuda_device_scope(
-            target_device, source, values, scale_bytes, output, scratch, flags
+            active_device, source, values, scale_bytes, output, scratch, flags
         ):
-            cu_stream = cuda_stream_from_int_or_current(stream, target_device)
+            cu_stream = cuda_stream_from_int_or_current(stream)
             if split_k > 1:
                 if scratch is None:
                     raise ValueError(

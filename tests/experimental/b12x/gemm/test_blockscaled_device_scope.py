@@ -409,9 +409,7 @@ def test_tc_gemv_survives_cpu_only_torch(monkeypatch: pytest.MonkeyPatch) -> Non
     raw = SimpleNamespace(__b12x_programs__=())
     monkeypatch.setattr(_q8_0_tc_gemv, "b12x_compile", lambda *a, **k: raw)
     monkeypatch.setattr(_q8_0_tc_gemv, "current_cuda_stream", lambda *_a: 77)
-    monkeypatch.setattr(
-        _q8_0_tc_gemv, "cuda_stream_from_int_or_current", lambda _s, _d=None: 77
-    )
+    monkeypatch.setattr(_q8_0_tc_gemv, "cuda_stream_from_int_or_current", lambda _s: 77)
     launched = []
     monkeypatch.setattr(
         _q8_0_tc_gemv, "run_compiled", lambda r, a: launched.append((r, a))
@@ -428,7 +426,27 @@ def test_tc_gemv_survives_cpu_only_torch(monkeypatch: pytest.MonkeyPatch) -> Non
         None,
         77,
     )
-    assert len(launched) == 1
+    # All-CPU mock tensors also pass without entering torch.cuda.device, while mixed CPU+CUDA fails.
+    runner(
+        _FakeCudaTensor("cpu", (1, 256), dtype=torch.bfloat16),
+        _FakeCudaTensor("cpu", (128, 256), dtype=torch.uint8),
+        _FakeCudaTensor("cpu", (128, 8), dtype=torch.uint8),
+        _FakeCudaTensor("cpu", (1, 128), dtype=torch.bfloat16),
+        None,
+        None,
+        77,
+    )
+    with pytest.raises(ValueError, match="source must reside on cuda:1"):
+        runner(
+            _FakeCudaTensor("cpu", (1, 256), dtype=torch.bfloat16),
+            _FakeCudaTensor(dev1, (128, 256), dtype=torch.uint8),
+            _FakeCudaTensor(dev1, (128, 8), dtype=torch.uint8),
+            _FakeCudaTensor(dev1, (1, 128), dtype=torch.bfloat16),
+            None,
+            None,
+            77,
+        )
+    assert len(launched) == 2
 
 
 def test_epilogues_prepare_materialize_and_run_scope_to_target_device(

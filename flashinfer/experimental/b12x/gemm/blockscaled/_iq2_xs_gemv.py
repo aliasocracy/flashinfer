@@ -363,7 +363,7 @@ def _compile_gemv_cached(ordinal, n, k, tile_m, codec="iq2_xs", has_global_scale
     target_device = torch.device("cuda", ordinal)
 
     def run(source, values, lut, metadata, output, alpha, stream):
-        validate_operand_devices(
+        active_device = validate_operand_devices(
             target_device,
             ("source", source),
             ("values", values),
@@ -388,7 +388,7 @@ def _compile_gemv_cached(ordinal, n, k, tile_m, codec="iq2_xs", has_global_scale
             )
         )
         with cuda_device_scope(
-            target_device, source, values, lut, metadata, output, alpha
+            active_device, source, values, lut, metadata, output, alpha
         ):
             run_compiled(
                 raw,
@@ -396,7 +396,7 @@ def _compile_gemv_cached(ordinal, n, k, tile_m, codec="iq2_xs", has_global_scale
                     *pointers,
                     alpha_ptr,
                     Int32(source.shape[0]),
-                    cuda_stream_from_int_or_current(stream, target_device),
+                    cuda_stream_from_int_or_current(stream),
                 ),
             )
 

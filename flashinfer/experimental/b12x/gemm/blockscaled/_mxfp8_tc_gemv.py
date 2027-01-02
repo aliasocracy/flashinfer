@@ -1832,7 +1832,7 @@ def _compile_mxfp8_tc_gemv_cached(
     require_out_align16 = kernel.n % 8 == 0 and max_m_tiles == 1
 
     def run(source, values, scale_bytes, output, scratch, flags, stream):
-        validate_operand_devices(
+        active_device = validate_operand_devices(
             target_device,
             ("source", source),
             ("values", values),
@@ -1853,9 +1853,9 @@ def _compile_mxfp8_tc_gemv_cached(
         if source.shape[0] == 0:
             return
         with cuda_device_scope(
-            target_device, source, values, scale_bytes, output, scratch, flags
+            active_device, source, values, scale_bytes, output, scratch, flags
         ):
-            cu_stream = cuda_stream_from_int_or_current(stream, target_device)
+            cu_stream = cuda_stream_from_int_or_current(stream)
             if split_k > 1 and not use_dsmem:
                 if scratch is None:
                     raise ValueError(
@@ -2179,7 +2179,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
     require_out_align16 = kernel.n % 8 == 0 and max_m_tiles == 1
 
     def run(source, values, scale_bytes, output, cos_sin, scratch, flags, stream):
-        validate_operand_devices(
+        active_device = validate_operand_devices(
             target_device,
             ("source", source),
             ("values", values),
@@ -2201,9 +2201,9 @@ def _compile_mxfp8_tc_gemv_rope_cached(
         if source.shape[0] == 0:
             return
         with cuda_device_scope(
-            target_device, source, values, scale_bytes, output, cos_sin, scratch, flags
+            active_device, source, values, scale_bytes, output, cos_sin, scratch, flags
         ):
-            cu_stream = cuda_stream_from_int_or_current(stream, target_device)
+            cu_stream = cuda_stream_from_int_or_current(stream)
             if split_k > 1 and not use_dsmem:
                 if scratch is None:
                     raise ValueError(

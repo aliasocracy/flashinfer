@@ -1388,7 +1388,7 @@ def _compile_nrv2_tc_gemv_cached(
     def run(
         source, values, scale_bytes, output, scratch, flags, stream, global_scale=None
     ):
-        validate_operand_devices(
+        active_device = validate_operand_devices(
             target_device,
             ("source", source),
             ("values", values),
@@ -1404,7 +1404,7 @@ def _compile_nrv2_tc_gemv_cached(
         if has_gs and global_scale is None:
             raise ValueError("NRV2 TC-GEMV requires a global_scale tensor")
         with cuda_device_scope(
-            target_device,
+            active_device,
             source,
             values,
             scale_bytes,
@@ -1413,7 +1413,7 @@ def _compile_nrv2_tc_gemv_cached(
             flags,
             global_scale,
         ):
-            cu_stream = cuda_stream_from_int_or_current(stream, target_device)
+            cu_stream = cuda_stream_from_int_or_current(stream)
             if use_dsmem:
                 require_min_compute_sms(
                     split_k,

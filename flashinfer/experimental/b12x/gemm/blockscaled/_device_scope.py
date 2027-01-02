@@ -94,13 +94,27 @@ def validate_operand_devices(
     target_device: torch.device,
     *named_tensors: tuple[str, torch.Tensor | None],
     label: str,
-) -> None:
-    """Verify every non-None operand tensor resides on ``target_device``."""
-    for name, tensor in named_tensors:
-        if tensor is not None and tensor.device != target_device:
+) -> torch.device:
+    """Verify operand device parity and return the active execution device.
+
+    When any non-None operand is a CUDA tensor, every non-None operand must
+    reside on ``target_device``. When all non-None operands are non-CUDA (as in
+    CPU mock unit tests), all non-None operands must share the same device and
+    that non-CUDA device is returned so ``cuda_device_scope`` remains a no-op.
+    """
+    present = [(name, tensor) for name, tensor in named_tensors if tensor is not None]
+    if not present:
+        return target_device
+    if any(tensor.device.type == "cuda" for _, tensor in present):
+        expected = target_device
+    else:
+        expected = present[0][1].device
+    for name, tensor in present:
+        if tensor.device != expected:
             raise ValueError(
-                f"{label} {name} must reside on {target_device}, got {tensor.device}"
+                f"{label} {name} must reside on {expected}, got {tensor.device}"
             )
+    return expected
 
 
 def cuda_device_scope(device: torch.device, *tensors: torch.Tensor | None):
