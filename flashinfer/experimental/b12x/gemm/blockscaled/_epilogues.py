@@ -422,18 +422,7 @@ def run_quantized_dense_rope(
         else weight_scales.view(torch.float8_e8m0fnu)
     )
     stream_int = _stream_to_int(stream)
-    with (
-        cuda_device_scope(
-            source.device,
-            source,
-            weight_values,
-            weight_scales,
-            output,
-            workspace,
-            angles,
-        ),
-        _cuda_stream_context(stream, source.device),
-    ):
+    with torch.cuda.device(source.device), _cuda_stream_context(stream, source.device):
         state.programs["quantize"](
             source,
             packed_values,
@@ -552,18 +541,7 @@ def run_quantized_dense_residual(
         else weight_scales.view(torch.float8_e8m0fnu)
     )
     stream_int = _stream_to_int(stream)
-    with (
-        cuda_device_scope(
-            source.device,
-            source,
-            weight_values,
-            weight_scales,
-            output,
-            residual,
-            workspace,
-        ),
-        _cuda_stream_context(stream, source.device),
-    ):
+    with torch.cuda.device(source.device), _cuda_stream_context(stream, source.device):
         state.programs["quantize"](
             source,
             packed_values,
