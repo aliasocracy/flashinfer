@@ -258,6 +258,22 @@ def test_sm121_nvfp4_tc_gemv_chunk_k_and_warp_defaults() -> None:
         (8, 4096, 3584, 1),
         (4, 4096, 6656, 1),
         (8, 4096, 7680, 1),
+        # Wide-K (7680 < K <= 25088, 2048 <= N <= 65536, N >= 3072 or sk64 >= 2).
+        (1, 2048, 8704, 2),
+        (8, 2048, 19968, 2),
+        (1, 3072, 8448, 1),
+        (8, 4096, 9984, 1),
+        (1, 6656, 9984, 1),
+        (8, 6656, 9984, 1),
+        (1, 6656, 19968, 1),
+        (8, 6656, 19968, 1),
+        (8, 16384, 16128, 1),
+        (1, 24576, 9984, 1),
+        (16, 24576, 19968, 1),
+        (16, 32768, 9984, 1),
+        (16, 65536, 14848, 1),
+        (1, 6656, 24832, 1),
+        (8, 4096, 25088, 1),
         # Short K=1024 wide-N (3072 <= N <= 16384, M <= 8).
         (1, 3072, 1024, 1),
         (8, 4096, 1024, 1),
@@ -266,9 +282,27 @@ def test_sm121_nvfp4_tc_gemv_chunk_k_and_warp_defaults() -> None:
     ):
         _assert_contract(_q(m, n, k), sm121, _tc(64, exp_sk, 4))
 
+    # MXFP4 a16 inherits the same wide-K SM121 tile_n=64 default.
+    for m, n, k, exp_sk in (
+        (1, 2048, 19968, 2),
+        (1, 6656, 9984, 1),
+        (8, 6656, 19968, 1),
+        (16, 32768, 9984, 1),
+    ):
+        _assert_contract(
+            replace(_q(m, n, k), recipe="mxfp4", global_scale_kind="none"),
+            sm121,
+            _tc(64, exp_sk, 4),
+        )
+
     # Auto mode with activation scale at M <= 8 inherits the same SM121 TC-GEMV defaults.
     _assert_contract(
         _q(4, 4096, 2560, activation_mode="auto", activation_scale_available=True),
+        sm121,
+        _tc(64, 1, 4),
+    )
+    _assert_contract(
+        _q(4, 6656, 9984, activation_mode="auto", activation_scale_available=True),
         sm121,
         _tc(64, 1, 4),
     )
@@ -276,6 +310,9 @@ def test_sm121_nvfp4_tc_gemv_chunk_k_and_warp_defaults() -> None:
     # Zero caller workspace falls back to split_k=1 and still selects tile_n=64 for K >= 1536.
     _assert_contract(_q(4, 1536, 2560, workspace_nbytes=0), sm121, _tc(64, 1, 4))
     _assert_contract(_q(8, 2560, 2560, workspace_nbytes=0), sm121, _tc(64, 1, 4))
+    # Wide-K N >= 3072 keeps tile_n=64 under zero workspace; N=2048 drops to tile_n=16 (sk64=1 < 48 CTAs).
+    _assert_contract(_q(1, 6656, 9984, workspace_nbytes=0), sm121, _tc(64, 1, 4))
+    _assert_contract(_q(1, 2048, 19968, workspace_nbytes=0), sm121, _tc(16, 1, 4))
     # Short K < 1536 with N < 3072 stays on tile_n=16 even under zero workspace.
     _assert_contract(_q(4, 1024, 512, workspace_nbytes=0), sm121, _tc(16, 1, 4))
 
@@ -307,6 +344,15 @@ def test_sm121_nvfp4_tc_gemv_chunk_k_and_warp_defaults() -> None:
     _assert_contract(_q(17, 640, 2560), sm121, _tc(16, 2, 4))
     _assert_contract(_q(32, 640, 2560), sm121, _tc(16, 2, 4))
     _assert_contract(_q(8, 4096, 1408), sm121, _tc(16, 1, 4))
+    # Wide-K negative boundaries: N=1024, odd-256 at N=2048, k%1024==0, and K > 25088 stay unchanged.
+    _assert_contract(_q(1, 1024, 8704), sm121, _tc(16, 1, 4))
+    _assert_contract(_q(8, 1024, 19968), sm121, _tc(16, 1, 4))
+    _assert_contract(_q(1, 2048, 9984), sm121, _tc(16, 1, 4))
+    _assert_contract(_q(1, 4096, 8192), sm121, _tc(16, 1, 4))
+    _assert_contract(_q(8, 24576, 12288), sm121, _tc(32, 1, 8))
+    _assert_contract(_q(16, 32768, 16384), sm121, _tc(32, 1, 8))
+    _assert_contract(_q(1, 6656, 25344), sm121, _tc(16, 1, 4))
+    _assert_contract(_q(1, 6656, 28672), sm121, _tc(16, 1, 4))
 
     # SM120, SM103, and device=None defaults remain unchanged.
     _assert_contract(_q(1, 4096, 2560), sm120, _tc(16, 1, 4))
@@ -315,20 +361,57 @@ def test_sm121_nvfp4_tc_gemv_chunk_k_and_warp_defaults() -> None:
     _assert_contract(_q(8, 640, 2560), sm120, _tc(16, 2, 4))
     _assert_contract(_q(1, 2048, 1280), sm120, _tc(16, 1, 4))
     _assert_contract(_q(1, 24576, 2560), sm120, _tc(64, 1, 4))
+    _assert_contract(_q(1, 6656, 9984), sm120, _tc(16, 1, 4))
+    _assert_contract(_q(1, 6656, 19968), sm120, _tc(16, 1, 4))
     assert TUNING.default_config(_q(4, 4096, 2560), sm103) == BlockscaledConfig(
         mode="a16", tile_m=16, tile_n=128, tile_k=64, split_k=4
+    )
+    assert TUNING.default_config(_q(4, 6656, 9984), sm103) == BlockscaledConfig(
+        mode="a16", tile_m=16, tile_n=128, tile_k=64, split_k=2
     )
     assert TUNING.default_config(_q(4, 4096, 2560), None) == BlockscaledConfig(
         mode="a16", tile_n=64, tile_k=64, split_k=1
     )
+    assert TUNING.default_config(_q(4, 6656, 9984), None) == BlockscaledConfig(
+        mode="a16", tile_n=64, tile_k=64, split_k=1
+    )
 
-    # Fast parameter-space validation across a wide SM121/SM120 grid.
-    for dev in (sm121, sm120):
+    # Fast parameter-space validation across a wide SM121 (40/44/48-SM) / SM120 grid.
+    sm121_40 = DeviceIdentity("nvidia", (12, 1), 40, "NVIDIA GB10 40SM")
+    for dev in (sm121, sm121_40, sm120):
         for m in (1, 4, 8, 12, 16, 17, 24, 32, 48, 64):
-            for n in (256, 512, 640, 1024, 1536, 2048, 3072, 4096, 8256, 24576, 65536):
+            for n in (
+                256,
+                512,
+                640,
+                1024,
+                1536,
+                2048,
+                3072,
+                4096,
+                6656,
+                8256,
+                24576,
+                65536,
+            ):
                 if m > 32 and n < 1024:
                     continue
-                for k in (512, 1024, 1280, 1536, 2048, 2560, 3584, 4096, 5120, 7680):
+                for k in (
+                    512,
+                    1024,
+                    1280,
+                    1536,
+                    2048,
+                    2560,
+                    3584,
+                    4096,
+                    5120,
+                    7680,
+                    8448,
+                    9984,
+                    19968,
+                    25088,
+                ):
                     for ws in (None, 0):
                         q = _q(m, n, k, workspace_nbytes=ws)
                         cfg = TUNING.default_config(q, dev)

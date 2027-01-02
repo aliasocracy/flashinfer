@@ -689,17 +689,28 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
     # K % (256 * split_k * mma_warps) == 0 to keep chunk_k=256 weight loads;
     # non-1024-multiple K values drop to chunk_k=128 or 64. The N-warp split
     # tile_n=64 kernel checks only K % (256 * split_k) == 0 and preserves
-    # chunk_k=256 across 1024 <= N <= 65536 (512 <= K <= 7680, M <= 16).
+    # chunk_k=256 across 1024 <= N <= 65536 (512 <= K <= 7680, M <= 16) and
+    # across 2048 <= N <= 65536 (7680 < K <= 25088, M <= 16) when tile_n=64
+    # fills at least one SM wave (N >= 3072 or sk64 >= 2; N=1024 at K > 7680
+    # regresses due to launching only 32 CTAs on 48 SMs).
     # Short K=1024 wide projections (3072 <= N <= 16384, M <= 8) also favor
     # tile_n=64 to amortize activation reads and CTA launch overhead.
     sm121_n64 = False
-    if sm121 and 1024 <= n <= 65536 and 512 <= k <= 7680 and k % 256 == 0 and m <= 16:
+    if sm121 and 1024 <= n <= 65536 and 512 <= k <= 25088 and k % 256 == 0 and m <= 16:
         sk64 = nvfp4_a16_tc_gemv_splits(query, 64, device=device)[0]
-        if (
-            k % 1024 != 0
+        if k <= 7680:
+            if (
+                k % 1024 != 0
+                and k % (256 * sk64) == 0
+                and ((sk64 == 1 and n >= 3072) or k >= 1536)
+            ) or (k == 1024 and 3072 <= n <= 16384 and m <= 8):
+                sm121_n64 = True
+        elif (
+            n >= 2048
+            and (n >= 3072 or sk64 >= 2)
+            and k % 1024 != 0
             and k % (256 * sk64) == 0
-            and ((sk64 == 1 and n >= 3072) or k >= 1536)
-        ) or (k == 1024 and 3072 <= n <= 16384 and m <= 8):
+        ):
             sm121_n64 = True
     if sm121_n64:
         n_per_cta = 64
