@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 import pytest
 import torch
@@ -745,3 +745,182 @@ def test_mid_init_failure_does_not_attach_ownership_or_quarantine(
     ch.close()
     ch.__del__()
     assert id(ch) not in _ABANDONED_PCIE_RUNTIME_QUARANTINE
+
+
+@pytest.mark.parametrize("cls", ALL_SUBCLASSES)
+@pytest.mark.parametrize(("ambient", "target"), [(0, 1), (1, 0)])
+def test_close_scopes_torch_cuda_device_for_nccl_status_exchange(
+    monkeypatch: pytest.MonkeyPatch, cls, ambient: int, target: int
+) -> None:
+    state = {"active": ambient}
+    exchange_devices: list[int] = []
+    barrier_devices: list[int] = []
+
+    @contextmanager
+    def _fake_cuda_device(dev):
+        ordinal = dev.index if isinstance(dev, torch.device) else int(dev)
+        prev = state["active"]
+        state["active"] = ordinal
+        try:
+            yield
+        finally:
+            state["active"] = prev
+
+    def _gather(local_obj, _group):
+        exchange_devices.append(state["active"])
+        return [local_obj, ()]
+
+    def _barrier(group=None, device_ids=None):
+        del group, device_ids
+        barrier_devices.append(state["active"])
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: state["active"])
+    monkeypatch.setattr(torch.cuda, "device", _fake_cuda_device)
+    _patch_close_collectives(monkeypatch, [], gather_fn=_gather, barrier_fn=_barrier)
+
+    ipc = _RecordingIPC(initial_device=ambient)
+    buf = _OwnedSharedBuffer(
+        local_ptr=0x1000,
+        peer_ptrs=(0x1000, 0x2000),
+        remote_ptrs=(0x2000,),
+        nbytes=4096,
+    )
+    ch = _make_channel(
+        cls,
+        ipc=ipc,
+        owned_buffers=(buf,),
+        device=torch.device("cuda", target),
+        exchange_group=object(),
+    )
+
+    ch.close()
+
+    assert exchange_devices == [target, target]
+    assert barrier_devices == [target, target, target]
+    assert state["active"] == ambient
+    assert ipc.current_device == ambient
+
+
+@pytest.mark.parametrize(
+    "cls",
+    (
+        dcp_topk_mod.PCIeDCPTopKOwnerExchange,
+        kv_gather_mod.PCIeDCPKVGather,
+        sm_allgather_mod.PCIeSmP2PAllGather,
+        kv_reconstruct_mod.PCIeDCPKVReconstruct,
+    ),
+)
+@pytest.mark.parametrize(("ambient", "target"), [(0, 1), (1, 0)])
+def test_from_exchange_group_scopes_torch_cuda_device_for_setup_status_exchange(
+    monkeypatch: pytest.MonkeyPatch, cls, ambient: int, target: int
+) -> None:
+    state = {"active": ambient}
+    finish_devices: list[int] = []
+
+    @contextmanager
+    def _fake_cuda_device(dev):
+        ordinal = dev.index if isinstance(dev, torch.device) else int(dev)
+        prev = state["active"]
+        state["active"] = ordinal
+        try:
+            yield
+        finally:
+            state["active"] = prev
+
+    def _gather(local_obj, _group):
+        finish_devices.append(state["active"])
+        return [local_obj, ()]
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: state["active"])
+    monkeypatch.setattr(torch.cuda, "device", _fake_cuda_device)
+    monkeypatch.setattr("torch.distributed.get_rank", lambda group=None: 0)
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(
+        "torch.distributed.all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj, obj]),
+    )
+    monkeypatch.setattr(pcie_oneshot_mod, "_broadcast_gather_object", _gather)
+    buf = _OwnedSharedBuffer(
+        local_ptr=0x1000,
+        peer_ptrs=(0x1000, 0x2000),
+        remote_ptrs=(0x2000,),
+        nbytes=4096,
+    )
+    monkeypatch.setattr(
+        pcie_oneshot_mod.PCIeOneshotAllReduce,
+        "_allocate_shared_buffer",
+        staticmethod(lambda *a, **kw: buf),
+    )
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("ctor boom")
+
+    monkeypatch.setattr(cls, "__init__", _boom)
+    ipc = _RecordingIPC(initial_device=ambient)
+    dev = torch.device("cuda", target)
+
+    with pytest.raises(RuntimeError, match="ctor boom"):
+        if cls is dcp_topk_mod.PCIeDCPTopKOwnerExchange:
+            monkeypatch.setattr(dcp_topk_mod, "get_visible_sm_count", lambda _d: 48)
+            cls.from_exchange_group(
+                exchange_group=object(),
+                device=dev,
+                max_rows=8,
+                topk=4,
+                ipc=ipc,
+            )
+        elif cls is kv_gather_mod.PCIeDCPKVGather:
+            monkeypatch.setattr(kv_gather_mod, "get_visible_sm_count", lambda _d: 48)
+            cls.from_exchange_group(
+                exchange_group=object(),
+                device=dev,
+                max_rows=8,
+                topk=32,
+                ipc=ipc,
+            )
+        elif cls is sm_allgather_mod.PCIeSmP2PAllGather:
+            monkeypatch.setattr(sm_allgather_mod, "get_visible_sm_count", lambda _d: 48)
+            monkeypatch.setattr(
+                sm_allgather_mod,
+                "_broadcast_gather_object",
+                lambda local, _g: [local, local],
+            )
+            monkeypatch.setattr(
+                sm_allgather_mod,
+                "_require_collective_contract",
+                lambda **kw: None,
+            )
+            cls.from_exchange_group(
+                exchange_group=object(),
+                device=dev,
+                max_bytes=4096,
+                ipc=ipc,
+            )
+        else:
+            monkeypatch.setattr(
+                kv_reconstruct_mod, "get_visible_sm_count", lambda _d: 48
+            )
+            monkeypatch.setattr(
+                kv_reconstruct_mod,
+                "_broadcast_gather_object",
+                lambda local, _g: [local, local],
+            )
+            monkeypatch.setattr(
+                kv_reconstruct_mod,
+                "_require_collective_contract",
+                lambda **kw: None,
+            )
+            cls.from_exchange_group(
+                exchange_group=object(),
+                device=dev,
+                max_shard_bytes=4096,
+                ipc=ipc,
+            )
+
+    # Initial status exchange + rollback unmap + rollback export free all saw target device.
+    assert len(finish_devices) >= 3
+    assert finish_devices[-3:] == [target, target, target]
+    assert state["active"] == ambient
+    assert ipc.current_device == ambient

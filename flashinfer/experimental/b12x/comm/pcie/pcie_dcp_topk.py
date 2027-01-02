@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
-from b12x._lib.utils.device import get_visible_sm_count
+from b12x._lib.utils.device import cuda_device_context, get_visible_sm_count
 from b12x.preparation.types import Plan, require_prepared
 
 from ._cuda_ipc import CudaRTLibrary
@@ -680,11 +680,12 @@ class _IPCChannel:
             )
         if getattr(self, "_coordinated_close_complete", False):
             return
-        _coordinated_close_channels(
-            (self,),
-            exchange_group=self.exchange_group,
-            device=self.device,
-        )
+        with cuda_device_context(self.device):
+            _coordinated_close_channels(
+                (self,),
+                exchange_group=self.exchange_group,
+                device=self.device,
+            )
 
     def close_coordinated(self) -> None:
         """Collectively close peer mappings before freeing exported storage."""
@@ -870,88 +871,89 @@ class PCIeDCPTopKOwnerExchange(_IPCChannel):
         slab: Optional[_OwnedSharedBuffer] = None
         runtime: Optional[PCIeDCPTopKOwnerExchange] = None
         init_error: BaseException | None = None
-        try:
-            with _ipc_device_scope(target_device, ipc):
-                local_sms = int(get_visible_sm_count(device_obj))
-                local_raw = (
-                    int(max_rows)
-                    if not isinstance(max_rows, bool) and isinstance(max_rows, int)
-                    else repr(max_rows),
-                    int(topk)
-                    if not isinstance(topk, bool) and isinstance(topk, int)
-                    else repr(topk),
-                    True,
-                )
-                gathered_raw: list[object] = [None] * world_size
-                dist.all_gather_object(
-                    gathered_raw, (local_raw, local_sms), group=exchange_group
-                )
-                raw_geoms = [entry[0] for entry in gathered_raw]
-                gathered_sms = [int(entry[1]) for entry in gathered_raw]
-                if len(set(raw_geoms)) != 1:
-                    raise ValueError(
-                        "PCIeDCPTopKOwnerExchange peer slab geometry contract differs "
-                        f"across exchange_group ranks: {raw_geoms!r}"
+        with cuda_device_context(target_device):
+            try:
+                with _ipc_device_scope(target_device, ipc):
+                    local_sms = int(get_visible_sm_count(device_obj))
+                    local_raw = (
+                        int(max_rows)
+                        if not isinstance(max_rows, bool) and isinstance(max_rows, int)
+                        else repr(max_rows),
+                        int(topk)
+                        if not isinstance(topk, bool) and isinstance(topk, int)
+                        else repr(topk),
+                        True,
                     )
-                max_resident_blocks = min(_MAX_BLOCKS, max(1, min(gathered_sms)))
-                layout = _candidate_staging_layout(
-                    signal_bytes=_SIGNAL_BYTES,
-                    max_rows=max_rows,
-                    topk=topk,
-                    world_size=world_size,
-                    counted=True,
-                )
-                slab = PCIeOneshotAllReduce._allocate_shared_buffer(
-                    exchange_group,
-                    layout.slab_bytes,
-                    zero_fill=True,
-                    ipc=ipc,
-                )
-                try:
-                    runtime = cls(
-                        rank=rank,
-                        world_size=world_size,
-                        device=device_obj,
-                        signal_ptrs=slab.peer_ptrs,
-                        staging0_ptrs=tuple(
-                            ptr + layout.staging0_offset for ptr in slab.peer_ptrs
-                        ),
-                        staging1_ptrs=tuple(
-                            ptr + layout.staging1_offset for ptr in slab.peer_ptrs
-                        ),
+                    gathered_raw: list[object] = [None] * world_size
+                    dist.all_gather_object(
+                        gathered_raw, (local_raw, local_sms), group=exchange_group
+                    )
+                    raw_geoms = [entry[0] for entry in gathered_raw]
+                    gathered_sms = [int(entry[1]) for entry in gathered_raw]
+                    if len(set(raw_geoms)) != 1:
+                        raise ValueError(
+                            "PCIeDCPTopKOwnerExchange peer slab geometry contract differs "
+                            f"across exchange_group ranks: {raw_geoms!r}"
+                        )
+                    max_resident_blocks = min(_MAX_BLOCKS, max(1, min(gathered_sms)))
+                    layout = _candidate_staging_layout(
+                        signal_bytes=_SIGNAL_BYTES,
                         max_rows=max_rows,
                         topk=topk,
-                        exchange_group=exchange_group,
-                        ipc=ipc,
-                        owned_buffers=[slab],
-                        ext_module=ext_module,
-                        stream_affine=stream_affine,
+                        world_size=world_size,
                         counted=True,
-                        max_resident_blocks=max_resident_blocks,
                     )
-                except Exception as exc:
+                    slab = PCIeOneshotAllReduce._allocate_shared_buffer(
+                        exchange_group,
+                        layout.slab_bytes,
+                        zero_fill=True,
+                        ipc=ipc,
+                    )
+                    try:
+                        runtime = cls(
+                            rank=rank,
+                            world_size=world_size,
+                            device=device_obj,
+                            signal_ptrs=slab.peer_ptrs,
+                            staging0_ptrs=tuple(
+                                ptr + layout.staging0_offset for ptr in slab.peer_ptrs
+                            ),
+                            staging1_ptrs=tuple(
+                                ptr + layout.staging1_offset for ptr in slab.peer_ptrs
+                            ),
+                            max_rows=max_rows,
+                            topk=topk,
+                            exchange_group=exchange_group,
+                            ipc=ipc,
+                            owned_buffers=[slab],
+                            ext_module=ext_module,
+                            stream_affine=stream_affine,
+                            counted=True,
+                            max_resident_blocks=max_resident_blocks,
+                        )
+                    except Exception as exc:
+                        init_error = exc
+            except Exception as exc:
+                if slab is None:
+                    raise
+                if init_error is None:
                     init_error = exc
-        except Exception as exc:
-            if slab is None:
-                raise
-            if init_error is None:
-                init_error = exc
 
-        def detach_shared_ownership() -> None:
-            if runtime is not None:
-                runtime._detach_shared_ownership()
+            def detach_shared_ownership() -> None:
+                if runtime is not None:
+                    runtime._detach_shared_ownership()
 
-        _finish_collective_runtime_setup(
-            owner="PCIeDCPTopKOwnerExchange",
-            exchange_group=exchange_group,
-            ipc=ipc,
-            shared=slab,
-            local_error=init_error,
-            detach_shared_ownership=detach_shared_ownership,
-            device=target_device,
-        )
-        assert runtime is not None
-        return runtime
+            _finish_collective_runtime_setup(
+                owner="PCIeDCPTopKOwnerExchange",
+                exchange_group=exchange_group,
+                ipc=ipc,
+                shared=slab,
+                local_error=init_error,
+                detach_shared_ownership=detach_shared_ownership,
+                device=target_device,
+            )
+            assert runtime is not None
+            return runtime
 
     @classmethod
     def from_process_group(
