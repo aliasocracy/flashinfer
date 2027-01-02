@@ -14,6 +14,8 @@ import triton
 import triton.language as tl
 
 from b12x.attention.dsa_indexer._impl import (
+    _cuda_device_scope,
+    _is_cuda_graph_capture_active,
     build_paged_mqa_schedule_metadata,
     uses_paged_mqa_schedule,
 )
@@ -388,10 +390,6 @@ def resolve_local_num_q_heads(
     return global_num_q_heads // tensor_parallel_size
 
 
-def _is_cuda_graph_capture_active(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-
-
 def _validate_i32_contiguous(
     tensor: torch.Tensor,
     *,
@@ -423,46 +421,51 @@ def _validate_raw_page_lengths(
 ) -> None:
     """Reject positive lengths whose active page-table entries are missing."""
 
-    if _is_cuda_graph_capture_active(real_page_table.device):
-        raise RuntimeError(
-            "paged-index metadata prep must run outside CUDA graph capture"
-        )
-    if (
-        real_page_table.device.type == "cuda"
-        and os.getenv("B12X_VALIDATE_PAGED_INDEXER_CUDA_VALUES", "0") != "1"
+    with _cuda_device_scope(
+        real_page_table.device, real_page_table, cache_seqlens_int32
     ):
-        return
-    if cache_seqlens_int32.numel() == 0:
-        return
-    if torch.any(cache_seqlens_int32 < 0).item():
-        raise ValueError("cache_seqlens_int32 must be non-negative")
+        if _is_cuda_graph_capture_active(
+            real_page_table.device, real_page_table, cache_seqlens_int32
+        ):
+            raise RuntimeError(
+                "paged-index metadata prep must run outside CUDA graph capture"
+            )
+        if (
+            real_page_table.device.type == "cuda"
+            and os.getenv("B12X_VALIDATE_PAGED_INDEXER_CUDA_VALUES", "0") != "1"
+        ):
+            return
+        if cache_seqlens_int32.numel() == 0:
+            return
+        if torch.any(cache_seqlens_int32 < 0).item():
+            raise ValueError("cache_seqlens_int32 must be non-negative")
 
-    max_width_tokens = int(real_page_table.shape[1]) * int(page_size)
-    if torch.any(cache_seqlens_int32 > max_width_tokens).item():
-        max_len = int(cache_seqlens_int32.max().item())
-        raise ValueError(
-            f"cache_seqlens_int32 contains length {max_len}, but page-table capacity "
-            f"is {max_width_tokens} tokens"
-        )
+        max_width_tokens = int(real_page_table.shape[1]) * int(page_size)
+        if torch.any(cache_seqlens_int32 > max_width_tokens).item():
+            max_len = int(cache_seqlens_int32.max().item())
+            raise ValueError(
+                f"cache_seqlens_int32 contains length {max_len}, but page-table capacity "
+                f"is {max_width_tokens} tokens"
+            )
 
-    required_pages = torch.div(
-        cache_seqlens_int32.to(torch.int64) + int(page_size) - 1,
-        int(page_size),
-        rounding_mode="floor",
-    )
-    if real_page_table.shape[1] == 0:
-        return
-    cols = torch.arange(
-        int(real_page_table.shape[1]),
-        dtype=torch.int64,
-        device=real_page_table.device,
-    ).unsqueeze(0)
-    active_page_mask = cols < required_pages.unsqueeze(1)
-    if torch.any(active_page_mask & (real_page_table.to(torch.int64) < 0)).item():
-        raise ValueError(
-            "cache_seqlens_int32 marks page-table slots active, but real_page_table "
-            "contains -1 in those slots; pass raw unclamped paged-index lengths"
+        required_pages = torch.div(
+            cache_seqlens_int32.to(torch.int64) + int(page_size) - 1,
+            int(page_size),
+            rounding_mode="floor",
         )
+        if real_page_table.shape[1] == 0:
+            return
+        cols = torch.arange(
+            int(real_page_table.shape[1]),
+            dtype=torch.int64,
+            device=real_page_table.device,
+        ).unsqueeze(0)
+        active_page_mask = cols < required_pages.unsqueeze(1)
+        if torch.any(active_page_mask & (real_page_table.to(torch.int64) < 0)).item():
+            raise ValueError(
+                "cache_seqlens_int32 marks page-table slots active, but real_page_table "
+                "contains -1 in those slots; pass raw unclamped paged-index lengths"
+            )
 
 
 def _validate_schedule_metadata(
@@ -550,17 +553,28 @@ def prepare_paged_indexer_metadata(
         if schedule_metadata is not None and schedule_out is not None:
             raise ValueError("pass only one of schedule_metadata or schedule_out")
         if schedule_metadata is None:
-            if _is_cuda_graph_capture_active(real_page_table.device):
-                raise RuntimeError(
-                    "paged-indexer schedule metadata must be built before CUDA graph capture"
-                )
-            schedule_metadata = build_paged_mqa_schedule_metadata(
+            with _cuda_device_scope(
+                real_page_table.device,
+                real_page_table,
                 cache_seqlens_int32,
-                page_size,
-                schedule_num_sms,
-                out=schedule_out,
-                reserve_sms=reserve_sms,
-            )
+                schedule_out,
+            ):
+                if _is_cuda_graph_capture_active(
+                    real_page_table.device,
+                    real_page_table,
+                    cache_seqlens_int32,
+                    schedule_out,
+                ):
+                    raise RuntimeError(
+                        "paged-indexer schedule metadata must be built before CUDA graph capture"
+                    )
+                schedule_metadata = build_paged_mqa_schedule_metadata(
+                    cache_seqlens_int32,
+                    page_size,
+                    schedule_num_sms,
+                    out=schedule_out,
+                    reserve_sms=reserve_sms,
+                )
         else:
             _validate_schedule_metadata(
                 schedule_metadata,

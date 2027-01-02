@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import math
 import os
 from dataclasses import dataclass
 
 import torch
 
-from b12x._lib.utils.device import effective_cooperative_sms
+from b12x._lib.utils.device import cuda_device_context, effective_cooperative_sms
+from b12x.preparation._tracing import is_fake_or_meta_tensor
 
 from .kernel import (
     IndexerScoreMode,
@@ -56,8 +58,30 @@ _INT32_MAX = torch.iinfo(torch.int32).max
 _VALIDATE_PAGE_IDS = bool(int(os.getenv("B12X_DSA_VALIDATE_PAGE_IDS", "0")))
 
 
-def _is_cuda_graph_capture_active(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+def _is_tracing_or_fake(*tensors: torch.Tensor | None) -> bool:
+    if torch.compiler.is_compiling():
+        return True
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+    if get_proxy_mode() is not None:
+        return True
+    return any(t is not None and is_fake_or_meta_tensor(t) for t in tensors)
+
+
+def _cuda_device_scope(device: torch.device, *tensors: torch.Tensor | None):
+    """Enter ``cuda_device_context(device)`` for concrete CUDA operands outside tracing."""
+    if device.type != "cuda" or _is_tracing_or_fake(*tensors):
+        return nullcontext()
+    return cuda_device_context(device)
+
+
+def _is_cuda_graph_capture_active(
+    device: torch.device, *tensors: torch.Tensor | None
+) -> bool:
+    if device.type != "cuda" or _is_tracing_or_fake(*tensors):
+        return False
+    with cuda_device_context(device):
+        return bool(torch.cuda.is_current_stream_capturing())
 
 
 @dataclass(frozen=True)
@@ -113,37 +137,38 @@ def build_paged_mqa_schedule_metadata(
             )
         if num_sms is None:
             num_sms = out.shape[0] - 1
-    if num_sms is None:
-        if context_lens.device.type == "cuda":
-            num_sms = effective_cooperative_sms(context_lens.device, reserve_sms)
-        else:
-            num_sms = 1
-    if num_sms <= 0:
-        raise ValueError(f"num_sms must be positive, got {num_sms}")
-    if out is not None and out.shape[0] != num_sms + 1:
-        raise ValueError(
-            f"out leading dimension {out.shape[0]} does not match num_sms + 1 ({num_sms + 1})"
-        )
+    with _cuda_device_scope(context_lens.device, context_lens, out):
+        if num_sms is None:
+            if context_lens.device.type == "cuda":
+                num_sms = effective_cooperative_sms(context_lens.device, reserve_sms)
+            else:
+                num_sms = 1
+        if num_sms <= 0:
+            raise ValueError(f"num_sms must be positive, got {num_sms}")
+        if out is not None and out.shape[0] != num_sms + 1:
+            raise ValueError(
+                f"out leading dimension {out.shape[0]} does not match num_sms + 1 ({num_sms + 1})"
+            )
 
-    schedule = out
-    if schedule is None:
-        schedule = torch.empty(
-            (num_sms + 1, 2),
-            dtype=torch.int32,
-            device=context_lens.device,
+        schedule = out
+        if schedule is None:
+            schedule = torch.empty(
+                (num_sms + 1, 2),
+                dtype=torch.int32,
+                device=context_lens.device,
+            )
+        builder = (
+            build_paged_mqa_schedule_metadata_triton
+            if context_lens.device.type == "cuda"
+            else build_paged_mqa_schedule_metadata_torch
         )
-    builder = (
-        build_paged_mqa_schedule_metadata_triton
-        if context_lens.device.type == "cuda"
-        else build_paged_mqa_schedule_metadata_torch
-    )
-    return builder(
-        context_lens,
-        block_kv=block_kv,
-        num_sms=num_sms,
-        pages_per_split=PAGED_MQA_LOGITS_SCHEDULE_PAGES_PER_SPLIT,
-        out=schedule,
-    )
+        return builder(
+            context_lens,
+            block_kv=block_kv,
+            num_sms=num_sms,
+            pages_per_split=PAGED_MQA_LOGITS_SCHEDULE_PAGES_PER_SPLIT,
+            out=schedule,
+        )
 
 
 def clear_indexer_caches() -> None:
@@ -636,38 +661,48 @@ def paged_decode_logits(
     else:
         active_width = None
 
-    validate_page_ids = q_fp8.device.type != "cuda" or (
-        _VALIDATE_PAGE_IDS and not _is_cuda_graph_capture_active(q_fp8.device)
-    )
-    if validate_page_ids:
-        active_width_host = (
-            width_tokens
-            if active_width is None
-            else min(width_tokens, int(active_width.item()))
+    with _cuda_device_scope(
+        q_fp8.device, q_fp8, metadata.real_page_table, seqlens_valid, active_width
+    ):
+        validate_page_ids = q_fp8.device.type != "cuda" or (
+            _VALIDATE_PAGE_IDS
+            and not _is_cuda_graph_capture_active(
+                q_fp8.device,
+                q_fp8,
+                metadata.real_page_table,
+                seqlens_valid,
+                active_width,
+            )
         )
-        if active_width_host > 0:
-            max_page_capacity = index_k_cache.shape[0]
-            positions = torch.arange(
-                active_width_host,
-                dtype=torch.int32,
-                device=q_fp8.device,
-            ).unsqueeze(0)
-            page_cols = torch.div(positions, page_size, rounding_mode="floor").to(
-                torch.long
+        if validate_page_ids:
+            active_width_host = (
+                width_tokens
+                if active_width is None
+                else min(width_tokens, int(active_width.item()))
             )
-            page_cols = page_cols.expand(valid_q_rows, -1)
-            candidate_pages = metadata.real_page_table.gather(1, page_cols)
-            candidate_valid_mask = (positions < seqlens_valid.unsqueeze(1)) & (
-                candidate_pages >= 0
-            )
-            overflow_mask = candidate_valid_mask & (
-                candidate_pages >= max_page_capacity
-            )
-            if torch.any(overflow_mask):
-                bad = int(candidate_pages[overflow_mask].max().item())
-                raise ValueError(
-                    f"real_page_table page id {bad} exceeds index_k_cache page capacity {max_page_capacity}"
+            if active_width_host > 0:
+                max_page_capacity = index_k_cache.shape[0]
+                positions = torch.arange(
+                    active_width_host,
+                    dtype=torch.int32,
+                    device=q_fp8.device,
+                ).unsqueeze(0)
+                page_cols = torch.div(positions, page_size, rounding_mode="floor").to(
+                    torch.long
                 )
+                page_cols = page_cols.expand(valid_q_rows, -1)
+                candidate_pages = metadata.real_page_table.gather(1, page_cols)
+                candidate_valid_mask = (positions < seqlens_valid.unsqueeze(1)) & (
+                    candidate_pages >= 0
+                )
+                overflow_mask = candidate_valid_mask & (
+                    candidate_pages >= max_page_capacity
+                )
+                if torch.any(overflow_mask):
+                    bad = int(candidate_pages[overflow_mask].max().item())
+                    raise ValueError(
+                        f"real_page_table page id {bad} exceeds index_k_cache page capacity {max_page_capacity}"
+                    )
 
     if not supports_paged_logits_kernel(
         q_fp8=q_fp8[:valid_q_rows],
@@ -697,14 +732,15 @@ def paged_decode_logits(
     ):
         schedule_metadata = metadata.paged_mqa_schedule_metadata
         if schedule_metadata is None:
-            if _is_cuda_graph_capture_active(q_fp8.device):
-                raise ValueError(
-                    "paged_mqa_schedule_metadata must be precomputed before CUDA graph capture "
-                    "for the scheduled decode path"
+            with _cuda_device_scope(q_fp8.device, q_fp8, seqlens_valid):
+                if _is_cuda_graph_capture_active(q_fp8.device, q_fp8, seqlens_valid):
+                    raise ValueError(
+                        "paged_mqa_schedule_metadata must be precomputed before CUDA graph capture "
+                        "for the scheduled decode path"
+                    )
+                schedule_metadata = build_paged_mqa_schedule_metadata(
+                    seqlens_valid, page_size
                 )
-            schedule_metadata = build_paged_mqa_schedule_metadata(
-                seqlens_valid, page_size
-            )
     logits_valid = run_paged_logits_kernel(
         q_fp8=q_fp8[:valid_q_rows],
         weights=weights_f[:valid_q_rows],
@@ -884,14 +920,15 @@ def msa_paged_decode_block_scores(
             active_width = active_width_override
         schedule_metadata = metadata.paged_mqa_schedule_metadata
         if schedule_metadata is None:
-            if _is_cuda_graph_capture_active(q_fp8.device):
-                raise ValueError(
-                    "paged_mqa_schedule_metadata must be precomputed before CUDA graph capture "
-                    "for MSA scheduled page-max decode"
+            with _cuda_device_scope(q_fp8.device, q_fp8, seqlens_valid):
+                if _is_cuda_graph_capture_active(q_fp8.device, q_fp8, seqlens_valid):
+                    raise ValueError(
+                        "paged_mqa_schedule_metadata must be precomputed before CUDA graph capture "
+                        "for MSA scheduled page-max decode"
+                    )
+                schedule_metadata = build_paged_mqa_schedule_metadata(
+                    seqlens_valid, page_size
                 )
-            schedule_metadata = build_paged_mqa_schedule_metadata(
-                seqlens_valid, page_size
-            )
         page_scores = run_paged_logits_kernel(
             q_fp8=q_fp8[:valid_q_rows],
             weights=weights,
@@ -1199,10 +1236,13 @@ def msa_contiguous_block_scores(
         )
     if k_start.dtype != torch.int32 or k_end.dtype != torch.int32:
         raise ValueError("k_start and k_end must have dtype torch.int32")
-    if not _is_cuda_graph_capture_active(q_fp8.device):
-        misaligned = torch.remainder(k_start, MSA_BLOCK_TOKENS) != 0
-        if bool(torch.any(misaligned).item()):
-            raise ValueError("MSA contiguous k_start values must be 128-token aligned")
+    with _cuda_device_scope(q_fp8.device, q_fp8, k_start):
+        if not _is_cuda_graph_capture_active(q_fp8.device, q_fp8, k_start):
+            misaligned = torch.remainder(k_start, MSA_BLOCK_TOKENS) != 0
+            if bool(torch.any(misaligned).item()):
+                raise ValueError(
+                    "MSA contiguous k_start values must be 128-token aligned"
+                )
     k_quant, k_scale = kv_fp8
     k_rows = int(k_quant.shape[0])
     num_blocks = math.ceil(k_rows / MSA_BLOCK_TOKENS)
