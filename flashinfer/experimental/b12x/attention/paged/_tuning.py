@@ -464,11 +464,32 @@ def _extend_fp8_kv_repack_d128_eligible(
     )
 
 
-def _default_extend_fp8_kv_repack_d128(query: GqaQuery) -> bool:
-    # Preserve existing default behavior: Laguna SWA-511 (36Q/4KV) uses N32
-    # cooperative FP8->BF16 repack; other d128 shapes stay on N64 under
-    # autotune_effort="off" and race (False, True) during preparation.
-    return query.window_left == 511 and query.q_heads == 36 and query.kv_heads == 4
+def _default_extend_fp8_kv_repack_d128(
+    query: GqaQuery,
+    device: DeviceIdentity,
+) -> bool:
+    if query.window_left == 511 and query.q_heads == 36 and query.kv_heads == 4:
+        return True
+    # On SM121 (GB10), N32 cooperative FP8->BF16 KV repack (2 CTAs/SM) wins
+    # across measured page-128, D=128, CTA_TILE_Q=128 graph extend workloads
+    # once average per-request query length reaches 512 tokens and the launch
+    # grid exceeds one CTA per SM so 2 CTAs/SM occupancy can take effect.
+    # Shorter or under-subscribed launches stay on N64 by default while still
+    # racing (False, True) during preparation.
+    from .planner import _extend_num_qo_tiles as _planner_extend_num_qo_tiles
+
+    batch = max(int(query.batch_size), 1)
+    total_q = _extend_total_q(query)
+    if total_q // batch < 512:
+        return False
+    active_ctas = _planner_extend_num_qo_tiles(
+        total_q=total_q,
+        batch=batch,
+        gqa_group_size=query.q_heads // query.kv_heads,
+        cta_tile_q=128,
+        enable_cuda_graph=bool(query.use_cuda_graph),
+    ) * int(query.kv_heads)
+    return active_ctas > device.sm_count
 
 
 def _default_extend_bf16_wide_tile(
@@ -588,7 +609,7 @@ def _heuristic(
             else None
         )
         resolved_fp8_kv_d128 = (
-            _default_extend_fp8_kv_repack_d128(query)
+            _default_extend_fp8_kv_repack_d128(query, device)
             if _extend_fp8_kv_repack_d128_eligible(query, device)
             else None
         )

@@ -100,7 +100,7 @@ def test_extend_fp8_kv_repack_d128_knob_schema_and_sm121_racing(
     for wl in (-1, 2047):
         q = _extend_d128_query(window_left=wl)
         default_cfg = _tuning.TUNING.default_config(q, device)
-        assert default_cfg.extend_fp8_kv_repack_d128 is False
+        assert default_cfg.extend_fp8_kv_repack_d128 is True
         choices = [cfg for _, cfg in _tuning.TUNING.choices(q, device)]
         assert default_cfg in choices
         assert {cfg.extend_fp8_kv_repack_d128 for cfg in choices} == {False, True}
@@ -109,21 +109,54 @@ def test_extend_fp8_kv_repack_d128_knob_schema_and_sm121_racing(
         off_choices = [cfg for _, cfg in _tuning.TUNING.choices(q_off, device)]
         assert off_choices == [default_cfg]
 
+        # Average per-request query length < 512 or under-subscribed CTA grid
+        # (active_ctas <= sm_count) stays False by default (except Laguna
+        # 36Q/4KV SWA-511) while still racing (False, True).
+        for short_q in (
+            _extend_d128_query(window_left=wl, query_len=256, batch_size=1),
+            _extend_d128_query(
+                q_heads=32, kv_heads=2, window_left=wl, query_len=512, batch_size=4
+            ),
+            _extend_d128_query(
+                q_heads=4, kv_heads=1, window_left=wl, query_len=512, batch_size=1
+            ),
+        ):
+            short_cfg = _tuning.TUNING.default_config(short_q, device)
+            assert short_cfg.extend_fp8_kv_repack_d128 is False
+            short_choices = [cfg for _, cfg in _tuning.TUNING.choices(short_q, device)]
+            assert short_cfg in short_choices
+            assert {cfg.extend_fp8_kv_repack_d128 for cfg in short_choices} == {
+                False,
+                True,
+            }
+
+        # Multi-batch with average per-request query length >= 512 defaults True.
+        q_b4_512 = _extend_d128_query(
+            q_heads=32, kv_heads=2, window_left=wl, query_len=2048, batch_size=4
+        )
+        assert (
+            _tuning.TUNING.default_config(q_b4_512, device).extend_fp8_kv_repack_d128
+            is True
+        )
+
 
 @pytest.mark.cpu_only
 def test_extend_fp8_kv_repack_d128_preserves_laguna_default_and_non_sm121(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _mock_cuda_device(monkeypatch, SM121_48)
-    q_laguna = _extend_d128_query(q_heads=36, kv_heads=4, window_left=511)
-    assert (
-        _tuning.TUNING.default_config(q_laguna, SM121_48).extend_fp8_kv_repack_d128
-        is True
-    )
-    assert {
-        cfg.extend_fp8_kv_repack_d128
-        for _, cfg in _tuning.TUNING.choices(q_laguna, SM121_48)
-    } == {False, True}
+    for qlen in (256, 4096):
+        q_laguna = _extend_d128_query(
+            q_heads=36, kv_heads=4, window_left=511, query_len=qlen
+        )
+        assert (
+            _tuning.TUNING.default_config(q_laguna, SM121_48).extend_fp8_kv_repack_d128
+            is True
+        )
+        assert {
+            cfg.extend_fp8_kv_repack_d128
+            for _, cfg in _tuning.TUNING.choices(q_laguna, SM121_48)
+        } == {False, True}
 
     q_muse = _extend_d128_query(q_heads=16, kv_heads=1, window_left=-1)
     for dev in (SM120_170, SM103_148, None):
@@ -636,3 +669,160 @@ def test_cuda_sm121_extend_fp8_kv_repack_d128_autotune_session(
         )[0]
         max_diff = (out.float() - ref_out.float()).abs().max().item()
         assert max_diff <= 5e-3
+
+
+@pytest.mark.parametrize("window_left", [-1, 2047])
+def test_cuda_sm121_extend_fp8_kv_repack_d128_default_path_parity(
+    tmp_path,
+    window_left: int,
+) -> None:
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.attention import paged
+    from b12x.attention.paged.reference import paged_attention_reference
+    from b12x.preparation import PreparationSession, PreparedCall, require_prepared
+    from tests.experimental.b12x.conftest import require_b12x
+
+    require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) != (12, 1):
+        pytest.skip("SM121-only extend_fp8_kv_repack_d128 default path")
+
+    q_heads, kv_heads = 16, 1
+    head_dim = 128
+    page_size = 128
+    max_total_q = 512
+    max_pages = 32
+    pool_pages = 36
+
+    torch.manual_seed(2028)
+    q = (
+        torch.randn(
+            (max_total_q, q_heads, head_dim), dtype=torch.bfloat16, device=device
+        )
+        * 0.25
+    )
+    k_cache = (
+        torch.randn(
+            (pool_pages, page_size, kv_heads, head_dim),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        * 0.25
+    ).to(torch.float8_e4m3fn)
+    v_cache = (
+        torch.randn(
+            (pool_pages, page_size, kv_heads, head_dim),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        * 0.25
+    ).to(torch.float8_e4m3fn)
+    k_descale = torch.tensor([0.45], dtype=torch.float32, device=device)
+    v_descale = torch.tensor([0.55], dtype=torch.float32, device=device)
+    table = torch.arange(max_pages, dtype=torch.int32, device=device).unsqueeze(0)
+    lengths = torch.tensor([2560], dtype=torch.int32, device=device)
+    cu = torch.tensor([0, max_total_q], dtype=torch.int32, device=device)
+    out = torch.full(
+        (max_total_q, q_heads, head_dim),
+        float("nan"),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    cap = paged.extend_graph_capacity(
+        device=device,
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+        num_q_heads=q_heads,
+        num_kv_heads=kv_heads,
+        head_dim_qk=head_dim,
+        head_dim_vo=head_dim,
+        page_size=page_size,
+        batch=1,
+        total_q_capacity=max_total_q,
+        max_cache_page_count=max_pages,
+        window_left=window_left,
+    )
+    caps = paged.Caps(
+        device=device,
+        mode="extend",
+        dtype=torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+        num_q_heads=q_heads,
+        num_kv_heads=kv_heads,
+        head_dim_qk=head_dim,
+        head_dim_vo=head_dim,
+        page_size=page_size,
+        max_total_q=max_total_q,
+        max_batch=1,
+        max_page_table_width=max_pages,
+        num_cache_pages=pool_pages,
+        max_work_items=cap.max_work_items,
+        max_partial_rows=0,
+        use_cuda_graph=True,
+        copy_runtime_metadata=False,
+    )
+    args = dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=table,
+        cache_seqlens=lengths,
+        cu_seqlens_q=cu,
+        output=out,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    inv = dict(
+        paged.invocation_from_tensors(caps, **args),
+        window_left=window_left,
+        query_len=max_total_q,
+        graph_ctas_per_sm=cap.graph_ctas_per_sm,
+    )
+    plan = paged.plan(caps, invocation=inv)
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0, cache_dir=tmp_path
+    ) as session:
+        session.prepare(
+            (
+                plan.request(
+                    name=f"extend.default.d128_repack.{window_left}",
+                    prepare_call=lambda _st: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        session.freeze()
+        state = require_prepared(plan, "attention.gqa", device)
+        assert state.config.extend_fp8_kv_repack_d128 is True
+
+        scratch = [
+            torch.empty(s.shape, dtype=s.dtype, device=device)
+            for s in plan.scratch_specs()
+        ]
+        binding = paged.bind(plan, scratch=scratch, **args, window_left=window_left)
+        with kernel_resolution_guard("SM121 extend repack default replay"):
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    paged.run(binding=binding)
+                q.neg_()
+                out.fill_(float("nan"))
+                allocated = torch.cuda.memory_allocated(device)
+                graph.replay()
+                torch.cuda.synchronize(device)
+                assert torch.cuda.memory_allocated(device) == allocated
+            finally:
+                graph.reset()
+        assert torch.isfinite(out).all()
+        ref_k = k_cache.float() * k_descale.view(1, 1, kv_heads, 1)
+        ref_v = v_cache.float() * v_descale.view(1, 1, kv_heads, 1)
+        ref_out = paged_attention_reference(
+            q,
+            ref_k,
+            ref_v,
+            table,
+            lengths,
+            cu,
+            causal=True,
+            window_left=window_left,
+        )[0]
+        assert (out.float() - ref_out.float()).abs().max().item() <= 5e-3
