@@ -17,6 +17,7 @@ from b12x._lib.compile_plan import (
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
+from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation._efficiency import capture_autotune_effort
 from ._tuning import (
@@ -386,7 +387,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
     )
     operands = fake.tensors
     programs = {}
-    with fake.mode, compile_only_launches():
+    with cuda_device_context(ordinal), fake.mode, compile_only_launches():
         x, residual, out = (operands[name] for name in ("x", "residual", "out"))
         if query.operation == "collapse":
             mix = operands["mix"] if query.collapse_weighted else None
@@ -1111,7 +1112,8 @@ def plan_mhc(caps, *, invocation=FrozenMapping(), override=None):
             FrozenMapping(_native_payload(selected_native)),
             device.ordinal,
         )
-        load_programs(compiled)
+        with cuda_device_context(device.ordinal):
+            load_programs(compiled)
         return _MhcState(
             caps=caps,
             query=query,

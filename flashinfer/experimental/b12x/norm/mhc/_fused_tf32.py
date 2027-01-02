@@ -46,6 +46,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.mma import tf32_mma_m16n8k8_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits, f32_to_tf32_bits
 from b12x._lib.utils.device import current_cuda_stream
+from ._device_scope import cuda_device_scope
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from ._kernels import (
     _compile_mhc_entry,
@@ -4866,24 +4867,27 @@ def _compact_tensor(value):
 
 
 def _launch(kernel, family, operands, *, _prepared, constants):
-    args = tuple(_compact_tensor(value) for value in operands.values())
-    args += (Int32(next(iter(operands.values())).shape[0]), current_cuda_stream())
-    if _prepared is not None:
-        return run_compiled(_prepared, args)
-    key = tuple(
-        tensor_key(
-            name,
-            value,
-            dims=(DimKey.dynamic(),) + tuple(DimKey.exact(d) for d in value.shape[1:]),
+    tensors = tuple(operands.values())
+    with cuda_device_scope(tensors[0].device, *tensors):
+        args = tuple(_compact_tensor(value) for value in tensors)
+        args += (Int32(tensors[0].shape[0]), current_cuda_stream())
+        if _prepared is not None:
+            return run_compiled(_prepared, args)
+        key = tuple(
+            tensor_key(
+                name,
+                value,
+                dims=(DimKey.dynamic(),)
+                + tuple(DimKey.exact(d) for d in value.shape[1:]),
+            )
+            for name, value in operands.items()
+        ) + tuple(constants)
+        return _compile_mhc_entry(
+            kernel,
+            compile_spec=KernelCompileSpec.from_key(family, 22, key),
+            compile_args=args,
+            runtime_args=args,
         )
-        for name, value in operands.items()
-    ) + tuple(constants)
-    return _compile_mhc_entry(
-        kernel,
-        compile_spec=KernelCompileSpec.from_key(family, 22, key),
-        compile_args=args,
-        runtime_args=args,
-    )
 
 
 def partial(

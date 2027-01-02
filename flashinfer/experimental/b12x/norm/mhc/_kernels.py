@@ -51,6 +51,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.atomics import st_shared_u32
 from b12x._lib.utils.device import current_cuda_stream
 from ._alias import overlaps
+from ._device_scope import cuda_device_scope
 
 _PREFILL_TF32_TMA_LONG_4096_K_SPLITS = (
     None  # placeholder: undefined in the b12x migration; set the real value
@@ -64,6 +65,34 @@ def _compile_mhc_entry(*args, **kwargs):
     if not compile_only_launches_enabled():
         raise RuntimeError("MHC launchers must be resolved by preparation")
     return b12x_launch(*args, **kwargs)
+
+
+def _run_mhc_prepared_scoped(
+    device: torch.device,
+    operands: tuple[torch.Tensor | None, ...],
+    args_without_stream: tuple[object, ...],
+    prepared,
+):
+    with cuda_device_scope(device, *operands):
+        return run_compiled(prepared, (*args_without_stream, current_cuda_stream()))
+
+
+def _compile_mhc_entry_scoped(
+    device: torch.device,
+    operands: tuple[torch.Tensor | None, ...],
+    args_without_stream: tuple[object, ...],
+    kernel,
+    *,
+    compile_spec: KernelCompileSpec,
+):
+    with cuda_device_scope(device, *operands):
+        args = (*args_without_stream, current_cuda_stream())
+        return _compile_mhc_entry(
+            kernel,
+            compile_spec=compile_spec,
+            compile_args=args,
+            runtime_args=args,
+        )
 
 
 @dsl_user_op
@@ -251,6 +280,7 @@ def _run_mhc_collapse_launch(
     if not tokens:
         return
     weighted = pre_mix is not None
+    operands = (state, pre_mix, out)
     args = (
         _to_kernel_tensor(
             state, cutlass.BFloat16, assumed_align=2, dynamic_layout=True
@@ -263,10 +293,9 @@ def _run_mhc_collapse_launch(
         ),
         _to_kernel_tensor(out, cutlass.BFloat16, assumed_align=2, dynamic_layout=True),
         Int32(tokens),
-        current_cuda_stream(),
     )
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        return _run_mhc_prepared_scoped(state.device, operands, args, _prepared)
     key = (
         hidden,
         weighted,
@@ -277,11 +306,12 @@ def _run_mhc_collapse_launch(
         ),
         tensor_key("out", out, dims=(DimKey.dynamic(), DimKey.exact(hidden))),
     )
-    return _compile_mhc_entry(
+    return _compile_mhc_entry_scoped(
+        state.device,
+        operands,
+        args,
         _collapse_kernel(hidden, weighted),
         compile_spec=KernelCompileSpec.from_key("norm.mhc.collapse", 1, key),
-        compile_args=args,
-        runtime_args=args,
     )
 
 
@@ -6656,9 +6686,10 @@ def _run_mhc_post_pre_partial_launch(
             ),
             _to_kernel_tensor(y_arg, cutlass.BFloat16, dynamic_layout=True),
         )
-    args += (Int32(tokens), current_cuda_stream())
+    operands = (x, residual, prev_post, prev_comb, fn, partials, out, pre_mix, y)
+    args += (Int32(tokens),)
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        return _run_mhc_prepared_scoped(x.device, operands, args, _prepared)
     cache_key = (
         tensor_key("x", x, dims=(DimKey.dynamic(), DimKey.exact(hidden_size))),
         tensor_key(
@@ -6788,13 +6819,14 @@ def _run_mhc_post_pre_partial_launch(
             lagged_mix,
             partials_per_cta,
         )
-    return _compile_mhc_entry(
+    return _compile_mhc_entry_scoped(
+        x.device,
+        operands,
+        args,
         kernel,
         compile_spec=KernelCompileSpec.from_key(
             compile_name, 4 if split_n_abi else 6, compile_key
         ),
-        compile_args=args,
-        runtime_args=args,
     )
 
 
@@ -6846,10 +6878,10 @@ def _run_mhc_post_pre_prefill_partial_launch(
         ),
         _to_kernel_tensor(out, cutlass.BFloat16, dynamic_layout=True),
         Int32(tokens),
-        current_cuda_stream(),
     )
+    operands = (x, residual, prev_post, prev_comb, fn, partials, out)
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        return _run_mhc_prepared_scoped(x.device, operands, args, _prepared)
     cache_key = (
         tensor_key(
             "x",
@@ -6915,11 +6947,12 @@ def _run_mhc_post_pre_prefill_partial_launch(
         ("compute_gram", compute_gram),
         cache_key,
     )
-    return _compile_mhc_entry(
+    return _compile_mhc_entry_scoped(
+        x.device,
+        operands,
+        args,
         _post_pre_prefill_partial_kernel(hidden_size, split_k, compute_gram),
         compile_spec=KernelCompileSpec.from_key(compile_name, 3, compile_key),
-        compile_args=args,
-        runtime_args=args,
     )
 
 
@@ -6979,10 +7012,10 @@ def _run_mhc_post_pre_prefill_block_m_partial_launch(
         ),
         _to_kernel_tensor(out, cutlass.BFloat16, dynamic_layout=True),
         Int32(tokens),
-        current_cuda_stream(),
     )
+    operands = (x, residual, prev_post, prev_comb, fn, partials, out)
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        return _run_mhc_prepared_scoped(x.device, operands, args, _prepared)
     cache_key = (
         tensor_key(
             "x",
@@ -7050,13 +7083,14 @@ def _run_mhc_post_pre_prefill_block_m_partial_launch(
         ("compute_gram", compute_gram),
         cache_key,
     )
-    return _compile_mhc_entry(
+    return _compile_mhc_entry_scoped(
+        x.device,
+        operands,
+        args,
         _post_pre_prefill_block_m_partial_kernel(
             hidden_size, split_k, block_m, tile_n, compute_gram
         ),
         compile_spec=KernelCompileSpec.from_key(compile_name, 3, compile_key),
-        compile_args=args,
-        runtime_args=args,
     )
 
 
@@ -7199,7 +7233,6 @@ def _run_mhc_post_pre_prefill_gram_launch(
             ),
             norm_weight_tensor,
             Int32(tokens),
-            current_cuda_stream(),
         )
     else:
         args = (
@@ -7241,10 +7274,21 @@ def _run_mhc_post_pre_prefill_gram_launch(
             ),
             norm_weight_tensor,
             Int32(tokens),
-            current_cuda_stream(),
         )
+    operands = (
+        x,
+        residual,
+        prev_post,
+        prev_comb,
+        partials,
+        out,
+        fn,
+        pre_mix,
+        y,
+        norm_weight,
+    )
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        return _run_mhc_prepared_scoped(x.device, operands, args, _prepared)
     cache_key = (
         tensor_key(
             "x",
@@ -7348,11 +7392,12 @@ def _run_mhc_post_pre_prefill_gram_launch(
             ("pdl", _MHC_PDL),
             cache_key,
         )
-        return _compile_mhc_entry(
+        return _compile_mhc_entry_scoped(
+            x.device,
+            operands,
+            args,
             kernel,
             compile_spec=KernelCompileSpec.from_key(compile_name, 10, compile_key),
-            compile_args=args,
-            runtime_args=args,
         )
     vec_threads = _prefill_vec_threads(hidden_size)
     compile_name = (
@@ -7371,7 +7416,10 @@ def _run_mhc_post_pre_prefill_gram_launch(
         ("pdl", _MHC_PDL),
         cache_key,
     )
-    return _compile_mhc_entry(
+    return _compile_mhc_entry_scoped(
+        x.device,
+        operands,
+        args,
         _post_pre_prefill_gram_kernel(
             hidden_size,
             split_k,
@@ -7380,8 +7428,6 @@ def _run_mhc_post_pre_prefill_gram_launch(
             norm_eps=norm_eps,
         ),
         compile_spec=KernelCompileSpec.from_key(compile_name, 7, compile_key),
-        compile_args=args,
-        runtime_args=args,
     )
 
 
@@ -7479,10 +7525,10 @@ def _run_mhc_pre_prefill_gram_proj_launch(
         _to_kernel_tensor(y, cutlass.BFloat16, assumed_align=2, dynamic_layout=True),
         norm_weight_tensor,
         Int32(tokens),
-        current_cuda_stream(),
     )
+    operands = (residual, fn, partials, out, pre_mix, y, norm_weight)
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        return _run_mhc_prepared_scoped(residual.device, operands, args, _prepared)
     resolved_tile_m = int(tile_m)
     resolved_k_splits = int(k_splits)
     kernel = _post_pre_prefill_gram_proj_kernel(
@@ -7558,11 +7604,12 @@ def _run_mhc_pre_prefill_gram_proj_launch(
         ("pdl", _MHC_PDL),
         cache_key,
     )
-    return _compile_mhc_entry(
+    return _compile_mhc_entry_scoped(
+        residual.device,
+        operands,
+        args,
         kernel,
         compile_spec=KernelCompileSpec.from_key(compile_name, 10, compile_key),
-        compile_args=args,
-        runtime_args=args,
     )
 
 
@@ -7607,10 +7654,10 @@ def _run_mhc_prefill_bf16_project_launch(
                 dynamic_layout=True,
             ),
             Int32(tokens),
-            current_cuda_stream(),
         )
+        operands = (out, fn_bf16, partials)
         if _prepared is not None:
-            return run_compiled(_prepared, args)
+            return _run_mhc_prepared_scoped(out.device, operands, args, _prepared)
         cache_key = (
             tensor_key(
                 "out_flat",
@@ -7648,11 +7695,12 @@ def _run_mhc_prefill_bf16_project_launch(
             ("threads", _PREFILL_TMA_THREADS),
             cache_key,
         )
-        return _compile_mhc_entry(
+        return _compile_mhc_entry_scoped(
+            out.device,
+            operands,
+            args,
             _prefill_bf16_project_tma_kernel(hidden_size, split_k),
             compile_spec=KernelCompileSpec.from_key(compile_name, 2, compile_key),
-            compile_args=args,
-            runtime_args=args,
         )
     args = (
         _to_kernel_tensor(out, cutlass.BFloat16, dynamic_layout=True),
@@ -7664,10 +7712,10 @@ def _run_mhc_prefill_bf16_project_launch(
             dynamic_layout=True,
         ),
         Int32(tokens),
-        current_cuda_stream(),
     )
+    operands = (out, fn_bf16, partials)
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        return _run_mhc_prepared_scoped(out.device, operands, args, _prepared)
     cache_key = (
         tensor_key(
             "out",
@@ -7707,11 +7755,12 @@ def _run_mhc_prefill_bf16_project_launch(
         ("sync", "warp_v2"),
         cache_key,
     )
-    return _compile_mhc_entry(
+    return _compile_mhc_entry_scoped(
+        out.device,
+        operands,
+        args,
         _prefill_bf16_project_kernel(hidden_size, split_k),
         compile_spec=KernelCompileSpec.from_key(compile_name, 1, compile_key),
-        compile_args=args,
-        runtime_args=args,
     )
 
 
@@ -7761,10 +7810,10 @@ def _run_mhc_prefill_tf32_project_launch(
             dynamic_layout=True,
         ),
         Int32(tokens),
-        current_cuda_stream(),
     )
+    operands = (out, fn, partials)
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        return _run_mhc_prepared_scoped(out.device, operands, args, _prepared)
     kernel = _prefill_tf32_project_kernel(
         hidden_size,
         split_k,
@@ -7815,11 +7864,12 @@ def _run_mhc_prefill_tf32_project_launch(
         ("pdl", _MHC_PDL),
         cache_key,
     )
-    return _compile_mhc_entry(
+    return _compile_mhc_entry_scoped(
+        out.device,
+        operands,
+        args,
         kernel,
         compile_spec=KernelCompileSpec.from_key(compile_name, 10, compile_key),
-        compile_args=args,
-        runtime_args=args,
     )
 
 
@@ -7876,10 +7926,10 @@ def _run_mhc_post_launch(
         ),
         _to_kernel_tensor(out, cutlass.BFloat16, dynamic_layout=True),
         Int32(tokens),
-        current_cuda_stream(),
     )
+    operands = (x, residual, prev_post, prev_comb, out)
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        return _run_mhc_prepared_scoped(x.device, operands, args, _prepared)
     cache_key = (
         tensor_key(
             "x",
@@ -7937,15 +7987,16 @@ def _run_mhc_post_launch(
             ("post_only", True),
             cache_key,
         )
-    return _compile_mhc_entry(
+    return _compile_mhc_entry_scoped(
+        x.device,
+        operands,
+        args,
         _post_pre_partial_kernel(
             hidden_size=hidden_size,
             split_k=split_k,
             post_only=True,
         ),
         compile_spec=KernelCompileSpec.from_key(compile_name, 4, compile_key),
-        compile_args=args,
-        runtime_args=args,
     )
 
 
@@ -8018,10 +8069,10 @@ def _run_mhc_pre_partial_launch(
         ),
         _to_kernel_tensor(y_arg, cutlass.BFloat16, dynamic_layout=True),
         Int32(tokens),
-        current_cuda_stream(),
     )
+    operands = (residual, fn, partials, out, pre_mix, y)
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        return _run_mhc_prepared_scoped(residual.device, operands, args, _prepared)
     cache_key = (
         tensor_key(
             "residual",
@@ -8089,7 +8140,10 @@ def _run_mhc_pre_partial_launch(
             ("lagged_mix", lagged_mix),
             cache_key,
         )
-    return _compile_mhc_entry(
+    return _compile_mhc_entry_scoped(
+        residual.device,
+        operands,
+        args,
         _post_pre_partial_kernel(
             hidden_size=hidden_size,
             split_k=split_k,
@@ -8099,8 +8153,6 @@ def _run_mhc_pre_partial_launch(
             partials_per_cta=partials_per_cta,
         ),
         compile_spec=KernelCompileSpec.from_key(compile_name, 4, compile_key),
-        compile_args=args,
-        runtime_args=args,
     )
 
 
@@ -8207,10 +8259,21 @@ def _run_mhc_finalize_gram_launch(
             dynamic_layout=True,
         ),
         Int32(tokens),
-        current_cuda_stream(),
+    )
+    operands = (
+        residual,
+        partials,
+        scale,
+        bias,
+        y,
+        post,
+        comb,
+        norm_weight,
+        pre_mix,
+        pre_out,
     )
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        return _run_mhc_prepared_scoped(residual.device, operands, args, _prepared)
     norm_weight_key = (
         tensor_key(
             "norm_weight",
@@ -8339,11 +8402,12 @@ def _run_mhc_finalize_gram_launch(
             ("gram_row0", hidden_size // _SOURCE_TILE_H),
             *common_key_tail,
         )
-    return _compile_mhc_entry(
+    return _compile_mhc_entry_scoped(
+        residual.device,
+        operands,
+        args,
         kernel,
         compile_spec=KernelCompileSpec.from_key(compile_name, 10, compile_key),
-        compile_args=args,
-        runtime_args=args,
     )
 
 
