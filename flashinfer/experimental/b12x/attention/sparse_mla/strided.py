@@ -14,6 +14,7 @@ from b12x._lib.compile_plan import (
 )
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation.types import (
     FrozenMapping,
     MemoryRequirements,
@@ -208,7 +209,19 @@ def _materialize_layout(caps: Caps) -> _StridedLayout:
     )
 
 
-@program_cache(scope="preparation")
+def _validate_cuda_ordinal(ordinal: object) -> int:
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(f"invalid strided sparse MLA CUDA ordinal {ordinal!r}")
+    return ordinal
+
+
+def _strided_ordinal_context_key(caps: Caps, ordinal: int):
+    del caps
+    _validate_cuda_ordinal(ordinal)
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_strided_ordinal_context_key)
 def compile_strided_sparse_mla(caps: Caps, ordinal: int):
     """Compile the real quantize/remap/decode/merge program set from metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -217,6 +230,7 @@ def compile_strided_sparse_mla(caps: Caps, ordinal: int):
 
     if not isinstance(caps, Caps):
         raise TypeError("strided sparse MLA compiler requires Caps")
+    ordinal = _validate_cuda_ordinal(ordinal)
     device = torch.device("cuda", ordinal)
     caps = Caps(
         device=device,
@@ -548,11 +562,13 @@ def plan(
 
     def materialize(selection, device):
         del selection
-        ordinal = None if device is None else device.ordinal
+        ordinal = None if device is None else getattr(device, "ordinal", None)
         compiled = None
         if ordinal is not None:
-            compiled = compile_strided_sparse_mla(compile_caps, ordinal)
-            load_programs(compiled)
+            ordinal = _validate_cuda_ordinal(ordinal)
+            with cuda_device_context(ordinal):
+                compiled = compile_strided_sparse_mla(compile_caps, ordinal)
+                load_programs(compiled)
         return _StridedState(layout, _compiled=compiled)
 
     return PreparationPlan(
