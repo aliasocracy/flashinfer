@@ -34,7 +34,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import block_pair_barrier, pad_ptrs
@@ -561,7 +565,7 @@ class _SmP2PAllGatherGatedLaunch:
 
 
 @program_cache
-def _get_compiled_sm_p2p_all_gather(
+def _compile_sm_p2p_all_gather(
     world_size: int,
     rank: int,
     threads: int = 256,
@@ -569,7 +573,6 @@ def _get_compiled_sm_p2p_all_gather(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain one SM-P2P AllGather launcher specialization."""
-    del device_index  # keep device-local program handles distinct in @program_cache
     gated = bool(has_gate)
     launch = (
         _SmP2PAllGatherGatedLaunch(world_size=world_size, rank=rank, threads=threads)
@@ -592,19 +595,20 @@ def _get_compiled_sm_p2p_all_gather(
     )
     if gated:
         i32_ptr = make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
-        raw = b12x_compile(
-            launch,
-            u8_ptr,
-            u8_ptr,
-            i32_ptr,
-            *(u8_ptr for _ in range(_MAX_PEERS)),
-            *(u32_ptr for _ in range(_MAX_PEERS)),
-            256,
-            256,
-            1,
-            current_cuda_stream(),
-            compile_spec=compile_spec,
-        )
+        with cuda_device_context(device_index):
+            raw = b12x_compile(
+                launch,
+                u8_ptr,
+                u8_ptr,
+                i32_ptr,
+                *(u8_ptr for _ in range(_MAX_PEERS)),
+                *(u32_ptr for _ in range(_MAX_PEERS)),
+                256,
+                256,
+                1,
+                current_cuda_stream(),
+                compile_spec=compile_spec,
+            )
 
         def run(
             src_ptr: int,
@@ -621,16 +625,77 @@ def _get_compiled_sm_p2p_all_gather(
                 raise ValueError("gated SM-P2P all_gather requires a non-null gate_ptr")
             stagings = pad_ptrs(staging_ptrs, world_size, max_peers=_MAX_PEERS)
             signals = pad_ptrs(signal_ptrs, world_size, max_peers=_MAX_PEERS)
+            with cuda_device_context(device_index):
+                launch_stream = current_cuda_stream()
+                require_min_compute_sms(
+                    int(blocks),
+                    device=device_index,
+                    stream=launch_stream,
+                    owner="PCIe sm_p2p_all_gather",
+                )
+                raw(
+                    make_ptr(
+                        Uint8, int(src_ptr), cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    make_ptr(
+                        Uint8, int(dst_ptr), cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    make_ptr(
+                        Int32, int(gate_ptr), cute.AddressSpace.gmem, assumed_align=4
+                    ),
+                    *(
+                        make_ptr(Uint8, ptr, cute.AddressSpace.gmem, assumed_align=16)
+                        for ptr in stagings
+                    ),
+                    *(
+                        make_ptr(Uint32, ptr, cute.AddressSpace.gmem, assumed_align=4)
+                        for ptr in signals
+                    ),
+                    int(shard_bytes),
+                    int(shard_capacity),
+                    int(blocks),
+                    launch_stream,
+                )
+
+        return attach_programs(run, raw)
+
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            u8_ptr,
+            u8_ptr,
+            *(u8_ptr for _ in range(_MAX_PEERS)),
+            *(u32_ptr for _ in range(_MAX_PEERS)),
+            256,
+            256,
+            1,
+            current_cuda_stream(),
+            compile_spec=compile_spec,
+        )
+
+    def run(
+        src_ptr: int,
+        dst_ptr: int,
+        staging_ptrs: Sequence[int],
+        signal_ptrs: Sequence[int],
+        *,
+        shard_bytes: int,
+        shard_capacity: int,
+        blocks: int,
+    ) -> None:
+        stagings = pad_ptrs(staging_ptrs, world_size, max_peers=_MAX_PEERS)
+        signals = pad_ptrs(signal_ptrs, world_size, max_peers=_MAX_PEERS)
+        with cuda_device_context(device_index):
             launch_stream = current_cuda_stream()
             require_min_compute_sms(
                 int(blocks),
+                device=device_index,
                 stream=launch_stream,
                 owner="PCIe sm_p2p_all_gather",
             )
             raw(
                 make_ptr(Uint8, int(src_ptr), cute.AddressSpace.gmem, assumed_align=16),
                 make_ptr(Uint8, int(dst_ptr), cute.AddressSpace.gmem, assumed_align=16),
-                make_ptr(Int32, int(gate_ptr), cute.AddressSpace.gmem, assumed_align=4),
                 *(
                     make_ptr(Uint8, ptr, cute.AddressSpace.gmem, assumed_align=16)
                     for ptr in stagings
@@ -645,57 +710,37 @@ def _get_compiled_sm_p2p_all_gather(
                 launch_stream,
             )
 
-        return attach_programs(run, raw)
+    return attach_programs(run, raw)
 
-    raw = b12x_compile(
-        launch,
-        u8_ptr,
-        u8_ptr,
-        *(u8_ptr for _ in range(_MAX_PEERS)),
-        *(u32_ptr for _ in range(_MAX_PEERS)),
-        256,
-        256,
-        1,
-        current_cuda_stream(),
-        compile_spec=compile_spec,
+
+def _get_compiled_sm_p2p_all_gather(
+    world_size: int,
+    rank: int,
+    threads: int = 256,
+    has_gate: bool = False,
+    device_index: int = 0,
+) -> Callable:
+    """Validate ``device_index`` before cache lookup and return a scoped launcher."""
+    if (
+        isinstance(device_index, bool)
+        or not isinstance(device_index, int)
+        or device_index < 0
+    ):
+        raise ValueError(
+            f"device_index must be a non-negative integer, got {device_index!r}"
+        )
+    return _compile_sm_p2p_all_gather(
+        world_size,
+        rank,
+        threads,
+        has_gate,
+        int(device_index),
     )
 
-    def run(
-        src_ptr: int,
-        dst_ptr: int,
-        staging_ptrs: Sequence[int],
-        signal_ptrs: Sequence[int],
-        *,
-        shard_bytes: int,
-        shard_capacity: int,
-        blocks: int,
-    ) -> None:
-        stagings = pad_ptrs(staging_ptrs, world_size, max_peers=_MAX_PEERS)
-        signals = pad_ptrs(signal_ptrs, world_size, max_peers=_MAX_PEERS)
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(blocks),
-            stream=launch_stream,
-            owner="PCIe sm_p2p_all_gather",
-        )
-        raw(
-            make_ptr(Uint8, int(src_ptr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Uint8, int(dst_ptr), cute.AddressSpace.gmem, assumed_align=16),
-            *(
-                make_ptr(Uint8, ptr, cute.AddressSpace.gmem, assumed_align=16)
-                for ptr in stagings
-            ),
-            *(
-                make_ptr(Uint32, ptr, cute.AddressSpace.gmem, assumed_align=4)
-                for ptr in signals
-            ),
-            int(shard_bytes),
-            int(shard_capacity),
-            int(blocks),
-            launch_stream,
-        )
 
-    return attach_programs(run, raw)
+_get_compiled_sm_p2p_all_gather.cache_clear = _compile_sm_p2p_all_gather.cache_clear
+_get_compiled_sm_p2p_all_gather.cache_info = _compile_sm_p2p_all_gather.cache_info
+_get_compiled_sm_p2p_all_gather.__wrapped__ = _compile_sm_p2p_all_gather.__wrapped__
 
 
 __all__ = [

@@ -543,11 +543,14 @@ def test_sm_allgather_compiled_launcher_enforces_min_compute_sms(monkeypatch):
 
         return raw
 
+    import contextlib
+
     monkeypatch.setattr(cute_mod, "b12x_compile", fake_compile)
     monkeypatch.setattr(cute_mod, "current_cuda_stream", lambda: 0)
     monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda *_a: contextlib.nullcontext())
     monkeypatch.setattr(
         device_utils,
         "_normalize_cuda_device",
