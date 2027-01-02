@@ -87,6 +87,7 @@ def _install_fake_cuda(monkeypatch: pytest.MonkeyPatch, *, initial: int = 0):
         return SimpleNamespace(cuda_stream=2000 + idx)
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: state["current"])
     monkeypatch.setattr(torch.cuda, "device", _fake_device)
     monkeypatch.setattr(torch.cuda, "current_stream", _fake_current_stream)
@@ -131,7 +132,9 @@ def _make_tensors(
 def test_compile_and_prepared_cache_reject_invalid_ordinals_on_warm_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """bool/float/negative ordinals fail closed on warm caches; compile resolves None to current_device."""
+    """bool/float/negative ordinals fail closed on active warm caches; compile resolves None to current_device."""
+    from b12x._lib.program_cache import PreparationProgramCache
+
     mod.compile_fused_router_topk.cache_clear()
     mod._compile_prepared_fused_router_topk.cache_clear()
     state = _install_fake_cuda(monkeypatch, initial=1)
@@ -142,30 +145,35 @@ def test_compile_and_prepared_cache_reject_invalid_ordinals_on_warm_cache(
         "b12x_compile",
         lambda *a, **k: (compiled_ordinals.append(state["current"]), raw)[1],
     )
+    monkeypatch.setattr(mod, "get_active_sm_count", lambda _o: 48)
+    monkeypatch.setattr(mod, "sm120_dsmem_cluster_feasible", lambda _o, **_k: True)
+    monkeypatch.setattr(mod, "validate_launcher_dsmem_cluster", lambda *_a, **_k: True)
 
     query = FusedRouterTopKQuery(hidden=128, experts=16, top_k=4, max_rows=8)
     cfg = FusedRouterTopKConfig(split_k=1, use_dsmem=False, warps=2)
     q_payload = mod._compile_query_payload(query, cfg)
     c_payload = TUNING.encode_config(cfg)
 
-    # Warm caches on ordinals 0 and 1 so typed=False aliases (False/True/0.0/1.0) would hit if unvalidated.
-    for ordinal in (0, 1):
-        mod.compile_fused_router_topk(
-            ordinal, 128, 16, 4, max_rows=8, split_k=1, warps=2, use_dsmem=False
-        )
-        mod._compile_prepared_fused_router_topk(q_payload, c_payload, ordinal)
-
-    for bad in (True, False, 0.0, 1.0, -1, "cuda:0"):
-        with pytest.raises(ValueError, match="non-negative integer CUDA ordinal"):
+    # Warm caches on ordinals 0 and 1 inside an active PreparationProgramCache so
+    # @program_cache(scope="preparation") actually memoizes and exercises _prepared_dsmem_context_key.
+    with PreparationProgramCache().activate():
+        for ordinal in (0, 1):
             mod.compile_fused_router_topk(
-                bad, 128, 16, 4, max_rows=8, split_k=1, warps=2, use_dsmem=False
+                ordinal, 128, 16, 4, max_rows=8, split_k=1, warps=2, use_dsmem=False
             )
-        with pytest.raises(ValueError, match="non-negative integer CUDA ordinal"):
-            mod._compile_prepared_fused_router_topk(q_payload, c_payload, bad)
+            mod._compile_prepared_fused_router_topk(q_payload, c_payload, ordinal)
 
-    # Materialize / prepared compile reject None fail-closed.
-    with pytest.raises(ValueError, match="non-negative integer CUDA ordinal"):
-        mod._compile_prepared_fused_router_topk(q_payload, c_payload, None)
+        for bad in (True, False, 0.0, 1.0, -1, "cuda:0"):
+            with pytest.raises(ValueError, match="non-negative integer CUDA ordinal"):
+                mod.compile_fused_router_topk(
+                    bad, 128, 16, 4, max_rows=8, split_k=1, warps=2, use_dsmem=False
+                )
+            with pytest.raises(ValueError, match="non-negative integer CUDA ordinal"):
+                mod._compile_prepared_fused_router_topk(q_payload, c_payload, bad)
+
+        # Materialize / prepared compile reject None fail-closed.
+        with pytest.raises(ValueError, match="non-negative integer CUDA ordinal"):
+            mod._compile_prepared_fused_router_topk(q_payload, c_payload, None)
 
     # Direct compile_fused_router_topk(None, ...) resolves to current_device (1) when CUDA is available.
     mod.compile_fused_router_topk.cache_clear()
@@ -259,7 +267,21 @@ def test_fused_router_topk_runner_scopes_compile_and_launch_and_rejects_cross_de
                 correction_bias=bad_bias,
             )
 
-    # Reject explicit torch.cuda.Stream belonging to a different CUDA device.
+    # Reject non-tensor operands with TypeError (preserving _validate_tensor contract, not AttributeError).
+    with pytest.raises(TypeError, match="partials must be a torch.Tensor"):
+        runner(
+            t["x"],
+            t["weight"],
+            object(),
+            t["arrive_counter"],
+            t["topk_logits"],
+            t["topk_ids"],
+            t["topk_weights"],
+            router_logits=t["router_logits"],
+            correction_bias=t["correction_bias"],
+        )
+
+    # Reject explicit torch.cuda.Stream, duck-typed stream wrappers, bool, negative, and foreign raw handles.
     class _FakeCudaStream:
         def __init__(self, device, cuda_stream: int):
             self.device = device
@@ -279,6 +301,85 @@ def test_fused_router_topk_runner_scopes_compile_and_launch_and_rejects_cross_de
             correction_bias=t["correction_bias"],
             stream=_FakeCudaStream(dev0, 2000),
         )
+    with pytest.raises(ValueError, match="stream must reside on cuda:1"):
+        runner(
+            t["x"],
+            t["weight"],
+            t["partials"],
+            t["arrive_counter"],
+            t["topk_logits"],
+            t["topk_ids"],
+            t["topk_weights"],
+            router_logits=t["router_logits"],
+            correction_bias=t["correction_bias"],
+            stream=SimpleNamespace(device=dev0, cuda_stream=2000),
+        )
+    with pytest.raises(TypeError, match="stream cannot be a bool"):
+        runner(
+            t["x"],
+            t["weight"],
+            t["partials"],
+            t["arrive_counter"],
+            t["topk_logits"],
+            t["topk_ids"],
+            t["topk_weights"],
+            router_logits=t["router_logits"],
+            correction_bias=t["correction_bias"],
+            stream=True,
+        )
+    with pytest.raises(ValueError, match="stream handle must be non-negative"):
+        runner(
+            t["x"],
+            t["weight"],
+            t["partials"],
+            t["arrive_counter"],
+            t["topk_logits"],
+            t["topk_ids"],
+            t["topk_weights"],
+            router_logits=t["router_logits"],
+            correction_bias=t["correction_bias"],
+            stream=-5,
+        )
+
+    # Foreign raw int / cuda.CUstream handle (owning device 0 != cuda:1) fails closed via driver query.
+    import cuda.bindings.driver as cuda_driver
+
+    monkeypatch.setattr(
+        cuda_driver,
+        "cuStreamGetCtx_v2",
+        lambda _h: (cuda_driver.CUresult.CUDA_SUCCESS, 0xCAFE, 0),
+    )
+    monkeypatch.setattr(
+        cuda_driver,
+        "cuCtxPushCurrent",
+        lambda _c: (cuda_driver.CUresult.CUDA_SUCCESS,),
+    )
+    monkeypatch.setattr(
+        cuda_driver,
+        "cuCtxGetDevice",
+        lambda: (cuda_driver.CUresult.CUDA_SUCCESS, 0),
+    )
+    monkeypatch.setattr(
+        cuda_driver,
+        "cuCtxPopCurrent",
+        lambda: (cuda_driver.CUresult.CUDA_SUCCESS, 0xCAFE),
+    )
+    for foreign_handle in (0xBEEF, cuda_driver.CUstream(0xBEEF)):
+        with pytest.raises(
+            ValueError, match="stream device cuda:0 differs from cuda:1"
+        ):
+            runner(
+                t["x"],
+                t["weight"],
+                t["partials"],
+                t["arrive_counter"],
+                t["topk_logits"],
+                t["topk_ids"],
+                t["topk_weights"],
+                router_logits=t["router_logits"],
+                correction_bias=t["correction_bias"],
+                stream=foreign_handle,
+            )
     assert len(events) == before
 
     # Ambient device restores on launch error.
@@ -327,9 +428,18 @@ def test_plan_materialize_and_prepared_run_scope_to_target_ordinal(
         "run_compiled",
         lambda _raw, args: events.append(("run", state["current"])),
     )
+    monkeypatch.setattr(mod, "get_active_sm_count", lambda _o: 48)
+    monkeypatch.setattr(mod, "sm120_dsmem_cluster_feasible", lambda _o, **_k: True)
+    monkeypatch.setattr(
+        mod,
+        "validate_launcher_dsmem_cluster",
+        lambda *_a, **_k: (events.append(("dsmem_validate", state["current"])), True)[
+            1
+        ],
+    )
 
-    query = FusedRouterTopKQuery(hidden=128, experts=16, top_k=4, max_rows=8)
-    cfg = FusedRouterTopKConfig(split_k=1, use_dsmem=False, warps=2)
+    query = FusedRouterTopKQuery(hidden=256, experts=16, top_k=4, max_rows=8)
+    cfg = FusedRouterTopKConfig(split_k=2, use_dsmem=True, warps=2)
     plan = mod.plan_fused_router_topk(query)
     selection = SimpleNamespace(config=cfg)
 
@@ -345,11 +455,18 @@ def test_plan_materialize_and_prepared_run_scope_to_target_ordinal(
     prepared = plan._materialize(selection, SimpleNamespace(ordinal=1))
     assert prepared.device == torch.device("cuda", 1)
     assert state["current"] == 0
-    assert events == [("compile", 1), ("compile", 1), ("load_programs", 1)]
+    assert events == [
+        ("compile", 1),
+        ("compile", 1),
+        ("dsmem_validate", 1),
+        ("load_programs", 1),
+        ("dsmem_validate", 1),
+    ]
 
     dev1 = torch.device("cuda", 1)
     dev0 = torch.device("cuda", 0)
-    t = _make_tensors(dev1)
+    t = _make_tensors(dev1, hidden=256)
+    entered_before = len(state["entered"])
     prepared.run(
         t["x"],
         t["weight"],
@@ -363,11 +480,13 @@ def test_plan_materialize_and_prepared_run_scope_to_target_ordinal(
     )
     assert events[-1] == ("run", 1)
     assert state["current"] == 0
+    # Compiled runner delegates without nested double torch.cuda.device entry.
+    assert state["entered"][entered_before:] == [1]
 
-    # PreparedFusedRouterTopK.run rejects cross-device operand before invoking runner.
+    # PreparedFusedRouterTopK.run rejects cross-device operand and non-tensor operand cleanly.
     with pytest.raises(ValueError, match="x must reside on cuda:1"):
         prepared.run(
-            _FakeCudaTensor(dev0, (4, 128), dtype=torch.bfloat16, ptr=0x2000),
+            _FakeCudaTensor(dev0, (4, 256), dtype=torch.bfloat16, ptr=0x2000),
             t["weight"],
             t["partials"],
             t["arrive_counter"],
@@ -377,6 +496,72 @@ def test_plan_materialize_and_prepared_run_scope_to_target_ordinal(
             router_logits=t["router_logits"],
             correction_bias=t["correction_bias"],
         )
+    with pytest.raises(TypeError, match="weight must be a torch.Tensor"):
+        prepared.run(
+            t["x"],
+            object(),
+            t["partials"],
+            t["arrive_counter"],
+            t["topk_logits"],
+            t["topk_ids"],
+            t["topk_weights"],
+            router_logits=t["router_logits"],
+            correction_bias=t["correction_bias"],
+        )
+    assert state["current"] == 0
+
+
+def test_benchmark_call_produce_and_restore_scope_to_state_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_fused_router_benchmark_call._produce and _restore execute under state.device."""
+    state = _install_fake_cuda(monkeypatch, initial=0)
+    dev1 = torch.device("cuda", 1)
+    ops: list[tuple[str, int]] = []
+
+    class _RecordingTensor(_FakeCudaTensor):
+        def copy_(self, _src):
+            ops.append(("copy_", state["current"]))
+            return self
+
+        def zero_(self):
+            ops.append(("zero_", state["current"]))
+            return self
+
+    mod._BENCHMARK_FIXTURES.clear()
+    q = FusedRouterTopKQuery(hidden=128, experts=16, top_k=4, max_rows=4)
+    cfg = FusedRouterTopKConfig(split_k=1, use_dsmem=False, warps=2)
+    key = (
+        dev1.type,
+        dev1.index,
+        q.hidden,
+        q.experts,
+        q.top_k,
+        q.max_rows,
+        q.has_correction_bias,
+        q.has_image_bias,
+        q.has_valid_tokens,
+        q.bias_dtype,
+    )
+    bundle = mod._BenchmarkFixtures(
+        {
+            "x_seed": _RecordingTensor(dev1, (4, 128), dtype=torch.bfloat16),
+            "x": _RecordingTensor(dev1, (4, 128), dtype=torch.bfloat16),
+            "arrive_counter": _RecordingTensor(dev1, (2,), dtype=torch.int32),
+            "topk_weights": _RecordingTensor(dev1, (4, 4), dtype=torch.float32),
+        }
+    )
+    mod._BENCHMARK_FIXTURES[key] = bundle
+    partials_stub = _RecordingTensor(dev1, (0,), dtype=torch.float32)
+    monkeypatch.setattr(torch, "empty", lambda *_a, **_kw: partials_stub)
+    prep_state = mod.PreparedFusedRouterTopK(
+        query=q, config=cfg, device=dev1, runner=lambda *a, **k: None
+    )
+    call = mod._fused_router_benchmark_call(prep_state)
+    call.produce()
+    call.restore()
+    call.close()
+    assert ops == [("copy_", 1), ("zero_", 1)]
     assert state["current"] == 0
 
 

@@ -33,7 +33,6 @@ For decode, verify, and draft batches (``M <= 32``, ``H % 64 == 0``,
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import weakref
 
@@ -64,6 +63,7 @@ from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
+from b12x._lib.quant._device_scope import cuda_device_scope as _cuda_device_scope
 from b12x._lib.utils.device import (
     cuda_device_context,
     cuda_stream_from_int_or_current,
@@ -71,7 +71,6 @@ from b12x._lib.utils.device import (
     current_cuda_stream,
     get_active_sm_count,
 )
-from b12x.preparation._tracing import is_fake_or_meta_tensor
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_AUTO_CLUSTER_SIZES,
     SM120_DSMEM_CLUSTER_SIZES,
@@ -1393,35 +1392,61 @@ def _resolve_compile_ordinal(ordinal: object, *, label: str = "FusedRouterTopK")
     return _validate_cuda_ordinal(ordinal, label=label)
 
 
-def _is_tracing_or_fake(*tensors: torch.Tensor | None) -> bool:
-    """Return True when compiling, FX proxy tracing, or given a fake/meta tensor."""
-    if torch.compiler.is_compiling():
-        return True
-    from torch.fx.experimental.proxy_tensor import get_proxy_mode
-
-    if get_proxy_mode() is not None:
-        return True
-    return any(t is not None and is_fake_or_meta_tensor(t) for t in tensors)
-
-
-def _cuda_device_scope(device: torch.device, *tensors: torch.Tensor | None):
-    """Enter ``cuda_device_context(device)`` for concrete CUDA operands outside tracing."""
-    if device.type != "cuda" or _is_tracing_or_fake(*tensors):
-        return nullcontext()
-    return cuda_device_context(device)
-
-
 def _validate_operand_devices(
     target_device: torch.device,
     *named_tensors: tuple[str, torch.Tensor | None],
     label: str = "FusedRouterTopK",
 ) -> None:
-    """Verify every non-None tensor operand resides on ``target_device``."""
+    """Verify every non-None operand is a ``torch.Tensor`` residing on ``target_device``."""
     for name, tensor in named_tensors:
-        if tensor is not None and tensor.device != target_device:
+        if tensor is None:
+            continue
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"{name} must be a torch.Tensor")
+        if tensor.device != target_device:
             raise ValueError(
                 f"{label} {name} must reside on {target_device}, got {tensor.device}"
             )
+
+
+def _validate_raw_cuda_stream_device(
+    raw_stream: int,
+    target_device: torch.device,
+    *,
+    label: str = "FusedRouterTopK",
+) -> None:
+    """Validate that a raw CUDA driver stream handle belongs to ``target_device``."""
+    try:
+        handle = cuda.CUstream(raw_stream)
+    except OverflowError as exc:
+        raise ValueError(f"invalid {label} CUDA stream handle: {raw_stream}") from exc
+    get_ctx_v2 = getattr(cuda, "cuStreamGetCtx_v2", None)
+    if get_ctx_v2 is not None:
+        error, ctx, _green_ctx = get_ctx_v2(handle)
+    else:
+        error, ctx = cuda.cuStreamGetCtx(handle)
+    if error != cuda.CUresult.CUDA_SUCCESS:
+        raise ValueError(f"invalid {label} CUDA stream handle: {error.name}")
+    if ctx is None or int(ctx) == 0:
+        raise ValueError(f"invalid {label} CUDA stream handle: null CUDA context")
+    (push_error,) = cuda.cuCtxPushCurrent(ctx)
+    if push_error != cuda.CUresult.CUDA_SUCCESS:
+        raise ValueError(f"invalid {label} CUDA stream handle: {push_error.name}")
+    try:
+        dev_error, stream_device = cuda.cuCtxGetDevice()
+        if dev_error != cuda.CUresult.CUDA_SUCCESS:
+            raise ValueError(f"invalid {label} CUDA stream handle: {dev_error.name}")
+    finally:
+        cuda.cuCtxPopCurrent()
+    expected_index = (
+        torch.cuda.current_device()
+        if target_device.index is None
+        else int(target_device.index)
+    )
+    if int(stream_device) != expected_index:
+        raise ValueError(
+            f"{label} stream device cuda:{int(stream_device)} differs from {target_device}"
+        )
 
 
 def _validate_stream_device(
@@ -1430,11 +1455,42 @@ def _validate_stream_device(
     *,
     label: str = "FusedRouterTopK",
 ) -> None:
-    """Verify an explicit ``torch.cuda.Stream`` matches ``target_device``."""
-    if isinstance(stream, torch.cuda.Stream) and stream.device != target_device:
+    """Validate ``torch.cuda.Stream``, duck-typed stream wrappers, and raw CUDA stream handles."""
+    if stream is None:
+        return
+    if isinstance(stream, bool):
+        raise TypeError(f"{label} stream cannot be a bool")
+    stream_device = getattr(stream, "device", None)
+    if stream_device is not None:
+        try:
+            parsed = torch.device(stream_device)
+        except (TypeError, RuntimeError, ValueError) as exc:
+            raise ValueError(
+                f"{label} stream has invalid device {stream_device!r}"
+            ) from exc
+        if parsed != target_device:
+            raise ValueError(
+                f"{label} stream must reside on {target_device}, got {parsed}"
+            )
+    if isinstance(stream, torch.cuda.Stream):
+        return
+    raw_stream = cuda_stream_to_int(stream)
+    if raw_stream is None:
+        return
+    if raw_stream < 0:
         raise ValueError(
-            f"{label} stream must reside on {target_device}, got {stream.device}"
+            f"{label} stream handle must be non-negative, got {raw_stream}"
         )
+    if (
+        stream_device is None
+        and target_device.type == "cuda"
+        and raw_stream not in (0, 1, 2)
+        and torch.cuda.is_available()
+        and torch.cuda.is_initialized()
+    ):
+        current = torch.cuda.current_stream(target_device)
+        if raw_stream != int(current.cuda_stream):
+            _validate_raw_cuda_stream_device(raw_stream, target_device, label=label)
 
 
 @program_cache
@@ -1812,6 +1868,7 @@ def _compile_fused_router_topk_cached(
     run.n_blocks = kernel.n_blocks
     run.total_ctas = kernel.total_ctas
     run.use_dsmem = eff_use_dsmem
+    run._target_device = target_device
     return attach_programs(run, raw_a32, raw_a16)
 
 
@@ -2164,6 +2221,24 @@ class PreparedFusedRouterTopK:
             raise ValueError(
                 f"FusedRouterTopK prepared for max_rows={self.query.max_rows}, got {int(x.shape[0])}"
             )
+        if getattr(self.runner, "_target_device", None) == self.device:
+            self.runner(
+                x,
+                weight,
+                partials,
+                arrive_counter,
+                topk_logits,
+                topk_ids,
+                topk_weights,
+                router_logits=router_logits,
+                correction_bias=correction_bias,
+                image_correction_bias=image_correction_bias,
+                image_mask=image_mask,
+                num_valid_tokens=num_valid_tokens,
+                routed_scaling_factor=routed_scaling_factor,
+                stream=stream,
+            )
+            return
         _validate_operand_devices(
             self.device,
             ("x", x),
