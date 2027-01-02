@@ -7,13 +7,14 @@ from contextlib import nullcontext
 import torch
 
 
-def cuda_device_context(device: torch.device | int | None):
+def cuda_device_context(device: torch.device | int | str | None):
     if device is None or isinstance(device, bool) or not torch.cuda.is_available():
         return nullcontext()
     if isinstance(device, int):
         return torch.cuda.device(device) if device >= 0 else nullcontext()
-    if isinstance(device, torch.device) and device.type == "cuda":
-        return torch.cuda.device(device)
+    dev = torch.device(device) if isinstance(device, str) else device
+    if isinstance(dev, torch.device) and dev.type == "cuda":
+        return torch.cuda.device(dev)
     return nullcontext()
 
 
@@ -24,21 +25,20 @@ def validate_cuda_ordinal(ordinal: object, *, owner: str) -> int:
 
 
 def validate_materialize_ordinal(
-    device: object, plan_device: torch.device | None, *, owner: str
+    device: object, plan_device: torch.device | str | None, *, owner: str
 ) -> int:
     ordinal = getattr(device, "ordinal", None)
     if ordinal is None:
         raise RuntimeError(f"{owner} requires a CUDA device")
     ordinal = validate_cuda_ordinal(ordinal, owner=owner)
-    if (
-        isinstance(plan_device, torch.device)
-        and plan_device.type == "cuda"
-        and plan_device.index is not None
-        and ordinal != plan_device.index
-    ):
-        raise ValueError(
-            f"{owner} CUDA ordinal {ordinal} does not match plan device {plan_device}"
-        )
+    if plan_device is not None:
+        parsed_plan = torch.device(plan_device)
+        if parsed_plan.type != "cuda":
+            raise ValueError(f"{owner} requires a CUDA plan device, got {parsed_plan}")
+        if parsed_plan.index is not None and ordinal != parsed_plan.index:
+            raise ValueError(
+                f"{owner} CUDA ordinal {ordinal} does not match plan device {parsed_plan}"
+            )
     return ordinal
 
 
