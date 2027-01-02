@@ -284,6 +284,12 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     PagedDecodeMergeKernel for one split. Non-causal high-batch FP8 decode
     (max_batch > 12, head_dim_vo <= 128) likewise uses head_splits=1 once
     max_batch * num_kv_heads >= 128 to avoid redundant KV reads.
+    On SM121, full-context causal FP8 D=128 split-KV verify workloads
+    (max_q_per_req >= 2, head_splits >= 2, group_size * max_q_per_req >= 96,
+    dense without relative bias or tree masks) default to stage_rows=32 with
+    num_stages=8 (matching the 64 KiB SMEM ring of stage_rows=16,
+    num_stages=16) while continuing to race stage_rows=16 during
+    default-effort preparation.
     """
     hs_choices = [hs for hs in _head_split_choices(query) if _rows_fit(query, hs)]
     is_sm121 = _is_sm121(device)
@@ -336,15 +342,6 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
         split, hs = False, 1 if is_sm121 else 4
     if hs not in hs_choices:
         hs = min(hs_choices, key=lambda value: abs(value - hs))
-    # FP8 and NVFP4 stages are smaller, so the ring runs deeper.
-    if is_nvfp4_kv_format(query.kv_dtype):
-        stages = 12 if _consumer_warps(query) == 4 else 16
-    elif query.kv_dtype == "float8_e4m3fn":
-        stages = 16 if query.head_dim_qk <= 128 else 12
-    else:
-        stages = 9
-    while stages > 2 and _stage_bytes(query, 16, stages) + 2048 > SMEM_LIMIT:
-        stages -= 1
     splits = _split_budget(query, hs) if split else 1
     if (
         split
@@ -359,11 +356,44 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
         )
     ):
         split = False
+    # On SM121 (GB10), full-context causal FP8 D=128 split-KV verify workloads
+    # with head_splits >= 2 and >= 96 total packed query rows per KV head
+    # (group_size * max_q_per_req >= 96) benefit from 32-row KV stages (8-deep
+    # ring, matching the 64 KiB SMEM footprint of stage_rows=16, num_stages=16),
+    # halving producer/consumer stage transitions per KV page.
+    use_sm121_stage32 = (
+        is_sm121
+        and query.causal
+        and split
+        and query.window_left < 0
+        and query.kv_dtype == "float8_e4m3fn"
+        and query.head_dim_qk == 128
+        and query.head_dim_vo == 128
+        and hs >= 2
+        and query.max_q_per_req >= 2
+        and query.group_size * query.max_q_per_req >= 96
+        and query.page_size % 32 == 0
+        and not query.msa_block_sparse
+        and not query.has_relative_bias
+        and not query.has_tree_mask
+    )
+    stage_rows = 32 if use_sm121_stage32 else 16
+    # FP8 and NVFP4 stages are smaller, so the ring runs deeper.
+    if use_sm121_stage32:
+        stages = 8
+    elif is_nvfp4_kv_format(query.kv_dtype):
+        stages = 12 if _consumer_warps(query) == 4 else 16
+    elif query.kv_dtype == "float8_e4m3fn":
+        stages = 16 if query.head_dim_qk <= 128 else 12
+    else:
+        stages = 9
+    while stages > 2 and _stage_bytes(query, stage_rows, stages) + 2048 > SMEM_LIMIT:
+        stages -= 1
     return PagedDecodeConfig(
         split_kv=split,
         max_splits=splits,
         head_splits=hs,
-        stage_rows=16,
+        stage_rows=stage_rows,
         num_stages=stages,
         min_tiles_per_split=4,
     )
@@ -549,10 +579,17 @@ def _parameters(query, device):
         32: frozenset(legal_stages_32),
     }
     all_legal_stages = tuple(sorted(set(legal_stages_16) | set(legal_stages_32)))
-    default_stages_16 = frozenset(_stage_choices(query, base, legal_stages_16))
-    stage32_base = (
-        min(legal_stages_32[-1], max(2, base.num_stages // 2))
-        if legal_stages_32
+    default_stages_base = frozenset(
+        _stage_choices(query, base, legal_stages_by_rows[base.stage_rows])
+    )
+    alt_stage_rows = 16 if base.stage_rows == 32 else 32
+    alt_legal_stages = legal_stages_by_rows.get(alt_stage_rows, ())
+    alt_stage_base = (
+        min(
+            max(alt_legal_stages),
+            max(2, (base.num_stages * base.stage_rows) // alt_stage_rows),
+        )
+        if alt_legal_stages
         else None
     )
     split_cap = _split_kv_max_splits(query, base)
@@ -605,23 +642,24 @@ def _parameters(query, device):
                 hs == base.head_splits
                 and split_kv == stage_anchor_split_kv
                 and max_splits == stage_anchor_max_splits
-                and num_stages in default_stages_16
+                and num_stages in default_stages_base
             )
-        if stage32_base is None or stage_rows != 32:
+        if alt_stage_base is None or stage_rows != alt_stage_rows:
             return False
-        if hs != base.head_splits or num_stages != stage32_base:
+        if hs != base.head_splits or num_stages != alt_stage_base:
             return False
         if not split_kv:
             return True
         return max_splits >= 2 and max_splits in default_splits_by_hs.get(hs, ())
 
     # Default effort races a bounded neighborhood around the heuristic base:
-    # - stage_rows=16: up to {base, smallest, next} legal head slices across
+    # - base.stage_rows: up to {base, smallest, next} legal head slices across
     #   unsplit and a runtime-bound SM-relative max_splits wave ladder (half-wave,
     #   1-wave floor/ceil, 2-wave, plus the under-subscribed orphan zone), and 1D
     #   num_stages perturbations on the base anchor;
-    # - stage_rows=32: matched-capacity num_stages on base.head_splits across
-    #   unsplit and the same runtime-bound split ladder (+1 to +2 compiles).
+    # - alternate stage_rows (32 when base is 16, or 16 when base is 32):
+    #   matched-capacity num_stages on base.head_splits across unsplit and the
+    #   same runtime-bound split ladder (+1 to +2 compiles).
     # Audit lifts these efficiency predicates to expose the full legal space.
     return ParameterSpace.create(
         TUNING.knobs,

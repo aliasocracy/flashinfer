@@ -425,3 +425,325 @@ def test_sm121_paged_decode_default_cuda_graph_replay_parity(
                 )
             finally:
                 graph.reset()
+
+
+@pytest.mark.parametrize("sm_count", [32, 40, 44, 48])
+@pytest.mark.parametrize("page_size", [64, 128])
+@pytest.mark.parametrize(
+    ("num_q_heads", "num_kv_heads", "batch", "max_q_per_req"),
+    [
+        (32, 2, 1, 16),
+        (32, 2, 2, 16),
+        (32, 2, 4, 16),
+        (32, 2, 1, 8),
+        (16, 1, 1, 16),
+        (16, 1, 2, 16),
+        (16, 1, 4, 16),
+        (16, 1, 1, 8),
+        (24, 4, 1, 16),
+        (32, 4, 1, 16),
+        (16, 2, 1, 16),
+        (16, 2, 2, 16),
+    ],
+)
+def test_sm121_fp8_verify_stage_rows_32_default_and_default_effort_races_stage16(
+    sm_count: int,
+    page_size: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    batch: int,
+    max_q_per_req: int,
+) -> None:
+    dev = DeviceIdentity("nvidia", (12, 1), sm_count, f"NVIDIA GB10 {sm_count}SM")
+    q = _query(
+        kv_dtype="float8_e4m3fn",
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=page_size,
+        max_batch=batch,
+        max_q_per_req=max_q_per_req,
+        window_left=-1,
+        causal=True,
+        sm_count=sm_count,
+    )
+    cfg = _tuning.TUNING.default_config(q, dev)
+    _tuning.validate_config(q, cfg, dev)
+    if cfg.split_kv and cfg.head_splits >= 2:
+        assert (cfg.stage_rows, cfg.num_stages) == (32, 8)
+    else:
+        assert (cfg.stage_rows, cfg.num_stages) == (16, 16)
+
+    def_choices = {c for _, c in _tuning.TUNING.choices(q, dev)}
+    audit_choices = {
+        c for _, c in _tuning.TUNING.choices(replace(q, autotune_effort="audit"), dev)
+    }
+    off_choices = {
+        c for _, c in _tuning.TUNING.choices(replace(q, autotune_effort="off"), dev)
+    }
+    assert off_choices == {cfg}
+    assert cfg in def_choices
+    assert def_choices <= audit_choices
+    assert {c.stage_rows for c in def_choices} == {16, 32}
+    if cfg.stage_rows == 32:
+        # Default effort keeps stage_rows=16, num_stages=16 raced on base head_splits
+        # alongside 1D stage_rows=32 num_stages perturbations.
+        assert any(
+            c.stage_rows == 16
+            and c.num_stages == 16
+            and c.head_splits == cfg.head_splits
+            and c.split_kv == cfg.split_kv
+            for c in def_choices
+        )
+        assert {
+            c.num_stages
+            for c in def_choices
+            if c.stage_rows == 32
+            and c.head_splits == cfg.head_splits
+            and c.split_kv == cfg.split_kv
+            and c.max_splits == cfg.max_splits
+        } == {4, 8, 12}
+
+    # Non-SM121 devices remain on stage_rows=16, num_stages=16.
+    for other in (SM120, SM120_LOW, SM103, None):
+        other_cfg = _tuning.TUNING.default_config(q, other)
+        assert (other_cfg.stage_rows, other_cfg.num_stages) == (16, 16)
+
+
+@pytest.mark.parametrize(
+    (
+        "kv_dtype",
+        "num_q_heads",
+        "num_kv_heads",
+        "head_dim",
+        "page_size",
+        "batch",
+        "max_q_per_req",
+        "window_left",
+        "causal",
+    ),
+    [
+        # group_size * max_q_per_req < 96
+        ("float8_e4m3fn", 32, 2, 128, 128, 1, 4, -1, True),
+        ("float8_e4m3fn", 24, 4, 128, 128, 1, 8, -1, True),
+        ("float8_e4m3fn", 32, 4, 128, 128, 1, 8, -1, True),
+        ("float8_e4m3fn", 16, 2, 128, 128, 1, 8, -1, True),
+        ("float8_e4m3fn", 32, 2, 128, 128, 1, 1, -1, True),
+        # head_splits == 1
+        ("float8_e4m3fn", 32, 8, 128, 128, 1, 16, -1, True),
+        # Windowed SWA verify
+        ("float8_e4m3fn", 32, 2, 128, 128, 1, 16, 2047, True),
+        ("float8_e4m3fn", 16, 1, 128, 128, 1, 16, 2047, True),
+        # Non-causal drafter
+        ("float8_e4m3fn", 32, 8, 128, 128, 1, 16, 2047, False),
+        ("float8_e4m3fn", 16, 4, 128, 128, 2, 16, 2047, False),
+        # Non-FP8 dtypes
+        ("bfloat16", 32, 2, 128, 128, 1, 16, -1, True),
+        ("nvfp4_4o6k", 32, 2, 128, 128, 1, 16, -1, True),
+        # Non-128 head_dim
+        ("float8_e4m3fn", 32, 2, 64, 128, 1, 16, -1, True),
+        ("float8_e4m3fn", 32, 2, 256, 128, 1, 16, -1, True),
+        # Single-split disabled (unsplit)
+        ("float8_e4m3fn", 32, 2, 128, 128, 16, 16, -1, True),
+    ],
+)
+def test_sm121_stage_rows_32_exclusions_stay_stage_rows_16(
+    kv_dtype: str,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    batch: int,
+    max_q_per_req: int,
+    window_left: int,
+    causal: bool,
+) -> None:
+    q = _query(
+        kv_dtype=kv_dtype,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim_qk=head_dim,
+        head_dim_vo=head_dim,
+        page_size=page_size,
+        max_batch=batch,
+        max_q_per_req=max_q_per_req,
+        window_left=window_left,
+        causal=causal,
+        sm_count=48,
+    )
+    cfg = _tuning.TUNING.default_config(q, SM121)
+    assert cfg.stage_rows == 16
+    _tuning.validate_config(q, cfg, SM121)
+
+
+@pytest.mark.parametrize(
+    "extra_kwargs",
+    [
+        {"page_size": 64, "max_q_per_req": 8, "msa_block_sparse": True},
+        {"has_relative_bias": True},
+        {"has_tree_mask": True},
+    ],
+)
+def test_sm121_stage_rows_32_excludes_sparse_bias_and_tree_mask(
+    extra_kwargs: dict[str, object],
+) -> None:
+    kwargs: dict[str, object] = {
+        "kv_dtype": "float8_e4m3fn",
+        "num_q_heads": 32,
+        "num_kv_heads": 2,
+        "head_dim_qk": 128,
+        "head_dim_vo": 128,
+        "page_size": 128,
+        "max_batch": 1,
+        "max_q_per_req": 16,
+        "window_left": -1,
+        "causal": True,
+        "sm_count": 48,
+    }
+    kwargs.update(extra_kwargs)
+    q = _query(**kwargs)
+    cfg = _tuning.TUNING.default_config(q, SM121)
+    assert cfg.stage_rows == 16
+    _tuning.validate_config(q, cfg, SM121)
+
+
+@pytest.mark.parametrize(
+    ("hq", "hkv", "page_size", "batch", "q_per_req", "seq_len"),
+    [
+        (32, 2, 128, 1, 16, 2048),
+        (16, 1, 128, 2, 16, 2048),
+        (32, 2, 64, 1, 16, 1024),
+    ],
+)
+def test_sm121_paged_decode_verify_stage32_default_cuda_graph_parity(
+    hq: int,
+    hkv: int,
+    page_size: int,
+    batch: int,
+    q_per_req: int,
+    seq_len: int,
+) -> None:
+    require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
+    if detect_device(device).identity.compute_capability != (12, 1):
+        pytest.skip("SM121-only verify stage_rows=32 default parity")
+
+    torch.manual_seed(1210 + hq + batch * 7 + page_size)
+    pages_per_req = (seq_len + page_size - 1) // page_size
+    num_pages = batch * pages_per_req + 4
+    total_q = batch * q_per_req
+    q = torch.randn((total_q, hq, 128), device=device, dtype=torch.bfloat16) * 0.25
+    k_raw = torch.randn((num_pages, page_size, hkv, 128), device=device) * 0.5
+    v_raw = torch.randn((num_pages, page_size, hkv, 128), device=device) * 0.5
+    kd = float(k_raw.abs().amax()) / 448.0
+    vd = float(v_raw.abs().amax()) / 448.0
+    k_cache = (k_raw / kd).to(torch.float8_e4m3fn)
+    v_cache = (v_raw / vd).to(torch.float8_e4m3fn)
+    k_descale = torch.tensor([kd], device=device, dtype=torch.float32)
+    v_descale = torch.tensor([vd], device=device, dtype=torch.float32)
+    page_table = (
+        torch.arange(batch * pages_per_req, device=device, dtype=torch.int32)
+        .view(batch, pages_per_req)
+        .contiguous()
+    )
+    cache_seqlens = torch.full((batch,), seq_len, device=device, dtype=torch.int32)
+    cu_seqlens_q = torch.arange(
+        0, total_q + 1, q_per_req, device=device, dtype=torch.int32
+    )
+    out = torch.full(
+        (total_q, hq, 128), float("nan"), device=device, dtype=torch.bfloat16
+    )
+    inputs = dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        attention_sink_bias=None,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    caps = paged_decode.Caps(
+        device=device,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=page_size,
+        max_batch=batch,
+        max_q_per_req=q_per_req,
+        kv_dtype=torch.float8_e4m3fn,
+        window_left=-1,
+        causal=True,
+        has_sinks=False,
+    )
+    decl = paged_decode.plan(caps)
+    binding_holder: dict[str, object] = {}
+
+    def prepare_call(state):
+        scratch = [
+            torch.empty(s.shape, dtype=s.dtype, device=device)
+            for s in decl.scratch_specs()
+        ]
+        binding = state.bind(plan=decl, scratch=scratch, output=out, **inputs)
+        binding_holder["state"] = state
+        binding_holder["binding"] = binding
+        return PreparedCall(run=lambda: state.run(binding), output=out)
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=2
+    ) as session:
+        session.prepare((decl.request(name="pd_sr32", prepare_call=prepare_call),))
+        session.freeze()
+        cfg = decl.selection.config
+        assert cfg.split_kv is True
+        assert cfg.head_splits >= 2
+        assert (cfg.stage_rows, cfg.num_stages) == (32, 8)
+
+        def _ref():
+            ref, _ = paged_attention_reference(
+                q.contiguous(),
+                k_cache,
+                v_cache,
+                page_table,
+                cache_seqlens,
+                cu_seqlens_q,
+                k_descale=k_descale.expand(batch).contiguous(),
+                v_descale=v_descale.expand(batch).contiguous(),
+                causal=True,
+                window_left=-1,
+                attention_sink_bias=None,
+            )
+            return ref
+
+        expected = _ref()
+        st = binding_holder["state"]
+        bd = binding_holder["binding"]
+        with kernel_resolution_guard("SM121 paged_decode stage32 verify replay"):
+            out.fill_(float("nan"))
+            st.run(bd)
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(out).all()
+            torch.testing.assert_close(
+                out.float(), expected.float(), rtol=2e-2, atol=3e-2
+            )
+
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    st.run(bd)
+                q.neg_()
+                expected_neg = _ref()
+                out.fill_(float("nan"))
+                allocated = torch.cuda.memory_allocated(device)
+                graph.replay()
+                torch.cuda.synchronize(device)
+                assert torch.cuda.memory_allocated(device) == allocated
+                assert torch.isfinite(out).all()
+                torch.testing.assert_close(
+                    out.float(), expected_neg.float(), rtol=2e-2, atol=3e-2
+                )
+            finally:
+                graph.reset()
