@@ -170,6 +170,50 @@ def test_paged_compile_and_materialize_scope_cuda_device(
                 )
         assert stack == [ambient]
 
+    # Non-CUDA and string CUDA plan devices are validated fail-closed in materialize.
+    cpu_caps = B12XPagedAttentionScratchCaps(
+        device="cpu",
+        mode="decode",
+        dtype=torch.bfloat16,
+        kv_dtype=torch.bfloat16,
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=64,
+        max_batch=2,
+        max_total_q=2,
+        max_page_table_width=4,
+        max_work_items=4,
+        max_partial_rows=4,
+        num_cache_pages=8,
+    )
+    cpu_plan = paged_prep.plan(cpu_caps, invocation=inv)
+    with pytest.raises(ValueError, match="paged attention requires a CUDA plan device"):
+        cpu_plan._materialize(selection, DetectedDevice(target, _SM120))
+
+    str_caps = B12XPagedAttentionScratchCaps(
+        device=f"cuda:{target}",
+        mode="decode",
+        dtype=torch.bfloat16,
+        kv_dtype=torch.bfloat16,
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=64,
+        max_batch=2,
+        max_total_q=2,
+        max_page_table_width=4,
+        max_work_items=4,
+        max_partial_rows=4,
+        num_cache_pages=8,
+    )
+    str_plan = paged_prep.plan(str_caps, invocation=inv)
+    with pytest.raises(ValueError, match="does not match plan device"):
+        str_plan._materialize(selection, DetectedDevice(1 - target, _SM120))
+    assert stack == [ambient]
+
 
 @pytest.mark.parametrize(("ambient", "target"), [(0, 1), (1, 0)])
 def test_strided_sparse_mla_compile_and_materialize_scope_cuda_device(

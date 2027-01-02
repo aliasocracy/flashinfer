@@ -760,15 +760,16 @@ def plan(
         if ordinal is None:
             raise RuntimeError("paged attention requires a CUDA device")
         ordinal = _validate_cuda_ordinal(ordinal)
-        if (
-            isinstance(caps.device, torch.device)
-            and caps.device.type == "cuda"
-            and caps.device.index is not None
-            and ordinal != caps.device.index
-        ):
-            raise ValueError(
-                f"paged attention CUDA ordinal {ordinal} does not match plan device {caps.device}"
-            )
+        if caps.device is not None:
+            plan_device = torch.device(caps.device)
+            if plan_device.type != "cuda":
+                raise ValueError(
+                    f"paged attention requires a CUDA plan device, got {plan_device}"
+                )
+            if plan_device.index is not None and ordinal != plan_device.index:
+                raise ValueError(
+                    f"paged attention CUDA ordinal {ordinal} does not match plan device {plan_device}"
+                )
         with cuda_device_context(ordinal):
             programs = compile_paged(
                 payload,
