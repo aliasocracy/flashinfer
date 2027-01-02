@@ -21,7 +21,7 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.intrinsics.reduction import warp_reduce
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 
 from ._cute_kernels import _add, _fake_pointer, _numeric_type, _pointer
 
@@ -480,8 +480,39 @@ class _Commit:
                 _st_global_cs_f32(dst_lane_addr + Int64(j * 32), s[j])
 
 
-def compile_recovery(query, config):
+def _validate_recovery_cuda_device(
+    device: torch.device | int | None,
+) -> torch.device | int | None:
+    if device is None:
+        return None
+    if isinstance(device, bool):
+        raise ValueError(f"invalid GDN recovery CUDA device {device!r}")
+    if isinstance(device, int):
+        if device < 0:
+            raise ValueError(f"invalid GDN recovery CUDA device {device!r}")
+        return device
+    if isinstance(device, torch.device) and device.type == "cuda":
+        return device
+    raise ValueError(f"invalid GDN recovery CUDA device {device!r}")
+
+
+def _require_recovery_tensor_devices(tensors) -> torch.device:
+    if not tensors:
+        raise ValueError("GDN recovery requires non-empty CUDA tensor operands")
+    target = tensors[0].device
+    if not isinstance(target, torch.device) or target.type != "cuda":
+        raise ValueError(f"GDN recovery requires CUDA tensor operands, got {target!r}")
+    for tensor in tensors[1:]:
+        if tensor.device != target:
+            raise ValueError(
+                f"GDN recovery tensor device {tensor.device} differs from {target}"
+            )
+    return target
+
+
+def compile_recovery(query, config, *, device: torch.device | int | None = None):
     """Prepare both executables without live pool pointers or sequence lengths."""
+    scoped_device = _validate_recovery_cuda_device(device)
     a_type = _numeric_type(getattr(torch, query.a_log_dtype))
     bias_type = _numeric_type(getattr(torch, query.dt_bias_dtype))
     index_type = _numeric_type(getattr(torch, query.state_indices_dtype))
@@ -512,36 +543,37 @@ def compile_recovery(query, config):
         Float32,
         BFloat16,
     )
-    verifier = b12x_compile(
-        _Verify(query, config.recurrent_block_v),
-        *(_fake_pointer(t) for t in vtypes),
-        Int64(1),
-        Int64(1),
-        Int64(1),
-        Int64(1),
-        Int64(1),
-        Int64(1),
-        Int32(1),
-        Float32(1.0),
-        Float32(-5.0),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "sequence.gdn_decode.kda_verify_records", 4, key
-        ),
-    )
     ctypes = (Int64,) * 6 + (a_type, bias_type, index_type) + (Int32,) * 4
-    commit = b12x_compile(
-        _Commit(query, config.recurrent_block_v),
-        *(_fake_pointer(t) for t in ctypes),
-        Int64(1),
-        Int32(1),
-        Int32(1),
-        Float32(-5.0),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "sequence.gdn_decode.kda_commit_records", 2, key
-        ),
-    )
+    with cuda_device_context(scoped_device):
+        verifier = b12x_compile(
+            _Verify(query, config.recurrent_block_v),
+            *(_fake_pointer(t) for t in vtypes),
+            Int64(1),
+            Int64(1),
+            Int64(1),
+            Int64(1),
+            Int64(1),
+            Int64(1),
+            Int32(1),
+            Float32(1.0),
+            Float32(-5.0),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "sequence.gdn_decode.kda_verify_records", 4, key
+            ),
+        )
+        commit = b12x_compile(
+            _Commit(query, config.recurrent_block_v),
+            *(_fake_pointer(t) for t in ctypes),
+            Int64(1),
+            Int32(1),
+            Int32(1),
+            Float32(-5.0),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "sequence.gdn_decode.kda_commit_records", 2, key
+            ),
+        )
 
     def verify(binding, *, scale, lower_bound):
         tensors = (
@@ -558,29 +590,36 @@ def compile_recovery(query, config):
             binding.correction_cache,
             binding.kg_cache,
         )
-        verifier(
-            *(_pointer(x, t) for x, t in zip(tensors, vtypes, strict=False)),
-            binding.state_indices.stride(0),
-            binding.recurrent_state.stride(0),
-            binding.correction_cache.stride(0),
-            binding.kg_cache.stride(0),
-            binding.raw_beta.stride(0),
-            binding.raw_beta.stride(1),
-            binding.state_indices.shape[0],
-            scale,
-            lower_bound,
-            current_cuda_stream(),
-        )
+        target_device = _require_recovery_tensor_devices(tensors)
+        with cuda_device_context(target_device):
+            verifier(
+                *(_pointer(x, t) for x, t in zip(tensors, vtypes, strict=False)),
+                binding.state_indices.stride(0),
+                binding.recurrent_state.stride(0),
+                binding.correction_cache.stride(0),
+                binding.kg_cache.stride(0),
+                binding.raw_beta.stride(0),
+                binding.raw_beta.stride(1),
+                binding.state_indices.shape[0],
+                scale,
+                lower_bound,
+                current_cuda_stream(),
+            )
 
     def recover(binding, *, lower_bound):
-        commit(
-            *(_pointer(x, t) for x, t in zip(binding.tensors, ctypes, strict=False)),
-            binding.tensors[8].stride(0),
-            binding.batch,
-            binding.layers,
-            lower_bound,
-            current_cuda_stream(),
-        )
+        target_device = _require_recovery_tensor_devices(binding.tensors)
+        with cuda_device_context(target_device):
+            commit(
+                *(
+                    _pointer(x, t)
+                    for x, t in zip(binding.tensors, ctypes, strict=False)
+                ),
+                binding.tensors[8].stride(0),
+                binding.batch,
+                binding.layers,
+                lower_bound,
+                current_cuda_stream(),
+            )
 
     attach_programs(verify, verifier)
     attach_programs(recover, commit)

@@ -46,7 +46,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x._lib.utils.dsmem import (
     _is_offline_compile_worker,
     device_cluster_launch_supported,
@@ -2393,6 +2397,12 @@ class FusedVerifyBinding:
             self._invoke(args, scale, lower_bound, eps)
 
 
+def _validate_cuda_ordinal(ordinal: object) -> int:
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(f"invalid fused verify CUDA ordinal {ordinal!r}")
+    return ordinal
+
+
 def _fused_verify_context_key(
     query_payload,
     cq_payload,
@@ -2422,9 +2432,9 @@ def _fused_verify_context_key(
         rows_per_thread,
         use_pdl,
     )
+    ordinal = _validate_cuda_ordinal(device_ordinal)
     if decay_mode != "scalar_gdn":
         return ()
-    ordinal = int(device_ordinal)
     eff_cluster_supported = (
         _parallel_scalar_gdn_cluster_supported(ordinal)
         if cluster_supported is None
@@ -2458,6 +2468,7 @@ def _compile_fused_verify(
     from b12x.sequence.gdn_decode._tuning import GdnQuery
     from b12x.sequence.short_conv._tuning import ShortConvQuery
 
+    ordinal = _validate_cuda_ordinal(device_ordinal)
     query = GdnQuery(**dict(query_payload))
     cq = ShortConvQuery(**dict(cq_payload))
     weight_torch = getattr(torch, weight_dtype_name)
@@ -2554,7 +2565,7 @@ def _compile_fused_verify(
                 query.dt_bias_dtype,
                 query.state_indices_dtype,
             )
-            with torch.cuda.device(int(device_ordinal)):
+            with cuda_device_context(ordinal):
                 qk_kernel = _ScalarGdnQkConvNormPdl(
                     query,
                     cq,
@@ -2634,7 +2645,7 @@ def _compile_fused_verify(
             query.dt_bias_dtype,
             query.state_indices_dtype,
         )
-        with torch.cuda.device(int(device_ordinal)):
+        with cuda_device_context(ordinal):
             kernel = _ScalarGdnFusedVerify(
                 query,
                 cq,
@@ -2698,7 +2709,7 @@ def _compile_fused_verify(
         query.state_indices_dtype,
         strides,
     )
-    with torch.cuda.device(int(device_ordinal)):
+    with cuda_device_context(ordinal):
         kernel = _FusedVerify(
             query,
             cq,
@@ -2935,22 +2946,36 @@ def plan_kda_fused_verify(
         return MemoryRequirements()
 
     def materialize(selection, detected_device):
+        ordinal = getattr(detected_device, "ordinal", None)
+        if ordinal is None:
+            raise RuntimeError("fused verify requires a CUDA device")
+        ordinal = _validate_cuda_ordinal(ordinal)
+        if (
+            isinstance(device, torch.device)
+            and device.type == "cuda"
+            and device.index is not None
+            and ordinal != device.index
+        ):
+            raise ValueError(
+                f"fused verify CUDA ordinal {ordinal} does not match plan device {device}"
+            )
         config = getattr(selection, "config", None)
-        launch = _compile_fused_verify(
-            query_dict,
-            cq_dict,
-            block_v,
-            conv_strides,
-            weight_dtype_name,
-            norm_dtype_name,
-            detected_device.ordinal,
-            decay_mode=decay_mode,
-            round_normalized=bool(round_normalized),
-            record_width=eff_record_width,
-            cluster_supported=_resolve_cluster_supported(detected_device),
-            **_config_kwargs(config),
-        )
-        load_programs(launch)
+        with cuda_device_context(ordinal):
+            launch = _compile_fused_verify(
+                query_dict,
+                cq_dict,
+                block_v,
+                conv_strides,
+                weight_dtype_name,
+                norm_dtype_name,
+                ordinal,
+                decay_mode=decay_mode,
+                round_normalized=bool(round_normalized),
+                record_width=eff_record_width,
+                cluster_supported=_resolve_cluster_supported(detected_device),
+                **_config_kwargs(config),
+            )
+            load_programs(launch)
         effective_config: KdaFusedVerifyConfig | None = None
         if isinstance(config, KdaFusedVerifyConfig):
             if (
@@ -2964,10 +2989,7 @@ def plan_kda_fused_verify(
                     if eff_block_v != config.block_v
                     else config.rows_per_thread
                 )
-                eff_pdl = (
-                    bool(config.use_pdl)
-                    and get_sm_version(detected_device.ordinal) >= 90
-                )
+                eff_pdl = bool(config.use_pdl) and get_sm_version(ordinal) >= 90
                 effective_config = KdaFusedVerifyConfig(
                     block_v=eff_block_v,
                     rows_per_thread=eff_rpt,
@@ -2978,7 +3000,7 @@ def plan_kda_fused_verify(
         state = _PreparedKdaFusedVerifyState(
             query=fused_query,
             launch=launch,
-            device=torch.device("cuda", detected_device.ordinal),
+            device=torch.device("cuda", ordinal),
             config=effective_config,
         )
         return attach_programs(state, launch)

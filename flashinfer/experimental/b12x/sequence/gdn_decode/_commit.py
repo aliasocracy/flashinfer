@@ -8,6 +8,7 @@ import torch
 from b12x._lib.scratch import scratch_tensor
 from b12x.preparation.types import require_prepared
 from ._impl import _require_tensor
+from ._preparation import _cuda_device_context
 
 
 @dataclass(frozen=True)
@@ -162,4 +163,23 @@ def run_kda_commit(binding: KdaCommitBinding, *, lower_bound: float = -5.0) -> N
     if not math.isfinite(lower_bound) or lower_bound >= 0:
         raise ValueError("KDA lower bound must be finite and negative")
     state = require_prepared(binding.plan, "attention.gdn")
-    state.commit(binding, lower_bound=lower_bound)
+    if state.commit is None:
+        raise ValueError("commit requires a speculative-state recovery plan")
+    target_device = state.layout.caps.device
+    if not isinstance(target_device, torch.device) or target_device.type != "cuda":
+        raise ValueError(
+            f"KDA commit requires a CUDA target device, got {target_device!r}"
+        )
+    if not binding.tensors:
+        raise ValueError("KDA commit requires non-empty bound tensors")
+    if binding.scratch is not None and binding.scratch.device != target_device:
+        raise ValueError(
+            f"KDA commit scratch device {binding.scratch.device} differs from the prepared {target_device}"
+        )
+    for tensor in binding.tensors:
+        if tensor.device != target_device:
+            raise ValueError(
+                f"KDA commit tensor device {tensor.device} differs from the prepared {target_device}"
+            )
+    with _cuda_device_context(target_device):
+        state.commit(binding, lower_bound=lower_bound)

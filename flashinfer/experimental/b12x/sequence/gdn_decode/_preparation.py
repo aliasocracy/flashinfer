@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import math
 from dataclasses import dataclass, field
 
@@ -233,10 +234,27 @@ def _compile_query_payload(query: GdnQuery) -> FrozenMapping:
     return FrozenMapping(payload)
 
 
+def _cuda_device_context(device: torch.device | int | None):
+    if device is None or isinstance(device, bool) or not torch.cuda.is_available():
+        return nullcontext()
+    if isinstance(device, int):
+        return torch.cuda.device(device) if device >= 0 else nullcontext()
+    if isinstance(device, torch.device) and device.type == "cuda":
+        return torch.cuda.device(device)
+    return nullcontext()
+
+
+def _validate_cuda_ordinal(ordinal: object) -> int:
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(f"invalid GDN decode CUDA ordinal {ordinal!r}")
+    return ordinal
+
+
 def _gdn_decode_pdl_context_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
     from ._cute_kernels import _pdl_enabled
 
+    ordinal = _validate_cuda_ordinal(ordinal)
     return _pdl_enabled(ordinal)
 
 
@@ -245,6 +263,7 @@ def compile_decode(query_payload, config_payload, ordinal):
     from . import _kernels as kernels
     from ._cute_kernels import _pdl_enabled
 
+    ordinal = _validate_cuda_ordinal(ordinal)
     query = GdnQuery(**dict(query_payload))
     config = GdnConfig.from_config(config_payload)
     layout = _scratch_layout(_caps(query, ordinal), config=config)
@@ -252,12 +271,12 @@ def compile_decode(query_payload, config_payload, ordinal):
     caps = layout.caps
     kda = caps.is_kda
     use_pdl = _pdl_enabled(ordinal)
-    with torch.cuda.device(ordinal):
+    with _cuda_device_context(ordinal):
         commit = None
         if query.recover_speculative_state:
             from ._recovery import compile_recovery
 
-            recurrent, commit = compile_recovery(query, config)
+            recurrent, commit = compile_recovery(query, config, device=ordinal)
         elif kda:
             n, columns = b.state_indices.shape
             recurrent = kernels._packed_sequential_kda_decode_kernel.warmup(
@@ -473,6 +492,29 @@ class _GdnState:
                     f"KDA compile-time strides {strides} differ from the prepared {q.kda_strides}"
                 )
 
+    def _target_cuda_device(self) -> torch.device:
+        target_device = self.layout.caps.device
+        if not isinstance(target_device, torch.device) or target_device.type != "cuda":
+            raise ValueError(
+                f"GDN decode requires a CUDA target device, got {target_device!r}"
+            )
+        return target_device
+
+    def _check_recovery_devices(self, binding, target_device: torch.device) -> None:
+        for name, tensor in zip(_OPERANDS, _binding_tensors(binding), strict=True):
+            if tensor.device != target_device:
+                raise ValueError(
+                    f"GDN {name} device {tensor.device} differs from the prepared {target_device}"
+                )
+        for name in ("correction_cache", "kg_cache"):
+            tensor = getattr(binding, name, None)
+            if tensor is None:
+                raise ValueError(f"GDN recovery requires {name}")
+            if tensor.device != target_device:
+                raise ValueError(
+                    f"GDN {name} device {tensor.device} differs from the prepared {target_device}"
+                )
+
     def run(
         self, binding, *, eps=1e-6, scale=None, lower_bound=-5.0, apply_output_norm=True
     ):
@@ -484,15 +526,18 @@ class _GdnState:
         if self._kda and (not math.isfinite(lower_bound) or lower_bound >= 0):
             raise ValueError("KDA lower bound must be finite and negative")
         if self.query.recover_speculative_state:
-            self.recurrent(binding, scale=scale, lower_bound=float(lower_bound))
-            if apply_output_norm:
-                self._run_norm(
-                    binding.output,
-                    binding.z,
-                    binding.norm_weight,
-                    binding.num_tokens,
-                    eps,
-                )
+            target_device = self._target_cuda_device()
+            self._check_recovery_devices(binding, target_device)
+            with _cuda_device_context(target_device):
+                self.recurrent(binding, scale=scale, lower_bound=float(lower_bound))
+                if apply_output_norm:
+                    self._run_norm(
+                        binding.output,
+                        binding.z,
+                        binding.norm_weight,
+                        binding.num_tokens,
+                        eps,
+                    )
             return binding.output
         self.run_tensors(
             *_binding_tensors(binding),
@@ -525,6 +570,7 @@ class _GdnState:
     ):
         if self.query.recover_speculative_state:
             raise ValueError("KDA recovery requires a binding with record buffers")
+        target_device = self._target_cuda_device()
         self._check(
             (
                 mixed_qkv,
@@ -547,54 +593,55 @@ class _GdnState:
         n, columns = map(int, state_indices.shape)
         stride_r, stride_c = state_indices.stride()
         kda = self._kda
-        if kda:
-            self.recurrent[(self._value_tiles, q.value_heads, n)](
-                mixed_qkv,
-                a,
-                b,
-                A_log,
-                dt_bias,
-                recurrent_state,
-                query_start_loc,
-                num_accepted_tokens,
-                state_indices,
-                num_seqs,
-                output,
-                float(scale),
-                float(lower_bound),
-                n,
-                columns,
-                *q.kda_strides[:9],
-                stride_r,
-                stride_c,
-                *q.kda_strides[9:],
-                q.key_heads,
-                q.value_heads,
-                128,
-                128,
-                q.state_index_columns,
-                layout.recurrent_block_v,
-                q.qk_l2norm,
-                self._has_null,
-                self._null,
-                self._evict_state,
-            )
-        else:
-            self.recurrent(
-                mixed_qkv,
-                a,
-                b,
-                A_log,
-                dt_bias,
-                recurrent_state,
-                query_start_loc,
-                num_accepted_tokens,
-                state_indices,
-                num_seqs,
-                output,
-                float(scale),
-            )
-        self._run_norm(output, z, norm_weight, num_tokens, eps)
+        with _cuda_device_context(target_device):
+            if kda:
+                self.recurrent[(self._value_tiles, q.value_heads, n)](
+                    mixed_qkv,
+                    a,
+                    b,
+                    A_log,
+                    dt_bias,
+                    recurrent_state,
+                    query_start_loc,
+                    num_accepted_tokens,
+                    state_indices,
+                    num_seqs,
+                    output,
+                    float(scale),
+                    float(lower_bound),
+                    n,
+                    columns,
+                    *q.kda_strides[:9],
+                    stride_r,
+                    stride_c,
+                    *q.kda_strides[9:],
+                    q.key_heads,
+                    q.value_heads,
+                    128,
+                    128,
+                    q.state_index_columns,
+                    layout.recurrent_block_v,
+                    q.qk_l2norm,
+                    self._has_null,
+                    self._null,
+                    self._evict_state,
+                )
+            else:
+                self.recurrent(
+                    mixed_qkv,
+                    a,
+                    b,
+                    A_log,
+                    dt_bias,
+                    recurrent_state,
+                    query_start_loc,
+                    num_accepted_tokens,
+                    state_indices,
+                    num_seqs,
+                    output,
+                    float(scale),
+                )
+            self._run_norm(output, z, norm_weight, num_tokens, eps)
 
     def _run_norm(self, output, z, norm_weight, num_tokens, eps):
         if self.norm_is_cute:
@@ -650,13 +697,22 @@ def plan(
         )
 
     def materialize(selection, device):
+        ordinal = getattr(device, "ordinal", None)
+        if ordinal is None:
+            raise RuntimeError("GDN decode requires a CUDA device")
+        ordinal = _validate_cuda_ordinal(ordinal)
+        if caps.device.index is not None and ordinal != caps.device.index:
+            raise ValueError(
+                f"GDN decode CUDA ordinal {ordinal} does not match plan device {caps.device}"
+            )
         config = selection.config
-        programs = compile_decode(
-            compile_payload,
-            FrozenMapping(TUNING.encode_config(config)),
-            device.ordinal,
-        )
-        load_programs(programs)
+        with _cuda_device_context(ordinal):
+            programs = compile_decode(
+                compile_payload,
+                FrozenMapping(TUNING.encode_config(config)),
+                ordinal,
+            )
+            load_programs(programs)
         return _GdnState(query, _scratch_layout(caps, config=config), **programs)
 
     return Plan(
