@@ -12,6 +12,11 @@ from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from ..tensors import (
+    cuda_device_context,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
+)
 
 
 __b12x_source_dependencies__ = (
@@ -141,8 +146,17 @@ def _metadata_binding(layout, query):
     return binding
 
 
-@program_cache(scope="preparation")
+def _delta_prefill_ordinal_context_key(
+    component, query_payload, config_payload, ordinal
+):
+    del component, query_payload, config_payload
+    validate_cuda_ordinal(ordinal, owner="delta prefill")
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_delta_prefill_ordinal_context_key)
 def compile_prefill(component, query_payload, config_payload, ordinal):
+    ordinal = validate_cuda_ordinal(ordinal, owner="delta prefill")
     impl, tuning = _modules(component)
     query_type = (
         tuning.GdnPrefillQuery if component == "gdn_prefill" else tuning.KdaPrefillQuery
@@ -152,7 +166,7 @@ def compile_prefill(component, query_payload, config_payload, ordinal):
     caps = _caps_from_query(impl, query, ordinal, is_gdn=component == "gdn_prefill")
     layout = impl._materialize_layout(caps, config)
     metadata = _metadata_binding(layout, query)
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         if caps.is_gdn and caps.intermediate_dtype == torch.float32:
             from ...gdn_prefill._recurrent import compile_binding
         elif metadata.parallel is not None:
@@ -274,21 +288,24 @@ def make_plan(caps, impl, tuning, *, invocation, override):
         )
 
     def materialize(selection, device):
-        native_layout = impl._materialize_layout(caps, selection.config)
-        programs = compile_prefill(
-            component,
-            replace(query, autotune_effort="default").to_dict(),
-            _compile_config_payload(component, query, selection.config, tuning),
-            device.ordinal,
+        ordinal = validate_materialize_ordinal(
+            device, caps.device, owner="delta prefill"
         )
-        load_programs(programs)
+        native_layout = impl._materialize_layout(caps, selection.config)
         parallel = getattr(native_layout, "parallel", None) is not None
         fp32_recurrent = caps.is_gdn and caps.intermediate_dtype == torch.float32
         resources = None
-        if not parallel and not fp32_recurrent:
-            from ._cute_kernels import _side_resources
+        with cuda_device_context(ordinal):
+            programs = compile_prefill(
+                component,
+                replace(query, autotune_effort="default").to_dict(),
+                _compile_config_payload(component, query, selection.config, tuning),
+                ordinal,
+            )
+            load_programs(programs)
+            if not parallel and not fp32_recurrent:
+                from ._cute_kernels import _side_resources
 
-            with torch.cuda.device(caps.device):
                 resources = _side_resources(caps.device, native_layout.max_windows)
         return _PrefillState(
             query,

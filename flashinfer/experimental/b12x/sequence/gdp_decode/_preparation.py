@@ -10,6 +10,11 @@ from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from .._shared.tensors import (
+    cuda_device_context,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
+)
 
 from ._impl import (
     Binding,
@@ -86,8 +91,15 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> GdpDecodeQuery:
     )
 
 
-@program_cache(scope="preparation")
+def _gdp_decode_ordinal_context_key(query_payload, config_payload, ordinal: int):
+    del query_payload, config_payload
+    validate_cuda_ordinal(ordinal, owner="GDP decode")
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_gdp_decode_ordinal_context_key)
 def compile_decode(query_payload, config_payload, ordinal: int):
+    ordinal = validate_cuda_ordinal(ordinal, owner="GDP decode")
     payload = dict(query_payload)
     payload.setdefault("autotune_effort", "default")
     query = GdpDecodeQuery(**payload)
@@ -96,7 +108,7 @@ def compile_decode(query_payload, config_payload, ordinal: int):
     TUNING.validate_config(query, config, None)
     from ._cute_kernels import compile_decode_kernels
 
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         return compile_decode_kernels(query, config, ordinal)
 
 
@@ -242,13 +254,15 @@ def plan(
         )
 
     def materialize(selection, device):
+        ordinal = validate_materialize_ordinal(device, caps.device, owner="GDP decode")
         config = selection.config
-        programs = compile_decode(
-            compile_payload,
-            FrozenMapping(TUNING.encode_config(config)),
-            device.ordinal,
-        )
-        load_programs(programs)
+        with cuda_device_context(ordinal):
+            programs = compile_decode(
+                compile_payload,
+                FrozenMapping(TUNING.encode_config(config)),
+                ordinal,
+            )
+            load_programs(programs)
         return _GdpDecodeState(query, _scratch_layout(caps, config=config), **programs)
 
     return Plan(

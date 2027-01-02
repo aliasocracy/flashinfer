@@ -2,7 +2,44 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
+
+
+def cuda_device_context(device: torch.device | int | None):
+    if device is None or isinstance(device, bool) or not torch.cuda.is_available():
+        return nullcontext()
+    if isinstance(device, int):
+        return torch.cuda.device(device) if device >= 0 else nullcontext()
+    if isinstance(device, torch.device) and device.type == "cuda":
+        return torch.cuda.device(device)
+    return nullcontext()
+
+
+def validate_cuda_ordinal(ordinal: object, *, owner: str) -> int:
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(f"invalid {owner} CUDA ordinal {ordinal!r}")
+    return ordinal
+
+
+def validate_materialize_ordinal(
+    device: object, plan_device: torch.device | None, *, owner: str
+) -> int:
+    ordinal = getattr(device, "ordinal", None)
+    if ordinal is None:
+        raise RuntimeError(f"{owner} requires a CUDA device")
+    ordinal = validate_cuda_ordinal(ordinal, owner=owner)
+    if (
+        isinstance(plan_device, torch.device)
+        and plan_device.type == "cuda"
+        and plan_device.index is not None
+        and ordinal != plan_device.index
+    ):
+        raise ValueError(
+            f"{owner} CUDA ordinal {ordinal} does not match plan device {plan_device}"
+        )
+    return ordinal
 
 
 def canonical_device(device: torch.device | str) -> torch.device:
@@ -128,9 +165,12 @@ def overlaps(left: torch.Tensor, right: torch.Tensor) -> bool:
 __all__ = [
     "byte_interval",
     "canonical_device",
+    "cuda_device_context",
     "overlaps",
     "positive",
     "require_paged_recurrent_state",
     "require_row_contiguous",
     "require_tensor",
+    "validate_cuda_ordinal",
+    "validate_materialize_ordinal",
 ]

@@ -13,6 +13,11 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from .._shared.tensors import (
+    cuda_device_context,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
+)
 from ._contracts import LayerCaps, _bind_layer, _materialize_layout
 from ._tuning import OPERANDS, PleConfig, PleQuery, TUNING
 
@@ -83,10 +88,17 @@ def _compile_query_payload(query: PleQuery) -> FrozenMapping:
     return FrozenMapping(payload)
 
 
-@program_cache(scope="preparation")
+def _ple_ordinal_context_key(query_payload, config_payload, ordinal):
+    del query_payload, config_payload
+    validate_cuda_ordinal(ordinal, owner="PLE layer")
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_ple_ordinal_context_key)
 def compile_layer(query_payload, config_payload, ordinal):
     from . import _kernels as kernels
 
+    ordinal = validate_cuda_ordinal(ordinal, owner="PLE layer")
     query = PleQuery(**dict(query_payload))
     TUNING.validate_config(
         query, PleConfig.from_config(FrozenMapping(config_payload)), None
@@ -120,7 +132,7 @@ def compile_layer(query_payload, config_payload, ordinal):
         num_warps=4,
         grid=(n, channel_grid),
     )
-    with torch.cuda.device(ordinal):
+    with cuda_device_context(ordinal):
         return (
             kernels._request_ids_kernel.warmup(
                 p["query_start_loc"],
@@ -455,10 +467,12 @@ def make_plan(caps: LayerCaps, *, invocation, override):
         )
 
     def materialize(selection, device):
-        programs = compile_layer(
-            compile_payload, FrozenMapping(selection.config.to_dict()), device.ordinal
-        )
-        load_programs(programs)
+        ordinal = validate_materialize_ordinal(device, caps.device, owner="PLE layer")
+        with cuda_device_context(ordinal):
+            programs = compile_layer(
+                compile_payload, FrozenMapping(selection.config.to_dict()), ordinal
+            )
+            load_programs(programs)
         return _PleState(
             query,
             _materialize_layout(caps, selection.config),
