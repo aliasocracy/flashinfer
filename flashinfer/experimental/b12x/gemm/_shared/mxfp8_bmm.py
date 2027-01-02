@@ -44,6 +44,7 @@ avoids either public operation reaching through the other's private package.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import IntEnum
 from collections.abc import Iterable
@@ -78,8 +79,13 @@ from b12x._lib.intrinsics.memory import (
     st_shared_u16,
     st_shared_v4_u32,
 )
+from b12x.preparation._tracing import is_fake_or_meta_tensor
 from b12x.preparation.types import plan_from_handle, require_prepared
-from b12x._lib.utils.device import current_cuda_stream, record_stream_tensors
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    record_stream_tensors,
+)
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import register_program_cache
@@ -2329,6 +2335,23 @@ def _resolve_schedule_prefill_config(
     )
 
 
+def _is_tracing_or_fake(*tensors: torch.Tensor | None) -> bool:
+    if torch.compiler.is_compiling():
+        return True
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+    if get_proxy_mode() is not None:
+        return True
+    return any(t is not None and is_fake_or_meta_tensor(t) for t in tensors)
+
+
+def _cuda_device_scope(device: torch.device, *tensors: torch.Tensor | None):
+    """Enter ``cuda_device_context(device)`` for concrete CUDA operands outside tracing."""
+    if device.type != "cuda" or _is_tracing_or_fake(*tensors):
+        return nullcontext()
+    return cuda_device_context(device)
+
+
 def _compile(
     *,
     b_major: _BMajor,
@@ -2370,86 +2393,87 @@ def _compile(
     if cached is not None:
         return cached
 
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "BMM MXFP8 compile miss during CUDA-graph capture for "
-            f"b_major={b_major.name.lower()}, B={groups}, M={m}, N={n}, K={k}. "
-            "Precompile every graph-visible M with prewarm(..., m_values=...) "
-            "before capture."
-        )
+    with _cuda_device_scope(device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "BMM MXFP8 compile miss during CUDA-graph capture for "
+                f"b_major={b_major.name.lower()}, B={groups}, M={m}, N={n}, K={k}. "
+                "Precompile every graph-visible M with prewarm(..., m_values=...) "
+                "before capture."
+            )
 
-    if prefill_cfg is not None:
-        kernel: _Mxfp8Kernel | _Mxfp8PrefillKernel = _Mxfp8PrefillKernel(
-            b_major=b_major,
-            groups=groups,
-            m=m,
-            n=n,
-            k=k,
-            tile_m=tile_m,
-            tile_n=tile_n,
-            tile_k=tile_k,
-            stages=stages,
-            m_warps=m_warps,
-        )
-    else:
-        kernel = _Mxfp8Kernel(
-            b_major=b_major,
-            groups=groups,
-            m=m,
-            n=n,
-            k=k,
-            tile_n=tile_n,
-            tile_k=tile_k,
-            stages=stages,
-        )
+        if prefill_cfg is not None:
+            kernel: _Mxfp8Kernel | _Mxfp8PrefillKernel = _Mxfp8PrefillKernel(
+                b_major=b_major,
+                groups=groups,
+                m=m,
+                n=n,
+                k=k,
+                tile_m=tile_m,
+                tile_n=tile_n,
+                tile_k=tile_k,
+                stages=stages,
+                m_warps=m_warps,
+            )
+        else:
+            kernel = _Mxfp8Kernel(
+                b_major=b_major,
+                groups=groups,
+                m=m,
+                n=n,
+                k=k,
+                tile_n=tile_n,
+                tile_k=tile_k,
+                stages=stages,
+            )
 
-    def dummy(dt, align=16):
-        return make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=align)
+        def dummy(dt, align=16):
+            return make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=align)
 
-    # b12x_compile guards frozen resolution on true cache misses itself
-    # (memory/disk hits bypass the freeze -- warm boots stay legal).
-    # Pointer alignment is part of the compiled signature.  A and B values
-    # feed 16-byte cp.async loads; scales need 4-byte alignment for B-major N
-    # and C needs 4-byte alignment for paired BF16 stores.
-    compiled = b12x_compile(
-        kernel,
-        dummy(cutlass.BFloat16),
-        dummy(cutlass.Uint8),
-        dummy(cutlass.Uint8, align=4),
-        dummy(cutlass.BFloat16, align=4),
-        Int64(kernel.gemm_k),
-        Int64(kernel.gemm_k),
-        Int64(kernel.physical_cols),
-        Int64(kernel.physical_cols),
-        Int64(kernel.scale_cols),
-        Int64(kernel.scale_cols),
-        Int64(kernel.gemm_n),
-        Int64(kernel.gemm_n),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_facts(
-            _KERNEL_ID,
-            _KERNEL_VERSION,
-            ("variant", variant),
-            ("a_dtype", "bfloat16"),
-            ("b_dtype", "float8_e4m3fn"),
-            ("sf_dtype", "float8_e8m0fnu"),
-            ("c_dtype", "bfloat16"),
-            ("sf_vec_size", 32),
-            ("b_major", b_major.name.lower()),
-            ("sf_axis", b_major.name.lower()),
-            ("groups", int(groups)),
-            ("m", int(m)),
-            ("n", int(n)),
-            ("k", int(k)),
-            ("tile_m", int(tile_m)),
-            ("tile_n", int(tile_n)),
-            ("tile_k", int(tile_k)),
-            ("stages", int(stages)),
-            ("m_warps", int(m_warps)),
-            ("cta_threads", int(cta_threads)),
-            ("grid_x", int(kernel.grid_x)),
-        ),
-    )
+        # b12x_compile guards frozen resolution on true cache misses itself
+        # (memory/disk hits bypass the freeze -- warm boots stay legal).
+        # Pointer alignment is part of the compiled signature.  A and B values
+        # feed 16-byte cp.async loads; scales need 4-byte alignment for B-major N
+        # and C needs 4-byte alignment for paired BF16 stores.
+        compiled = b12x_compile(
+            kernel,
+            dummy(cutlass.BFloat16),
+            dummy(cutlass.Uint8),
+            dummy(cutlass.Uint8, align=4),
+            dummy(cutlass.BFloat16, align=4),
+            Int64(kernel.gemm_k),
+            Int64(kernel.gemm_k),
+            Int64(kernel.physical_cols),
+            Int64(kernel.physical_cols),
+            Int64(kernel.scale_cols),
+            Int64(kernel.scale_cols),
+            Int64(kernel.gemm_n),
+            Int64(kernel.gemm_n),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_facts(
+                _KERNEL_ID,
+                _KERNEL_VERSION,
+                ("variant", variant),
+                ("a_dtype", "bfloat16"),
+                ("b_dtype", "float8_e4m3fn"),
+                ("sf_dtype", "float8_e8m0fnu"),
+                ("c_dtype", "bfloat16"),
+                ("sf_vec_size", 32),
+                ("b_major", b_major.name.lower()),
+                ("sf_axis", b_major.name.lower()),
+                ("groups", int(groups)),
+                ("m", int(m)),
+                ("n", int(n)),
+                ("k", int(k)),
+                ("tile_m", int(tile_m)),
+                ("tile_n", int(tile_n)),
+                ("tile_k", int(tile_k)),
+                ("stages", int(stages)),
+                ("m_warps", int(m_warps)),
+                ("cta_threads", int(cta_threads)),
+                ("grid_x", int(kernel.grid_x)),
+            ),
+        )
     launch = _Mxfp8Launch(compiled=compiled, kernel=kernel)
     attach_programs(launch, compiled)
     _LAUNCH_CACHE[cache_key] = launch
@@ -2483,70 +2507,71 @@ def _compile_mla_query_projection(
     if cached is not None:
         return cached
 
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "MLA query compile miss during CUDA-graph capture for "
-            f"B={groups}, M={m}, N={n}, K={k}, output_fp8={output_fp8}. "
-            "Prepare every graph-visible M before capture."
+    with _cuda_device_scope(device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "MLA query compile miss during CUDA-graph capture for "
+                f"B={groups}, M={m}, N={n}, K={k}, output_fp8={output_fp8}. "
+                "Prepare every graph-visible M before capture."
+            )
+
+        kernel = _Mxfp8MlaQueryKernel(
+            output_fp8=output_fp8,
+            b_major=b_major,
+            groups=groups,
+            m=m,
+            n=n,
+            k=k,
+            tile_n=_TILE_N,
+            tile_k=_TILE_K,
+            stages=_STAGES,
         )
 
-    kernel = _Mxfp8MlaQueryKernel(
-        output_fp8=output_fp8,
-        b_major=b_major,
-        groups=groups,
-        m=m,
-        n=n,
-        k=k,
-        tile_n=_TILE_N,
-        tile_k=_TILE_K,
-        stages=_STAGES,
-    )
+        def dummy(dt, align=16):
+            return make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=align)
 
-    def dummy(dt, align=16):
-        return make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=align)
-
-    output_dtype = cutlass.Float8E4M3FN if output_fp8 else cutlass.BFloat16
-    output_align = 2 if output_fp8 else 4
-    compiled = b12x_compile(
-        kernel,
-        dummy(cutlass.BFloat16),
-        dummy(cutlass.Uint8),
-        dummy(cutlass.Uint8, align=4),
-        dummy(cutlass.BFloat16, align=4),
-        dummy(cutlass.Float32, align=4),
-        dummy(output_dtype, align=output_align),
-        Int64(kernel.gemm_k),
-        Int64(kernel.gemm_k),
-        Int64(kernel.physical_cols),
-        Int64(kernel.physical_cols),
-        Int64(kernel.scale_cols),
-        Int64(kernel.scale_cols),
-        Int64(kernel.groups * _MLA_QUERY_ROPE_DIM),
-        Int64(_MLA_QUERY_ROPE_DIM),
-        Int64(kernel.groups * (kernel.gemm_n + _MLA_QUERY_ROPE_DIM)),
-        Int64(kernel.gemm_n + _MLA_QUERY_ROPE_DIM),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_facts(
-            _MLA_QUERY_KERNEL_ID,
-            _MLA_QUERY_KERNEL_VERSION,
-            ("a_dtype", "bfloat16"),
-            ("b_dtype", "float8_e4m3fn"),
-            ("sf_dtype", "float8_e8m0fnu"),
-            ("output_dtype", "float8_e4m3fn" if output_fp8 else "bfloat16"),
-            ("b_major", b_major.name.lower()),
-            ("groups", int(groups)),
-            ("m", int(m)),
-            ("n", int(n)),
-            ("k", int(k)),
-            ("rope_dim", int(_MLA_QUERY_ROPE_DIM)),
-            ("tile_m", int(tile_m)),
-            ("tile_n", int(_TILE_N)),
-            ("tile_k", int(_TILE_K)),
-            ("stages", int(_STAGES)),
-            ("cta_threads", int(_CTA_THREADS)),
-            ("grid_x", int(kernel.grid_x)),
-        ),
-    )
+        output_dtype = cutlass.Float8E4M3FN if output_fp8 else cutlass.BFloat16
+        output_align = 2 if output_fp8 else 4
+        compiled = b12x_compile(
+            kernel,
+            dummy(cutlass.BFloat16),
+            dummy(cutlass.Uint8),
+            dummy(cutlass.Uint8, align=4),
+            dummy(cutlass.BFloat16, align=4),
+            dummy(cutlass.Float32, align=4),
+            dummy(output_dtype, align=output_align),
+            Int64(kernel.gemm_k),
+            Int64(kernel.gemm_k),
+            Int64(kernel.physical_cols),
+            Int64(kernel.physical_cols),
+            Int64(kernel.scale_cols),
+            Int64(kernel.scale_cols),
+            Int64(kernel.groups * _MLA_QUERY_ROPE_DIM),
+            Int64(_MLA_QUERY_ROPE_DIM),
+            Int64(kernel.groups * (kernel.gemm_n + _MLA_QUERY_ROPE_DIM)),
+            Int64(kernel.gemm_n + _MLA_QUERY_ROPE_DIM),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_facts(
+                _MLA_QUERY_KERNEL_ID,
+                _MLA_QUERY_KERNEL_VERSION,
+                ("a_dtype", "bfloat16"),
+                ("b_dtype", "float8_e4m3fn"),
+                ("sf_dtype", "float8_e8m0fnu"),
+                ("output_dtype", "float8_e4m3fn" if output_fp8 else "bfloat16"),
+                ("b_major", b_major.name.lower()),
+                ("groups", int(groups)),
+                ("m", int(m)),
+                ("n", int(n)),
+                ("k", int(k)),
+                ("rope_dim", int(_MLA_QUERY_ROPE_DIM)),
+                ("tile_m", int(tile_m)),
+                ("tile_n", int(_TILE_N)),
+                ("tile_k", int(_TILE_K)),
+                ("stages", int(_STAGES)),
+                ("cta_threads", int(_CTA_THREADS)),
+                ("grid_x", int(kernel.grid_x)),
+            ),
+        )
     launch = _Mxfp8Launch(compiled=compiled, kernel=kernel)
     attach_programs(launch, compiled)
     _MLA_QUERY_LAUNCH_CACHE[cache_key] = launch
@@ -2810,42 +2835,51 @@ def _launch_prepared(
 ) -> None:
     """Launch an already selected and compiled BMM specialization."""
 
-    if stream is not None:
-        _record_stream_if_needed((a, b_values, b_scales, out), a.device, int(stream))
-    stream_int = (
-        int(stream)
-        if stream is not None
-        else torch.cuda.current_stream(a.device).cuda_stream
-    )
-    launch.compiled(
-        make_ptr(
-            cutlass.BFloat16, a.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-        ),
-        make_ptr(
-            cutlass.Uint8,
-            b_values.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Uint8,
-            b_scales.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-        ),
-        Int64(int(a.stride(0))),
-        Int64(int(a.stride(1))),
-        Int64(int(b_values.stride(0))),
-        Int64(int(b_values.stride(1))),
-        Int64(int(b_scales.stride(0))),
-        Int64(int(b_scales.stride(1))),
-        Int64(int(out.stride(0))),
-        Int64(int(out.stride(1))),
-        cuda.CUstream(stream_int),
-    )
+    with _cuda_device_scope(a.device, a, b_values, b_scales, out):
+        if stream is not None:
+            _record_stream_if_needed(
+                (a, b_values, b_scales, out), a.device, int(stream)
+            )
+        stream_int = (
+            int(stream)
+            if stream is not None
+            else torch.cuda.current_stream(a.device).cuda_stream
+        )
+        launch.compiled(
+            make_ptr(
+                cutlass.BFloat16,
+                a.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Uint8,
+                b_values.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Uint8,
+                b_scales.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                out.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            Int64(int(a.stride(0))),
+            Int64(int(a.stride(1))),
+            Int64(int(b_values.stride(0))),
+            Int64(int(b_values.stride(1))),
+            Int64(int(b_scales.stride(0))),
+            Int64(int(b_scales.stride(1))),
+            Int64(int(out.stride(0))),
+            Int64(int(out.stride(1))),
+            cuda.CUstream(stream_int),
+        )
 
 
 def _run_prepared(
@@ -3055,62 +3089,66 @@ def _launch_mla_query_prepared(
 ) -> None:
     """Launch an already selected fused MLA query specialization."""
 
-    if stream is not None:
-        _record_stream_if_needed(
-            (a, b_values, b_scales, q_pe, out, q_scale), a.device, int(stream)
+    with _cuda_device_scope(a.device, a, b_values, b_scales, q_pe, q_scale, out):
+        if stream is not None:
+            _record_stream_if_needed(
+                (a, b_values, b_scales, q_pe, out, q_scale), a.device, int(stream)
+            )
+        stream_int = (
+            int(stream)
+            if stream is not None
+            else torch.cuda.current_stream(a.device).cuda_stream
         )
-    stream_int = (
-        int(stream)
-        if stream is not None
-        else torch.cuda.current_stream(a.device).cuda_stream
-    )
-    output_dtype = cutlass.Float8E4M3FN if output_fp8 else cutlass.BFloat16
-    launch.compiled(
-        make_ptr(
-            cutlass.BFloat16, a.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-        ),
-        make_ptr(
-            cutlass.Uint8,
-            b_values.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Uint8,
-            b_scales.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.BFloat16,
-            q_pe.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.Float32,
-            q_scale.data_ptr() if q_scale is not None else out.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            output_dtype,
-            out.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=2 if output_fp8 else 4,
-        ),
-        Int64(int(a.stride(0))),
-        Int64(int(a.stride(1))),
-        Int64(int(b_values.stride(0))),
-        Int64(int(b_values.stride(1))),
-        Int64(int(b_scales.stride(0))),
-        Int64(int(b_scales.stride(1))),
-        Int64(int(q_pe.stride(0))),
-        Int64(int(q_pe.stride(1))),
-        Int64(int(out.stride(0))),
-        Int64(int(out.stride(1))),
-        cuda.CUstream(stream_int),
-    )
+        output_dtype = cutlass.Float8E4M3FN if output_fp8 else cutlass.BFloat16
+        launch.compiled(
+            make_ptr(
+                cutlass.BFloat16,
+                a.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Uint8,
+                b_values.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Uint8,
+                b_scales.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                q_pe.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Float32,
+                q_scale.data_ptr() if q_scale is not None else out.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                output_dtype,
+                out.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=2 if output_fp8 else 4,
+            ),
+            Int64(int(a.stride(0))),
+            Int64(int(a.stride(1))),
+            Int64(int(b_values.stride(0))),
+            Int64(int(b_values.stride(1))),
+            Int64(int(b_scales.stride(0))),
+            Int64(int(b_scales.stride(1))),
+            Int64(int(q_pe.stride(0))),
+            Int64(int(q_pe.stride(1))),
+            Int64(int(out.stride(0))),
+            Int64(int(out.stride(1))),
+            cuda.CUstream(stream_int),
+        )
 
 
 def _run_mla_query_prepared(
