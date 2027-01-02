@@ -219,6 +219,13 @@ def streamk_rem_tiles(
     return int(rem_tiles)
 
 
+def streamk_bytes_for_slots(slots: int) -> int:
+    """Return transient FP32 partial + arrival-counter scratch bytes for ``slots`` slots."""
+    if slots <= 0 or slots > STREAMK_MAX_PARTIAL_SLOTS:
+        return 0
+    return int(slots) * STREAMK_SLOT_BYTES + STREAMK_LOCKS_BYTES
+
+
 def streamk_required_bytes(
     m: int,
     n: int,
@@ -238,9 +245,7 @@ def streamk_required_bytes(
     if sk_tiles <= 0:
         return 0
     slots = streamk_partial_slots(sk_tiles, sm_count, k // 64)
-    if slots <= 0:
-        return 0
-    return slots * STREAMK_SLOT_BYTES + STREAMK_LOCKS_BYTES
+    return streamk_bytes_for_slots(slots)
 
 
 PREFILL_128X256_PDL_ENV = "B12X_PREFILL_128X256_PDL"
@@ -257,20 +262,20 @@ def prefill_128x256_pdl_enabled(
 
 def split_streamk_workspace(
     workspace: Optional[torch.Tensor],
-    rem_tiles: int,
+    partial_slots: int,
 ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], int]:
     """Carve ``(sk_partials_f32, sk_locks_i32, max_sk_slots)`` from transient ``workspace``.
 
     Performs zero GPU allocations. Returns ``(None, None, 0)`` if ``workspace``
     is absent, misaligned, non-contiguous, or smaller than required for
-    ``rem_tiles`` partial slots, allowing the kernel to fall back seamlessly to
-    pure DP.
+    ``partial_slots`` partial slots, allowing the kernel to fall back seamlessly
+    to pure DP.
     """
-    if workspace is None or rem_tiles <= 0 or rem_tiles > STREAMK_MAX_PARTIAL_SLOTS:
+    need_bytes = streamk_bytes_for_slots(partial_slots)
+    if workspace is None or need_bytes <= 0:
         return None, None, 0
     ws_bytes = int(workspace.numel()) * int(workspace.element_size())
-    partials_bytes = rem_tiles * STREAMK_SLOT_BYTES
-    need_bytes = partials_bytes + STREAMK_LOCKS_BYTES
+    partials_bytes = int(partial_slots) * STREAMK_SLOT_BYTES
     if (
         ws_bytes < need_bytes
         or not workspace.is_contiguous()
@@ -280,7 +285,7 @@ def split_streamk_workspace(
     ws_u8 = workspace.reshape(-1).view(torch.uint8)
     sk_partials = ws_u8.narrow(0, 0, partials_bytes).view(torch.float32)
     sk_locks = ws_u8.narrow(0, partials_bytes, STREAMK_LOCKS_BYTES).view(torch.int32)
-    max_sk_slots = int(rem_tiles)
+    max_sk_slots = int(partial_slots)
     return sk_partials, sk_locks, max_sk_slots
 
 
@@ -685,44 +690,14 @@ class Prefill128x256Mxfp8Kernel:
         total_tiles = tiles_m * Int32(tiles_n_const * tiles_l_const)
         sm_i32 = Int32(max_active_clusters)
         k_tiles_const = b.shape[1] // self.TILE_K
-        k_pair_const = k_tiles_const // 2
-        full_waves = total_tiles // sm_i32
-        rem_tiles = total_tiles % sm_i32
-        sk_tiles = Int32(0)
-        if cutlass.const_expr(
-            self.use_streamk
-            and k_tiles_const >= STREAMK_MIN_K_TILES
-            and (b.shape[1] % 128 == 0)
-            and max_active_clusters > 1
-        ):
-            if cutlass.const_expr(self.use_2wave_sk):
-                if (
-                    full_waves >= Int32(1)
-                    and rem_tiles > Int32(0)
-                    and rem_tiles <= Int32(STREAMK_2WAVE_MAX_REM)
-                    and (sm_i32 + rem_tiles) <= Int32(STREAMK_LOCKS_WORDS)
-                ):
-                    cand_2w = sm_i32 + rem_tiles
-                    act_2w = sm_i32
-                    if cand_2w * Int32(k_pair_const) < act_2w:
-                        act_2w = cand_2w * Int32(k_pair_const)
-                    min_2w = cand_2w
-                    if act_2w - Int32(1) < min_2w:
-                        min_2w = act_2w - Int32(1)
-                    need_2w = (act_2w - Int32(1)) + min_2w
-                    if need_2w > Int32(0) and need_2w <= max_sk_slots:
-                        sk_tiles = cand_2w
-            if sk_tiles == Int32(0):
-                if rem_tiles > Int32(0) and rem_tiles <= Int32(self.sk_tail_max_tiles):
-                    act_1w = sm_i32
-                    if rem_tiles * Int32(k_pair_const) < act_1w:
-                        act_1w = rem_tiles * Int32(k_pair_const)
-                    min_1w = rem_tiles
-                    if act_1w - Int32(1) < min_1w:
-                        min_1w = act_1w - Int32(1)
-                    need_1w = (act_1w - Int32(1)) + min_1w
-                    if need_1w > Int32(0) and need_1w <= max_sk_slots:
-                        sk_tiles = rem_tiles
+        sk_tiles = self._select_streamk_tiles(
+            total_tiles,
+            sm_i32,
+            k_tiles_const,
+            b.shape[1] % 128 == 0,
+            max_active_clusters,
+            max_sk_slots,
+        )
         grid_x = sm_i32
         if sk_tiles == Int32(0) and total_tiles < sm_i32:
             grid_x = total_tiles
@@ -1678,6 +1653,82 @@ class Prefill128x256Mxfp8Kernel:
         return mainloop_producer_state
 
     @cute.jit
+    def _select_streamk_tiles(
+        self,
+        total_tiles: Int32,
+        sm_i32: Int32,
+        k_tiles_const: cutlass.Constexpr,
+        k_aligned_128: cutlass.Constexpr,
+        max_active_clusters: cutlass.Constexpr,
+        max_sk_slots: Int32,
+    ) -> Int32:
+        """Select 2-wave or 1-wave Stream-K tile count fitting inside ``max_sk_slots``."""
+        k_pair_const = k_tiles_const // 2
+        full_waves = total_tiles // sm_i32
+        rem_tiles = total_tiles % sm_i32
+        sk_tiles = Int32(0)
+        if cutlass.const_expr(
+            self.use_streamk
+            and k_tiles_const >= STREAMK_MIN_K_TILES
+            and k_aligned_128
+            and max_active_clusters > 1
+        ):
+            if cutlass.const_expr(self.use_2wave_sk):
+                if (
+                    full_waves >= Int32(1)
+                    and rem_tiles > Int32(0)
+                    and rem_tiles <= Int32(STREAMK_2WAVE_MAX_REM)
+                    and (sm_i32 + rem_tiles) <= Int32(STREAMK_LOCKS_WORDS)
+                ):
+                    cand_2w = sm_i32 + rem_tiles
+                    act_2w = sm_i32
+                    if cand_2w * Int32(k_pair_const) < act_2w:
+                        act_2w = cand_2w * Int32(k_pair_const)
+                    min_2w = cand_2w
+                    if act_2w - Int32(1) < min_2w:
+                        min_2w = act_2w - Int32(1)
+                    need_2w = (act_2w - Int32(1)) + min_2w
+                    if need_2w > Int32(0) and need_2w <= max_sk_slots:
+                        sk_tiles = cand_2w
+            if sk_tiles == Int32(0):
+                if rem_tiles > Int32(0) and rem_tiles <= Int32(self.sk_tail_max_tiles):
+                    act_1w = sm_i32
+                    if rem_tiles * Int32(k_pair_const) < act_1w:
+                        act_1w = rem_tiles * Int32(k_pair_const)
+                    min_1w = rem_tiles
+                    if act_1w - Int32(1) < min_1w:
+                        min_1w = act_1w - Int32(1)
+                    need_1w = (act_1w - Int32(1)) + min_1w
+                    if need_1w > Int32(0) and need_1w <= max_sk_slots:
+                        sk_tiles = rem_tiles
+        return sk_tiles
+
+    @cute.jit
+    def _streamk_peer_range(
+        self,
+        sk_slot_r: Int32,
+        k_pair_cnt: Int32,
+        sk_big_units: Int32,
+        sk_base: Int32,
+        safe_sk_base: Int32,
+        sk_extra: Int32,
+    ):
+        """Return inclusive ``(first_bid, last_bid)`` CTA range contributing to ``sk_slot_r``."""
+        tile_u_start_r = sk_slot_r * k_pair_cnt
+        tile_u_last_r = tile_u_start_r + k_pair_cnt - Int32(1)
+        first_bid = Int32(0)
+        if tile_u_start_r < sk_big_units:
+            first_bid = tile_u_start_r // (sk_base + Int32(1))
+        else:
+            first_bid = sk_extra + (tile_u_start_r - sk_big_units) // safe_sk_base
+        last_bid = Int32(0)
+        if tile_u_last_r < sk_big_units:
+            last_bid = tile_u_last_r // (sk_base + Int32(1))
+        else:
+            last_bid = sk_extra + (tile_u_last_r - sk_big_units) // safe_sk_base
+        return first_bid, last_bid
+
+    @cute.jit
     def _streamk_reduce_acc(
         self,
         sk_slot: Int32,
@@ -1717,9 +1768,14 @@ class Prefill128x256Mxfp8Kernel:
 
         # Fast-skip probe: if all other (num_peers - 1) peers have already
         # published their partials and incremented sk_locks[sk_slot], this CTA
-        # is guaranteed to be the unique last finisher. For 2-peer tiles (and
-        # >= 3-peer tiles when bid == first_bid), skip writing my_slot to avoid
-        # 128 KiB of dead L2/DRAM write traffic per split tile.
+        # is guaranteed to be the unique last finisher. The predicate below
+        # matches the reduction branch partition (2-peer fast path or
+        # bid == first_bid on >= 3 peers) so a fast-skip winner never enters the
+        # else branch that reads my_slot.
+        # Keep fast-skip and slow-path broadcasts in disjoint words
+        # (sk_winner_s[0] vs sk_winner_s[1]) so a slow-path non-winner that
+        # skips the epilogue and loops into a short k_len < ab_stage segment
+        # cannot overwrite sk_winner_s[1] before lagging MMA warps read it.
         if tidx == Int32(0):
             seen = Int32(ld_acquire_gpu_u32(lock_addr))
             fast_skip = Int32(0)
@@ -1759,9 +1815,9 @@ class Prefill128x256Mxfp8Kernel:
                     # Self-reset counter to 0 so repeated launches / CUDA graph
                     # replays leave arrival counters clean on exit.
                     st_global_release_i32(lock_addr, Int32(0))
-                sk_winner_s[0] = is_winner_i32
+                sk_winner_s[1] = is_winner_i32
             self.epilog_sync_barrier.arrive_and_wait()
-            is_winner = sk_winner_s[0] == Int32(1)
+            is_winner = sk_winner_s[1] == Int32(1)
 
         if is_winner:
             peer = first_bid
@@ -2762,24 +2818,14 @@ class Prefill128x256Mxfp8Kernel:
                 if cutlass.const_expr(self.use_streamk_codegen):
                     if is_sk_seg:
                         if not (is_first and is_last):
-                            tile_u_start_r = sk_slot_r * k_pair_cnt
-                            tile_u_last_r = tile_u_start_r + k_pair_cnt - Int32(1)
-                            first_bid = Int32(0)
-                            if tile_u_start_r < sk_big_units:
-                                first_bid = tile_u_start_r // (sk_base + Int32(1))
-                            else:
-                                first_bid = (
-                                    sk_extra
-                                    + (tile_u_start_r - sk_big_units) // safe_sk_base
-                                )
-                            last_bid = Int32(0)
-                            if tile_u_last_r < sk_big_units:
-                                last_bid = tile_u_last_r // (sk_base + Int32(1))
-                            else:
-                                last_bid = (
-                                    sk_extra
-                                    + (tile_u_last_r - sk_big_units) // safe_sk_base
-                                )
+                            first_bid, last_bid = self._streamk_peer_range(
+                                sk_slot_r,
+                                k_pair_cnt,
+                                sk_big_units,
+                                sk_base,
+                                safe_sk_base,
+                                sk_extra,
+                            )
                             run_epilogue = self._streamk_reduce_acc(
                                 sk_slot_r,
                                 bid,
@@ -3790,45 +3836,15 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         group_n_const = _choose_nonpow2_swizzle_n(tiles_n_const, self.swizzle_cap)
         total_tiles = tiles_m * Int32(tiles_n_const)
         k_tiles_const = b.shape[1] // self.TILE_K
-        k_pair_const = k_tiles_const // 2
         sm_i32 = Int32(max_active_clusters)
-        full_waves = total_tiles // sm_i32
-        rem_tiles = total_tiles % sm_i32
-        sk_tiles = Int32(0)
-        if cutlass.const_expr(
-            self.use_streamk
-            and k_tiles_const >= STREAMK_MIN_K_TILES
-            and (b.shape[1] % 128 == 0)
-            and max_active_clusters > 1
-        ):
-            if cutlass.const_expr(self.use_2wave_sk):
-                if (
-                    full_waves >= Int32(1)
-                    and rem_tiles > Int32(0)
-                    and rem_tiles <= Int32(STREAMK_2WAVE_MAX_REM)
-                    and (sm_i32 + rem_tiles) <= Int32(STREAMK_LOCKS_WORDS)
-                ):
-                    cand_2w = sm_i32 + rem_tiles
-                    act_2w = sm_i32
-                    if cand_2w * Int32(k_pair_const) < act_2w:
-                        act_2w = cand_2w * Int32(k_pair_const)
-                    min_2w = cand_2w
-                    if act_2w - Int32(1) < min_2w:
-                        min_2w = act_2w - Int32(1)
-                    need_2w = (act_2w - Int32(1)) + min_2w
-                    if need_2w > Int32(0) and need_2w <= max_sk_slots:
-                        sk_tiles = cand_2w
-            if sk_tiles == Int32(0):
-                if rem_tiles > Int32(0) and rem_tiles <= Int32(self.sk_tail_max_tiles):
-                    act_1w = sm_i32
-                    if rem_tiles * Int32(k_pair_const) < act_1w:
-                        act_1w = rem_tiles * Int32(k_pair_const)
-                    min_1w = rem_tiles
-                    if act_1w - Int32(1) < min_1w:
-                        min_1w = act_1w - Int32(1)
-                    need_1w = (act_1w - Int32(1)) + min_1w
-                    if need_1w > Int32(0) and need_1w <= max_sk_slots:
-                        sk_tiles = rem_tiles
+        sk_tiles = self._select_streamk_tiles(
+            total_tiles,
+            sm_i32,
+            k_tiles_const,
+            b.shape[1] % 128 == 0,
+            max_active_clusters,
+            max_sk_slots,
+        )
         grid_x = sm_i32
         if sk_tiles == Int32(0) and total_tiles < sm_i32:
             grid_x = total_tiles
@@ -4246,24 +4262,14 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
                 if cutlass.const_expr(self.use_streamk_codegen):
                     if is_sk_seg:
                         if not (is_first and is_last):
-                            tile_u_start_r = sk_slot_r * k_pair_cnt
-                            tile_u_last_r = tile_u_start_r + k_pair_cnt - Int32(1)
-                            first_bid = Int32(0)
-                            if tile_u_start_r < sk_big_units:
-                                first_bid = tile_u_start_r // (sk_base + Int32(1))
-                            else:
-                                first_bid = (
-                                    sk_extra
-                                    + (tile_u_start_r - sk_big_units) // safe_sk_base
-                                )
-                            last_bid = Int32(0)
-                            if tile_u_last_r < sk_big_units:
-                                last_bid = tile_u_last_r // (sk_base + Int32(1))
-                            else:
-                                last_bid = (
-                                    sk_extra
-                                    + (tile_u_last_r - sk_big_units) // safe_sk_base
-                                )
+                            first_bid, last_bid = self._streamk_peer_range(
+                                sk_slot_r,
+                                k_pair_cnt,
+                                sk_big_units,
+                                sk_base,
+                                safe_sk_base,
+                                sk_extra,
+                            )
                             run_epilogue = self._streamk_reduce_acc(
                                 sk_slot_r,
                                 bid,

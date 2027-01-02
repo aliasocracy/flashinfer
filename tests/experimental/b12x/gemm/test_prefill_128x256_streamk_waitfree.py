@@ -12,8 +12,10 @@ import torch
 
 from b12x._lib.dense_gemm._prefill_128x256 import (
     STREAMK_LOCKS_BYTES,
+    STREAMK_MAX_PARTIAL_SLOTS,
     STREAMK_SLOT_BYTES,
     split_streamk_workspace,
+    streamk_bytes_for_slots,
     streamk_partial_slots,
     streamk_rem_tiles,
     streamk_required_bytes,
@@ -590,3 +592,181 @@ def test_cuda_prefill_128x256_streamk_no_side_stream_starvation() -> None:
             assert torch.equal(c_dense, dense_ref)
         else:
             assert torch.equal(qv, qv_ref) and torch.equal(qsm, qsm_ref)
+
+
+def _pick_short_2peer_war_shape(sm_count: int) -> tuple[int, int, int, int]:
+    """Return ``(m, n_dense, n_half_swiglu, k)`` with a 2-peer ``k_len == 2`` trailing split segment.
+
+    A trailing 1-pair (``k_len == 2 < AB_STAGE == 3``) 2-peer split segment after
+    a slow-path non-winner exercises the cross-iteration shared-memory WAR window
+    between ``sk_winner_s[0]`` (fast-skip) and ``sk_winner_s[1]`` (slow-path).
+    """
+    k = 1024  # k_tiles = 16, k_pair_cnt = 8
+    k_pair_cnt = 8
+    if sm_count == 48:
+        return 2432, 512, 256, k  # tiles_m=19, tiles_n=2 -> 38 tiles
+    if sm_count == 188:
+        return 1920, 2816, 1408, k  # tiles_m=15, tiles_n=11 -> 165 tiles
+    for tiles_n in range(2, 16):
+        for tiles_m in range(1, 32):
+            sk_tiles = tiles_m * tiles_n
+            if not (sm_count // 2 < sk_tiles < sm_count):
+                continue
+            total_units = sk_tiles * k_pair_cnt
+            base = total_units // sm_count
+            extra = total_units % sm_count
+            if base < 2:
+                continue
+            for bid in range(sm_count):
+                u_start = (
+                    bid * (base + 1)
+                    if bid < extra
+                    else extra * (base + 1) + (bid - extra) * base
+                )
+                u_end = u_start + (base + 1 if bid < extra else base)
+                first_slot = u_start // k_pair_cnt
+                last_slot = (u_end - 1) // k_pair_cnt
+                if first_slot == last_slot:
+                    continue
+                tail_pairs = min(u_end, (first_slot + 1) * k_pair_cnt) - u_start
+                if tail_pairs == 1:
+                    return tiles_m * 128, tiles_n * 256, tiles_n * 128, k
+    raise AssertionError(f"no 2-peer k_len=2 shape found for sm_count={sm_count}")
+
+
+def test_streamk_bytes_for_slots_and_short_2peer_war_shapes_cpu() -> None:
+    """Verify slot-cap bounds in streamk_bytes_for_slots and 2-peer k_len=2 test shapes."""
+    assert streamk_bytes_for_slots(0) == 0
+    assert streamk_bytes_for_slots(-1) == 0
+    assert streamk_bytes_for_slots(STREAMK_MAX_PARTIAL_SLOTS + 1) == 0
+    assert (
+        streamk_bytes_for_slots(STREAMK_MAX_PARTIAL_SLOTS)
+        == STREAMK_MAX_PARTIAL_SLOTS * STREAMK_SLOT_BYTES + STREAMK_LOCKS_BYTES
+    )
+    # Oversized SM count exceeding STREAMK_MAX_PARTIAL_SLOTS returns 0 bytes.
+    assert streamk_required_bytes(4096, 4096, 1, 2048, sm_count=300) == 0
+    for sms in (40, 44, 48, 128, 170, 188):
+        m, n, n_half, k = _pick_short_2peer_war_shape(sms)
+        assert streamk_rem_tiles(m, n, 1, k, sms) > 0
+        assert streamk_rem_tiles(m, n_half, 1, k, sms, tile_n=128) > 0
+        assert streamk_required_bytes(m, n, 1, k, sms) > 0
+        assert streamk_required_bytes(m, n_half, 1, k, sms, tile_n=128) > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_prefill_128x256_streamk_short_2peer_segment_war_safety() -> None:
+    """Exercise 2-peer k_len=2 trailing split segments to catch sk_winner_s WAR races."""
+    major, minor = torch.cuda.get_device_capability(0)
+    if (major, minor) not in {(12, 0), (12, 1)}:
+        pytest.skip(f"requires SM120/SM121, got SM{major}{minor}")
+
+    import cutlass
+    from b12x._lib.dense_gemm.compile import (
+        _get_compiled_dense_gemm,
+        _get_compiled_prefill_128x256_swiglu_quant,
+    )
+    from b12x._lib.dense_gemm.config import _DenseGemmPolicy
+    from b12x._lib.utils.device import get_active_sm_count
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    sm_count = get_active_sm_count(device)
+    if sm_count < 4:
+        pytest.skip(f"requires >= 4 SMs, got {sm_count}")
+
+    m, n, n_half, k = _pick_short_2peer_war_shape(sm_count)
+    torch.manual_seed(1032)
+    a = torch.randint(0, 64, (m, k), dtype=torch.uint8, device=device)
+    b_dense = torch.randint(0, 64, (n, k), dtype=torch.uint8, device=device)
+    b_swiglu = torch.randint(0, 64, (2 * n_half, k), dtype=torch.uint8, device=device)
+    sfa = torch.full((m * (k // 32),), 127, dtype=torch.uint8, device=device)
+    sfb_dense = torch.full((n * (k // 32),), 127, dtype=torch.uint8, device=device)
+    sfb_swiglu = torch.full(
+        (2 * n_half * (k // 32),), 127, dtype=torch.uint8, device=device
+    )
+
+    c_dp = torch.empty((m, n, 1), dtype=torch.bfloat16, device=device)
+    c_sk = torch.empty((m, n, 1), dtype=torch.bfloat16, device=device)
+    qv_dp = torch.empty((m, n_half), dtype=torch.uint8, device=device)
+    qsm_dp = torch.empty((m * (n_half // 32),), dtype=torch.uint8, device=device)
+    qv_sk = torch.empty((m, n_half), dtype=torch.uint8, device=device)
+    qsm_sk = torch.empty((m * (n_half // 32),), dtype=torch.uint8, device=device)
+
+    ws_dense = torch.empty(
+        streamk_required_bytes(m, n, 1, k, sm_count, tile_m=128, tile_n=256),
+        dtype=torch.uint8,
+        device=device,
+    )
+    ws_swiglu = torch.empty(
+        streamk_required_bytes(m, n_half, 1, k, sm_count, tile_n=128),
+        dtype=torch.uint8,
+        device=device,
+    )
+    assert ws_dense.numel() > 0 and ws_swiglu.numel() > 0
+
+    policy = _DenseGemmPolicy(False, True, False, 1, True, False)
+    api_dense = _get_compiled_dense_gemm(
+        n=n,
+        k=k,
+        l=1,
+        c_l=1,
+        a_major="k",
+        b_major="k",
+        c_major="n",
+        ab_dtype=cutlass.Float8E4M3FN,
+        sf_dtype=cutlass.Float8E8M0FNU,
+        c_dtype=cutlass.BFloat16,
+        alpha_dtype=cutlass.Float32,
+        sf_vec_size=32,
+        mma_k=32,
+        tile_k=64,
+        mma_tiler_mn=(128, 256),
+        cluster_shape_mn=(1, 1),
+        sm_version=f"sm_{major}{minor}" if minor == 0 else "sm_120",
+        policy=policy,
+        sm_count=sm_count,
+        load_path="tma",
+        swap_ab=False,
+        sfb_k_reuse=False,
+        b_tile_major=False,
+        prefill_atom_241=True,
+        prefill_streamk=True,
+    )
+    api_swiglu = _get_compiled_prefill_128x256_swiglu_quant(
+        n_half=n_half, k=k, sm_count=sm_count, use_streamk=True
+    )
+
+    api_dense(a, b_dense, sfa, sfb_dense, c_dp, streamk_workspace_gpu=None)
+    api_swiglu(a, b_swiglu, sfa, sfb_swiglu, qv_dp, qsm_dp, streamk_workspace_gpu=None)
+    torch.cuda.synchronize(device)
+
+    dense_ref = None
+    qv_ref = None
+    qsm_ref = None
+    for _ in range(16):
+        c_sk.fill_(float("nan"))
+        qv_sk.fill_(0xFF)
+        qsm_sk.fill_(0xFF)
+        api_dense(a, b_dense, sfa, sfb_dense, c_sk, streamk_workspace_gpu=ws_dense)
+        api_swiglu(
+            a, b_swiglu, sfa, sfb_swiglu, qv_sk, qsm_sk, streamk_workspace_gpu=ws_swiglu
+        )
+        torch.cuda.synchronize(device)
+
+        assert torch.isfinite(c_sk).all()
+        cos = torch.nn.functional.cosine_similarity(
+            c_dp.float().flatten(), c_sk.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.9999, (
+            f"dense Stream-K parity drift on short 2-peer shape: cos={cos}"
+        )
+        assert (
+            int((qv_dp.to(torch.int16) - qv_sk.to(torch.int16)).abs().max().item()) <= 1
+        )
+        assert torch.equal(qsm_dp, qsm_sk)
+        if dense_ref is None:
+            dense_ref = c_sk.clone()
+            qv_ref = qv_sk.clone()
+            qsm_ref = qsm_sk.clone()
+        else:
+            assert torch.equal(c_sk, dense_ref)
+            assert torch.equal(qv_sk, qv_ref) and torch.equal(qsm_sk, qsm_ref)
